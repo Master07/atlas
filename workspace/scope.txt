@@ -1,0 +1,13 @@
+# Authorized targets for the security tools (P4). One per line; '#' starts a comment.
+#
+# Rules:
+#   example.com          exact host AND its subdomains (a.example.com)
+#   *.example.com        subdomains (and the base domain itself)
+#   203.0.113.10         a single IP
+#   203.0.113.0/24       a CIDR range
+#
+# The security tools refuse any target that does not match a line below, and each run
+# is appended to security-log.jsonl. Only list targets you are AUTHORIZED to test
+# (e.g. an active bug-bounty program's in-scope assets, or hosts you own).
+
+# example.com

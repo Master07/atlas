@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from pydantic import BaseModel
+
+from ..agent import Agent, AgentRunner
+from ..agent.session import SessionStore
+from ..approvals import ApprovalBroker
+from ..config import Settings
+from ..providers import build_client
+from ..tools import all_tools
+
+
+class RunBody(BaseModel):
+    instruction: str
+
+
+class ApprovalBody(BaseModel):
+    decision: str = "deny"  # allow | session | deny
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Atlas</title>
+<style>
+:root{--bg:#0b0d12;--panel:#12151d;--line:#232838;--text:#e7ebf3;--muted:#8b93a7;--accent:#5b8cff}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
+background:radial-gradient(1200px 600px at 15% -10%,#151b2b 0%,var(--bg) 55%) fixed;color:var(--text)}
+.wrap{max-width:900px;margin:0 auto;padding:32px 20px 80px}
+h1{font-size:22px;margin:0 0 4px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:13px;margin-bottom:20px}
+.bar{display:flex;gap:10px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
+input,textarea,button{font:inherit;border-radius:10px;border:1px solid var(--line);
+background:var(--panel);color:var(--text);padding:10px 12px}
+input{flex:1;min-width:160px}
+button{background:var(--accent);border-color:var(--accent);color:#fff;cursor:pointer;font-weight:600}
+button:hover{filter:brightness(1.08)}
+#log{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;
+height:44vh;overflow:auto;white-space:pre-wrap;line-height:1.5;font-size:14px}
+.you{color:#8fb7ff;margin:10px 0 2px;font-weight:600}
+.atlas{color:#39d3a6;margin:10px 0 2px;font-weight:600}
+.err{color:#ff6b6b}
+.box{display:flex;gap:10px;margin-top:14px}
+.box textarea{flex:1;resize:vertical;min-height:52px}
+small{color:var(--muted)}
+.approval{border:1px solid #3a4a72;border-radius:14px;background:#0f1219;padding:14px;margin-bottom:12px}
+.approval .ahead{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#ffb454;font-weight:800;margin-bottom:8px}
+.approval .q{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:#b9c2d6;background:#0a0d13;
+border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pre-wrap;word-break:break-word}
+.approval .actions{display:flex;gap:8px;margin-top:10px}
+.approval .allow{background:#133a2e;border-color:#1f5c48;color:#bdf3e1}
+.approval .deny{background:#331717;border-color:#5c2626;color:#f7c9c9}
+</style></head>
+<body><div class="wrap">
+  <h1>Atlas <span style="color:var(--muted);font-weight:400">cockpit</span></h1>
+  <div class="sub" id="health">connecting…</div>
+  <div class="bar">
+    <input id="token" placeholder="API token (only if ATLAS_WEB_TOKEN is set)" autocomplete="off"/>
+    <button onclick="loadHealth()">Connect</button>
+    <button onclick="reset()">New session</button>
+  </div>
+  <div id="approvals"></div>
+  <div id="log"></div>
+  <div class="box">
+    <textarea id="instr" placeholder="Type an instruction, then Enter (Shift+Enter for newline)"></textarea>
+    <button onclick="send()">Send</button>
+  </div>
+  <small>Runs locally. Confirm-risk tools ask for approval; security scans are blocked here by default.</small>
+</div>
+<script>
+const log=document.getElementById('log'), instr=document.getElementById('instr'), token=document.getElementById('token');
+const apbox=document.getElementById('approvals');
+function add(cls,label,text){const d=document.createElement('div');d.className=cls;d.textContent=label+' '+text;log.appendChild(d);log.scrollTop=log.scrollHeight;}
+async function api(path,opts={}){
+  const headers={'Content-Type':'application/json'};
+  const t=token.value.trim(); if(t) headers['Authorization']='Bearer '+t;
+  const r=await fetch(path,{...opts,headers});
+  if(!r.ok) throw new Error(r.status+' '+(await r.text()));
+  return r.json();
+}
+async function loadHealth(){
+  try{const h=await api('/api/health');
+    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`;}
+  catch(e){document.getElementById('health').textContent='error: '+e.message;}
+}
+function renderApprovals(list){
+  apbox.innerHTML='';
+  for(const a of list){
+    const card=document.createElement('div'); card.className='approval';
+    const head=document.createElement('div'); head.className='ahead'; head.textContent='Approval needed · '+a.surface;
+    const q=document.createElement('div'); q.className='q';
+    let body=a.tool;
+    for(const k in (a.args||{})) body+='\n'+k+': '+String(a.args[k]).slice(0,300);
+    if(a.reason) body+='\n('+a.reason+')';
+    q.textContent=body;
+    const actions=document.createElement('div'); actions.className='actions';
+    const allow=document.createElement('button'); allow.className='allow'; allow.textContent='Allow';
+    allow.onclick=()=>decide(a.id,'allow');
+    actions.append(allow);
+    if(!a.tool.startsWith('security_')){
+      const sess=document.createElement('button'); sess.className='session'; sess.textContent='♾ Allow session';
+      sess.style.background='#14202f'; sess.style.borderColor='#2a4a6b'; sess.style.color='#cfe2ff';
+      sess.onclick=()=>decide(a.id,'session');
+      actions.append(sess);
+    }
+    const deny=document.createElement('button'); deny.className='deny'; deny.textContent='Deny';
+    deny.onclick=()=>decide(a.id,'deny');
+    actions.append(deny);
+    card.append(head,q,actions); apbox.appendChild(card);
+  }
+}
+async function pollApprovals(){
+  try{const d=await api('/api/approvals'); renderApprovals(d.approvals||[]);}catch(e){}
+}
+async function decide(id,decision){
+  try{await api('/api/approvals/'+id,{method:'POST',body:JSON.stringify({decision})});}catch(e){}
+  pollApprovals();
+}
+async function send(){
+  const text=instr.value.trim(); if(!text) return;
+  instr.value=''; add('you','you ›',text);
+  const timer=setInterval(pollApprovals,800);
+  try{const r=await api('/api/run',{method:'POST',body:JSON.stringify({instruction:text})});
+      add('atlas','atlas ›',r.reply||'(no reply)');}
+  catch(e){add('err','error ›',e.message);}
+  finally{clearInterval(timer); apbox.innerHTML='';}
+}
+async function reset(){ try{await api('/api/reset',{method:'POST'}); add('atlas','atlas ›','started a new session');}catch(e){add('err','error ›',e.message);} }
+instr.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
+loadHealth();
+</script>
+</body></html>"""
+
+
+def _token(settings: Settings) -> str:
+    return os.environ.get(settings.web.token_env, "")
+
+
+def _default_runner(settings: Settings) -> AgentRunner:
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    store = SessionStore(settings.db_path)
+    agent = Agent(
+        client,
+        settings,
+        store,
+        all_tools(),
+        echo=lambda _line: None,
+        confirm_fn=lambda _question: False,
+    )
+    agent.new_session()
+    return AgentRunner(agent)
+
+
+def check_web(settings: Settings) -> str | None:
+    loopback = settings.web.host in {"127.0.0.1", "localhost", "::1"}
+    if not loopback and not _token(settings):
+        return (
+            "Refusing to bind to a non-loopback host without a token. "
+            f"Set {settings.web.token_env} in ~/.config/atlas/.env, or use 127.0.0.1."
+        )
+    return None
+
+
+def build_app(
+    settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
+):
+    from fastapi import FastAPI, Header, HTTPException
+    from fastapi.responses import HTMLResponse
+
+    runner = runner if runner is not None else _default_runner(settings)
+    broker = broker if broker is not None else ApprovalBroker(
+        timeout=settings.approval_timeout,
+        log_path=settings.workspace / "approvals.log",
+        allow_mutations=tuple(settings.surfaces.allow_mutations),
+        allow_security=tuple(settings.surfaces.allow_security),
+    )
+    token = _token(settings)
+    app = FastAPI(title="Atlas")
+    app.state.broker = broker
+
+    def require_auth(authorization: str | None) -> None:
+        if token and authorization != f"Bearer {token}":
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return INDEX_HTML
+
+    @app.get("/api/health")
+    def health(authorization: str | None = Header(default=None)) -> dict:
+        require_auth(authorization)
+        return {
+            "ok": True,
+            "provider": settings.provider,
+            "model": settings.model,
+            "policy": settings.policy.mode,
+            "tools": len(all_tools()),
+        }
+
+    @app.get("/api/tools")
+    def tools(authorization: str | None = Header(default=None)) -> dict:
+        require_auth(authorization)
+        return {
+            "tools": [
+                {"name": t.name, "risk": t.risk, "description": t.description}
+                for t in all_tools()
+            ]
+        }
+
+    @app.get("/api/approvals")
+    def approvals(authorization: str | None = Header(default=None)) -> dict:
+        require_auth(authorization)
+        return {"approvals": broker.list_pending()}
+
+    @app.post("/api/approvals/{approval_id}")
+    def resolve_approval(
+        approval_id: str,
+        body: ApprovalBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        require_auth(authorization)
+        if not broker.resolve(approval_id, body.decision):
+            raise HTTPException(status_code=404, detail="no such pending approval")
+        return {"ok": True}
+
+    @app.post("/api/run")
+    def run(body: RunBody, authorization: str | None = Header(default=None)) -> dict:
+        require_auth(authorization)
+        confirm = lambda conf: broker.decide("web", conf)  # noqa: E731
+        return {"reply": runner.run(body.instruction, confirm_detail_fn=confirm)}
+
+    @app.post("/api/reset")
+    def reset(authorization: str | None = Header(default=None)) -> dict:
+        require_auth(authorization)
+        runner.reset()
+        return {"ok": True}
+
+    return app
+
+
+def run_web(settings: Settings) -> None:
+    problem = check_web(settings)
+    if problem:
+        raise RuntimeError(problem)
+    import uvicorn
+
+    uvicorn.run(build_app(settings), host=settings.web.host, port=settings.web.port)

@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from .base import tool
+
+MAX_READ_BYTES = 200_000
+TRASH_DIR = Path.home() / ".Trash"
+
+
+def _p(path: str) -> Path:
+    return Path(path).expanduser()
+
+
+def _trash(path: Path) -> Path:
+    TRASH_DIR.mkdir(parents=True, exist_ok=True)
+    target = TRASH_DIR / path.name
+    i = 1
+    while target.exists():
+        target = TRASH_DIR / f"{path.stem}.{i}{path.suffix}"
+        i += 1
+    shutil.move(str(path), str(target))
+    return target
+
+
+@tool(
+    "fs_list",
+    "List the files and folders at a path.",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Directory path. Defaults to '.'"}
+        },
+    },
+)
+def fs_list(path: str = ".") -> str:
+    d = _p(path)
+    if not d.exists():
+        return f"ERROR no such path: {d}"
+    if d.is_file():
+        return f"{d} is a file ({d.stat().st_size} bytes)"
+    lines = []
+    for entry in sorted(d.iterdir(), key=lambda x: (x.is_file(), x.name.lower())):
+        if entry.is_dir():
+            lines.append(f"dir   {entry.name}/")
+        else:
+            lines.append(f"file  {entry.name}  {entry.stat().st_size}B")
+    body = "\n".join(lines) if lines else "(empty)"
+    return f"{d}:\n{body}"
+
+
+@tool(
+    "fs_read",
+    "Read a text file and return its contents.",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    },
+)
+def fs_read(path: str) -> str:
+    f = _p(path)
+    if not f.exists():
+        return f"ERROR no such file: {f}"
+    if f.is_dir():
+        return f"ERROR {f} is a directory; use fs_list"
+    data = f.read_bytes()[:MAX_READ_BYTES]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"ERROR {f} is not valid UTF-8 text ({f.stat().st_size} bytes)"
+    return text
+
+
+@tool(
+    "fs_write",
+    "Write text to a file (creates parent dirs). Refuses to overwrite unless overwrite=true.",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "overwrite": {"type": "boolean", "default": False},
+        },
+        "required": ["path", "content"],
+    },
+    risk="confirm",
+)
+def fs_write(path: str, content: str, overwrite: bool = False) -> str:
+    f = _p(path)
+    if f.exists() and not overwrite:
+        return f"ERROR {f} already exists; pass overwrite=true to replace it"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(content)
+    return f"wrote {len(content)} chars to {f}"
+
+
+@tool(
+    "fs_mkdir",
+    "Create a directory (and parents).",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    },
+    risk="confirm",
+)
+def fs_mkdir(path: str) -> str:
+    d = _p(path)
+    d.mkdir(parents=True, exist_ok=True)
+    return f"created directory {d}"
+
+
+@tool(
+    "fs_move",
+    "Move or rename a file or directory.",
+    {
+        "type": "object",
+        "properties": {"src": {"type": "string"}, "dst": {"type": "string"}},
+        "required": ["src", "dst"],
+    },
+    risk="confirm",
+)
+def fs_move(src: str, dst: str) -> str:
+    s, d = _p(src), _p(dst)
+    if not s.exists():
+        return f"ERROR no such path: {s}"
+    d.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(s), str(d))
+    return f"moved {s} -> {d}"
+
+
+@tool(
+    "fs_search",
+    "Find files by glob pattern under a root directory.",
+    {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "e.g. '**/*.py'"},
+            "root": {"type": "string", "default": "."},
+        },
+        "required": ["pattern"],
+    },
+)
+def fs_search(pattern: str, root: str = ".") -> str:
+    base = _p(root)
+    if not base.exists():
+        return f"ERROR no such path: {base}"
+    hits = [str(p) for p in base.glob(pattern)][:200]
+    return "\n".join(hits) if hits else "(no matches)"
+
+
+@tool(
+    "fs_delete",
+    "Delete a file or directory by moving it to the Trash (recoverable).",
+    {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    },
+    risk="confirm",
+)
+def fs_delete(path: str) -> str:
+    p = _p(path)
+    if not p.exists():
+        return f"ERROR no such path: {p}"
+    target = _trash(p)
+    return f"moved {p} to Trash ({target})"

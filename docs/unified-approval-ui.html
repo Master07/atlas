@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Atlas — Unified Approval UI/UX (mockup)</title>
+<style>
+  :root{
+    --bg:#0b0d12; --panel:#12151d; --panel2:#171b25; --line:#232838;
+    --text:#e7ebf3; --muted:#8b93a7; --accent:#5b8cff; --good:#39d3a6;
+    --warn:#ffb454; --bad:#ff6b6b; --violet:#a78bfa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+    background:radial-gradient(1200px 600px at 12% -10%,#151b2b 0%,var(--bg) 55%) fixed;color:var(--text);line-height:1.5}
+  .wrap{max-width:1180px;margin:0 auto;padding:34px 20px 90px}
+  .eyebrow{text-transform:uppercase;letter-spacing:.18em;font-size:11px;color:var(--accent);font-weight:700}
+  h1{font-size:28px;margin:8px 0 6px;letter-spacing:-.02em}
+  h1 span{color:var(--muted);font-weight:400}
+  .sub{color:var(--muted);font-size:14px;max-width:760px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .chip{background:var(--panel2);border:1px solid var(--line);font-size:12px;padding:5px 11px;border-radius:999px;color:var(--muted)}
+  .grid{display:grid;gap:18px;grid-template-columns:1.25fr .9fr;margin-top:26px}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);border:1px solid var(--line);
+    border-radius:16px;padding:18px;position:relative;overflow:hidden}
+  .card::before{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:linear-gradient(90deg,var(--accent),transparent)}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.14em;color:var(--muted);margin:0 0 14px;font-weight:700}
+  .stack{display:flex;flex-direction:column;gap:12px}
+  .bubble{border:1px solid var(--line);border-radius:14px;padding:12px 14px;background:#0f1219;font-size:14px}
+  .bubble.user{border-color:#27406b;background:#101827}
+  .whotag{font-size:11px;letter-spacing:.12em;text-transform:uppercase;font-weight:700;margin-bottom:6px}
+  .user .whotag{color:#8fb7ff}
+  .atlas .whotag{color:var(--good)}
+  .panel{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+
+  /* approval card */
+  .approval{border:1px solid var(--line);border-radius:14px;background:#0f1219;padding:14px}
+  .approval.pending{border-color:#3a4a72;box-shadow:0 0 0 1px #24314d inset}
+  .approval.gated{border-color:#5a4620;background:#1a160d}
+  .approval.approved{border-color:#1f5c48;background:#0f1a16}
+  .approval.denied{border-color:#5c2626;background:#1a0f0f}
+  .ahead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .tool{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:#dbe3f7}
+  .badge{font-size:10px;letter-spacing:.1em;text-transform:uppercase;font-weight:800;padding:3px 8px;border-radius:999px;border:1px solid}
+  .b-confirm{color:var(--warn);border-color:#5a4620;background:#221a0c}
+  .b-gated{color:var(--violet);border-color:#41356b;background:#1b1730}
+  .b-safe{color:var(--good);border-color:#1f5c48;background:#0f1a16}
+  .args{margin:10px 0 4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#b9c2d6;
+    background:#0a0d13;border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pre-wrap;word-break:break-word}
+  .note{font-size:12px;color:var(--muted);margin-top:8px}
+  .note.good{color:var(--good)} .note.bad{color:var(--bad)} .note.warn{color:var(--warn)}
+  .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  button{font:inherit;font-size:13px;font-weight:650;border-radius:10px;border:1px solid var(--line);
+    background:var(--panel2);color:var(--text);padding:8px 13px;cursor:pointer;transition:filter .12s,transform .05s}
+  button:hover{filter:brightness(1.12)} button:active{transform:translateY(1px)}
+  button.allow{background:#133a2e;border-color:#1f5c48;color:#bdf3e1}
+  button.deny{background:#331717;border-color:#5c2626;color:#f7c9c9}
+  button.session{background:#14202f;border-color:#2a4a6b;color:#cfe2ff}
+  button.sec{background:#2a1f3f;border-color:#41356b;color:#ddd0ff}
+  button[disabled]{opacity:.5;cursor:not-allowed}
+
+  /* phone */
+  .phone{max-width:330px;margin:0 auto;border:1px solid var(--line);border-radius:26px;padding:12px;background:#0a0d13}
+  .phone .notch{height:5px;width:60px;border-radius:99px;background:#1c2230;margin:2px auto 12px}
+  .msg{background:#111827;border:1px solid var(--line);border-radius:14px;padding:10px 12px;font-size:13px;margin-bottom:10px}
+  .msg.me{background:#152238;border-color:#27406b;margin-left:26px}
+  .msg.bot{margin-right:22px}
+  .inline{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+  .inline button{padding:9px}
+  .blocked{background:#1a0f0f;border:1px solid #5c2626;color:#f7c9c9;border-radius:12px;padding:10px 12px;font-size:12.5px;margin-top:10px}
+
+  /* matrix */
+  .matrix{width:100%;border-collapse:collapse;font-size:13px}
+  .matrix th,.matrix td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
+  .matrix th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em}
+  .yes{color:var(--good)} .no{color:var(--bad)} .cond{color:var(--warn)}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
+  .dot.g{background:var(--good)} .dot.r{background:var(--bad)} .dot.y{background:var(--warn)}
+
+  .rules{font-size:13px;color:#c6cddd}
+  .rules code{background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12px;color:#dbe3f7}
+  .rules li{margin:6px 0}
+  .foot{margin-top:26px;color:var(--muted);font-size:12px}
+  .kbd{font-family:ui-monospace,Menlo,monospace;background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:11px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">Atlas · UI/UX mockup</div>
+  <h1>Unified approval channel <span>— prototype</span></h1>
+  <div class="sub">
+    A design mockup for how remote/unattended surfaces (web cockpit, Telegram, scheduled jobs)
+    request permission to run <strong>confirm-risk</strong> tools — with per-surface gating.
+    Static prototype: buttons simulate decisions, nothing is executed.
+  </div>
+  <div class="chips">
+    <span class="chip">web cockpit</span>
+    <span class="chip">Telegram inline</span>
+    <span class="chip">per-surface scopes</span>
+    <span class="chip">audit-logged</span>
+    <span class="chip">deny always wins</span>
+  </div>
+
+  <div class="grid">
+    <!-- LEFT: web cockpit -->
+    <div class="card">
+      <h2>Web cockpit — pending approvals</h2>
+      <div class="stack">
+        <div class="bubble user"><div class="whotag">you</div>
+          Tell Priya the staging link is live, and run a nuclei scan on staging.
+        </div>
+        <div class="bubble atlas"><div class="whotag">atlas</div>
+          On it. Two actions need your approval before I continue.
+        </div>
+
+        <!-- approval 1 -->
+        <div class="approval pending" id="ap1">
+          <div class="ahead">
+            <span class="tool">imessage_send</span>
+            <span class="badge b-confirm">confirm · external</span>
+          </div>
+          <div class="args">to: "+1 415 555 0117"
+text: "Staging is live → https://staging.example.com"</div>
+          <div class="note">Sends a real message to another person.</div>
+          <div class="actions" id="ap1-actions">
+            <button class="allow" onclick="decide('ap1','allow')">Allow</button>
+            <button class="deny" onclick="decide('ap1','deny')">Deny</button>
+            <button class="session" onclick="decide('ap1','session')">Allow this session</button>
+          </div>
+          <div class="note" id="ap1-result" style="display:none"></div>
+        </div>
+
+        <!-- approval 2: gated security -->
+        <div class="approval gated" id="ap2">
+          <div class="ahead">
+            <span class="tool">security_nuclei</span>
+            <span class="badge b-gated">gated · security</span>
+          </div>
+          <div class="args">target: "https://staging.example.com"   severity: "high"</div>
+          <div class="note warn">In scope: <code>staging.example.com</code> · scope.txt ✓ · will be audit-logged.</div>
+          <div class="actions" id="ap2-actions">
+            <button class="sec" onclick="decide('ap2','allow')">Approve scan</button>
+            <button class="deny" onclick="decide('ap2','deny')">Deny</button>
+          </div>
+          <div class="note" id="ap2-result" style="display:none"></div>
+        </div>
+      </div>
+      <div class="panel foot">Tip: after deciding, the card collapses into an audit line.</div>
+    </div>
+
+    <!-- RIGHT: telegram + gating -->
+    <div class="stack">
+      <div class="card">
+        <h2>Telegram — inline approval</h2>
+        <div class="phone">
+          <div class="notch"></div>
+          <div class="msg me">remind me to review the PR, then clean up old logs in the workspace</div>
+          <div class="msg bot">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px">atlas</div>
+            I can do the reminders read/cleanup, but <b>fs_delete</b> needs approval:
+            <div class="args" style="margin-top:8px">path: "workspace/old-logs/"</div>
+            <div class="inline">
+              <button class="allow" onclick="tg('allow')">✅ Allow</button>
+              <button class="deny" onclick="tg('deny')">❌ Deny</button>
+            </div>
+            <div class="note" id="tg-result" style="display:none"></div>
+          </div>
+          <div class="msg bot" style="border-color:#5c2626;background:#1a0f0f">
+            <div style="font-size:12px;color:var(--bad);margin-bottom:4px">blocked by policy</div>
+            Security scans aren’t allowed on Telegram. (Run them from the CLI or web with approval.)
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Per-surface gating (proposed)</h2>
+        <table class="matrix">
+          <thead><tr><th>Surface</th><th>Safe</th><th>Mutate</th><th>Security scan</th></tr></thead>
+          <tbody>
+            <tr><td>CLI</td><td><span class="dot g"></span><span class="yes">auto</span></td><td><span class="dot y"></span><span class="cond">confirm</span></td><td><span class="dot y"></span><span class="cond">confirm + scope</span></td></tr>
+            <tr><td>Web cockpit</td><td><span class="dot g"></span><span class="yes">auto</span></td><td><span class="dot y"></span><span class="cond">approve</span></td><td><span class="dot r"></span><span class="no">blocked</span></td></tr>
+            <tr><td>Telegram</td><td><span class="dot g"></span><span class="yes">auto</span></td><td><span class="dot y"></span><span class="cond">approve</span></td><td><span class="dot r"></span><span class="no">blocked</span></td></tr>
+            <tr><td>Scheduler</td><td><span class="dot g"></span><span class="yes">auto</span></td><td><span class="dot r"></span><span class="no">blocked</span></td><td><span class="dot r"></span><span class="no">blocked</span></td></tr>
+          </tbody>
+        </table>
+        <div class="panel rules">
+          <ul style="margin:6px 0 0;padding-left:18px">
+            <li><code>deny</code> &gt; network &gt; security &gt; allowlists &gt; ask — deny always wins.</li>
+            <li>“Allow this session” is scoped to the current session only.</li>
+            <li>Every decision is written to the audit log with tool, args, surface, timestamp.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:18px">
+    <h2>Design notes</h2>
+    <div class="rules">
+      <ul style="margin:0;padding-left:18px">
+        <li><strong>One approval primitive, per-surface renderers:</strong> web shows a card, Telegram shows inline buttons, scheduler has no channel (denies).</li>
+        <li><strong>Gated security:</strong> security tools need an extra scope check and a distinct badge; some surfaces block them entirely.</li>
+        <li><strong>Least surprise:</strong> the card shows the exact tool + args, and whether it’s in-scope / audit-logged, before you approve.</li>
+        <li><strong>Session grants</strong> reduce prompt fatigue but are time/session bounded and never cover security scans.</li>
+        <li><span class="kbd">Esc</span> = deny. Defaults to deny on timeout.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="foot">Mockup only — no backend, no tools executed. Buttons toggle card states for layout review.</div>
+</div>
+
+<script>
+function resolve(id, cls, html){
+  const card = document.getElementById(id);
+  card.classList.remove('pending','gated');
+  card.classList.add(cls);
+  const actions = document.getElementById(id+'-actions');
+  if (actions) actions.remove();
+  const res = document.getElementById(id+'-result');
+  res.style.display = 'block';
+  res.className = 'note ' + (cls === 'approved' ? 'good' : 'bad');
+  res.innerHTML = html;
+}
+function decide(id, choice){
+  const now = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  if (choice === 'deny'){
+    resolve(id, 'denied', '❌ Denied by you · ' + now + ' — nothing was run.');
+    return;
+  }
+  if (id === 'ap1'){
+    const scope = choice === 'session' ? 'session grant' : 'once';
+    resolve(id, 'approved', '✅ Approved (' + scope + ') · ' + now + ' — message sent.');
+  } else {
+    resolve(id, 'approved', '✅ Scan approved · ' + now + ' — logged to security-log.jsonl, running…');
+  }
+}
+function tg(choice){
+  const res = document.getElementById('tg-result');
+  res.style.display = 'block';
+  if (choice === 'allow'){
+    res.className = 'note good';
+    res.textContent = '✅ Approved — moved workspace/old-logs/ to Trash (recoverable).';
+  } else {
+    res.className = 'note bad';
+    res.textContent = '❌ Denied — nothing was deleted.';
+  }
+}
+</script>
+</body>
+</html>

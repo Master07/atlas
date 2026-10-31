@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template only — Atlas does NOT install this for you.
+  To run the Telegram bot at login:
+    1. Copy this file to ~/Library/LaunchAgents/com.atlas.telegram.plist
+    2. Adjust the paths below if your project lives elsewhere.
+    3. launchctl load ~/Library/LaunchAgents/com.atlas.telegram.plist
+  Confirm the bot starts with: tail -f ~/.local/state/atlas/telegram.err.log
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.atlas.telegram</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/navneetkumar/CommandCode/atlas/.venv/bin/atlas</string>
+    <string>telegram</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/navneetkumar/CommandCode/atlas</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/navneetkumar/.local/state/atlas/telegram.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/navneetkumar/.local/state/atlas/telegram.err.log</string>
+</dict>
+</plist>

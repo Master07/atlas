@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Atlas — Complete Documentation</title>
+<style>
+  :root{
+    --bg:#0b0d12; --panel:#12151d; --panel2:#171b25; --line:#232838;
+    --text:#e7ebf3; --muted:#8b93a7; --accent:#5b8cff; --good:#39d3a6;
+    --warn:#ffb454; --bad:#ff6b6b; --violet:#a78bfa; --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;line-height:1.6;
+    background:radial-gradient(1200px 600px at 12% -10%,#151b2b 0%,var(--bg) 55%) fixed;color:var(--text)}
+  .layout{display:grid;grid-template-columns:230px 1fr;max-width:1240px;margin:0 auto;gap:28px;padding:28px 20px 100px}
+  @media (max-width:880px){.layout{grid-template-columns:1fr}.toc{position:static;max-height:none}}
+  .toc{position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow:auto;
+    border:1px solid var(--line);border-radius:14px;padding:14px;background:var(--panel)}
+  .toc a{display:block;color:var(--muted);text-decoration:none;font-size:13px;padding:4px 0}
+  .toc a:hover{color:var(--text)}
+  .toc .h{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:800;margin-bottom:8px}
+  h1{font-size:30px;margin:0 0 6px;letter-spacing:-.02em}
+  h1 span{color:var(--muted);font-weight:400}
+  .sub{color:var(--muted);font-size:15px;max-width:760px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 0}
+  .chip{background:var(--panel2);border:1px solid var(--line);font-size:12px;padding:5px 11px;border-radius:999px;color:var(--muted)}
+  h2{font-size:21px;margin:38px 0 12px;padding-top:10px;border-top:1px solid var(--line);letter-spacing:-.01em}
+  h3{font-size:15px;margin:22px 0 8px;color:#cdd6ea}
+  p{margin:8px 0;color:#c3cad9}
+  ul,ol{color:#c3cad9;margin:8px 0;padding-left:22px}
+  li{margin:4px 0}
+  code{font-family:var(--mono);font-size:12.5px;background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#dbe3f7}
+  pre{margin:12px 0;background:#07090e;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;
+    font-family:var(--mono);font-size:12.5px;line-height:1.5;color:#cdd6ea;white-space:pre;position:relative}
+  pre .cap{position:absolute;top:8px;right:12px;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+  .card{background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:12px 0;background:#0f1219;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);background:#0c0f16}
+  tr:last-child td{border-bottom:none}
+  .badge{font-size:10px;letter-spacing:.08em;text-transform:uppercase;font-weight:800;padding:2px 8px;border-radius:999px;border:1px solid}
+  .b-safe{color:var(--good);border-color:#1f5c48;background:#0f1a16}
+  .b-confirm{color:var(--warn);border-color:#5a4620;background:#221a0c}
+  .b-red{color:var(--bad);border-color:#5c2626;background:#1a0f0f}
+  .b-plan{color:var(--violet);border-color:#41356b;background:#1b1730}
+
+  /* architecture diagram */
+  .diagram{border:1px solid var(--line);border-radius:16px;padding:20px;background:#0a0c12;margin:14px 0}
+  .layer{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+  .node{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:9px 12px;font-size:12.5px;text-align:center}
+  .node .k{font-size:10px;color:var(--muted);letter-spacing:.1em;text-transform:uppercase;display:block}
+  .node.if{border-color:#27406b;background:#101827}
+  .node.core{border-color:#3a4a72;background:#121a2b;font-weight:650}
+  .node.safe{border-color:#1f5c48;background:#0f1a16}
+  .node.warn{border-color:#5a4620;background:#1a160d}
+  .node.sec{border-color:#41356b;background:#1b1730}
+  .arrow{text-align:center;color:var(--muted);font-size:16px;margin:6px 0;letter-spacing:.2em}
+  .arrow em{font-size:10px;letter-spacing:.08em;color:#6f7a90;font-style:normal;margin-left:6px}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:700px){.split{grid-template-columns:1fr}}
+  .note{font-size:13px;color:var(--muted)}
+  .callout{border-left:3px solid var(--accent);background:#0d1420;padding:10px 14px;border-radius:8px;margin:12px 0;font-size:13.5px}
+  .callout.warn{border-color:var(--warn);background:#191307}
+  .callout.bad{border-color:var(--bad);background:#190d0d}
+  .callout.good{border-color:var(--good);background:#0d1714}
+  .kbd{font-family:var(--mono);background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:11px}
+  .foot{margin-top:40px;color:var(--muted);font-size:12px;border-top:1px solid var(--line);padding-top:14px}
+  a{color:#8fb7ff}
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav class="toc">
+    <div class="h">Contents</div>
+    <a href="#overview">1. Overview</a>
+    <a href="#arch">2. Architecture</a>
+    <a href="#llm">3. LLM provider layer</a>
+    <a href="#tools">4. Tools</a>
+    <a href="#safety">5. Safety model</a>
+    <a href="#interfaces">6. Interfaces</a>
+    <a href="#api">7. Web API reference</a>
+    <a href="#data">8. Data, memory, logs</a>
+    <a href="#config">9. Configuration</a>
+    <a href="#install">10. Install &amp; setup</a>
+    <a href="#usage">11. Usage walkthrough</a>
+    <a href="#tests">12. Testing &amp; verification</a>
+    <a href="#pending">13. Pending / backlog</a>
+    <a href="#risks">14. Risks &amp; caveats</a>
+    <a href="#files">15. File map</a>
+  </nav>
+
+  <main>
+    <h1>Atlas <span>— complete documentation</span></h1>
+    <div class="sub">
+      A standalone, LLM-agnostic personal agent that turns plain instructions into actions on your
+      Mac — files, shell, browser, web, native apps, authorized security scans, and voice — behind a
+      policy gate and an approval flow. This document covers architecture, the API, the tools, the
+      safety model, how to use it, and what is still pending or risky.
+    </div>
+    <div class="meta">
+      <span class="chip">Python 3.12 · uv</span>
+      <span class="chip">35 tools</span>
+      <span class="chip">134 tests passing</span>
+      <span class="chip">CLI · Telegram · Web · Voice · Scheduler</span>
+      <span class="chip">Version 0.1.0</span>
+    </div>
+
+    <div class="callout note" style="margin-top:18px">
+      Terminal blocks marked <strong>captured</strong> are real output from this build; blocks marked
+      <strong>illustrative</strong> are representative renderings (this guide has no live screenshots
+      of the TUI). Numbers like tool/test counts reflect the state documented here.
+    </div>
+
+    <h2 id="overview">1. Overview</h2>
+    <p>
+      Atlas is a tool-calling agent. You give it an instruction in natural language; it plans, calls
+      tools, observes results, and reports back. The same agent core is driven by five frontends:
+    </p>
+    <ul>
+      <li><strong>CLI</strong> — <code>atlas chat</code> (REPL) and <code>atlas run "…"</code> (one-shot).</li>
+      <li><strong>Telegram</strong> — a bot with owner allow-listing and inline approvals.</li>
+      <li><strong>Web cockpit</strong> — a local FastAPI page + JSON API, loopback by default.</li>
+      <li><strong>Voice</strong> — push-to-talk: record → Whisper → act → speak.</li>
+      <li><strong>Scheduler</strong> — cron jobs and a proactive heartbeat; results can be delivered to Telegram.</li>
+    </ul>
+    <p>
+      Everything is gated by a single policy layer. The design goals are: <em>interchangeable LLM
+      brain</em>, <em>small auditable tool modules</em>, <em>deny-by-default for dangerous capabilities</em>,
+      and <em>every action visible and reversible where possible</em>.
+    </p>
+
+    <h2 id="arch">2. Architecture</h2>
+    <div class="diagram">
+      <div class="layer">
+        <div class="node if"><span class="k">surface</span>CLI</div>
+        <div class="node if"><span class="k">surface</span>Telegram</div>
+        <div class="node if"><span class="k">surface</span>Web cockpit</div>
+        <div class="node if"><span class="k">surface</span>Voice</div>
+        <div class="node if"><span class="k">surface</span>Scheduler</div>
+      </div>
+      <div class="arrow">↓ <em>instructions / approvals</em></div>
+      <div class="split" style="max-width:760px;margin:0 auto">
+        <div class="node core"><span class="k">serializes runs</span>AgentRunner<br/><span class="note">lock · catches errors</span></div>
+        <div class="node warn"><span class="k">confirm-risk gate</span>ApprovalBroker<br/><span class="note">allow · session · deny</span></div>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="node core" style="max-width:640px;margin:0 auto">
+        Agent loop<br/>
+        <span class="note">system prompt (persona + memory + tools) · tool-calling loop · max-turns · session persistence · end-of-session memory note</span>
+      </div>
+      <div class="arrow">↓ <em>every tool call</em></div>
+      <div class="node warn" style="max-width:640px;margin:0 auto">
+        Policy gate — <code>decide(tool, args)</code><br/>
+        <span class="note">deny-list → network toggle → browser allow-list → app allow-list → security gate → readonly → dangerous shell → shell allow-list → path allow-list → ask/allow</span>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="layer">
+        <div class="node safe"><span class="k">safe/confirm</span>Files</div>
+        <div class="node safe"><span class="k">confirm</span>Shell</div>
+        <div class="node safe"><span class="k">confirm</span>Browser</div>
+        <div class="node safe"><span class="k">confirm</span>Web</div>
+        <div class="node safe"><span class="k">confirm</span>macOS CLIs</div>
+        <div class="node sec"><span class="k">gated</span>Security</div>
+        <div class="node safe"><span class="k">confirm</span>Voice</div>
+      </div>
+      <div class="arrow">↓</div>
+      <div class="layer">
+        <div class="node"><span class="k">python</span>pathlib / shutil / Trash</div>
+        <div class="node"><span class="k">subprocess</span>argv, no shell</div>
+        <div class="node"><span class="k">playwright</span>headless Chromium</div>
+        <div class="node"><span class="k">httpx</span>HTTP</div>
+        <div class="node"><span class="k">CLIs</span>imsg · things · nuclei · ffuf …</div>
+      </div>
+      <div class="arrow">↑ <em>chat / tool calls</em></div>
+      <div class="split" style="max-width:760px;margin:0 auto">
+        <div class="node core"><span class="k">brain</span>Provider adapters<br/><span class="note">OpenAI-compatible (OpenAI · Grok · Gemini · Ollama · LM Studio) + Anthropic</span></div>
+        <div class="node"><span class="k">state</span>SQLite sessions + workspace<br/><span class="note">persona · memory · scope.txt · logs</span></div>
+      </div>
+    </div>
+    <p class="note">
+      Frontends never call tools directly — they drive one <code>Agent</code> through <code>AgentRunner</code>,
+      which serializes runs because the loop mutates shared state. Remote surfaces resolve confirm-risk
+      tools through the <code>ApprovalBroker</code>; the CLI/voice prompt interactively.
+    </p>
+
+    <h2 id="llm">3. LLM provider layer</h2>
+    <p>
+      Providers are implemented directly on <code>httpx</code> (no vendor SDKs) behind a small
+      <code>LLMClient</code> protocol. Switching the “brain” is one config line. Two adapters:
+      an OpenAI-compatible client and an Anthropic Messages client.
+    </p>
+    <table>
+      <thead><tr><th>Provider id</th><th>Base URL</th><th>Auth</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><code>ollama</code></td><td><code>http://localhost:11434/v1</code></td><td>none</td><td>local; keyless; used for live verification</td></tr>
+        <tr><td><code>lmstudio</code></td><td><code>http://localhost:1234/v1</code></td><td>none</td><td>local, OpenAI-shaped</td></tr>
+        <tr><td><code>openai</code></td><td><code>https://api.openai.com/v1</code></td><td><code>OPENAI_API_KEY</code></td><td>OpenAI-compatible</td></tr>
+        <tr><td><code>grok</code></td><td><code>https://api.x.ai/v1</code></td><td><code>XAI_API_KEY</code></td><td>xAI, OpenAI-shaped</td></tr>
+        <tr><td><code>gemini</code></td><td><code>https://generativelanguage.googleapis.com/v1beta/openai</code></td><td><code>GEMINI_API_KEY</code></td><td>Gemini via OpenAI-compatible endpoint</td></tr>
+        <tr><td><code>anthropic</code></td><td><code>https://api.anthropic.com/v1</code></td><td><code>ANTHROPIC_API_KEY</code></td><td>Claude Messages API (merges parallel tool results)</td></tr>
+      </tbody>
+    </table>
+    <h3>How a turn works</h3>
+    <ol>
+      <li>Frontend sends text to the agent.</li>
+      <li>The loop appends it to the session and calls the provider with the tool catalog (JSON schemas).</li>
+      <li>The model returns either <em>text</em> (final answer) or <em>tool calls</em>.</li>
+      <li>Each tool call is checked by the policy gate, then executed; results are appended.</li>
+      <li>The loop repeats until a final answer or the max-turn guard, then persists the session.</li>
+    </ol>
+    <div class="callout">
+      <strong>Interchangeability in practice:</strong> swap <code>provider</code>/<code>model</code>
+      in <code>~/.config/atlas/config.toml</code>. Tool schemas are identical across providers; the
+      adapters translate the wire format. Only Ollama is verified live in this build; hosted providers
+      need a key and have not been exercised end-to-end.
+    </div>
+
+    <h2 id="tools">4. Tools</h2>
+    <p>
+      Each tool is a small module declaring a JSON schema and a risk level. <span class="badge b-safe">safe</span>
+      tools run without prompting; <span class="badge b-confirm">confirm</span> tools require approval
+      (interactive on CLI/voice, a card on Telegram/web). Security tools are additionally
+      <span class="badge b-plan">gated</span>.
+    </p>
+    <table>
+      <thead><tr><th>Category</th><th>Tools</th><th>Risk</th></tr></thead>
+      <tbody>
+        <tr><td>Files</td><td><code>fs_list</code>, <code>fs_read</code>, <code>fs_search</code> <span class="badge b-safe">safe</span>; <code>fs_write</code>, <code>fs_mkdir</code>, <code>fs_move</code>, <code>fs_delete</code> <span class="badge b-confirm">confirm</span></td><td>paths allow/deny-gated; delete → Trash</td></tr>
+        <tr><td>Shell</td><td><code>shell_run</code></td><td><span class="badge b-confirm">confirm</span> + denylist + optional allow-list</td></tr>
+        <tr><td>Browser</td><td><code>browser_open</code>, <code>browser_text</code>, <code>browser_click</code>, <code>browser_fill</code>, <code>browser_screenshot</code>, <code>browser_search</code></td><td><span class="badge b-confirm">confirm</span>; persistent session; screenshot path gated</td></tr>
+        <tr><td>Web</td><td><code>web_fetch</code>, <code>web_search</code></td><td><span class="badge b-confirm">confirm</span>; optional domain allow-list</td></tr>
+        <tr><td>macOS apps</td><td><code>imessage_chats/history/send</code>, <code>reminder_list/add</code>, <code>things_search/add</code>, <code>sonos_status/volume</code>, <code>peekaboo_list_apps/screenshot</code></td><td>reads are <span class="badge b-confirm">confirm</span> (personal data) or app-specific; mutations <span class="badge b-confirm">confirm</span></td></tr>
+        <tr><td>Security</td><td><code>security_subfinder/httpx/katana/gau/nuclei/ffuf</code></td><td><span class="badge b-plan">gated</span> + <span class="badge b-confirm">confirm</span>; scope.txt</td></tr>
+        <tr><td>Voice</td><td><code>voice_transcribe</code>, <code>voice_speak</code></td><td><span class="badge b-confirm">confirm</span>; transcribe path gated</td></tr>
+      </tbody>
+    </table>
+    <p class="note">35 tools total. External programs run via argv lists (never a shell string), so tool arguments cannot be shell-injected.</p>
+
+    <h2 id="safety">5. Safety model</h2>
+    <h3>Decision order (<code>safety/policy.py</code>)</h3>
+    <ol>
+      <li><strong>Deny-list</strong> — any target path under <code>deny_paths</code> → deny (wins over everything).</li>
+      <li><strong>Network toggle</strong> — <code>browser_*</code>/<code>web_*</code> denied when <code>allow_browser=false</code>.</li>
+      <li><strong>Browser allow-list</strong> — <code>browser_open</code>/<code>web_fetch</code> hosts must match <code>browser_allowlist</code> (if set).</li>
+      <li><strong>App allow-list</strong> — app/scanner/voice binaries must be in <code>app_allowlist</code> (if set).</li>
+      <li><strong>Security gate</strong> — <code>security_*</code> needs <code>security_enabled</code> + a <code>scope.txt</code> match.</li>
+      <li><strong>Read-only mode</strong> — non-safe tools denied.</li>
+      <li><strong>Dangerous shell</strong> — <code>rm -rf</code>, <code>sudo</code>, <code>dd</code>, <code>mkfs</code>, fork bombs, raw-device writes, pipe-to-shell, power commands → deny.</li>
+      <li><strong>Shell allow-list</strong> — if set, each pipeline segment’s program must be listed.</li>
+      <li><strong>Path allow-list</strong> — reads and writes must be inside <code>allow_roots</code> (workspace + cwd + extras).</li>
+      <li><strong>Ask / allow</strong> — else <code>confirm</code> → ask, <code>safe</code> → allow.</li>
+    </ol>
+    <h3>Approvals</h3>
+    <p>
+      Remote surfaces (Telegram, web) resolve confirm-risk tools through <code>ApprovalBroker</code>.
+      Decisions are <strong>allow</strong> (once), <strong>allow session</strong> (grants that tool for
+      the process lifetime; never security scans), or <strong>deny</strong>; a timeout denies. Per-surface
+      gating (<code>[surfaces]</code>) controls which surfaces may approve mutations and security scans.
+      Every decision is appended to <code>workspace/approvals.log</code>.
+    </p>
+    <h3>Personal data</h3>
+    <ul>
+      <li>Default <code>deny_paths</code>: <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, <code>~/.config/atlas</code>, <code>~/.openclaw</code>, <code>~/Library/{Messages,Mail,Calendars}</code>, AddressBook.</li>
+      <li>Personal-data readers (<code>imessage_*</code>, <code>things_search</code>) are <code>confirm</code>.</li>
+      <li>Secrets live in <code>~/.config/atlas/.env</code> (chmod 600, deny-listed).</li>
+    </ul>
+
+    <h2 id="interfaces">6. Interfaces</h2>
+    <h3>CLI</h3>
+    <table>
+      <thead><tr><th>Command</th><th>Purpose</th></tr></thead>
+      <tbody>
+        <tr><td><code>atlas chat</code></td><td>Interactive REPL; confirm prompts; session persisted; memory note on exit.</td></tr>
+        <tr><td><code>atlas run "…"</code></td><td>One instruction, then exit.</td></tr>
+        <tr><td><code>atlas tools</code></td><td>List tools with risk levels.</td></tr>
+        <tr><td><code>atlas telegram</code></td><td>Run the Telegram bot (needs <code>[telegram]</code> + token).</td></tr>
+        <tr><td><code>atlas schedule</code></td><td>Run cron jobs + heartbeat (blocks).</td></tr>
+        <tr><td><code>atlas voice</code></td><td>Push-to-talk loop.</td></tr>
+        <tr><td><code>atlas web</code></td><td>Serve the local cockpit.</td></tr>
+        <tr><td><code>atlas doctor</code></td><td>Configuration, providers, allow/deny roots, Ollama reachability.</td></tr>
+      </tbody>
+    </table>
+    <h3>Telegram</h3>
+    <p>
+      Off by default. Commands <code>/start</code>, <code>/tools</code>, <code>/reset</code>; plain text
+      runs an instruction. Only numeric ids in <code>telegram.allow_users</code> are accepted. Confirm-risk
+      tools send inline <strong>Allow / Allow session / Deny</strong> buttons (session hidden for security).
+    </p>
+    <h3>Web cockpit</h3>
+    <p>
+      <code>atlas web</code> serves an inline HTML page plus JSON API on <code>127.0.0.1:8765</code>.
+      Non-loopback binds require <code>ATLAS_WEB_TOKEN</code> (Bearer). Confirm-risk tools appear as
+      approval cards (tool, args, reason) with Allow / Allow session / Deny.
+    </p>
+    <h3>Voice</h3>
+    <p>
+      <code>atlas voice</code>: press Enter → <code>ffmpeg</code> records N seconds → <code>whisper</code>
+      transcribes → agent acts → reply spoken via macOS <code>say</code> (or <code>sag</code>/ElevenLabs).
+    </p>
+    <h3>Scheduler</h3>
+    <p>
+      <code>atlas schedule</code> runs <code>[[jobs]]</code> (5-field cron) and an optional interval
+      heartbeat. Each run uses a fresh session; results go to <code>jobs.log</code>/<code>heartbeat.log</code>
+      and, if Telegram is enabled, are delivered to <code>allow_users</code>.
+    </p>
+
+    <h2 id="api">7. Web API reference</h2>
+    <p>Base: <code>http://127.0.0.1:8765</code>. If <code>ATLAS_WEB_TOKEN</code> is set, every route
+      except <code>/</code> requires <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+    <table>
+      <thead><tr><th>Method · Path</th><th>Body</th><th>Returns</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /</code></td><td>—</td><td>HTML cockpit</td></tr>
+        <tr><td><code>GET /api/health</code></td><td>—</td><td><code>{ok, provider, model, policy, tools}</code></td></tr>
+        <tr><td><code>GET /api/tools</code></td><td>—</td><td><code>{tools:[{name, risk, description}]}</code></td></tr>
+        <tr><td><code>POST /api/run</code></td><td><code>{"instruction": "…"}</code></td><td><code>{"reply": "…"}</code> (waits while an approval is pending)</td></tr>
+        <tr><td><code>POST /api/reset</code></td><td>—</td><td><code>{"ok": true}</code></td></tr>
+        <tr><td><code>GET /api/approvals</code></td><td>—</td><td><code>{approvals:[{id, surface, tool, args, reason, question, created_at}]}</code></td></tr>
+        <tr><td><code>POST /api/approvals/{id}</code></td><td><code>{"decision":"allow"|"session"|"deny"}</code></td><td><code>{"ok": true}</code> · <code>404</code> if unknown</td></tr>
+      </tbody>
+    </table>
+    <pre><span class="cap">captured</span>$ curl -s http://127.0.0.1:8765/api/health
+{"ok":true,"provider":"ollama","model":"llama3.2","policy":"normal","tools":35}
+
+$ curl -s http://127.0.0.1:8765/api/approvals
+{"approvals":[]}</pre>
+
+    <h2 id="data">8. Data, memory, logs</h2>
+    <table>
+      <thead><tr><th>Location</th><th>Contents</th></tr></thead>
+      <tbody>
+        <tr><td><code>~/.local/state/atlas/sessions.db</code></td><td>SQLite conversation history</td></tr>
+        <tr><td><code>workspace/SOUL.md · IDENTITY.md · USER.md · MEMORY.md</code></td><td>Persona + curated memory injected into the system prompt</td></tr>
+        <tr><td><code>workspace/memory/YYYY-MM-DD.md</code></td><td>Daily notes (auto-appended at CLI session end when <code>memory_autolog</code>)</td></tr>
+        <tr><td><code>workspace/scope.txt</code></td><td>Authorized targets for security tools</td></tr>
+        <tr><td><code>workspace/jobs.log · heartbeat.log</code></td><td>Scheduler output</td></tr>
+        <tr><td><code>workspace/security-log.jsonl</code></td><td>Every security scan (tool, target, argv, ts)</td></tr>
+        <tr><td><code>workspace/approvals.log</code></td><td>Every approval decision (may contain arg values)</td></tr>
+      </tbody>
+    </table>
+    <div class="callout warn">Memory and logs can contain personal content. Keep the workspace out of cloud sync and prune logs.</div>
+
+    <h2 id="config">9. Configuration</h2>
+    <pre><span class="cap">~/.config/atlas/config.toml</span>provider = "ollama"          # ollama | lmstudio | openai | grok | gemini | anthropic
+model = "llama3.1"
+temperature = 0.2
+max_turns = 12
+memory_autolog = true        # append a memory note per CLI session
+approval_timeout = 300       # seconds before an approval denies
+
+[policy]
+mode = "normal"              # normal | readonly | full-auto
+allow_roots = ["~/Desktop"]
+deny_paths = ["~/.ssh", "~/.aws", "~/.openpgp", "~/.openclaw", "~/Library/Messages"]
+auto_approve = []
+include_cwd = true
+shell_allowlist = []         # per-segment program allow-list for shell_run
+allow_browser = true
+browser_allowlist = []       # hosts for browser_open/web_fetch
+app_allowlist = []           # binaries for app/scanner/voice tools
+security_enabled = false
+
+[telegram]
+enabled = false
+allow_users = []             # numeric Telegram user ids
+token_env = "TELEGRAM_BOT_TOKEN"
+
+[voice]
+input_device = "0"; seconds = 5; stt_model = "base"; tts_backend = "say"; tts_voice = ""
+
+[web]
+host = "127.0.0.1"; port = 8765; token_env = "ATLAS_WEB_TOKEN"
+
+[surfaces]
+allow_mutations = ["web", "telegram"]
+allow_security = []
+
+# [[jobs]]  name = "brief"; cron = "0 8 * * *"; instruction = "…"
+# [heartbeat]  enabled = false; every_minutes = 30; prompt = ""</pre>
+
+    <h2 id="install">10. Install &amp; setup</h2>
+    <pre><span class="cap">illustrative</span>cd ~/CommandCode/atlas
+uv python install 3.12
+uv sync
+uv run playwright install chromium          # browser engine
+mkdir -p ~/.config/atlas
+cp .env.example ~/.config/atlas/.env        # add keys; chmod 600
+cp atlas.toml.example ~/.config/atlas/config.toml
+uv run atlas doctor</pre>
+
+    <h2 id="usage">11. Usage walkthrough</h2>
+    <h3>Check the environment</h3>
+    <pre><span class="cap">captured</span>$ uv run atlas doctor
+config file : /Users/you/.config/atlas/config.toml
+provider    : ollama
+model       : llama3.2
+workspace   : /Users/you/CommandCode/atlas/workspace
+policy mode : normal
+allowed roots: /Users/you/CommandCode/atlas/workspace
+deny paths  : ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/atlas, ~/.openclaw, …
+
+Providers
+  ollama     no key needed
+  openai     needs OPENAI_API_KEY
+  ...
+Ollama
+  ✓ llama3.2:latest</pre>
+
+    <h3>One-shot instruction</h3>
+    <pre><span class="cap">illustrative</span>$ uv run atlas run "list the files in my workspace and summarize them"
+  → fs_list(path='.')
+Workspace contains SOUL.md, IDENTITY.md, USER.md, MEMORY.md, memory/, scope.txt.
+SOUL/USER define the assistant's persona; MEMORY.md holds long-term notes.</pre>
+
+    <h3>Interactive chat with a confirmation</h3>
+    <pre><span class="cap">illustrative</span>$ uv run atlas chat
+╭─ Atlas · ollama:llama3.2 · session 9f2c11 · policy normal ─╮
+you › create a file notes/today.md containing "ship it"
+  → fs_write(path='notes/today.md', content='ship it', overwrite=False)
+Allow fs_write(path='notes/today.md', …)? [y/N]: y
+atlas › Created notes/today.md.</pre>
+
+    <h3>Web cockpit approval</h3>
+    <pre><span class="cap">illustrative</span># browser: http://127.0.0.1:8765
+you › delete the old logs folder
+┌ Approval needed · web ──────────────────────────────┐
+│ fs_delete                                          │
+│   path: workspace/old-logs                         │
+│ (requires confirmation)                            │
+│ [ Allow ]  [ ♾ Allow session ]  [ Deny ]           │
+└────────────────────────────────────────────────────┘
+→ approved · moved to Trash (recoverable)</pre>
+
+    <h3>Telegram</h3>
+    <pre><span class="cap">illustrative</span>you:  remind me to review the PR, then clean old logs
+atlas: fs_delete needs approval:
+       path: workspace/old-logs
+       [✅ Allow] [♾ Allow session] [❌ Deny]
+       (security scans are blocked on Telegram)</pre>
+
+    <h3>Scheduler</h3>
+    <pre><span class="cap">illustrative</span>$ uv run atlas schedule
+Atlas scheduler running — Ctrl-C to stop.
+# 08:00 job:brief → summarized 3 unread messages; delivered to Telegram
+# heartbeat: HEARTBEAT_OK (suppressed)</pre>
+
+    <h3>Voice</h3>
+    <pre><span class="cap">illustrative</span>$ uv run atlas voice
+Press Enter to record (~5s), Ctrl-C to quit:
+you: summarize my reminders for today
+atlas: You have 3 reminders today: … (spoken aloud via `say`)</pre>
+
+    <h3>Security scan (authorized target)</h3>
+    <pre><span class="cap">illustrative</span># workspace/scope.txt contains: staging.example.com
+$ uv run atlas run "run a nuclei scan on staging.example.com, high severity"
+  → security_nuclei(target='https://staging.example.com', severity='high')
+Allow security_nuclei(...)? [y/N]: y
+# logged to workspace/security-log.jsonl; out-of-scope targets are refused</pre>
+
+    <h2 id="tests">12. Testing &amp; verification</h2>
+    <pre><span class="cap">captured</span>$ uv run pytest -q
+134 passed</pre>
+    <p class="note">
+      Coverage: policy decisions, files/shell, agent loop (scripted client), provider request shaping,
+      browser (real headless Chromium on a local page), macOS argv builders, web/scope matching,
+      security gating, Telegram auth, scheduler/heartbeat, memory autolog, config parsing, voice argv,
+      approvals broker, and the FastAPI web endpoints.
+    </p>
+
+    <h2 id="pending">13. Pending / backlog</h2>
+    <table>
+      <thead><tr><th>Item</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>Approval channel for scheduled jobs (unattended)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Memory distillation (recurring distill of daily notes into MEMORY.md)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Voice wake-word / VAD (currently press-Enter, fixed duration)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Streaming shell output</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Per-folder auto / ask / deny</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Live hosted-provider run (only Ollama verified live)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Reuse <code>bug-bounty-triage</code> skill logic for findings</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Deferred wrappers: <code>himalaya</code> (mail), <code>openhue</code> (Hue)</td><td><span class="badge b-plan">planned</span></td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="risks">14. Risks &amp; caveats</h2>
+    <h3>Verification gaps</h3>
+    <ul>
+      <li>Only <strong>Ollama</strong> has been exercised live; hosted providers need keys and are unverified.</li>
+      <li>Telegram bot and <code>atlas voice</code> were <strong>not live-tested</strong> (no token / no mic run).</li>
+      <li>Security wrappers use canonical flags; <strong>no live scan against an authorized target</strong> yet.</li>
+      <li>CLI interactive confirmation is unit-tested, not manually exercised in a real TTY here.</li>
+    </ul>
+    <h3>Safety caveats</h3>
+    <ul>
+      <li><code>shell_allowlist</code> governs only <code>shell_run</code>; <code>app_allowlist</code> separately governs app/scanner/voice binaries (hardcoded mapping; doesn’t cover sub-binaries a tool spawns).</li>
+      <li><code>browser_allowlist</code> gates only the <strong>initial</strong> URL — clicks, form submits, search, and redirects can reach other hosts; sub-resources load from their own origins.</li>
+      <li><code>web_fetch</code> follows redirects; the allow-list checks the requested URL, not the final hop.</li>
+      <li>The shell denylist is pattern-based best-effort, <strong>not a sandbox</strong>.</li>
+      <li>Confirm-gated tools decline on non-interactive/unattended runs (scheduler).</li>
+      <li>“Allow session” grants are tool-level (not args-scoped), in-memory, reset on restart; never for security scans.</li>
+    </ul>
+    <h3>Data &amp; privacy</h3>
+    <ul>
+      <li><code>approvals.log</code> and memory/log files may contain personal content; prune and keep the workspace out of cloud sync.</li>
+      <li>Hosted providers see everything the agent reads; use local Ollama for privacy.</li>
+      <li>The web cockpit’s HTML page is unauthenticated (API routes are token-gated when set).</li>
+      <li>macOS app tools need Full Disk Access; Microphone for voice — grant only if needed.</li>
+    </ul>
+    <h3>Operational</h3>
+    <ul>
+      <li>Web <code>/api/run</code> holds a server thread while awaiting approval (single-user assumption).</li>
+      <li>Scheduler scans/jobs are synchronous and can block; logs grow unbounded (no rotation).</li>
+      <li>The web cockpit is loopback by default; do not expose it on <code>0.0.0.0</code> without a token.</li>
+      <li>⚠️ The pre-existing <code>~/.openclaw/openclaw.json</code> holds a live Telegram token, gateway token, and Google API key <strong>in plaintext</strong> — rotate if ever shared.</li>
+    </ul>
+
+    <h2 id="files">15. File map</h2>
+    <pre><span class="cap">as-built</span>src/atlas/
+  config.py        Settings + Policy/Telegram/Job/Heartbeat/Voice/Web/Surfaces configs
+  cli.py           chat | run | tools | telegram | schedule | voice | web | doctor
+  scheduler.py     APScheduler jobs + heartbeat + Telegram delivery
+  approvals.py     ApprovalBroker + Confirmation + format_confirmation
+  agent/           loop.py (+end_session), runner.py, prompts.py, session.py, memory.py
+  providers/       base, openai_compat, anthropic, registry
+  interfaces/      telegram.py, voice.py, web.py
+  tools/           base, _cli, files, shell, browser, web, macos, security, voice
+  safety/          policy.py, scope.py, confirm.py
+deploy/            com.atlas.telegram.plist.example
+docs/              atlas-guide.html (this document), unified-approval-ui.html (UI mockup)
+workspace/         persona + memory + scope.txt + logs
+tests/             15 test modules (134 tests)</pre>
+
+    <div class="foot">
+      Atlas v0.1.0 — living documentation. Counts and caveats reflect this build; update alongside
+      changes. Terminal blocks are captured output or representative renderings, not live screenshots.
+    </div>
+  </main>
+</div>
+</body>
+</html>

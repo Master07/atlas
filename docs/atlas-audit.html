@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Atlas — Independent Audit Report</title>
+<style>
+  :root{--bg:#0b0d12;--panel:#12151d;--panel2:#171b25;--line:#232838;--text:#e7ebf3;--muted:#8b93a7;
+    --accent:#5b8cff;--good:#39d3a6;--warn:#ffb454;--bad:#ff6b6b;--violet:#a78bfa;--mono:ui-monospace,Menlo,monospace}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;line-height:1.6;
+    background:radial-gradient(1200px 600px at 12% -10%,#151b2b 0%,var(--bg) 55%) fixed;color:var(--text)}
+  .wrap{max-width:1080px;margin:0 auto;padding:32px 20px 90px}
+  .eyebrow{text-transform:uppercase;letter-spacing:.18em;font-size:11px;color:var(--accent);font-weight:800}
+  h1{font-size:29px;margin:8px 0 6px;letter-spacing:-.02em} h1 span{color:var(--muted);font-weight:400}
+  .sub{color:var(--muted);font-size:15px;max-width:780px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+  .chip{background:var(--panel2);border:1px solid var(--line);font-size:12px;padding:5px 11px;border-radius:999px;color:var(--muted)}
+  h2{font-size:20px;margin:34px 0 12px;padding-top:10px;border-top:1px solid var(--line)}
+  h3{font-size:15px;margin:20px 0 6px;color:#cdd6ea}
+  p{color:#c3cad9;margin:8px 0}
+  ul,ol{color:#c3cad9;margin:8px 0;padding-left:22px} li{margin:4px 0}
+  code{font-family:var(--mono);font-size:12.5px;background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#dbe3f7}
+  pre{background:#07090e;border:1px solid var(--line);border-radius:12px;padding:13px 15px;overflow:auto;
+    font-family:var(--mono);font-size:12.5px;color:#cdd6ea;white-space:pre}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin:12px 0;background:#0f1219;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);background:#0c0f16}
+  tr:last-child td{border-bottom:none}
+  .badge{font-size:10px;letter-spacing:.08em;text-transform:uppercase;font-weight:800;padding:2px 8px;border-radius:999px;border:1px solid;white-space:nowrap}
+  .crit{color:#ff8a8a;border-color:#5c2626;background:#1a0f0f}
+  .high{color:#ffb454;border-color:#5a4620;background:#221a0c}
+  .med{color:#ffd27a;border-color:#5a4620;background:#1a160d}
+  .low{color:#9fd0ff;border-color:#27406b;background:#101827}
+  .info{color:#a7b3c7;border-color:#2a3142;background:#12151d}
+  .ok{color:var(--good);border-color:#1f5c48;background:#0f1a16}
+  .card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px} @media(max-width:760px){.grid{grid-template-columns:1fr}}
+  .score{display:flex;justify-content:space-between;border-bottom:1px solid var(--line);padding:7px 0;font-size:13.5px}
+  .score span:last-child{color:var(--accent);font-weight:700}
+  .finding{border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin:12px 0;background:#0f1219}
+  .finding .top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+  .finding .id{font-family:var(--mono);color:var(--muted);font-size:12px}
+  .finding h4{margin:0;font-size:15px}
+  .kv{font-size:13px;color:var(--muted)} .kv b{color:#cdd6ea;font-weight:600}
+  .callout{border-left:3px solid var(--accent);background:#0d1420;padding:10px 14px;border-radius:8px;margin:12px 0;font-size:13.5px}
+  .callout.good{border-color:var(--good);background:#0d1714}
+  .callout.warn{border-color:var(--warn);background:#191307}
+  .foot{margin-top:40px;border-top:1px solid var(--line);padding-top:14px;color:var(--muted);font-size:12px}
+  .vt{font-weight:800;color:var(--warn)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">Atlas · independent audit</div>
+  <h1>Audit report <span>— Atlas v0.1.0</span></h1>
+  <div class="sub">
+    End-to-end review of features, functionality, security, and UX, executed against the current
+    build using <code>feedback_muse.md</code>. Includes a runtime probe of the policy gate, allow-lists,
+    and approval broker, plus the test suite and a live web smoke.
+  </div>
+  <div class="meta">
+    <span class="chip">134 tests passing</span>
+    <span class="chip">35 tools</span>
+    <span class="chip">31/31 policy checks passed</span>
+    <span class="chip">1 High · 4 Medium · 5 Low</span>
+    <span class="chip">Verdict: ship-with-fixes</span>
+  </div>
+
+  <h2>Executive summary</h2>
+  <p>
+    Atlas is well-engineered for a local, single-user agent. The safety core is real: deny-list
+    precedence, path scoping (including symlink/traversal), shell denylist, app/browser allow-lists,
+    the security scope gate, and the approval broker all behaved correctly under an adversarial probe
+    (<strong>31/31</strong>). The full test suite passes (<strong>134</strong>).
+  </p>
+  <p>
+    The standout weakness is that the <strong>browser/web domain allow-list is per-request, not
+    per-navigation</strong> — a loaded page or a redirect can reach other hosts. Secondary issues are
+    <strong>sensitive tool args persisted in <code>approvals.log</code></strong>, the web endpoint holding a
+    server thread while awaiting approval, and the prompt-injection blast radius of <em>safe</em> reads.
+    None are remote-code-execution; all are mitigable.
+  </p>
+  <div class="callout warn">
+    <strong>Verdict:</strong> trustworthy for local use with a narrow <code>allow_roots</code> and the
+    defaults; not yet something to expose on a network or run fully unattended until the browser
+    allow-list and log-sensitivity items are addressed.
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3 style="margin-top:0">Scorecard</h3>
+      <div class="score"><span>Feature completeness</span><span>4.0 / 5</span></div>
+      <div class="score"><span>Functional correctness</span><span>4.5 / 5</span></div>
+      <div class="score"><span>Security</span><span>3.5 / 5</span></div>
+      <div class="score"><span>CLI look &amp; feel</span><span>4.0 / 5</span></div>
+      <div class="score"><span>Web look &amp; feel</span><span>4.0 / 5</span></div>
+      <div class="score"><span>Telegram (unverified live)</span><span>3.0 / 5</span></div>
+      <div class="score"><span>Documentation</span><span>4.0 / 5</span></div>
+      <div class="score"><span>Reliability / performance</span><span>3.5 / 5</span></div>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Method &amp; evidence</h3>
+      <ul style="margin:0">
+        <li>Static review of <code>safety/policy.py</code>, <code>approvals.py</code>, interfaces, tools.</li>
+        <li>Runtime probe: 31 policy/allow-list/approval assertions (isolated tmp workspace, symlink + traversal).</li>
+        <li><code>uv run pytest -q</code> → 134 passed.</li>
+        <li><code>atlas tools</code> → 35 tools; <code>atlas doctor</code> → healthy.</li>
+        <li>Live web smoke: <code>/</code> 200, <code>/api/health</code> JSON, unknown approval → 404.</li>
+        <li>No real messages/emails/scans sent; security execution limited to policy decisions.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>Findings</h2>
+  <table>
+    <thead><tr><th>ID</th><th>Severity</th><th>Area</th><th>Finding</th></tr></thead>
+    <tbody>
+      <tr><td>H1</td><td><span class="badge high">High</span></td><td>Browser/Web</td><td>Domain allow-list is per-request, not per-navigation/redirect.</td></tr>
+      <tr><td>M1</td><td><span class="badge med">Medium</span></td><td>Privacy</td><td><code>approvals.log</code> persists tool args (via the question string).</td></tr>
+      <tr><td>M2</td><td><span class="badge med">Medium</span></td><td>Web</td><td><code>/api/run</code> blocks a server thread while awaiting approval.</td></tr>
+      <tr><td>M3</td><td><span class="badge med">Medium</span></td><td>Prompt injection</td><td>Untrusted content can trigger <em>safe</em> reads silently.</td></tr>
+      <tr><td>M4</td><td><span class="badge med">Medium</span></td><td>Shell</td><td>Shell denylist is pattern-based and bypassable (confirm-gated).</td></tr>
+      <tr><td>L1</td><td><span class="badge low">Low</span></td><td>Allow-list</td><td><code>app_allowlist</code> binary map is hardcoded; sub-binaries uncovered.</td></tr>
+      <tr><td>L2</td><td><span class="badge low">Low</span></td><td>Approvals</td><td>Session grants are tool-level, in-memory, reset on restart.</td></tr>
+      <tr><td>L3</td><td><span class="badge low">Low</span></td><td>Ops</td><td>No log rotation (jobs/heartbeat/security/approvals/memory).</td></tr>
+      <tr><td>L4</td><td><span class="badge low">Low</span></td><td>Web</td><td>HTML page unauthenticated; no CSRF/rate limiting (loopback mitigates).</td></tr>
+      <tr><td>L5</td><td><span class="badge info">Info</span></td><td>Policy</td><td><code>cwd</code> excluded when <code>include_cwd=false</code>; <code>fs_list(".")</code> outside roots is denied (correct, can surprise).</td></tr>
+      <tr><td>I1</td><td><span class="badge ok">Positive</span></td><td>Overall</td><td>Safety core and approvals behave as documented; 134 tests, 31/31 probe checks.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>H1 — Browser/web allow-list is per-request (High)</h3>
+  <div class="finding">
+    <div class="top"><span class="id">H1</span><span class="badge high">High</span><h4>Allow-list can be bypassed after the first hop</h4></div>
+    <div class="kv"><b>Evidence:</b> <code>safety/policy.py</code> checks only the <code>url</code> arg for
+      <code>browser_open</code>/<code>web_fetch</code>; <code>interfaces/web.py</code> uses
+      <code>httpx.get(..., follow_redirects=True)</code>; <code>tools/browser.py</code> exposes
+      <code>browser_click</code>/<code>browser_fill</code>/<code>browser_search</code> with no host re-check.</div>
+    <div class="kv" style="margin-top:8px"><b>Impact:</b> with a non-empty <code>browser_allowlist</code>,
+      loading an allowed page that links/redirects elsewhere reaches other hosts; <code>web_fetch</code>'s
+      final URL may differ from the requested one. Confirm-gated per call, but the allow-list promise is weaker than it reads.</div>
+    <div class="kv" style="margin-top:8px"><b>Recommendation:</b> for <code>web_fetch</code>, disable auto-redirects and validate each hop (or check <code>resp.url</code>); for the browser, re-check the URL after navigation, or treat the allow-list as advisory and document it (caveat already present).</div>
+  </div>
+
+  <h3>M1 — approvals.log keeps tool args (Medium)</h3>
+  <div class="finding">
+    <div class="top"><span class="id">M1</span><span class="badge med">Medium</span><h4>Sensitive argument values persisted</h4></div>
+    <div class="kv"><b>Evidence:</b> <code>approvals.py::_log</code> writes <code>question</code>, which is built as
+      <code>Allow &lt;tool&gt;(&lt;args&gt;)…</code> in <code>agent/loop.py</code> — so message text, file paths/content
+      can land in plaintext <code>workspace/approvals.log</code>.</div>
+    <div class="kv" style="margin-top:8px"><b>Recommendation:</b> log <code>tool</code> + <code>decision</code> +
+      a redacted/summarized arg hash; or store args separately with a retention policy.</div>
+  </div>
+
+  <h3>M2 — Web /api/run holds a thread (Medium)</h3>
+  <div class="finding">
+    <div class="top"><span class="id">M2</span><span class="badge med">Medium</span><h4>Blocking wait can exhaust the threadpool</h4></div>
+    <div class="kv"><b>Evidence:</b> <code>interfaces/web.py</code> <code>run()</code> is a sync endpoint that calls
+      <code>broker.request</code> and blocks up to <code>approval_timeout</code> (300 s).</div>
+    <div class="kv" style="margin-top:8px"><b>Recommendation:</b> cap concurrent pending runs, use an async wait,
+      or shorten the default timeout for web. Loopback + single-user reduces real risk.</div>
+  </div>
+
+  <h3>M3 — Prompt-injection silent reads (Medium)</h3>
+  <div class="finding">
+    <div class="top"><span class="id">M3</span><span class="badge med">Medium</span><h4>Untrusted content can drive safe tools</h4></div>
+    <div class="kv"><b>Evidence design:</b> <code>fs_read</code>/<code>fs_list</code>/<code>fs_search</code> are
+      <code>safe</code> and run without confirmation; <code>web_fetch</code>/browser output is untrusted input to the prompt.</div>
+    <div class="kv" style="margin-top:8px"><b>Impact:</b> a malicious page could steer the agent to read files inside
+      <code>allow_roots</code> silently; exfiltration still needs a confirm-gated tool, but reads are not surfaced.</div>
+    <div class="kv" style="margin-top:8px"><b>Recommendation:</b> keep <code>allow_roots</code> minimal; consider
+      confirming reads of sensitive-but-allowed paths; highlight tool activity for safe reads too.</div>
+  </div>
+
+  <h3>M4 — Shell denylist is best-effort (Medium)</h3>
+  <div class="finding">
+    <div class="top"><span class="id">M4</span><span class="badge med">Medium</span><h4>Pattern bypass, mitigated by confirmation</h4></div>
+    <div class="kv"><b>Evidence:</b> probe shows <code>rm -rf</code>/<code>sudo</code>/<code>curl|sh</code> → deny, but
+      <code>rm --recursive</code> → ask (not denied); <code>find -delete</code>, <code>python -c …</code> are not pattern-matched.</div>
+    <div class="kv" style="margin-top:8px"><b>Recommendation:</b> keep the confirm gate (primary control); offer an
+      opt-in positive <code>shell_allowlist</code> by default for higher-assurance setups.</div>
+  </div>
+
+  <h3>L1–L5 — Low / operational</h3>
+  <div class="finding">
+    <div class="kv"><b>L1</b> — <code>app_allowlist</code> uses a hardcoded tool→binary map; doesn’t cover sub-binaries a tool spawns (sag→afplay, peekaboo shim).</div>
+    <div class="kv" style="margin-top:6px"><b>L2</b> — session grants are tool-name scoped (not args), in-memory, reset on restart; a granted tool’s different call is auto-approved.</div>
+    <div class="kv" style="margin-top:6px"><b>L3</b> — logs and memory notes grow unbounded; add rotation/retention.</div>
+    <div class="kv" style="margin-top:6px"><b>L4</b> — web HTML page is unauthenticated (API is token-gated); no CSRF/rate-limit; acceptable for loopback.</div>
+    <div class="kv" style="margin-top:6px"><b>L5</b> — with <code>include_cwd=false</code>, <code>fs_list(".")</code> resolves to the launch dir and is denied (correct; document it).</div>
+  </div>
+
+  <h2>What works well</h2>
+  <div class="callout good">
+    <ul style="margin:0">
+      <li>Deny-list precedence and path scoping — symlink and traversal escapes were correctly denied.</li>
+      <li>Secrets (<code>~/.config/atlas/.env</code>) and personal stores are outside roots / deny-listed.</li>
+      <li>Security tools are off by default and scope-gated; out-of-scope targets refused.</li>
+      <li>Approvals: timeout denies, resolve unblocks, session grants work, security scans are never session-granted, and per-surface gating blocks scans on web/Telegram.</li>
+      <li>External CLIs run via argv (no shell injection surface); deletes route to Trash.</li>
+      <li>Breadth: 35 tools across files, shell, browser, web, macOS apps, security, voice — with 134 tests.</li>
+      <li>Docs are honest about pending work and caveats.</li>
+    </ul>
+  </div>
+
+  <h2>Unverified</h2>
+  <ul>
+    <li>Telegram bot and inline approvals — no token available here.</li>
+    <li>Voice loop — no microphone run; argv/dependency logic only.</li>
+    <li>Hosted providers (OpenAI/Grok/Gemini/Claude) — no API keys; only Ollama exercised.</li>
+    <li>Live security scans against an authorized target — not executed (policy decisions only).</li>
+    <li>macOS app tools that act on real data (imsg/things/sonos/reminders) — not executed.</li>
+  </ul>
+
+  <h2>Top recommendations</h2>
+  <ol>
+    <li><strong>(H1)</strong> Enforce the allow-list on the final URL/host for <code>web_fetch</code> redirects and browser navigation. <em>M</em></li>
+    <li><strong>(M1)</strong> Redact/summarize args in <code>approvals.log</code>; add retention. <em>S</em></li>
+    <li><strong>(M2)</strong> Non-blocking web approval wait or cap pending runs; consider a shorter web timeout. <em>M</em></li>
+    <li><strong>(M3)</strong> Keep <code>allow_roots</code> minimal; consider confirming reads of sensitive paths; surface safe reads in the UI. <em>M</em></li>
+    <li><strong>(M4)</strong> Offer a positive shell allow-list mode by default for high-assurance use. <em>S</em></li>
+    <li><strong>(L2)</strong> Scope session grants to tool+args (or TTL) to avoid broad auto-approval. <em>S</em></li>
+    <li><strong>(L3)</strong> Add log rotation for jobs/heartbeat/security/approvals. <em>S</em></li>
+    <li><strong>(L1)</strong> Make the app→binary map extensible (config), or document sub-binary limits. <em>S</em></li>
+    <li><strong>(L6)</strong> Live-test Telegram, voice, and one hosted provider; add integration tests. <em>M</em></li>
+    <li><strong>(L4)</strong> Add a CSRF token or keep the server strictly loopback and document it. <em>S</em></li>
+  </ol>
+
+  <h2>Verdict</h2>
+  <p class="vt" style="font-weight:600">
+    Ship-with-fixes. For a local, single-user agent on your own machine, Atlas is safe and useful
+    today provided you keep <code>allow_roots</code> narrow, leave <code>security_enabled</code> off
+    until you have an authorized scope, and avoid exposing the web cockpit on a network. The safety
+    layering is genuinely good; the main gap is the browser/web allow-list being advisory rather than
+    enforced across navigation, followed by sensitivity in the approval log. Fix H1 and M1 and this is
+    a solid personal agent.
+  </p>
+
+  <div class="foot">
+    Audit performed against Atlas v0.1.0 on the current tree. Probe: 31/31; tests: 134 passing.
+    This report intentionally omits any secret values encountered. Evidence is reproducible via
+    <code>feedback_muse.md</code>.
+  </div>
+</div>
+</body>
+</html>

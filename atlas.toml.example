@@ -1,0 +1,79 @@
+# Copy to ~/.config/atlas/config.toml (or leave as ./atlas.toml in the project root).
+# Everything here is optional; the defaults below are what Atlas uses if absent.
+
+provider = "ollama"        # ollama | openai | grok | gemini | anthropic | lmstudio
+model = "llama3.1"
+temperature = 0.2
+max_turns = 12
+# Append a short note about each CLI session to workspace/memory/YYYY-MM-DD.md.
+memory_autolog = true
+# Seconds to wait for an approval before denying (Telegram/web).
+approval_timeout = 300.0
+
+# workspace = "~/CommandCode/atlas/workspace"
+
+[policy]
+mode = "normal"            # normal | readonly | full-auto
+# Folders Atlas may touch (reads AND writes). The workspace is always allowed.
+allow_roots = ["~/Desktop", "~/Documents"]
+# Paths Atlas must NEVER touch, even if inside allow_roots. Wins over allow_roots.
+# Includes secrets (~/.ssh, ~/.openclaw) and personal data stores. Add your own.
+deny_paths = [
+  "~/.ssh", "~/.aws", "~/.gnupg", "~/.config/atlas", "~/.openclaw",
+  "~/Library/Messages", "~/Library/Mail", "~/Library/Calendars",
+  "~/Library/Application Support/AddressBook",
+]
+auto_approve = []          # tool names to skip confirmation for, e.g. ["fs_write"]
+include_cwd = true         # also allow the directory Atlas is launched from
+# If non-empty, shell commands may only start with these programs (e.g. ["ls","cat","git"]).
+# Empty means: any program is allowed, but the command still needs your confirmation.
+shell_allowlist = []
+# Browser automation tools (browser_*) reach the network. Set false to disable them entirely.
+allow_browser = true
+# Security tools (security_*). Off by default; when true, targets must be listed in
+# workspace/scope.txt. Only ever list assets you are authorized to test.
+security_enabled = false
+# If non-empty, browser_open / web_fetch may only reach these hosts (domains/wildcards/IPs).
+browser_allowlist = []
+# If non-empty, app/scanner/voice tools may only run these binaries (e.g. ["imsg","things"]).
+app_allowlist = []
+
+[telegram]
+# Off by default. To run `atlas telegram`, set enabled = true, put TELEGRAM_BOT_TOKEN in
+# ~/.config/atlas/.env, and list the numeric Telegram user IDs allowed to talk to the bot.
+enabled = false
+allow_users = []
+token_env = "TELEGRAM_BOT_TOKEN"
+
+# Scheduled jobs run via `atlas schedule` (standard 5-field cron). Commented out by default.
+# [[jobs]]
+# name = "morning-brief"
+# cron = "0 8 * * *"
+# instruction = "Summarize unread messages and today's reminders."
+
+# Proactive heartbeat (runs an instruction every N minutes; replies containing HEARTBEAT_OK are
+# suppressed). Off by default.
+# [heartbeat]
+# enabled = false
+# every_minutes = 30
+# prompt = ""
+
+[voice]
+# Push-to-talk loop (`atlas voice`). Needs ffmpeg + whisper; TTS uses macOS `say` by default.
+input_device = "0"         # ffmpeg avfoundation audio device index
+seconds = 5
+stt_model = "base"         # whisper model (first run downloads it)
+tts_backend = "say"        # say | sag
+tts_voice = ""
+
+[web]
+# Local cockpit (`atlas web`). Loopback by default; a non-loopback host requires ATLAS_WEB_TOKEN.
+host = "127.0.0.1"
+port = 8765
+token_env = "ATLAS_WEB_TOKEN"
+
+[surfaces]
+# Which remote surfaces may approve non-security ("mutating") tools.
+allow_mutations = ["web", "telegram"]
+# Which surfaces may approve security scans (empty = none; the CLI is always interactive).
+allow_security = []

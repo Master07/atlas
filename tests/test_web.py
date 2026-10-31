@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from atlas.approvals import ApprovalBroker, Confirmation
+from atlas.config import Settings
+from atlas.interfaces.web import build_app, check_web
+
+
+class _FakeRunner:
+    def __init__(self, reply: str = "ok") -> None:
+        self.reply = reply
+        self.calls: list[str] = []
+        self.resets = 0
+
+    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None) -> str:
+        self.calls.append(text)
+        return f"{self.reply}:{text}"
+
+    def reset(self) -> None:
+        self.resets += 1
+
+
+class _ConfirmRunner:
+    def __init__(self, tool: str = "fs_write") -> None:
+        self.tool = tool
+
+    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None) -> str:
+        conf = Confirmation(
+            tool=self.tool, question=f"Allow {self.tool}()?", args={}, reason="requires confirmation"
+        )
+        approved = bool(confirm_detail_fn and confirm_detail_fn(conf))
+        return "approved" if approved else "denied"
+
+    def reset(self) -> None:  # pragma: no cover
+        pass
+
+
+def _client(monkeypatch, token: str | None = None) -> TestClient:
+    if token is None:
+        monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("ATLAS_WEB_TOKEN", token)
+    return TestClient(build_app(Settings(), runner=_FakeRunner(), broker=ApprovalBroker()))
+
+
+def test_index_served(monkeypatch) -> None:
+    response = _client(monkeypatch).get("/")
+    assert response.status_code == 200
+    assert "Atlas" in response.text
+
+
+def test_health_reports_provider(monkeypatch) -> None:
+    data = _client(monkeypatch).get("/api/health").json()
+    assert data["provider"] == "ollama" and data["ok"] is True
+
+
+def test_tools_endpoint(monkeypatch) -> None:
+    data = _client(monkeypatch).get("/api/tools").json()
+    assert any(t["name"] == "fs_read" for t in data["tools"])
+
+
+def test_run_uses_runner(monkeypatch) -> None:
+    response = _client(monkeypatch).post("/api/run", json={"instruction": "hi"})
+    assert response.status_code == 200
+    assert response.json()["reply"] == "ok:hi"
+
+
+def test_reset_calls_runner(monkeypatch) -> None:
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    runner = _FakeRunner()
+    client = TestClient(build_app(Settings(), runner=runner, broker=ApprovalBroker()))
+    assert client.post("/api/reset").status_code == 200
+    assert runner.resets == 1
+
+
+def test_token_required_when_set(monkeypatch) -> None:
+    client = _client(monkeypatch, token="secret")
+    assert client.get("/api/health").status_code == 401
+    ok = client.get("/api/health", headers={"Authorization": "Bearer secret"})
+    assert ok.status_code == 200
+
+
+def test_non_loopback_without_token_is_refused(monkeypatch) -> None:
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    settings = Settings()
+    settings.web.host = "0.0.0.0"
+    assert "non-loopback" in (check_web(settings) or "").lower()
+
+
+def test_non_loopback_with_token_allowed(monkeypatch) -> None:
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "x")
+    settings = Settings()
+    settings.web.host = "0.0.0.0"
+    assert check_web(settings) is None
+
+
+def test_approvals_empty_and_unknown(monkeypatch) -> None:
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    client = TestClient(build_app(Settings(), runner=_FakeRunner(), broker=ApprovalBroker()))
+    assert client.get("/api/approvals").json()["approvals"] == []
+    response = client.post("/api/approvals/nope", json={"decision": "allow"})
+    assert response.status_code == 404
+
+
+def test_run_declines_without_approval(monkeypatch) -> None:
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    broker = ApprovalBroker(timeout=0.05)
+    client = TestClient(build_app(Settings(), runner=_ConfirmRunner(), broker=broker))
+    response = client.post("/api/run", json={"instruction": "x"})
+    assert response.json()["reply"] == "denied"
+
+
+def test_run_security_scan_blocked_on_web(monkeypatch) -> None:
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    broker = ApprovalBroker(timeout=5, allow_security=())  # web may not approve scans
+    client = TestClient(build_app(Settings(), runner=_ConfirmRunner("security_nuclei"), broker=broker))
+    response = client.post("/api/run", json={"instruction": "scan"})
+    assert response.json()["reply"] == "denied"

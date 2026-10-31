@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DECISIONS = {"allow", "session", "deny"}
+
+
+@dataclass
+class Confirmation:
+    tool: str
+    question: str
+    args: dict = field(default_factory=dict)
+    reason: str = ""
+
+
+def format_confirmation(confirmation: Confirmation) -> str:
+    """Render a confirmation as text: tool, then each arg, then the reason."""
+    lines = [confirmation.tool]
+    for key, value in confirmation.args.items():
+        text = str(value)
+        if len(text) > 300:
+            text = text[:300] + "…"
+        lines.append(f"  {key}: {text}")
+    if confirmation.reason:
+        lines.append(f"({confirmation.reason})")
+    return "\n".join(lines)
+
+
+@dataclass
+class Approval:
+    id: str
+    surface: str
+    confirmation: Confirmation
+    created_at: float = field(default_factory=time.time)
+    decision: str | None = None
+    event: threading.Event = field(default_factory=threading.Event)
+
+
+class ApprovalBroker:
+    """Gates confirm-risk tools for remote surfaces.
+
+    Decisions: ``allow`` (once) | ``session`` (grant this tool for the session) | ``deny``.
+    Security scans are never session-granted and can be blocked per surface.
+    A timeout counts as ``deny``.
+    """
+
+    def __init__(
+        self,
+        timeout: float = 300.0,
+        log_path: Path | None = None,
+        allow_mutations: tuple[str, ...] = ("web", "telegram"),
+        allow_security: tuple[str, ...] = (),
+    ) -> None:
+        self.timeout = timeout
+        self.log_path = log_path
+        self.allow_mutations = set(allow_mutations)
+        self.allow_security = set(allow_security)
+        self._lock = threading.Lock()
+        self._pending: dict[str, Approval] = {}
+        self._grants: set[str] = set()
+
+    def decide(self, surface: str, confirmation: Confirmation, notify=None) -> bool:
+        result = self._decide(surface, confirmation, notify)
+        self._log(surface, confirmation, result)
+        return result in {"allow", "session"}
+
+    def _decide(self, surface: str, confirmation: Confirmation, notify) -> str:
+        is_security = confirmation.tool.startswith("security_")
+
+        if is_security and surface not in self.allow_security:
+            return "blocked-security"
+        if not is_security and surface not in self.allow_mutations:
+            return "blocked-mutation"
+        if not is_security and confirmation.tool in self._grants:
+            return "allow"  # session grant already covers this tool
+
+        approval = Approval(
+            id=uuid.uuid4().hex[:8], surface=surface, confirmation=confirmation
+        )
+        with self._lock:
+            self._pending[approval.id] = approval
+        try:
+            if notify is not None:
+                notify(approval)
+            completed = approval.event.wait(self.timeout)
+        finally:
+            with self._lock:
+                self._pending.pop(approval.id, None)
+
+        result = approval.decision if (completed and approval.decision) else "timeout"
+        if result == "session" and not is_security:
+            self._grants.add(confirmation.tool)
+        return result
+
+    def resolve(self, approval_id: str, decision: str) -> bool:
+        if decision not in DECISIONS:
+            decision = "deny"
+        with self._lock:
+            approval = self._pending.get(approval_id)
+        if approval is None:
+            return False
+        approval.decision = decision
+        approval.event.set()
+        return True
+
+    def list_pending(self) -> list[dict]:
+        with self._lock:
+            return [
+                {
+                    "id": a.id,
+                    "surface": a.surface,
+                    "tool": a.confirmation.tool,
+                    "args": a.confirmation.args,
+                    "reason": a.confirmation.reason,
+                    "question": a.confirmation.question,
+                    "created_at": a.created_at,
+                }
+                for a in self._pending.values()
+            ]
+
+    def _log(self, surface: str, confirmation: Confirmation, decision: str) -> None:
+        if self.log_path is None:
+            return
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            "surface": surface,
+                            "tool": confirmation.tool,
+                            "question": confirmation.question,
+                            "decision": decision,
+                        }
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass

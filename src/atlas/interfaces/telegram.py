@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+import asyncio
+import os
+
+from ..agent import Agent
+from ..agent.runner import AgentRunner
+from ..agent.session import SessionStore
+from ..approvals import ApprovalBroker, format_confirmation
+from ..config import Settings
+from ..providers import build_client
+from ..tools import all_tools
+
+MAX_TELEGRAM_CHARS = 4000
+
+
+def is_authorized(user_id: int | None, settings: Settings) -> bool:
+    return user_id is not None and user_id in settings.telegram.allow_users
+
+
+def validate_telegram(settings: Settings) -> str | None:
+    """Return a human-readable problem string, or None if the bot can start."""
+    if not settings.telegram.enabled:
+        return "Telegram is disabled. Set telegram.enabled = true in ~/.config/atlas/config.toml."
+    if not os.environ.get(settings.telegram.token_env):
+        return f"Missing bot token: set {settings.telegram.token_env} in ~/.config/atlas/.env."
+    if not settings.telegram.allow_users:
+        return "No allowed users: set telegram.allow_users to a list of numeric Telegram user IDs."
+    return None
+
+
+def _build_agent(settings: Settings) -> Agent:
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    store = SessionStore(settings.db_path)
+    return Agent(
+        client,
+        settings,
+        store,
+        all_tools(),
+        echo=lambda _line: None,
+        confirm_fn=lambda _question: False,
+    )
+
+
+def build_application(settings: Settings):
+    # Lazy import so the rest of the CLI works without the telegram package.
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.ext import (
+        Application,
+        CallbackQueryHandler,
+        CommandHandler,
+        ContextTypes,
+        MessageHandler,
+        filters,
+    )
+
+    token = os.environ[settings.telegram.token_env]
+    agent = _build_agent(settings)
+    agent.new_session()
+    runner = AgentRunner(agent)
+    broker = ApprovalBroker(
+        timeout=settings.approval_timeout,
+        log_path=settings.workspace / "approvals.log",
+        allow_mutations=tuple(settings.surfaces.allow_mutations),
+        allow_security=tuple(settings.surfaces.allow_security),
+    )
+
+    async def _authorized(update) -> bool:
+        user = update.effective_user
+        if not is_authorized(user.id if user else None, settings):
+            if update.effective_message is not None:
+                await update.effective_message.reply_text("Not authorized.")
+            return False
+        return True
+
+    async def on_start(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        await update.message.reply_text(
+            "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session"
+        )
+
+    async def on_reset(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        await asyncio.to_thread(runner.reset)
+        await update.message.reply_text("Started a new session.")
+
+    async def on_tools(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        names = ", ".join(t.name for t in all_tools())
+        await update.message.reply_text(names[:MAX_TELEGRAM_CHARS])
+
+    async def on_message(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        text = (update.message.text or "").strip()
+        if not text:
+            return
+        loop = asyncio.get_running_loop()
+        chat_id = update.effective_chat.id
+        bot = context.bot
+
+        def notify(approval) -> None:
+            buttons = [
+                InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval.id}:a"),
+                InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval.id}:d"),
+            ]
+            if not approval.confirmation.tool.startswith("security_"):
+                buttons.insert(
+                    1,
+                    InlineKeyboardButton("♾ Allow session", callback_data=f"ap:{approval.id}:s"),
+                )
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(
+                    chat_id,
+                    f"Approval needed:\n\n{format_confirmation(approval.confirmation)}",
+                    reply_markup=InlineKeyboardMarkup([buttons]),
+                ),
+                loop,
+            )
+
+        def confirm(conf) -> bool:
+            return broker.decide("telegram", conf, notify=notify)
+
+        reply = await asyncio.to_thread(runner.run, text, confirm_detail_fn=confirm)
+        await update.message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
+
+    async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        user = update.effective_user
+        if not is_authorized(user.id if user else None, settings):
+            await query.answer("Not authorized.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) != 3 or parts[0] != "ap":
+            await query.answer()
+            return
+        decision = {"a": "allow", "s": "session", "d": "deny"}.get(parts[2], "deny")
+        resolved = broker.resolve(parts[1], decision)
+        await query.answer(
+            {"allow": "Approved", "session": "Approved for this session", "deny": "Denied"}[decision]
+        )
+        if resolved and query.message is not None:
+            label = {
+                "allow": "✅ Approved",
+                "session": "♾ Approved for this session",
+                "deny": "❌ Denied",
+            }[decision]
+            original = query.message.text or ""
+            try:
+                await query.edit_message_text(f"{label}\n\n{original}")
+            except Exception:  # noqa: BLE001 - editing may fail if unchanged
+                pass
+
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("reset", on_reset))
+    app.add_handler(CommandHandler("tools", on_tools))
+    app.add_handler(CallbackQueryHandler(on_approval))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    return app
+
+
+def run_telegram(settings: Settings) -> None:
+    problem = validate_telegram(settings)
+    if problem:
+        raise RuntimeError(problem)
+    build_application(settings).run_polling()

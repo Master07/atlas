@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from .agent import Agent
+from .agent.runner import AgentRunner
+from .agent.session import SessionStore
+from .config import Settings
+from .providers import build_client
+
+HEARTBEAT_OK = "HEARTBEAT_OK"
+DEFAULT_HEARTBEAT_PROMPT = (
+    "Read workspace/HEARTBEAT.md if it exists and follow it. Do not infer or repeat "
+    "tasks from earlier chats. If nothing needs attention, reply exactly HEARTBEAT_OK."
+)
+
+
+@dataclass
+class ScheduledJob:
+    id: str
+    kind: str  # "cron" | "interval"
+    spec: str  # crontab string, or minutes for interval
+    name: str
+    instruction: str
+
+
+def _make_agent(settings: Settings) -> Agent:
+    from .tools import all_tools  # importing registers the built-in tools
+
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    store = SessionStore(settings.db_path)
+    return Agent(
+        client,
+        settings,
+        store,
+        all_tools(),
+        echo=lambda _line: None,
+        confirm_fn=lambda _question: False,
+    )
+
+
+def heartbeat_prompt(settings: Settings) -> str:
+    return settings.heartbeat.prompt or DEFAULT_HEARTBEAT_PROMPT
+
+
+def should_surface(reply: str | None) -> bool:
+    text = (reply or "").strip()
+    return bool(text) and HEARTBEAT_OK not in text
+
+
+def _log_line(path: Path, line: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
+    except OSError:
+        pass
+
+
+def job_specs(settings: Settings) -> list[ScheduledJob]:
+    specs: list[ScheduledJob] = []
+    for job in settings.jobs:
+        if job.enabled:
+            specs.append(
+                ScheduledJob(f"job:{job.name}", "cron", job.cron, job.name, job.instruction)
+            )
+    if settings.heartbeat.enabled:
+        specs.append(
+            ScheduledJob(
+                "heartbeat",
+                "interval",
+                str(settings.heartbeat.every_minutes),
+                "heartbeat",
+                heartbeat_prompt(settings),
+            )
+        )
+    return specs
+
+
+def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -> bool:
+    """Send a job/heartbeat result to Telegram (no-op unless Telegram is configured)."""
+    if not settings.telegram.enabled:
+        return False
+    token = os.environ.get(settings.telegram.token_env)
+    if not token or not settings.telegram.allow_users:
+        return False
+    body = (text or "").strip()
+    if not body:
+        return False
+    body = body[:4000]
+
+    owns_client = client is None
+    client = client or httpx.Client(timeout=15.0)
+    ok = False
+    try:
+        for user_id in settings.telegram.allow_users:
+            resp = client.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={
+                    "chat_id": user_id,
+                    "text": body,
+                    "disable_web_page_preview": True,
+                },
+            )
+            ok = resp.status_code == 200 or ok
+    except httpx.HTTPError:
+        pass
+    finally:
+        if owns_client:
+            client.close()
+    return ok
+
+
+def run_job(runner: AgentRunner, settings: Settings, name: str, instruction: str) -> str:
+    runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
+    reply = runner.run(instruction)
+    _log_line(settings.workspace / "jobs.log", f"[{name}] {reply}")
+    deliver(settings, f"[{name}] {reply}")
+    return reply
+
+
+def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
+    runner.reset()
+    reply = runner.run(heartbeat_prompt(settings))
+    if should_surface(reply):
+        _log_line(settings.workspace / "heartbeat.log", reply)
+        deliver(settings, reply)
+    return reply
+
+
+def build_scheduler(settings: Settings, agent: Agent | None = None):
+    from apscheduler.schedulers.blocking import BlockingScheduler
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    if agent is None:
+        agent = _make_agent(settings)
+        agent.new_session()
+    runner = AgentRunner(agent)
+    scheduler = BlockingScheduler()
+
+    for spec in job_specs(settings):
+        if spec.kind == "cron":
+            trigger = CronTrigger.from_crontab(spec.spec)
+            scheduler.add_job(
+                run_job,
+                trigger,
+                args=[runner, settings, spec.name, spec.instruction],
+                id=spec.id,
+                max_instances=1,
+                replace_existing=True,
+            )
+        else:
+            trigger = IntervalTrigger(minutes=max(1, int(spec.spec)))
+            scheduler.add_job(
+                run_heartbeat,
+                trigger,
+                args=[runner, settings],
+                id=spec.id,
+                max_instances=1,
+                replace_existing=True,
+            )
+    return scheduler
+
+
+def run_scheduler(settings: Settings) -> None:
+    scheduler = build_scheduler(settings)
+    try:
+        scheduler.start()
+    except (KeyboardInterrupt, SystemExit):
+        if scheduler.running:
+            scheduler.shutdown(wait=False)

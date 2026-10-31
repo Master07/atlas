@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import re
+from html.parser import HTMLParser
+
+import httpx
+
+from .base import tool
+
+MAX_CHARS = 20000
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Atlas/0.1"
+_DROP_TAGS = {"script", "style", "noscript", "template"}
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in _DROP_TAGS:
+            self._skip += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _DROP_TAGS and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            text = data.strip()
+            if text:
+                self.parts.append(text)
+
+
+class _ResultParser(HTMLParser):
+    """Collect DuckDuckGo result links (anchors with class result__a)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[tuple[str, str]] = []
+        self._capture = False
+        self._href: str | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "a" and "result__a" in (dict(attrs).get("class") or ""):
+            self._capture = True
+            self._href = dict(attrs).get("href")
+            self._text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._capture:
+            self._capture = False
+            title = " ".join(t.strip() for t in self._text if t.strip())
+            if self._href:
+                self.results.append((title, self._href))
+
+    def handle_data(self, data: str) -> None:
+        if self._capture:
+            self._text.append(data)
+
+
+def _html_to_text(markup: str) -> str:
+    parser = _TextExtractor()
+    try:
+        parser.feed(markup)
+    except Exception:  # noqa: BLE001 - malformed HTML should not crash the tool
+        pass
+    text = "\n".join(parser.parts)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+@tool(
+    "web_fetch",
+    "Fetch a URL and return its text content (HTML stripped).",
+    {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string"},
+            "max_chars": {"type": "integer", "default": MAX_CHARS},
+        },
+        "required": ["url"],
+    },
+    risk="confirm",
+)
+def web_fetch(url: str, max_chars: int = MAX_CHARS) -> str:
+    resp = httpx.get(url, headers={"User-Agent": UA}, follow_redirects=True, timeout=20.0)
+    resp.raise_for_status()
+    content_type = resp.headers.get("content-type", "")
+    text = _html_to_text(resp.text) if "html" in content_type else resp.text
+    return text[: int(max_chars)]
+
+
+@tool(
+    "web_search",
+    "Search the web (DuckDuckGo) and return the top results as title — URL.",
+    {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "max_results": {"type": "integer", "default": 8}},
+        "required": ["query"],
+    },
+    risk="confirm",
+)
+def web_search(query: str, max_results: int = 8) -> str:
+    resp = httpx.get(
+        "https://html.duckduckgo.com/html/",
+        params={"q": query},
+        headers={"User-Agent": UA},
+        follow_redirects=True,
+        timeout=20.0,
+    )
+    resp.raise_for_status()
+    parser = _ResultParser()
+    parser.feed(resp.text)
+    lines = [f"- {title} — {href}" for title, href in parser.results[: int(max_results)]]
+    return "\n".join(lines) if lines else "no results"

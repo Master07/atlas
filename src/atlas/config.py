@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "atlas"
+DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "atlas"
+DEFAULT_WORKSPACE = Path.home() / "CommandCode" / "atlas" / "workspace"
+
+
+def _expand(p: str | Path) -> Path:
+    return Path(os.path.expanduser(str(p))).resolve()
+
+
+class PolicyConfig(BaseModel):
+    mode: str = "normal"  # normal | readonly | full-auto
+    allow_roots: list[Path] = Field(default_factory=list)
+    deny_paths: list[Path] = Field(
+        default_factory=lambda: [
+            Path("~/.ssh"),
+            Path("~/.aws"),
+            Path("~/.gnupg"),
+            Path("~/.config/atlas"),
+            Path("~/.openclaw"),  # holds plaintext bot/gateway/API credentials
+            Path("~/Library/Messages"),
+            Path("~/Library/Mail"),
+            Path("~/Library/Calendars"),
+            Path("~/Library/Application Support/AddressBook"),
+        ]
+    )
+    auto_approve: list[str] = Field(default_factory=list)
+    include_cwd: bool = True  # also allow the directory Atlas is launched from
+    shell_allowlist: list[str] = Field(default_factory=list)  # empty = allow any (still confirmed)
+    allow_browser: bool = True  # network tools (browser_*, web_*); set false to disable them
+    security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
+    browser_allowlist: list[str] = Field(default_factory=list)  # domains for browser_open/web_fetch; empty = any
+    app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
+
+
+class TelegramConfig(BaseModel):
+    enabled: bool = False
+    allow_users: list[int] = Field(default_factory=list)  # numeric Telegram user IDs
+    token_env: str = "TELEGRAM_BOT_TOKEN"
+
+
+class JobConfig(BaseModel):
+    name: str
+    cron: str  # standard 5-field crontab, e.g. "0 8 * * *"
+    instruction: str
+    enabled: bool = True
+
+
+class HeartbeatConfig(BaseModel):
+    enabled: bool = False
+    every_minutes: int = 30
+    prompt: str = ""  # empty -> default heartbeat prompt
+
+
+class VoiceConfig(BaseModel):
+    input_device: str = "0"  # ffmpeg avfoundation audio device index
+    seconds: int = 5
+    stt_model: str = "base"  # whisper model name
+    tts_backend: str = "say"  # say | sag
+    tts_voice: str = ""
+
+
+class WebConfig(BaseModel):
+    host: str = "127.0.0.1"  # loopback by default
+    port: int = 8765
+    token_env: str = "ATLAS_WEB_TOKEN"  # if set in env, the API requires a Bearer token
+
+
+class SurfacesConfig(BaseModel):
+    # Surfaces allowed to approve non-security ("mutating") tools.
+    allow_mutations: list[str] = Field(default_factory=lambda: ["web", "telegram"])
+    # Surfaces allowed to approve security scans (empty = none; CLI is always interactive).
+    allow_security: list[str] = Field(default_factory=list)
+
+
+class Settings(BaseModel):
+    provider: str = "ollama"
+    model: str = "llama3.1"
+    temperature: float = 0.2
+    max_turns: int = 12
+    workspace: Path = DEFAULT_WORKSPACE
+    state_dir: Path = DEFAULT_STATE_DIR
+    policy: PolicyConfig = Field(default_factory=PolicyConfig)
+    telegram: TelegramConfig = Field(default_factory=TelegramConfig)
+    memory_autolog: bool = True
+    jobs: list[JobConfig] = Field(default_factory=list)
+    heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
+    surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
+    approval_timeout: float = 300.0
+
+    @property
+    def memory_file(self) -> Path:
+        return self.workspace / "MEMORY.md"
+
+    @property
+    def memory_dir(self) -> Path:
+        return self.workspace / "memory"
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / "sessions.db"
+
+    def allowed_roots(self) -> list[Path]:
+        roots = [self.workspace]
+        if self.policy.include_cwd:
+            roots.append(Path.cwd())
+        roots.extend(self.policy.allow_roots)
+        out: list[Path] = []
+        for root in (_expand(p) for p in roots):
+            if root not in out:
+                out.append(root)
+        return out
+
+
+def find_config_file() -> Path | None:
+    env = os.environ.get("ATLAS_CONFIG")
+    if env:
+        p = Path(os.path.expanduser(env))
+        return p if p.exists() else None
+    for candidate in (DEFAULT_CONFIG_DIR / "config.toml", Path.cwd() / "atlas.toml"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def load_settings() -> Settings:
+    load_dotenv(DEFAULT_CONFIG_DIR / ".env")
+    load_dotenv()
+
+    data: dict = {}
+    cfg = find_config_file()
+    if cfg is not None:
+        data = tomllib.loads(cfg.read_text())
+
+    settings = Settings(**data)
+    settings.workspace = _expand(settings.workspace)
+    settings.state_dir = _expand(settings.state_dir)
+    settings.policy.allow_roots = [_expand(p) for p in settings.policy.allow_roots]
+    settings.policy.deny_paths = [_expand(p) for p in settings.policy.deny_paths]
+    return settings

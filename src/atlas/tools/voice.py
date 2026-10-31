@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+
+from ._cli import run_cli
+from .base import tool
+
+
+def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) -> list[str]:
+    argv = [
+        "whisper",
+        audio,
+        "--model",
+        model,
+        "--output_format",
+        "txt",
+        "--output_dir",
+        out_dir,
+        "--verbose",
+        "False",
+    ]
+    if language:
+        argv += ["--language", language]
+    return argv
+
+
+def speak_argv(text: str, backend: str = "say", voice: str | None = None) -> list[str]:
+    if backend == "sag":
+        argv = ["sag", "speak"]
+        if voice:
+            argv += ["-v", voice]
+        argv.append(text)
+        return argv
+    argv = ["say"]
+    if voice:
+        argv += ["-v", voice]
+    argv.append(text)
+    return argv
+
+
+def transcribe_file(audio: str, model: str = "base", language: str | None = None) -> str:
+    if not Path(audio).exists():
+        return f"ERROR no such audio file: {audio}"
+    out_dir = tempfile.mkdtemp(prefix="atlas-stt-")
+    try:
+        result = run_cli(
+            transcribe_argv(audio, model, language, out_dir), timeout=600, max_output=4000
+        )
+        if result.startswith("ERROR"):
+            return result
+        txt = Path(out_dir) / f"{Path(audio).stem}.txt"
+        if not txt.exists():
+            return f"ERROR transcription produced no output ({result[:200]})"
+        return txt.read_text().strip()
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def speak_text(text: str, backend: str = "say", voice: str | None = None) -> str:
+    return run_cli(speak_argv(text, backend, voice), timeout=120, max_output=2000)
+
+
+@tool(
+    "voice_transcribe",
+    "Transcribe an audio file to text with Whisper.",
+    {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "audio file path"},
+            "model": {"type": "string", "default": "base"},
+            "language": {"type": "string", "description": "e.g. en (optional)"},
+        },
+        "required": ["path"],
+    },
+    risk="confirm",
+)
+def voice_transcribe(path: str, model: str = "base", language: str | None = None) -> str:
+    return transcribe_file(path, model, language)
+
+
+@tool(
+    "voice_speak",
+    "Speak text aloud (macOS 'say', or 'sag'/ElevenLabs with backend='sag').",
+    {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "backend": {"type": "string", "enum": ["say", "sag"], "default": "say"},
+            "voice": {"type": "string"},
+        },
+        "required": ["text"],
+    },
+    risk="confirm",
+)
+def voice_speak(text: str, backend: str = "say", voice: str | None = None) -> str:
+    if backend not in {"say", "sag"}:
+        backend = "say"
+    return speak_text(text, backend, voice)
