@@ -5,6 +5,11 @@ import subprocess
 from .base import tool
 
 MAX_OUTPUT = 20_000
+MAX_TIMEOUT = 300
+
+
+def _clamp_timeout(timeout: int) -> int:
+    return max(1, min(int(timeout), MAX_TIMEOUT))
 
 
 @tool(
@@ -22,6 +27,7 @@ MAX_OUTPUT = 20_000
     risk="confirm",
 )
 def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
+    timeout = _clamp_timeout(timeout)
     try:
         proc = subprocess.run(
             command,

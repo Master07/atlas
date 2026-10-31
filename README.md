@@ -109,8 +109,8 @@ Atlas runs with your user permissions, so treat it like any local tool that can 
 - **`deny_paths`** blocks whole locations, even inside allowed roots. Defaults guard `~/.ssh`,
   `~/.aws`, `~/.gnupg`, `~/.config/atlas`, `~/.openclaw`, and the Messages / Mail / Calendars /
   AddressBook stores. Add anything else you consider private.
-- **Personal-data tools are `confirm`** — `imessage_chats/history` and `things_search` ask first;
-  they're declined on Telegram/web/jobs (no approval channel yet).
+- **Personal-data tools are `confirm`** — `imessage_chats/history`, `things_search`, and
+  `reminder_list` ask first (Telegram/web via approval cards; scheduled jobs decline).
 - **`allow_roots`** is the only place the file tools work; keep it narrow (e.g. just the workspace).
 - **macOS permissions (TCC):** grant Full Disk Access only if you want the message/Things tools, and
   Microphone only for voice. Revoke in System Settings → Privacy & Security when done.
@@ -210,6 +210,9 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
 ## Known risks
 - ⚠️ **`shell_allowlist` governs only `shell_run`.** Use `app_allowlist` to restrict the
   app/scanner/voice binaries (imsg, things, nuclei, whisper, …); empty = any.
+- ⚠️ **Shell denylist is best-effort.** `full-auto` refuses unconstrained shell (set
+  `shell_allowlist`), and `deny_paths` is scanned inside shell command text — but shell remains the
+  highest-risk tool; keep it confirmed.
 - ⚠️ **Browsing can reach any host by default.** Set `browser_allowlist` to restrict
   `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. Sub-resources/redirects loaded
   by an allowed page can still reach other domains.

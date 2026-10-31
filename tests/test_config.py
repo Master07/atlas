@@ -24,3 +24,13 @@ def test_default_deny_paths_cover_personal_data() -> None:
     names = [str(p) for p in PolicyConfig().deny_paths]
     assert any("Library/Messages" in n for n in names)
     assert any("openclaw" in n for n in names)
+
+
+def test_invalid_policy_mode_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from atlas.config import PolicyConfig
+
+    with pytest.raises(ValidationError):
+        PolicyConfig(mode="readonley")

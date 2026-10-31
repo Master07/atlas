@@ -15,15 +15,25 @@ Decision = Literal["allow", "ask", "deny"]
 
 # (pattern, human label) — hard-deny shell commands regardless of mode.
 _DANGEROUS_COMMANDS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\brm\s+(-[a-zA-Z]+\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\b"), "recursive/force delete (rm -rf)"),
     (re.compile(r"\bsudo\b"), "sudo (privilege escalation)"),
     (re.compile(r"\bdd\s+if="), "raw disk write (dd)"),
     (re.compile(r"\bmkfs(\.\w+)?\b"), "filesystem format"),
     (re.compile(r":\(\)\s*\{"), "fork bomb"),
     (re.compile(r">\s*/dev/(disk|rdisk|sd)"), "raw device write"),
-    (re.compile(r"\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh"), "pipe-to-shell"),
+    # Any downloader piped into a shell/interpreter, including absolute paths and `env`.
+    (
+        re.compile(
+            r"\|\s*(?:[\w./-]*/)?(?:env\s+)?"
+            r"(?:sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)\b",
+            re.IGNORECASE,
+        ),
+        "pipe-to-shell/interpreter",
+    ),
     (re.compile(r"\b(shutdown|reboot|halt|diskutil\s+erase)\b"), "destructive system command"),
 ]
+
+# Command substitution / process substitution — disallowed when shell_allowlist is set.
+_CMD_SUBST = re.compile(r"\$\(|`|<\(|>\(")
 
 _PATH_ARG_KEYS: dict[str, tuple[str, ...]] = {
     "fs_list": ("path",),
@@ -120,6 +130,39 @@ def _shell_programs(command: str) -> list[str]:
     return programs
 
 
+def _dangerous_rm(command: str) -> str | None:
+    """Detect rm with recursive/force flags, including `-R` and long flags."""
+    label = "recursive/force delete (rm -rf)"
+    for segment in re.split(r"[|&;]+", command):
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        if not tokens or os.path.basename(tokens[0]) != "rm":
+            continue
+        for token in tokens[1:]:
+            if token in {"--recursive", "--force"}:
+                return label
+            if token.startswith("-") and not token.startswith("--"):
+                flags = token.lower()
+                if "r" in flags or "f" in flags:
+                    return label
+    return None
+
+
+def _shell_path_targets(command: str) -> list[Path]:
+    """Best-effort path-like tokens in a shell command, for deny-path checks."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    out: list[Path] = []
+    for token in tokens:
+        if token.startswith(("~", "/", "./", "../")) or "/" in token:
+            out.append(Path(os.path.expanduser(token)))
+    return out
+
+
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     mode = settings.policy.mode
     targets = _targets(tool.name, args)
@@ -165,6 +208,15 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         for pattern, label in _DANGEROUS_COMMANDS:
             if pattern.search(command):
                 return "deny", f"blocked dangerous command: {label}"
+        rm = _dangerous_rm(command)
+        if rm:
+            return "deny", f"blocked dangerous command: {rm}"
+        if settings.policy.shell_allowlist and _CMD_SUBST.search(command):
+            return "deny", "command substitution not allowed with shell_allowlist"
+        # Deny-list must win even for paths used inside a shell command.
+        for target in _shell_path_targets(command):
+            if _is_within(target, deny_roots):
+                return "deny", f"path is on the deny list: {target}"
         if settings.policy.shell_allowlist:
             allowed = {os.path.basename(p) for p in settings.policy.shell_allowlist}
             programs = _shell_programs(command)
@@ -175,6 +227,13 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     for target in targets:
         if not _is_within(target, roots):
             return "deny", f"path outside allowed roots: {target}"
+
+    if (
+        mode == "full-auto"
+        and tool.name == "shell_run"
+        and not settings.policy.shell_allowlist
+    ):
+        return "deny", "full-auto refuses unconstrained shell; set shell_allowlist"
 
     if mode == "full-auto" or tool.name in settings.policy.auto_approve:
         return "allow", "auto-approved"

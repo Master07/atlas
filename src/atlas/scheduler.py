@@ -146,7 +146,12 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
 
     for spec in job_specs(settings):
         if spec.kind == "cron":
-            trigger = CronTrigger.from_crontab(spec.spec)
+            try:
+                trigger = CronTrigger.from_crontab(spec.spec)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid cron for job '{spec.name}': {spec.spec!r} ({exc})"
+                ) from exc
             scheduler.add_job(
                 run_job,
                 trigger,

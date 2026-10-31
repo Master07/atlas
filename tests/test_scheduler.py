@@ -104,3 +104,14 @@ def test_deliver_posts_to_allowed_users(monkeypatch) -> None:
     assert deliver(settings, "job result", client=client) is True
     assert [body["chat_id"] for body in seen] == [111, 222]
     assert seen[0]["text"] == "job result"
+
+
+def test_invalid_cron_reports_job_name() -> None:
+    import pytest
+
+    from atlas.scheduler import build_scheduler
+
+    settings = Settings(jobs=[JobConfig(name="bad", cron="x y z", instruction="i")])
+    with pytest.raises(ValueError) as excinfo:
+        build_scheduler(settings, agent=object())
+    assert "bad" in str(excinfo.value)

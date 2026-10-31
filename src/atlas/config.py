@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -17,7 +18,7 @@ def _expand(p: str | Path) -> Path:
 
 
 class PolicyConfig(BaseModel):
-    mode: str = "normal"  # normal | readonly | full-auto
+    mode: Literal["normal", "readonly", "full-auto"] = "normal"
     allow_roots: list[Path] = Field(default_factory=list)
     deny_paths: list[Path] = Field(
         default_factory=lambda: [

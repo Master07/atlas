@@ -58,7 +58,7 @@ def imessage_send(to: str, text: str, service: str = "auto") -> str:
     "reminder_list",
     "List Apple Reminder lists, or the reminders within one list.",
     {"type": "object", "properties": {"list_name": {"type": "string"}}},
-    risk="safe",
+    risk="confirm",
 )
 def reminder_list(list_name: str | None = None) -> str:
     argv = ["remindctl", "list"]
