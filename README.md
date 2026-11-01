@@ -222,7 +222,7 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
 - ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs still decline.**
   "Allow session" grants the exact call (tool + args; `shell_run` and security scans are never
   granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records
-  tool args and may contain personal content — prune it.
+  the tool/decision plus redacted arg shapes (type + length, no values) and an args hash.
 - ⚠️ **Never share a bot token between pollers** (e.g. OpenClaw) — they will conflict.
 - ⚠️ **Memory/persona files are agent-writable and injected into the prompt.** A poisoned
   `MEMORY.md` or `memory/` note could persist instructions across sessions — review them if the

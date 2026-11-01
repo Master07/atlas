@@ -42,10 +42,21 @@ def _grantable(confirmation: Confirmation) -> bool:
     )
 
 
+def _args_hash(args: dict) -> str:
+    payload = json.dumps(args, sort_keys=True, default=str)
+    return hashlib.sha1(payload.encode()).hexdigest()[:12]
+
+
 def _grant_key(confirmation: Confirmation) -> str:
-    payload = json.dumps(confirmation.args, sort_keys=True, default=str)
-    digest = hashlib.sha1(payload.encode()).hexdigest()[:12]
-    return f"{confirmation.tool}:{digest}"
+    return f"{confirmation.tool}:{_args_hash(confirmation.args)}"
+
+
+def _redact_args(args: dict) -> dict:
+    """Arg shapes only (type + length), never values — safe for logs."""
+    return {
+        str(key): f"<{type(value).__name__}:{len(str(value))}>"
+        for key, value in args.items()
+    }
 
 
 @dataclass
@@ -169,8 +180,9 @@ class ApprovalBroker:
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "surface": surface,
                     "tool": confirmation.tool,
-                    "question": confirmation.question,
                     "decision": decision,
+                    "args": _redact_args(confirmation.args),
+                    "args_hash": _args_hash(confirmation.args),
                 }
             ),
             self.max_log_bytes,

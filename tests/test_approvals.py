@@ -133,6 +133,28 @@ def test_approval_is_bound_to_requester() -> None:
     assert result["ok"] is True
 
 
+def test_log_redacts_argument_values(tmp_path: Path) -> None:
+    broker = ApprovalBroker(timeout=5, log_path=tmp_path / "a.log")
+    conf = Confirmation(
+        tool="fs_write",
+        question="q",
+        args={"path": "secret.txt", "content": "TOP SECRET"},
+        reason="r",
+    )
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.update(ok=broker.decide("web", conf)))
+    thread.start()
+    pending = _wait_pending(broker)
+    broker.resolve(pending[0]["id"], "allow")
+    thread.join(timeout=5)
+
+    text = (tmp_path / "a.log").read_text()
+    assert "TOP SECRET" not in text
+    assert "secret.txt" not in text
+    assert '"path"' in text and '"content"' in text
+    assert '"args_hash"' in text
+
+
 def test_security_blocked_on_surface() -> None:
     broker = ApprovalBroker(timeout=5, allow_security=())
     assert broker.decide("web", _conf("security_nuclei")) is False
