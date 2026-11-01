@@ -112,6 +112,27 @@ def test_shell_run_is_never_session_granted() -> None:
     assert result["ok"] is False
 
 
+def test_approval_is_bound_to_requester() -> None:
+    broker = ApprovalBroker(timeout=5)
+    conf = _conf("fs_write")
+    result: dict = {}
+    thread = threading.Thread(
+        target=lambda: result.update(ok=broker.decide("telegram", conf, requester="111"))
+    )
+    thread.start()
+    pending = _wait_pending(broker)
+    assert pending
+
+    # A different requester cannot resolve it.
+    assert broker.resolve(pending[0]["id"], "allow", requester="222") is False
+    assert broker.list_pending()  # still pending
+
+    # The original requester can.
+    assert broker.resolve(pending[0]["id"], "allow", requester="111") is True
+    thread.join(timeout=5)
+    assert result["ok"] is True
+
+
 def test_security_blocked_on_surface() -> None:
     broker = ApprovalBroker(timeout=5, allow_security=())
     assert broker.decide("web", _conf("security_nuclei")) is False

@@ -53,6 +53,7 @@ class Approval:
     id: str
     surface: str
     confirmation: Confirmation
+    requester: str | None = None
     created_at: float = field(default_factory=time.time)
     decision: str | None = None
     event: threading.Event = field(default_factory=threading.Event)
@@ -83,12 +84,20 @@ class ApprovalBroker:
         self._pending: dict[str, Approval] = {}
         self._grants: set[str] = set()
 
-    def decide(self, surface: str, confirmation: Confirmation, notify=None) -> bool:
-        result = self._decide(surface, confirmation, notify)
+    def decide(
+        self,
+        surface: str,
+        confirmation: Confirmation,
+        notify=None,
+        requester: str | None = None,
+    ) -> bool:
+        result = self._decide(surface, confirmation, notify, requester)
         self._log(surface, confirmation, result)
         return result in {"allow", "session"}
 
-    def _decide(self, surface: str, confirmation: Confirmation, notify) -> str:
+    def _decide(
+        self, surface: str, confirmation: Confirmation, notify, requester: str | None
+    ) -> str:
         is_security = confirmation.tool.startswith("security_")
         grantable = _grantable(confirmation)
 
@@ -100,7 +109,10 @@ class ApprovalBroker:
             return "allow"  # this exact call was granted for the session
 
         approval = Approval(
-            id=uuid.uuid4().hex[:8], surface=surface, confirmation=confirmation
+            id=uuid.uuid4().hex[:8],
+            surface=surface,
+            confirmation=confirmation,
+            requester=requester,
         )
         with self._lock:
             self._pending[approval.id] = approval
@@ -117,12 +129,16 @@ class ApprovalBroker:
             self._grants.add(_grant_key(confirmation))
         return result
 
-    def resolve(self, approval_id: str, decision: str) -> bool:
+    def resolve(
+        self, approval_id: str, decision: str, requester: str | None = None
+    ) -> bool:
         if decision not in DECISIONS:
             decision = "deny"
         with self._lock:
             approval = self._pending.get(approval_id)
         if approval is None:
+            return False
+        if approval.requester is not None and requester != approval.requester:
             return False
         approval.decision = decision
         approval.event.set()

@@ -123,7 +123,9 @@ def build_application(settings: Settings):
             )
 
         def confirm(conf) -> bool:
-            return broker.decide("telegram", conf, notify=notify)
+            return broker.decide(
+                "telegram", conf, notify=notify, requester=str(chat_id)
+            )
 
         try:
             reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
@@ -145,11 +147,15 @@ def build_application(settings: Settings):
             await query.answer()
             return
         decision = {"a": "allow", "s": "session", "d": "deny"}.get(parts[2], "deny")
-        resolved = broker.resolve(parts[1], decision)
+        chat = update.effective_chat
+        requester = str(chat.id) if chat is not None else None
+        if not broker.resolve(parts[1], decision, requester=requester):
+            await query.answer("Not allowed for this approval.", show_alert=True)
+            return
         await query.answer(
             {"allow": "Approved", "session": "Approved for this session", "deny": "Denied"}[decision]
         )
-        if resolved and query.message is not None:
+        if query.message is not None:
             label = {
                 "allow": "✅ Approved",
                 "session": "♾ Approved for this session",
