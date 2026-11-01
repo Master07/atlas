@@ -499,7 +499,7 @@ Allow security_nuclei(...)? [y/N]: y
       <li><code>web_fetch</code> follows redirects; the allow-list checks the requested URL, not the final hop.</li>
       <li>The shell denylist is pattern-based best-effort, <strong>not a sandbox</strong>.</li>
       <li>Confirm-gated tools decline on non-interactive/unattended runs (scheduler).</li>
-      <li>“Allow session” grants are tool-level (not args-scoped), in-memory, reset on restart; never for security scans.</li>
+      <li>“Allow session” grants the exact call (tool + args), in-memory, reset on restart; never for `shell_run` or security scans.</li>
     </ul>
     <h3>Data &amp; privacy</h3>
     <ul>

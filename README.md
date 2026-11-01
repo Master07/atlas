@@ -217,9 +217,9 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
   `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. Sub-resources/redirects loaded
   by an allowed page can still reach other domains.
 - ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs still decline.**
-  "Allow session" grants a tool for the session (never security scans); session grants are
-  in-memory, reset on restart. `workspace/approvals.log` records tool args and may contain personal
-  content — prune it.
+  "Allow session" grants the exact call (tool + args; `shell_run` and security scans are never
+  granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records
+  tool args and may contain personal content — prune it.
 - ⚠️ **Never share a bot token between pollers** (e.g. OpenClaw) — they will conflict.
 - ⚠️ **Voice recording needs Microphone permission**, is fixed-duration (no voice-activity
   detection), and the first Whisper run downloads the model.

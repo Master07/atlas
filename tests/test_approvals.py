@@ -66,6 +66,52 @@ def test_session_grant_auto_approves_same_tool() -> None:
     assert broker.list_pending() == []
 
 
+def _conf_args(tool: str, args: dict) -> Confirmation:
+    return Confirmation(tool=tool, question="q", args=args, reason="r")
+
+
+def _decide_session(broker: ApprovalBroker, surface: str, conf: Confirmation) -> bool:
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.update(ok=broker.decide(surface, conf)))
+    thread.start()
+    pending = _wait_pending(broker)
+    broker.resolve(pending[0]["id"], "session")
+    thread.join(timeout=5)
+    return bool(result.get("ok"))
+
+
+def test_session_grant_is_args_scoped() -> None:
+    broker = ApprovalBroker(timeout=5)
+    assert _decide_session(broker, "web", _conf_args("fs_write", {"path": "a"})) is True
+    # identical call → auto-approved
+    assert broker.decide("web", _conf_args("fs_write", {"path": "a"})) is True
+    # different args → prompts again
+    result: dict = {}
+    thread = threading.Thread(
+        target=lambda: result.update(ok=broker.decide("web", _conf_args("fs_write", {"path": "b"})))
+    )
+    thread.start()
+    pending = _wait_pending(broker)
+    assert pending
+    broker.resolve(pending[0]["id"], "deny")
+    thread.join(timeout=5)
+    assert result["ok"] is False
+
+
+def test_shell_run_is_never_session_granted() -> None:
+    broker = ApprovalBroker(timeout=5)
+    shell = _conf_args("shell_run", {"command": "echo hi"})
+    assert _decide_session(broker, "web", shell) is True
+    result: dict = {}
+    thread = threading.Thread(target=lambda: result.update(ok=broker.decide("web", shell)))
+    thread.start()
+    pending = _wait_pending(broker)
+    assert pending  # still prompts
+    broker.resolve(pending[0]["id"], "deny")
+    thread.join(timeout=5)
+    assert result["ok"] is False
+
+
 def test_security_blocked_on_surface() -> None:
     broker = ApprovalBroker(timeout=5, allow_security=())
     assert broker.decide("web", _conf("security_nuclei")) is False

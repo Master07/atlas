@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -29,6 +30,20 @@ def format_confirmation(confirmation: Confirmation) -> str:
     if confirmation.reason:
         lines.append(f"({confirmation.reason})")
     return "\n".join(lines)
+
+
+def _grantable(confirmation: Confirmation) -> bool:
+    """Only non-security, non-shell calls may be granted for a session."""
+    return (
+        not confirmation.tool.startswith("security_")
+        and confirmation.tool != "shell_run"
+    )
+
+
+def _grant_key(confirmation: Confirmation) -> str:
+    payload = json.dumps(confirmation.args, sort_keys=True, default=str)
+    digest = hashlib.sha1(payload.encode()).hexdigest()[:12]
+    return f"{confirmation.tool}:{digest}"
 
 
 @dataclass
@@ -71,13 +86,14 @@ class ApprovalBroker:
 
     def _decide(self, surface: str, confirmation: Confirmation, notify) -> str:
         is_security = confirmation.tool.startswith("security_")
+        grantable = _grantable(confirmation)
 
         if is_security and surface not in self.allow_security:
             return "blocked-security"
         if not is_security and surface not in self.allow_mutations:
             return "blocked-mutation"
-        if not is_security and confirmation.tool in self._grants:
-            return "allow"  # session grant already covers this tool
+        if grantable and _grant_key(confirmation) in self._grants:
+            return "allow"  # this exact call was granted for the session
 
         approval = Approval(
             id=uuid.uuid4().hex[:8], surface=surface, confirmation=confirmation
@@ -93,8 +109,8 @@ class ApprovalBroker:
                 self._pending.pop(approval.id, None)
 
         result = approval.decision if (completed and approval.decision) else "timeout"
-        if result == "session" and not is_security:
-            self._grants.add(confirmation.tool)
+        if result == "session" and grantable:
+            self._grants.add(_grant_key(confirmation))
         return result
 
     def resolve(self, approval_id: str, decision: str) -> bool:
