@@ -4,7 +4,7 @@ import asyncio
 import os
 
 from ..agent import Agent
-from ..agent.runner import AgentRunner
+from ..agent.runner import AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker, format_confirmation
 from ..config import Settings
@@ -124,7 +124,13 @@ def build_application(settings: Settings):
         def confirm(conf) -> bool:
             return broker.decide("telegram", conf, notify=notify)
 
-        reply = await asyncio.to_thread(runner.run, text, confirm_detail_fn=confirm)
+        try:
+            reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
+        except AgentBusy:
+            await update.message.reply_text(
+                "Atlas is busy with another request — try again shortly."
+            )
+            return
         await update.message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:

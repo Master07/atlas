@@ -5,6 +5,10 @@ import threading
 from .loop import Agent
 
 
+class AgentBusy(RuntimeError):
+    """Raised when a run is requested while another is already in progress."""
+
+
 class AgentRunner:
     """Serializes agent access (the loop mutates shared state) and never raises."""
 
@@ -12,8 +16,16 @@ class AgentRunner:
         self.agent = agent
         self._lock = threading.Lock()
 
-    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None) -> str:
-        with self._lock:
+    def run(
+        self,
+        text: str,
+        confirm_fn=None,
+        confirm_detail_fn=None,
+        block: bool = True,
+    ) -> str:
+        if not self._lock.acquire(blocking=block):
+            raise AgentBusy("another run is in progress")
+        try:
             if confirm_detail_fn is not None:
                 self.agent.confirm_detail_fn = confirm_detail_fn
             elif confirm_fn is not None:
@@ -23,6 +35,8 @@ class AgentRunner:
                 return self.agent.run(text)
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller, not swallowed
                 return f"ERROR {type(exc).__name__}: {exc}"
+        finally:
+            self._lock.release()
 
     def reset(self) -> None:
         with self._lock:

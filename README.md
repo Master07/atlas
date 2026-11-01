@@ -142,7 +142,8 @@ It exposes `/api/health`, `/api/tools`, `/api/run`, `/api/reset`, `/api/approval
 `127.0.0.1` unless you override `host`; binding to a **non-loopback** host **refuses to start**
 unless `ATLAS_WEB_TOKEN` is set, in which case the API requires `Authorization: Bearer <token>`.
 Confirm-risk tools raise an **approval card** — the run waits while you Allow/Deny; a timeout
-denies. Decisions are logged to `workspace/approvals.log`.
+denies. Decisions are logged to `workspace/approvals.log`. Only one run executes at a time — a
+concurrent `/api/run` returns **HTTP 409** (busy) rather than mixing into the shared conversation.
 
 ## Scheduled jobs & heartbeat
 `atlas schedule` runs cron jobs plus an optional proactive heartbeat (it blocks — run it under

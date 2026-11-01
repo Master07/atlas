@@ -1,4 +1,4 @@
 from .loop import Agent
-from .runner import AgentRunner
+from .runner import AgentBusy, AgentRunner
 
-__all__ = ["Agent", "AgentRunner"]
+__all__ = ["Agent", "AgentBusy", "AgentRunner"]

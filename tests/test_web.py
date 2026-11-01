@@ -13,7 +13,7 @@ class _FakeRunner:
         self.calls: list[str] = []
         self.resets = 0
 
-    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None) -> str:
+    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None, block=True) -> str:
         self.calls.append(text)
         return f"{self.reply}:{text}"
 
@@ -25,7 +25,7 @@ class _ConfirmRunner:
     def __init__(self, tool: str = "fs_write") -> None:
         self.tool = tool
 
-    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None) -> str:
+    def run(self, text: str, confirm_fn=None, confirm_detail_fn=None, block=True) -> str:
         conf = Confirmation(
             tool=self.tool, question=f"Allow {self.tool}()?", args={}, reason="requires confirmation"
         )
@@ -117,3 +117,25 @@ def test_run_security_scan_blocked_on_web(monkeypatch) -> None:
     client = TestClient(build_app(Settings(), runner=_ConfirmRunner("security_nuclei"), broker=broker))
     response = client.post("/api/run", json={"instruction": "scan"})
     assert response.json()["reply"] == "denied"
+
+
+def test_run_returns_409_when_busy(monkeypatch) -> None:
+    from atlas.agent.runner import AgentRunner
+
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+
+    class _SlowAgent:
+        def run(self, text: str) -> str:
+            return "ok"
+
+        def new_session(self) -> None:
+            pass
+
+    runner = AgentRunner(_SlowAgent())
+    runner._lock.acquire()
+    try:
+        client = TestClient(build_app(Settings(), runner=runner, broker=ApprovalBroker()))
+        response = client.post("/api/run", json={"instruction": "x"})
+        assert response.status_code == 409
+    finally:
+        runner._lock.release()

@@ -5,7 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from ..agent import Agent, AgentRunner
+from ..agent import Agent, AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
 from ..config import Settings
@@ -231,7 +231,11 @@ def build_app(
     def run(body: RunBody, authorization: str | None = Header(default=None)) -> dict:
         require_auth(authorization)
         confirm = lambda conf: broker.decide("web", conf)  # noqa: E731
-        return {"reply": runner.run(body.instruction, confirm_detail_fn=confirm)}
+        try:
+            reply = runner.run(body.instruction, confirm_detail_fn=confirm, block=False)
+        except AgentBusy:
+            raise HTTPException(status_code=409, detail="another run is in progress")
+        return {"reply": reply}
 
     @app.post("/api/reset")
     def reset(authorization: str | None = Header(default=None)) -> dict:
