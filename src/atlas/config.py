@@ -65,7 +65,10 @@ class HeartbeatConfig(BaseModel):
 
 class VoiceConfig(BaseModel):
     input_device: str = "0"  # ffmpeg avfoundation audio device index
-    seconds: int = 5
+    seconds: int = 10  # maximum recording length; VAD stops earlier on silence
+    silence_seconds: float = 1.2  # trailing silence that ends a recording
+    noise_db: int = -35  # silence threshold for ffmpeg silencedetect
+    wake_word: str = ""  # optional; transcripts without it are ignored
     stt_model: str = "base"  # whisper model name
     tts_backend: str = "say"  # say | sag
     tts_voice: str = ""

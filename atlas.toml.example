@@ -76,7 +76,10 @@ token_env = "TELEGRAM_BOT_TOKEN"
 [voice]
 # Push-to-talk loop (`atlas voice`). Needs ffmpeg + whisper; TTS uses macOS `say` by default.
 input_device = "0"         # ffmpeg avfoundation audio device index
-seconds = 5
+seconds = 10               # maximum recording length (VAD stops earlier on silence)
+silence_seconds = 1.2      # trailing silence that ends a recording
+noise_db = -35             # silence threshold for ffmpeg silencedetect
+wake_word = ""             # optional; transcripts without it are ignored
 stt_model = "base"         # whisper model (first run downloads it)
 tts_backend = "say"        # say | sag
 tts_voice = ""

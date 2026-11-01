@@ -81,7 +81,10 @@ token_env = "TELEGRAM_BOT_TOKEN"
 
 [voice]
 input_device = "0"         # ffmpeg avfoundation audio device index
-seconds = 5
+seconds = 10               # maximum recording length (VAD stops earlier on silence)
+silence_seconds = 1.2      # trailing silence that ends a recording
+noise_db = -35             # silence threshold for ffmpeg silencedetect
+wake_word = ""             # optional; ignore transcripts that don't contain it
 stt_model = "base"         # whisper model (first run downloads it)
 tts_backend = "say"        # say | sag
 tts_voice = ""
@@ -205,12 +208,13 @@ The bot ignores anyone not in `allow_users`. When a tool needs confirmation it s
 `workspace/approvals.log`.
 
 ## Voice
-`atlas voice` is a push-to-talk loop: press Enter → records ~5 s (`ffmpeg`) → transcribes
-(`whisper`) → runs the instruction → speaks the reply (`say`, or `sag`/ElevenLabs). It needs
-`ffmpeg` and `whisper` on PATH; TTS uses macOS `say` by default (zero config). Set
-`tts_backend = "sag"` (with `ELEVENLABS_API_KEY`) for ElevenLabs voices. Grant your terminal
-**Microphone** access in System Settings → Privacy, or ffmpeg records silence. The agent also has
-`voice_transcribe(path)` / `voice_speak(text)` tools for file- and text-based use.
+`atlas voice` is a push-to-talk loop: press Enter → records until you pause for `silence_seconds`
+(or `seconds` max) via `ffmpeg`'s silencedetect → transcribes (`whisper`) → runs the instruction →
+speaks the reply (`say`, or `sag`/ElevenLabs). Set `wake_word = "atlas"` to ignore transcripts that
+don't contain it. It needs `ffmpeg` and `whisper` on PATH; TTS uses macOS `say` by default (zero
+config). Set `tts_backend = "sag"` (with `ELEVENLABS_API_KEY`) for ElevenLabs voices. Grant your
+terminal **Microphone** access in System Settings → Privacy, or ffmpeg records silence. The agent
+also has `voice_transcribe(path)` / `voice_speak(text)` tools for file- and text-based use.
 
 ## Security tools (bug bounty / pentest)
 Off by default. To use them:
@@ -248,8 +252,8 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
 - ⚠️ **Memory/persona files are agent-writable and injected into the prompt.** A poisoned
   `MEMORY.md` or `memory/` note could persist instructions across sessions — review them if the
   workspace is shared or synced.
-- ⚠️ **Voice recording needs Microphone permission**, is fixed-duration (no voice-activity
-  detection), and the first Whisper run downloads the model.
+- ⚠️ **Voice recording needs Microphone permission**, uses silence-based VAD (tune `noise_db` /
+  `silence_seconds` if it cuts off or never stops), and the first Whisper run downloads the model.
 - ⚠️ **The web server binds loopback by default**; a non-loopback bind requires a token.
 
 ## Tests

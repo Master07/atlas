@@ -304,8 +304,10 @@
     </p>
     <h3>Voice</h3>
     <p>
-      <code>atlas voice</code>: press Enter → <code>ffmpeg</code> records N seconds → <code>whisper</code>
-      transcribes → agent acts → reply spoken via macOS <code>say</code> (or <code>sag</code>/ElevenLabs).
+      <code>atlas voice</code>: press Enter → <code>ffmpeg</code> records until <code>silence_seconds</code>
+      of silence (or max <code>seconds</code>) → <code>whisper</code> transcribes → agent acts → reply
+      spoken via macOS <code>say</code> (or <code>sag</code>/ElevenLabs). Optional <code>wake_word</code>
+      gate drops transcripts that don’t contain it.
     </p>
     <h3>Scheduler</h3>
     <p>
@@ -378,7 +380,8 @@ allow_users = []             # numeric Telegram user ids
 token_env = "TELEGRAM_BOT_TOKEN"
 
 [voice]
-input_device = "0"; seconds = 5; stt_model = "base"; tts_backend = "say"; tts_voice = ""
+input_device = "0"; seconds = 10; silence_seconds = 1.2; noise_db = -35; wake_word = ""
+stt_model = "base"; tts_backend = "say"; tts_voice = ""
 
 [web]
 host = "127.0.0.1"; port = 8765; token_env = "ATLAS_WEB_TOKEN"
@@ -458,7 +461,7 @@ Atlas scheduler running — Ctrl-C to stop.
 
     <h3>Voice</h3>
     <pre><span class="cap">illustrative</span>$ uv run atlas voice
-Press Enter to record (~5s), Ctrl-C to quit:
+Press Enter to record (stops after 1.2s of silence; max ~10s), Ctrl-C to quit:
 you: summarize my reminders for today
 atlas: You have 3 reminders today: … (spoken aloud via `say`)</pre>
 
@@ -485,7 +488,7 @@ Allow security_nuclei(...)? [y/N]: y
       <tbody>
         <tr><td>Approval channel for scheduled jobs (unattended)</td><td><span class="badge b-safe">done</span> (<code>job_approvals</code>)</td></tr>
         <tr><td>Memory distillation (recurring distill of daily notes into MEMORY.md)</td><td><span class="badge b-safe">done</span> (<code>atlas maintain-memory</code>)</td></tr>
-        <tr><td>Voice wake-word / VAD (currently press-Enter, fixed duration)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Voice wake-word / VAD (currently press-Enter, fixed duration)</td><td><span class="badge b-safe">done</span> (silence VAD + `wake_word`)</td></tr>
         <tr><td>Streaming shell output</td><td><span class="badge b-safe">done</span></td></tr>
         <tr><td>Per-folder auto / ask / deny</td><td><span class="badge b-safe">done</span> (<code>[policy.paths]</code>)</td></tr>
         <tr><td>Live hosted-provider run (only Ollama verified live)</td><td><span class="badge b-plan">planned</span></td></tr>
@@ -528,7 +531,7 @@ Allow security_nuclei(...)? [y/N]: y
     <h2 id="files">15. File map</h2>
     <pre><span class="cap">as-built</span>src/atlas/
   config.py        Settings + Policy/Telegram/Job/Heartbeat/Voice/Web/Surfaces configs
-  cli.py           chat | run | tools | telegram | schedule | voice | web | doctor
+  cli.py           chat | run | tools | telegram | schedule | voice | web | maintain-memory | approvals | doctor
   scheduler.py     APScheduler jobs + heartbeat + Telegram delivery
   approvals.py     ApprovalBroker + Confirmation + format_confirmation
   agent/           loop.py (+end_session), runner.py, prompts.py, session.py, memory.py
