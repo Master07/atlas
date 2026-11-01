@@ -44,6 +44,9 @@ height:44vh;overflow:auto;white-space:pre-wrap;line-height:1.5;font-size:14px}
 .you{color:#8fb7ff;margin:10px 0 2px;font-weight:600}
 .atlas{color:#39d3a6;margin:10px 0 2px;font-weight:600}
 .err{color:#ff6b6b}
+#log code{background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 5px;
+font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
+#log strong{color:#fff}
 .box{display:flex;gap:10px;margin-top:14px}
 .box textarea{flex:1;resize:vertical;min-height:52px}
 small{color:var(--muted)}
@@ -74,7 +77,18 @@ border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pr
 <script>
 const log=document.getElementById('log'), instr=document.getElementById('instr'), token=document.getElementById('token');
 const apbox=document.getElementById('approvals');
-function add(cls,label,text){const d=document.createElement('div');d.className=cls;d.textContent=label+' '+text;log.appendChild(d);log.scrollTop=log.scrollHeight;}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function fmt(s){
+  return esc(s)
+    .replace(/`([^`]+)`/g,'<code>$1</code>')
+    .replace(/\\*\\*([^*]+)\\*\\*/g,'<strong>$1</strong>')
+    .replace(/^#{1,4} (.*)$/gm,'<strong>$1</strong>')
+    .replace(/\\n/g,'<br>');
+}
+function add(cls,label,text,html){const d=document.createElement('div');d.className=cls;
+  const b=document.createElement('span');b.textContent=label+' ';d.appendChild(b);
+  const c=document.createElement('span');if(html)c.innerHTML=fmt(text);else c.textContent=text;
+  d.appendChild(c);log.appendChild(d);log.scrollTop=log.scrollHeight;}
 async function api(path,opts={}){
   const headers={'Content-Type':'application/json'};
   const t=token.value.trim(); if(t) headers['Authorization']='Bearer '+t;
@@ -125,7 +139,7 @@ async function send(){
   instr.value=''; add('you','you ›',text);
   const timer=setInterval(pollApprovals,800);
   try{const r=await api('/api/run',{method:'POST',body:JSON.stringify({instruction:text})});
-      add('atlas','atlas ›',r.reply||'(no reply)');}
+      add('atlas','atlas ›',r.reply||'(no reply)',true);}
   catch(e){add('err','error ›',e.message);}
   finally{clearInterval(timer); apbox.innerHTML='';}
 }

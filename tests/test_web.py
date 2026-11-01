@@ -155,6 +155,11 @@ def test_index_script_escapes_newlines() -> None:
     assert "body+='\n" not in INDEX_HTML
 
 
+def test_index_renders_markdown_safely() -> None:
+    assert "function esc(" in INDEX_HTML
+    assert "c.innerHTML=fmt(text)" in INDEX_HTML
+
+
 def test_index_script_is_valid_javascript() -> None:
     node = shutil.which("node")
     if node is None:
