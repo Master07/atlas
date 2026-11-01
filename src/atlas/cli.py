@@ -8,6 +8,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
+from rich.table import Table
 
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
@@ -18,6 +19,8 @@ from atlas.tools import all_tools
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
 console = Console()
+approvals_app = typer.Typer(help="Review approvals requested by scheduled jobs.")
+app.add_typer(approvals_app, name="approvals")
 
 
 def _build(provider: str | None, model: str | None):
@@ -241,6 +244,52 @@ def maintain_memory(
         return
     path = save(settings, text)
     console.print(f"[green]Updated[/green] {path}")
+
+
+@approvals_app.command("list")
+def approvals_list() -> None:
+    """List pending scheduled-job approvals."""
+    from atlas.job_approvals import list_pending
+
+    pending = list_pending(load_settings())
+    if not pending:
+        console.print("No pending approvals.")
+        return
+    table = Table(title="Pending approvals")
+    table.add_column("id")
+    table.add_column("tool")
+    table.add_column("reason")
+    table.add_column("created")
+    for record in pending:
+        table.add_row(
+            str(record.get("id")),
+            str(record.get("tool")),
+            str(record.get("reason", "")),
+            str(record.get("created", "")),
+        )
+    console.print(table)
+
+
+def _resolve_job_approval(approval_id: str, decision: str) -> None:
+    from atlas.job_approvals import resolve
+
+    if resolve(load_settings(), approval_id, decision):
+        console.print(f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] {approval_id}")
+    else:
+        console.print(f"[red]No pending approval with id {approval_id}.[/red]")
+        raise typer.Exit(1)
+
+
+@approvals_app.command("allow")
+def approvals_allow(approval_id: str) -> None:
+    """Approve a scheduled-job request."""
+    _resolve_job_approval(approval_id, "allow")
+
+
+@approvals_app.command("deny")
+def approvals_deny(approval_id: str) -> None:
+    """Deny a scheduled-job request."""
+    _resolve_job_approval(approval_id, "deny")
 
 
 @app.command()

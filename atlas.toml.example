@@ -9,6 +9,10 @@ max_turns = 12
 memory_autolog = true
 # Seconds to wait for an approval before denying (Telegram/web).
 approval_timeout = 300.0
+# Scheduled jobs may ask for approval instead of declining. Resolve with
+# `atlas approvals allow|deny <id>` (or Telegram /approve|/deny). Jobs wait up to
+# approval_timeout, then deny.
+job_approvals = false
 # Rotate jobs/security/approvals logs to `<name>.1` once they reach this size.
 log_max_bytes = 1000000
 

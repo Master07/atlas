@@ -26,6 +26,10 @@ def test_default_deny_paths_cover_personal_data() -> None:
     assert any("openclaw" in n for n in names)
 
 
+def test_job_approvals_default_off() -> None:
+    assert Settings().job_approvals is False
+
+
 def test_invalid_policy_mode_rejected() -> None:
     import pytest
     from pydantic import ValidationError

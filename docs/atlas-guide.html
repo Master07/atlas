@@ -261,6 +261,11 @@
       gating (<code>[surfaces]</code>) controls which surfaces may approve mutations and security scans.
       Every decision is appended to <code>workspace/approvals.log</code>.
     </p>
+    <p class="note">
+      <strong>Scheduled jobs</strong> opt in with <code>job_approvals = true</code>: a confirm-risk call is
+      queued (state file, args redacted) and the job blocks up to <code>approval_timeout</code>. Resolve
+      with <code>atlas approvals allow|deny &lt;id&gt;</code> or Telegram <code>/approve</code>/<code>/deny</code>.
+    </p>
     <h3>Personal data</h3>
     <ul>
       <li>Default <code>deny_paths</code>: <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, <code>~/.config/atlas</code>, <code>~/.openclaw</code>, <code>~/Library/{Messages,Mail,Calendars}</code>, AddressBook.</li>
@@ -281,6 +286,7 @@
         <tr><td><code>atlas voice</code></td><td>Push-to-talk loop.</td></tr>
         <tr><td><code>atlas web</code></td><td>Serve the local cockpit.</td></tr>
         <tr><td><code>atlas maintain-memory</code></td><td>Distill recent daily notes into <code>MEMORY.md</code> (<code>--dry-run</code> to preview).</td></tr>
+        <tr><td><code>atlas approvals list|allow|deny</code></td><td>Resolve approvals requested by scheduled jobs.</td></tr>
         <tr><td><code>atlas doctor</code></td><td>Configuration, providers, allow/deny roots, Ollama reachability.</td></tr>
       </tbody>
     </table>
@@ -351,6 +357,7 @@ temperature = 0.2
 max_turns = 12
 memory_autolog = true        # append a memory note per CLI session
 approval_timeout = 300       # seconds before an approval denies
+job_approvals = false        # scheduled jobs queue approvals instead of declining
 
 [policy]
 mode = "normal"              # normal | readonly | full-auto
@@ -476,11 +483,11 @@ Allow security_nuclei(...)? [y/N]: y
     <table>
       <thead><tr><th>Item</th><th>Status</th></tr></thead>
       <tbody>
-        <tr><td>Approval channel for scheduled jobs (unattended)</td><td><span class="badge b-plan">planned</span></td></tr>
-        <tr><td>Memory distillation (recurring distill of daily notes into MEMORY.md)</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Approval channel for scheduled jobs (unattended)</td><td><span class="badge b-safe">done</span> (<code>job_approvals</code>)</td></tr>
+        <tr><td>Memory distillation (recurring distill of daily notes into MEMORY.md)</td><td><span class="badge b-safe">done</span> (<code>atlas maintain-memory</code>)</td></tr>
         <tr><td>Voice wake-word / VAD (currently press-Enter, fixed duration)</td><td><span class="badge b-plan">planned</span></td></tr>
-        <tr><td>Streaming shell output</td><td><span class="badge b-plan">planned</span></td></tr>
-        <tr><td>Per-folder auto / ask / deny</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Streaming shell output</td><td><span class="badge b-safe">done</span></td></tr>
+        <tr><td>Per-folder auto / ask / deny</td><td><span class="badge b-safe">done</span> (<code>[policy.paths]</code>)</td></tr>
         <tr><td>Live hosted-provider run (only Ollama verified live)</td><td><span class="badge b-plan">planned</span></td></tr>
         <tr><td>Reuse <code>bug-bounty-triage</code> skill logic for findings</td><td><span class="badge b-plan">planned</span></td></tr>
         <tr><td>Deferred wrappers: <code>himalaya</code> (mail), <code>openhue</code> (Hue)</td><td><span class="badge b-plan">planned</span></td></tr>
@@ -500,7 +507,7 @@ Allow security_nuclei(...)? [y/N]: y
       <li><code>shell_allowlist</code> governs only <code>shell_run</code>; <code>app_allowlist</code> separately governs app/scanner/voice binaries (hardcoded mapping; doesn’t cover sub-binaries a tool spawns).</li>
       <li><code>browser_allowlist</code> checks the requested URL and, for <code>web_fetch</code>, every redirect hop; <code>browser_open</code>/click/fill re-check the landing host. <code>browser_search</code> and sub-resources are not filtered.</li>
       <li>The shell denylist is pattern-based best-effort, <strong>not a sandbox</strong>.</li>
-      <li>Confirm-gated tools decline on non-interactive/unattended runs (scheduler).</li>
+      <li>Confirm-gated tools decline on unattended runs unless <code>job_approvals = true</code> (scheduler queues an approval and waits).</li>
       <li>“Allow session” grants the exact call (tool + args), in-memory, reset on restart; never for `shell_run` or security scans.</li>
     </ul>
     <h3>Data &amp; privacy</h3>

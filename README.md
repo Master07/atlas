@@ -18,7 +18,8 @@ to act on your machine. Built to start as a CLI and grow into Telegram / voice /
   markdown memory/identity workspace (auto-notes each CLI session).
 - **Interfaces & automation** — `atlas chat`, `atlas run`, a **Telegram bot** (`atlas telegram`),
   a **scheduler + heartbeat** (`atlas schedule`), a **voice loop** (`atlas voice`), a **local web
-  cockpit** (`atlas web`), and **memory distillation** (`atlas maintain-memory`).
+  cockpit** (`atlas web`), **memory distillation** (`atlas maintain-memory`), and **scheduled-job
+  approvals** (`atlas approvals`).
 
 ## Setup
 ```bash
@@ -57,6 +58,7 @@ temperature = 0.2
 max_turns = 12
 memory_autolog = true      # append a short note per CLI session to memory/YYYY-MM-DD.md
 approval_timeout = 300     # seconds to wait for approval before denying
+job_approvals = false      # scheduled jobs may queue an approval instead of declining
 log_max_bytes = 1000000    # rotate jobs/security/approvals logs at this size
 
 [policy]
@@ -116,7 +118,8 @@ Atlas runs with your user permissions, so treat it like any local tool that can 
   `~/.aws`, `~/.gnupg`, `~/.config/atlas`, `~/.openclaw`, and the Messages / Mail / Calendars /
   AddressBook stores. Add anything else you consider private.
 - **Personal-data tools are `confirm`** — `imessage_chats/history`, `things_search`, and
-  `reminder_list` ask first (Telegram/web via approval cards; scheduled jobs decline).
+  `reminder_list` ask first (Telegram/web via approval cards; scheduled jobs can queue one with
+  `job_approvals = true`).
 - **`allow_roots`** is the only place the file tools work; keep it narrow (e.g. just the workspace).
 - **macOS permissions (TCC):** grant Full Disk Access only if you want the message/Things tools, and
   Microphone only for voice. Revoke in System Settings → Privacy & Security when done.
@@ -131,7 +134,12 @@ Atlas runs with your user permissions, so treat it like any local tool that can 
 Confirm-risk tools on **Telegram** and the **web cockpit** raise an approval card instead of being
 declined; the agent run waits until you decide (default timeout 300 s → deny). Options are
 **Allow** (once), **Allow session** (grants that *tool* for the rest of the session; never for
-security scans), and **Deny**. **Scheduled jobs** have no human present, so they still decline.
+security scans), and **Deny**.
+
+**Scheduled jobs** can opt into the same channel with `job_approvals = true`: a confirm-risk call is
+queued instead of declined, the job blocks up to `approval_timeout`, and you resolve it with
+`atlas approvals list` then `atlas approvals allow <id>` / `deny <id>`, or the Telegram bot's
+`/pending`, `/approve <id>`, `/deny <id>`. With the default (`false`), jobs still decline.
 
 Per-surface gating (`[surfaces]`): `allow_mutations` lists surfaces that may approve non-security
 tools (default web + telegram); `allow_security` lists surfaces allowed to approve **security
@@ -173,8 +181,9 @@ prompt = ""                 # empty -> default: read workspace/HEARTBEAT.md, els
 ```
 Results go to `workspace/jobs.log` and `workspace/heartbeat.log`, and — if Telegram is enabled —
 are also delivered to every `telegram.allow_users` chat (plain text, truncated to 4000 chars). A
-heartbeat reply containing `HEARTBEAT_OK` (or an empty reply) is suppressed. Scheduled runs have
-**no approval channel**, so confirm-risk tools are declined — only `safe` tools run unattended.
+heartbeat reply containing `HEARTBEAT_OK` (or an empty reply) is suppressed. Scheduled runs decline
+confirm-risk tools by default; set `job_approvals = true` to queue a request and block the job until
+you resolve it (see Approvals).
 
 ## Telegram bot
 Off by default — it's a remote-control surface, so it needs explicit setup:
@@ -230,7 +239,8 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
   `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. `web_fetch` checks every redirect
   hop and `browser_open`/click/fill re-check the final URL, but **sub-resources** of a page still
   load from their own origins.
-- ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs still decline.**
+- ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs decline unless
+  `job_approvals = true` (then they queue and wait).**
   "Allow session" grants the exact call (tool + args; `shell_run` and security scans are never
   granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records
   the tool/decision plus redacted arg shapes (type + length, no values) and an args hash.
@@ -251,7 +261,7 @@ uv run pytest
 All planned phases (v1, P2–P8) are complete, plus a safety-hardening pass (personal-data tools
 require confirmation; browser domain allow-list; stronger default deny paths).
 
-**Future outlook:** a **unified approval channel** (Telegram inline Approve/Deny, a web prompt,
-opt-in for scheduled jobs) so mutating tools can run on remote/unattended surfaces safely, with
-**per-surface gated security** (e.g. Telegram may edit files but never run security scans) — while
-the personal-data safeguards above stay in force.
+The **unified approval channel** is in place — Telegram inline Approve/Deny, a web approval card,
+and opt-in scheduled-job approvals (`job_approvals`) — with **per-surface gated security** (e.g.
+Telegram may edit files but never run security scans), while the personal-data safeguards above stay
+in force.

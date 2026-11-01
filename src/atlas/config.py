@@ -100,6 +100,9 @@ class Settings(BaseModel):
     web: WebConfig = Field(default_factory=WebConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     approval_timeout: float = 300.0
+    # Scheduled jobs may request confirmation instead of declining outright; resolve with
+    # `atlas approvals allow|deny <id>` or the Telegram /approve|/deny commands.
+    job_approvals: bool = False
     log_max_bytes: int = 1_000_000  # rotate jobs/security/approvals logs at this size
 
     @property

@@ -8,6 +8,8 @@ from ..agent.runner import AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker, format_confirmation
 from ..config import Settings
+from ..job_approvals import list_pending as pending_job_approvals
+from ..job_approvals import resolve as resolve_job_approval
 from ..providers import build_client
 from ..tools import all_tools
 
@@ -78,7 +80,8 @@ def build_application(settings: Settings):
         if not await _authorized(update):
             return
         await update.message.reply_text(
-            "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session"
+            "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session\n"
+            "/pending — scheduled-job approvals\n/approve <id> · /deny <id>"
         )
 
     async def on_reset(update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -92,6 +95,38 @@ def build_application(settings: Settings):
             return
         names = ", ".join(t.name for t in all_tools())
         await update.message.reply_text(names[:MAX_TELEGRAM_CHARS])
+
+    async def on_pending(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        items = await asyncio.to_thread(pending_job_approvals, settings)
+        if not items:
+            await update.message.reply_text("No pending job approvals.")
+            return
+        lines = [f"{r['id']} — {r['tool']} — {r.get('reason', '')}" for r in items]
+        await update.message.reply_text("\n".join(lines)[:MAX_TELEGRAM_CHARS])
+
+    async def on_approve(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text("Usage: /approve <id>")
+            return
+        ok = await asyncio.to_thread(
+            resolve_job_approval, settings, context.args[0], "allow"
+        )
+        await update.message.reply_text("Approved." if ok else "No such pending approval.")
+
+    async def on_deny(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text("Usage: /deny <id>")
+            return
+        ok = await asyncio.to_thread(
+            resolve_job_approval, settings, context.args[0], "deny"
+        )
+        await update.message.reply_text("Denied." if ok else "No such pending approval.")
 
     async def on_message(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
@@ -171,6 +206,9 @@ def build_application(settings: Settings):
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("reset", on_reset))
     app.add_handler(CommandHandler("tools", on_tools))
+    app.add_handler(CommandHandler("pending", on_pending))
+    app.add_handler(CommandHandler("approve", on_approve))
+    app.add_handler(CommandHandler("deny", on_deny))
     app.add_handler(CallbackQueryHandler(on_approval))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     return app

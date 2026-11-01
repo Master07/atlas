@@ -10,7 +10,10 @@ import httpx
 from .agent import Agent
 from .agent.runner import AgentRunner
 from .agent.session import SessionStore
+from .approvals import Confirmation
 from .config import Settings
+from .job_approvals import request as queue_request
+from .job_approvals import wait as queue_wait
 from .logs import append_log
 from .providers import build_client
 
@@ -30,7 +33,7 @@ class ScheduledJob:
     instruction: str
 
 
-def _make_agent(settings: Settings) -> Agent:
+def _make_agent(settings: Settings, confirm_fn=None) -> Agent:
     from .tools import all_tools  # importing registers the built-in tools
 
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
@@ -41,7 +44,7 @@ def _make_agent(settings: Settings) -> Agent:
         store,
         all_tools(),
         echo=lambda _line: None,
-        confirm_fn=lambda _question: False,
+        confirm_fn=confirm_fn or (lambda _question: False),
     )
 
 
@@ -129,13 +132,38 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     return reply
 
 
+def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
+    """Queue an approval, notify, and block the job until resolved or timed out."""
+    approval_id = queue_request(
+        settings,
+        confirmation.tool,
+        confirmation.args,
+        confirmation.reason,
+        settings.approval_timeout,
+    )
+    _log_line(
+        settings.workspace / "approvals.log",
+        f"[schedule] pending {approval_id}: {confirmation.tool} ({confirmation.reason})",
+        settings.log_max_bytes,
+    )
+    deliver(
+        settings,
+        "Approval needed for a scheduled job:\n"
+        f"{confirmation.tool} — {confirmation.reason}\n"
+        f"Approve: atlas approvals allow {approval_id}\n"
+        f"Deny:    atlas approvals deny {approval_id}",
+    )
+    return queue_wait(settings, approval_id, settings.approval_timeout) == "allow"
+
+
 def build_scheduler(settings: Settings, agent: Agent | None = None):
     from apscheduler.schedulers.blocking import BlockingScheduler
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
 
     if agent is None:
-        agent = _make_agent(settings)
+        confirm = (lambda conf: job_confirm(settings, conf)) if settings.job_approvals else None
+        agent = _make_agent(settings, confirm)
         agent.new_session()
     runner = AgentRunner(agent)
     scheduler = BlockingScheduler()
