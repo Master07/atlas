@@ -495,8 +495,7 @@ Allow security_nuclei(...)? [y/N]: y
     <h3>Safety caveats</h3>
     <ul>
       <li><code>shell_allowlist</code> governs only <code>shell_run</code>; <code>app_allowlist</code> separately governs app/scanner/voice binaries (hardcoded mapping; doesn’t cover sub-binaries a tool spawns).</li>
-      <li><code>browser_allowlist</code> gates only the <strong>initial</strong> URL — clicks, form submits, search, and redirects can reach other hosts; sub-resources load from their own origins.</li>
-      <li><code>web_fetch</code> follows redirects; the allow-list checks the requested URL, not the final hop.</li>
+      <li><code>browser_allowlist</code> checks the requested URL and, for <code>web_fetch</code>, every redirect hop; <code>browser_open</code>/click/fill re-check the landing host. <code>browser_search</code> and sub-resources are not filtered.</li>
       <li>The shell denylist is pattern-based best-effort, <strong>not a sandbox</strong>.</li>
       <li>Confirm-gated tools decline on non-interactive/unattended runs (scheduler).</li>
       <li>“Allow session” grants the exact call (tool + args), in-memory, reset on restart; never for `shell_run` or security scans.</li>

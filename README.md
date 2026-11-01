@@ -216,8 +216,9 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
   `shell_allowlist`), and `deny_paths` is scanned inside shell command text — but shell remains the
   highest-risk tool; keep it confirmed.
 - ⚠️ **Browsing can reach any host by default.** Set `browser_allowlist` to restrict
-  `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. Sub-resources/redirects loaded
-  by an allowed page can still reach other domains.
+  `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. `web_fetch` checks every redirect
+  hop and `browser_open`/click/fill re-check the final URL, but **sub-resources** of a page still
+  load from their own origins.
 - ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs still decline.**
   "Allow session" grants the exact call (tool + args; `shell_run` and security scans are never
   granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records

@@ -4,6 +4,8 @@ import atexit
 from pathlib import Path
 from urllib.parse import quote_plus
 
+from ..config import load_settings
+from ..safety.scope import in_scope
 from .base import tool
 
 MAX_TEXT = 8000
@@ -61,6 +63,14 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "\n…[truncated]"
 
 
+def _check_navigation(url: str) -> str | None:
+    """Re-check the current host after a navigation against browser_allowlist."""
+    allow = load_settings().policy.browser_allowlist
+    if allow and not in_scope(url, allow):
+        return f"ERROR navigated to a host not in browser_allowlist: {url}"
+    return None
+
+
 def _visible_text(page) -> str:
     try:
         return page.inner_text("body")
@@ -77,6 +87,9 @@ def _visible_text(page) -> str:
 def browser_open(url: str) -> str:
     page = _ensure_page()
     page.goto(url, wait_until="domcontentloaded")
+    problem = _check_navigation(page.url)
+    if problem:
+        return problem
     return f"# {page.title()}\n{page.url}\n\n{_clip(_visible_text(page))}"
 
 
@@ -101,6 +114,9 @@ def browser_text(selector: str | None = None) -> str:
 def browser_click(selector: str) -> str:
     page = _ensure_page()
     page.click(selector)
+    problem = _check_navigation(page.url)
+    if problem:
+        return problem
     return f"clicked {selector!r} (now at {page.url})"
 
 
@@ -124,6 +140,9 @@ def browser_fill(selector: str, text: str, submit: bool = False) -> str:
     if submit:
         page.press(selector, "Enter")
         page.wait_for_load_state("domcontentloaded")
+        problem = _check_navigation(page.url)
+        if problem:
+            return problem
     return f"filled {selector!r}" + (" and submitted" if submit else "")
 
 

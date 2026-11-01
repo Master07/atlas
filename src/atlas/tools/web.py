@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 import httpx
 
+from ..config import load_settings
+from ..safety.scope import in_scope
 from .base import tool
 
 MAX_CHARS = 20000
+MAX_REDIRECTS = 5
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Atlas/0.1"
 _DROP_TAGS = {"script", "style", "noscript", "template"}
+
+_http_get = httpx.get
 
 
 class _TextExtractor(HTMLParser):
@@ -71,6 +77,29 @@ def _html_to_text(markup: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _allowed(url: str, allow: list[str]) -> bool:
+    return not allow or in_scope(url, allow)
+
+
+def _fetch(url: str):
+    """GET, following redirects manually so each hop is checked against the allow-list."""
+    allow = load_settings().policy.browser_allowlist
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        resp = _http_get(
+            current, headers={"User-Agent": UA}, follow_redirects=False, timeout=20.0
+        )
+        location = resp.headers.get("location")
+        if resp.is_redirect and location:
+            nxt = urljoin(current, location)
+            if not _allowed(nxt, allow):
+                return None, f"ERROR redirect blocked by browser_allowlist: {nxt}"
+            current = nxt
+            continue
+        return resp, None
+    return None, "ERROR too many redirects"
+
+
 @tool(
     "web_fetch",
     "Fetch a URL and return its text content (HTML stripped).",
@@ -85,7 +114,9 @@ def _html_to_text(markup: str) -> str:
     risk="confirm",
 )
 def web_fetch(url: str, max_chars: int = MAX_CHARS) -> str:
-    resp = httpx.get(url, headers={"User-Agent": UA}, follow_redirects=True, timeout=20.0)
+    resp, error = _fetch(url)
+    if error:
+        return error
     resp.raise_for_status()
     content_type = resp.headers.get("content-type", "")
     text = _html_to_text(resp.text) if "html" in content_type else resp.text
