@@ -11,6 +11,7 @@ from .agent import Agent
 from .agent.runner import AgentRunner
 from .agent.session import SessionStore
 from .config import Settings
+from .logs import append_log
 from .providers import build_client
 
 HEARTBEAT_OK = "HEARTBEAT_OK"
@@ -53,13 +54,8 @@ def should_surface(reply: str | None) -> bool:
     return bool(text) and HEARTBEAT_OK not in text
 
 
-def _log_line(path: Path, line: str) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
-    except OSError:
-        pass
+def _log_line(path: Path, line: str, max_bytes: int) -> None:
+    append_log(path, f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}", max_bytes)
 
 
 def job_specs(settings: Settings) -> list[ScheduledJob]:
@@ -119,7 +115,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
 def run_job(runner: AgentRunner, settings: Settings, name: str, instruction: str) -> str:
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
     reply = runner.run(instruction)
-    _log_line(settings.workspace / "jobs.log", f"[{name}] {reply}")
+    _log_line(settings.workspace / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
 
@@ -128,7 +124,7 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     runner.reset()
     reply = runner.run(heartbeat_prompt(settings))
     if should_surface(reply):
-        _log_line(settings.workspace / "heartbeat.log", reply)
+        _log_line(settings.workspace / "heartbeat.log", reply, settings.log_max_bytes)
         deliver(settings, reply)
     return reply
 

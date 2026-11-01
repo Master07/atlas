@@ -8,6 +8,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .logs import DEFAULT_MAX_BYTES, append_log
+
 DECISIONS = {"allow", "session", "deny"}
 
 
@@ -70,9 +72,11 @@ class ApprovalBroker:
         log_path: Path | None = None,
         allow_mutations: tuple[str, ...] = ("web", "telegram"),
         allow_security: tuple[str, ...] = (),
+        max_log_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
         self.timeout = timeout
         self.log_path = log_path
+        self.max_log_bytes = max_log_bytes
         self.allow_mutations = set(allow_mutations)
         self.allow_security = set(allow_security)
         self._lock = threading.Lock()
@@ -142,20 +146,16 @@ class ApprovalBroker:
     def _log(self, surface: str, confirmation: Confirmation, decision: str) -> None:
         if self.log_path is None:
             return
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a") as fh:
-                fh.write(
-                    json.dumps(
-                        {
-                            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                            "surface": surface,
-                            "tool": confirmation.tool,
-                            "question": confirmation.question,
-                            "decision": decision,
-                        }
-                    )
-                    + "\n"
-                )
-        except OSError:
-            pass
+        append_log(
+            self.log_path,
+            json.dumps(
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "surface": surface,
+                    "tool": confirmation.tool,
+                    "question": confirmation.question,
+                    "decision": decision,
+                }
+            ),
+            self.max_log_bytes,
+        )

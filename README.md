@@ -57,6 +57,7 @@ temperature = 0.2
 max_turns = 12
 memory_autolog = true      # append a short note per CLI session to memory/YYYY-MM-DD.md
 approval_timeout = 300     # seconds to wait for approval before denying
+log_max_bytes = 1000000    # rotate jobs/security/approvals logs at this size
 
 [policy]
 mode = "normal"            # normal | readonly | full-auto

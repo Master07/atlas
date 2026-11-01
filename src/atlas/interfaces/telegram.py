@@ -63,6 +63,7 @@ def build_application(settings: Settings):
         log_path=settings.workspace / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
+        max_log_bytes=settings.log_max_bytes,
     )
 
     async def _authorized(update) -> bool:

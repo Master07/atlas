@@ -6,6 +6,7 @@ import sys
 import time
 
 from ..config import load_settings
+from ..logs import append_log
 from ..safety.scope import in_scope, load_scope
 from ._cli import run_cli
 from .base import tool
@@ -53,23 +54,18 @@ def _authorize(target: str) -> str | None:
 
 def _log(name: str, target: str, argv: list[str]) -> None:
     settings = load_settings()
-    path = settings.workspace / "security-log.jsonl"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as fh:
-            fh.write(
-                json.dumps(
-                    {
-                        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                        "tool": name,
-                        "target": target,
-                        "argv": argv,
-                    }
-                )
-                + "\n"
-            )
-    except OSError:
-        pass
+    append_log(
+        settings.workspace / "security-log.jsonl",
+        json.dumps(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "tool": name,
+                "target": target,
+                "argv": argv,
+            }
+        ),
+        settings.log_max_bytes,
+    )
 
 
 def _scan(name: str, target: str, argv: list[str]) -> str:

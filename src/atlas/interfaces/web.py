@@ -177,6 +177,7 @@ def build_app(
         log_path=settings.workspace / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
+        max_log_bytes=settings.log_max_bytes,
     )
     token = _token(settings)
     app = FastAPI(title="Atlas")

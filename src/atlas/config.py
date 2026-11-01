@@ -98,6 +98,7 @@ class Settings(BaseModel):
     web: WebConfig = Field(default_factory=WebConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     approval_timeout: float = 300.0
+    log_max_bytes: int = 1_000_000  # rotate jobs/security/approvals logs at this size
 
     @property
     def memory_file(self) -> Path:
