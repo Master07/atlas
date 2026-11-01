@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 
 from .base import tool
 
 MAX_OUTPUT = 20_000
 MAX_TIMEOUT = 300
+
+_stream_sink = None
+
+
+def set_stream_sink(sink) -> None:
+    """Register a callable that receives each stdout line as it arrives (or None)."""
+    global _stream_sink
+    _stream_sink = sink
 
 
 def _clamp_timeout(timeout: int) -> int:
@@ -28,22 +37,55 @@ def _clamp_timeout(timeout: int) -> int:
 )
 def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     timeout = _clamp_timeout(timeout)
-    try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"ERROR command timed out after {timeout}s"
-    except FileNotFoundError as exc:
-        return f"ERROR {exc}"
+    sink = _stream_sink
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    out_parts: list[str] = []
+    err_parts: list[str] = []
 
-    out = proc.stdout or ""
-    if proc.stderr:
-        out += ("\n[stderr]\n" if out else "") + proc.stderr
-    result = f"exit={proc.returncode}\n{out.strip()}"
-    return result[:MAX_OUTPUT]
+    def read_stdout() -> None:
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            out_parts.append(line)
+            if sink is not None:
+                try:
+                    sink(line.rstrip("\n"))
+                except Exception:  # noqa: BLE001 - a bad sink must not kill the tool
+                    pass
+
+    def read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            err_parts.append(line)
+
+    t_out = threading.Thread(target=read_stdout, daemon=True)
+    t_err = threading.Thread(target=read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        timed_out = True
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+
+    if timed_out:
+        return f"ERROR command timed out after {timeout}s"
+
+    out = "".join(out_parts).strip()
+    err = "".join(err_parts).strip()
+    if err:
+        out += ("\n[stderr]\n" if out else "[stderr]\n") + err
+    return f"exit={proc.returncode}\n{out}"[:MAX_OUTPUT]

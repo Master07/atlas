@@ -290,6 +290,9 @@ def _confirm(question: str) -> bool:
 
 
 def main() -> None:
+    from atlas.tools.shell import set_stream_sink
+
+    set_stream_sink(lambda line: console.print(line, markup=False, highlight=False))
     app()
 
 
