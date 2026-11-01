@@ -64,6 +64,18 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+def _folder_mode(path: Path, folders: dict) -> str | None:
+    """Longest matching folder wins."""
+    best: str | None = None
+    best_len = -1
+    for folder, mode in folders.items():
+        root = _norm(folder)
+        if _is_within(path, [root]) and len(str(root)) > best_len:
+            best = mode
+            best_len = len(str(root))
+    return best
+
+
 def _url_local_path(url: str) -> Path | None:
     """Local path behind a `file:` URL, so browsing can't bypass the path rules."""
     parsed = urlparse(url)
@@ -173,6 +185,12 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         if _is_within(target, deny_roots):
             return "deny", f"path is on the deny list: {target}"
 
+    folder_modes = settings.policy.paths
+    if folder_modes:
+        for target in targets:
+            if _folder_mode(target, folder_modes) == "deny":
+                return "deny", f"folder policy denies: {target}"
+
     if (tool.name.startswith("browser_") or tool.name.startswith("web_")) and not settings.policy.allow_browser:
         return "deny", "network tools are disabled by policy"
 
@@ -217,6 +235,8 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         for target in _shell_path_targets(command):
             if _is_within(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
+            if folder_modes and _folder_mode(target, folder_modes) == "deny":
+                return "deny", f"folder policy denies: {target}"
         if settings.policy.shell_allowlist:
             allowed = {os.path.basename(p) for p in settings.policy.shell_allowlist}
             programs = _shell_programs(command)
@@ -234,6 +254,13 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         and not settings.policy.shell_allowlist
     ):
         return "deny", "full-auto refuses unconstrained shell; set shell_allowlist"
+
+    if folder_modes and targets and tool.risk == "confirm":
+        modes = [_folder_mode(target, folder_modes) for target in targets]
+        if all(mode == "auto" for mode in modes):
+            return "allow", "folder policy auto-approves"
+        if "ask" in modes:
+            return "ask", "folder policy requires confirmation"
 
     if mode == "full-auto" or tool.name in settings.policy.auto_approve:
         return "allow", "auto-approved"

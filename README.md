@@ -69,6 +69,7 @@ shell_allowlist = []       # if non-empty, shell_run commands must start with on
 allow_browser = true       # network tools (browser_*, web_*); false cuts that surface
 browser_allowlist = []     # if non-empty, browser_open/web_fetch may only reach these hosts
 app_allowlist = []         # if non-empty, app/scanner/voice tools may only run these binaries
+paths = {}                 # per-folder: "~/scratch" = "auto" | "ask" | "deny" (longest prefix wins)
 security_enabled = false   # security_* tooling; off until you opt in + set a scope file
 
 [telegram]
@@ -98,6 +99,10 @@ Rules come from `[policy]`: `allow_roots` is what Atlas **may** touch, `deny_pat
 **must never** touch (deny always wins), and reads are restricted to the allowed roots just like
 writes. The workspace is always allowed; set `include_cwd = false` to stop the launch directory
 from being added too.
+
+Per-folder modes: `[policy.paths]` maps a folder to `auto` (no confirm), `ask` (confirm), or
+`deny` (block). The longest matching folder wins; `deny` always wins, `ask` overrides `full-auto`,
+and `auto` applies only when every path argument is inside an auto folder (reads ignore auto/ask).
 
 | Decision | When |
 |---|---|

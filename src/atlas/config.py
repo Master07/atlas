@@ -34,6 +34,8 @@ class PolicyConfig(BaseModel):
         ]
     )
     auto_approve: list[str] = Field(default_factory=list)
+    # Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
+    paths: dict[str, Literal["auto", "ask", "deny"]] = Field(default_factory=dict)
     include_cwd: bool = True  # also allow the directory Atlas is launched from
     shell_allowlist: list[str] = Field(default_factory=list)  # empty = allow any (still confirmed)
     allow_browser: bool = True  # network tools (browser_*, web_*); set false to disable them
@@ -149,4 +151,5 @@ def load_settings() -> Settings:
     settings.state_dir = _expand(settings.state_dir)
     settings.policy.allow_roots = [_expand(p) for p in settings.policy.allow_roots]
     settings.policy.deny_paths = [_expand(p) for p in settings.policy.deny_paths]
+    settings.policy.paths = {str(_expand(p)): mode for p, mode in settings.policy.paths.items()}
     return settings

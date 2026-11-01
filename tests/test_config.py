@@ -34,3 +34,24 @@ def test_invalid_policy_mode_rejected() -> None:
 
     with pytest.raises(ValidationError):
         PolicyConfig(mode="readonley")
+
+
+def test_invalid_folder_mode_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from atlas.config import PolicyConfig
+
+    with pytest.raises(ValidationError):
+        PolicyConfig(paths={"~/x": "automatic"})
+
+
+def test_load_settings_expands_folder_paths(tmp_path: Path, monkeypatch) -> None:
+    from atlas.config import load_settings
+
+    cfg = tmp_path / "atlas.toml"
+    cfg.write_text('[policy]\n[policy.paths]\n"~/scratch" = "auto"\n')
+    monkeypatch.setenv("ATLAS_CONFIG", str(cfg))
+    settings = load_settings()
+    expected = str(Path("~/scratch").expanduser().resolve())
+    assert settings.policy.paths == {expected: "auto"}

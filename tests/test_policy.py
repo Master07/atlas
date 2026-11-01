@@ -411,3 +411,88 @@ def test_full_auto_refuses_unconstrained_shell() -> None:
     decision, reason = decide(get_tool("shell_run"), {"command": "echo hi"}, settings)
     assert decision == "deny"
     assert "shell_allowlist" in reason
+
+
+def test_folder_deny_blocks_write() -> None:
+    settings = make_settings()
+    settings.policy.paths = {"/tmp/atlas-test-workspace/secrets": "deny"}
+    decision, reason = decide(
+        get_tool("fs_write"),
+        {"path": "/tmp/atlas-test-workspace/secrets/x.txt", "content": "x"},
+        settings,
+    )
+    assert decision == "deny"
+    assert "folder policy" in reason
+
+
+def test_folder_auto_allows_write() -> None:
+    settings = make_settings()
+    settings.policy.paths = {"/tmp/atlas-test-workspace/scratch": "auto"}
+    decision, _ = decide(
+        get_tool("fs_write"),
+        {"path": "/tmp/atlas-test-workspace/scratch/x.txt", "content": "x"},
+        settings,
+    )
+    assert decision == "allow"
+
+
+def test_folder_ask_overrides_full_auto() -> None:
+    settings = make_settings()
+    settings.policy.mode = "full-auto"
+    settings.policy.paths = {"/tmp/atlas-test-workspace": "ask"}
+    decision, _ = decide(
+        get_tool("fs_write"),
+        {"path": "/tmp/atlas-test-workspace/x.txt", "content": "x"},
+        settings,
+    )
+    assert decision == "ask"
+
+
+def test_folder_longest_prefix_wins() -> None:
+    settings = make_settings()
+    settings.policy.paths = {
+        "/tmp/atlas-test-workspace": "deny",
+        "/tmp/atlas-test-workspace/ok": "auto",
+    }
+    decision, _ = decide(
+        get_tool("fs_write"),
+        {"path": "/tmp/atlas-test-workspace/ok/x.txt", "content": "x"},
+        settings,
+    )
+    assert decision == "allow"
+    decision, _ = decide(
+        get_tool("fs_write"),
+        {"path": "/tmp/atlas-test-workspace/no/x.txt", "content": "x"},
+        settings,
+    )
+    assert decision == "deny"
+
+
+def test_folder_auto_requires_all_move_targets() -> None:
+    settings = make_settings()
+    settings.policy.paths = {"/tmp/atlas-test-workspace/scratch": "auto"}
+    decision, _ = decide(
+        get_tool("fs_move"),
+        {"src": "/tmp/atlas-test-workspace/scratch/a", "dst": "/tmp/atlas-test-workspace/b"},
+        settings,
+    )
+    assert decision == "ask"
+
+
+def test_folder_deny_applies_to_shell_paths() -> None:
+    settings = make_settings()
+    settings.policy.paths = {"/tmp/atlas-test-workspace/secrets": "deny"}
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "cat /tmp/atlas-test-workspace/secrets/key"}, settings
+    )
+    assert decision == "deny"
+    assert "folder policy" in reason
+
+
+def test_folder_modes_do_not_affect_reads() -> None:
+    settings = make_settings()
+    settings.policy.paths = {"/tmp/atlas-test-workspace": "ask"}
+    decision, _ = decide(
+        get_tool("fs_read"), {"path": "/tmp/atlas-test-workspace/note.txt"}, settings
+    )
+    assert decision == "allow"

@@ -40,6 +40,15 @@ browser_allowlist = []
 # If non-empty, app/scanner/voice tools may only run these binaries (e.g. ["imsg","things"]).
 app_allowlist = []
 
+# Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
+# Longest matching folder wins. "deny" always wins; "ask" overrides full-auto; "auto" applies
+# only when every path argument is inside an auto folder (e.g. fs_move src+dst). Reads ignore
+# auto/ask; a deny folder still blocks reads and shell paths.
+# [policy.paths]
+# "~/Projects/scratch" = "auto"
+# "~/Documents" = "ask"
+# "~/Documents/taxes" = "deny"
+
 [telegram]
 # Off by default. To run `atlas telegram`, set enabled = true, put TELEGRAM_BOT_TOKEN in
 # ~/.config/atlas/.env, and list the numeric Telegram user IDs allowed to talk to the bot.

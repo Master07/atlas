@@ -242,6 +242,7 @@
     <h3>Decision order (<code>safety/policy.py</code>)</h3>
     <ol>
       <li><strong>Deny-list</strong> — any target path under <code>deny_paths</code> → deny (wins over everything).</li>
+      <li><strong>Folder modes</strong> — <code>[policy.paths]</code> <code>deny</code> blocks; <code>auto</code>/<code>ask</code> override the mode for confirm tools (longest prefix wins; <code>ask</code> beats <code>full-auto</code>; <code>auto</code> needs every path argument inside the folder).</li>
       <li><strong>Network toggle</strong> — <code>browser_*</code>/<code>web_*</code> denied when <code>allow_browser=false</code>.</li>
       <li><strong>Browser allow-list</strong> — <code>browser_open</code>/<code>web_fetch</code> hosts must match <code>browser_allowlist</code> (if set).</li>
       <li><strong>App allow-list</strong> — app/scanner/voice binaries must be in <code>app_allowlist</code> (if set).</li>
@@ -361,6 +362,7 @@ shell_allowlist = []         # per-segment program allow-list for shell_run
 allow_browser = true
 browser_allowlist = []       # hosts for browser_open/web_fetch
 app_allowlist = []           # binaries for app/scanner/voice tools
+paths = {}                   # per-folder: "~/scratch" = "auto" | "ask" | "deny"
 security_enabled = false
 
 [telegram]
