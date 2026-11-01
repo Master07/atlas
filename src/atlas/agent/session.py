@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..providers.base import ToolCall
@@ -41,34 +42,46 @@ class SessionStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path))
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS sessions "
-            "(id TEXT PRIMARY KEY, created REAL, updated REAL, messages TEXT)"
-        )
-        self._conn.commit()
+        with self._connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sessions "
+                "(id TEXT PRIMARY KEY, created REAL, updated REAL, messages TEXT)"
+            )
+
+    @contextmanager
+    def _connect(self):
+        """A fresh connection per call: web/Telegram run the agent in worker threads, and
+        SQLite connections are bound to the thread that created them."""
+        conn = sqlite3.connect(str(self.db_path), timeout=5)
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
 
     def new(self) -> str:
         sid = uuid.uuid4().hex[:12]
         now = time.time()
-        self._conn.execute(
-            "INSERT INTO sessions (id, created, updated, messages) VALUES (?,?,?,?)",
-            (sid, now, now, "[]"),
-        )
-        self._conn.commit()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, created, updated, messages) VALUES (?,?,?,?)",
+                (sid, now, now, "[]"),
+            )
         return sid
 
     def save(self, sid: str, messages: list[dict]) -> None:
         payload = json.dumps([_msg_to_json(m) for m in messages])
-        self._conn.execute(
-            "UPDATE sessions SET messages=?, updated=? WHERE id=?", (payload, time.time(), sid)
-        )
-        self._conn.commit()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET messages=?, updated=? WHERE id=?",
+                (payload, time.time(), sid),
+            )
 
     def load(self, sid: str) -> list[dict]:
-        row = self._conn.execute(
-            "SELECT messages FROM sessions WHERE id=?", (sid,)
-        ).fetchone()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT messages FROM sessions WHERE id=?", (sid,)
+            ).fetchone()
         if not row:
             return []
         return [_json_to_msg(d) for d in json.loads(row[0])]
