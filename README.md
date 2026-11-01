@@ -223,6 +223,9 @@ to `workspace/security-log.jsonl`. **Only list assets you are authorized to test
   granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records
   tool args and may contain personal content — prune it.
 - ⚠️ **Never share a bot token between pollers** (e.g. OpenClaw) — they will conflict.
+- ⚠️ **Memory/persona files are agent-writable and injected into the prompt.** A poisoned
+  `MEMORY.md` or `memory/` note could persist instructions across sessions — review them if the
+  workspace is shared or synced.
 - ⚠️ **Voice recording needs Microphone permission**, is fixed-duration (no voice-activity
   detection), and the first Whisper run downloads the model.
 - ⚠️ **The web server binds loopback by default**; a non-loopback bind requires a token.
