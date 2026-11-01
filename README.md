@@ -233,6 +233,13 @@ example.com          # this host and its subdomains
 Only targets matching that file are allowed — anything else is refused, and every run is appended
 to `workspace/security-log.jsonl`. **Only list assets you are authorized to test.**
 
+## Bug-bounty triage
+`atlas triage --file report.md` (or pipe a report on stdin, or pass text inline) asks the configured
+model to triage it using the `bug-bounty-triage` playbook's gates: intake, evidence/reproducibility,
+submission readiness, severity justification, escalation paths, and a **GREEN / YELLOW / RED**
+verdict. It runs with **no tools** — it cannot scan or test — and separates observed evidence,
+inferred impact, and untested possibilities. `--target` sets/overrides the target.
+
 ## Known risks
 - ⚠️ **`shell_allowlist` governs only `shell_run`.** Use `app_allowlist` to restrict the
   app/scanner/voice binaries (imsg, things, nuclei, whisper, …); empty = any.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import httpx
 import typer
@@ -290,6 +291,42 @@ def approvals_allow(approval_id: str) -> None:
 def approvals_deny(approval_id: str) -> None:
     """Deny a scheduled-job request."""
     _resolve_job_approval(approval_id, "deny")
+
+
+@app.command()
+def triage(
+    report: str = typer.Argument(None, help="Report text (omit to use --file or stdin)."),
+    file: Path = typer.Option(None, "--file", "-f", help="Read the report from a file."),
+    target: str = typer.Option(None, "--target", help="Override the target."),
+) -> None:
+    """Triage a bug-bounty report (readiness, severity, escalation)."""
+    from atlas.triage import triage as run_triage
+
+    if file is not None:
+        text = file.read_text()
+    elif report:
+        text = report
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        console.print("Provide a report argument, --file, or pipe it on stdin.")
+        raise typer.Exit(2)
+    if not text.strip():
+        console.print("[red]Empty report.[/red]")
+        raise typer.Exit(2)
+
+    settings = load_settings()
+    try:
+        client = build_client(settings.provider, settings.model, temperature=0.2)
+    except ProviderError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    try:
+        result = run_triage(client, text, target)
+    except httpx.HTTPError as exc:
+        console.print(f"[red]request failed: {exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Markdown(result or "(no output)"))
 
 
 @app.command()

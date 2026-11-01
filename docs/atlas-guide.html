@@ -287,6 +287,7 @@
         <tr><td><code>atlas web</code></td><td>Serve the local cockpit.</td></tr>
         <tr><td><code>atlas maintain-memory</code></td><td>Distill recent daily notes into <code>MEMORY.md</code> (<code>--dry-run</code> to preview).</td></tr>
         <tr><td><code>atlas approvals list|allow|deny</code></td><td>Resolve approvals requested by scheduled jobs.</td></tr>
+        <tr><td><code>atlas triage</code></td><td>Triage a bug-bounty report (GREEN/YELLOW/RED + escalation); no tools.</td></tr>
         <tr><td><code>atlas doctor</code></td><td>Configuration, providers, allow/deny roots, Ollama reachability.</td></tr>
       </tbody>
     </table>
@@ -492,7 +493,7 @@ Allow security_nuclei(...)? [y/N]: y
         <tr><td>Streaming shell output</td><td><span class="badge b-safe">done</span></td></tr>
         <tr><td>Per-folder auto / ask / deny</td><td><span class="badge b-safe">done</span> (<code>[policy.paths]</code>)</td></tr>
         <tr><td>Live hosted-provider run (only Ollama verified live)</td><td><span class="badge b-plan">planned</span></td></tr>
-        <tr><td>Reuse <code>bug-bounty-triage</code> skill logic for findings</td><td><span class="badge b-plan">planned</span></td></tr>
+        <tr><td>Reuse <code>bug-bounty-triage</code> skill logic for findings</td><td><span class="badge b-safe">done</span> (<code>atlas triage</code>)</td></tr>
         <tr><td>Deferred wrappers: <code>himalaya</code> (mail), <code>openhue</code> (Hue)</td><td><span class="badge b-plan">planned</span></td></tr>
       </tbody>
     </table>
@@ -533,6 +534,7 @@ Allow security_nuclei(...)? [y/N]: y
   config.py        Settings + Policy/Telegram/Job/Heartbeat/Voice/Web/Surfaces configs
   cli.py           chat | run | tools | telegram | schedule | voice | web | maintain-memory | approvals | doctor
   scheduler.py     APScheduler jobs + heartbeat + Telegram delivery
+  triage.py        bug-bounty triage prompt (no tools) for `atlas triage`
   approvals.py     ApprovalBroker + Confirmation + format_confirmation
   agent/           loop.py (+end_session), runner.py, prompts.py, session.py, memory.py
   providers/       base, openai_compat, anthropic, registry
