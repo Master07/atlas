@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 from atlas.approvals import ApprovalBroker, Confirmation
 from atlas.config import Settings
-from atlas.interfaces.web import build_app, check_web
+from atlas.interfaces.web import INDEX_HTML, build_app, check_web
 
 
 class _FakeRunner:
@@ -139,3 +146,26 @@ def test_run_returns_409_when_busy(monkeypatch) -> None:
         assert response.status_code == 409
     finally:
         runner._lock.release()
+
+
+def test_index_script_escapes_newlines() -> None:
+    # The HTML lives in a Python string, so a bare \n would become a real newline
+    # inside the JS string literal and break the whole page.
+    assert "body+='\\n'" in INDEX_HTML
+    assert "body+='\n" not in INDEX_HTML
+
+
+def test_index_script_is_valid_javascript() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    match = re.search(r"<script>(.*?)</script>", INDEX_HTML, re.S)
+    assert match is not None
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as handle:
+        handle.write(match.group(1))
+        path = Path(handle.name)
+    try:
+        result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+    finally:
+        path.unlink(missing_ok=True)
+    assert result.returncode == 0, result.stderr

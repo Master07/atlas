@@ -94,8 +94,8 @@ function renderApprovals(list){
     const head=document.createElement('div'); head.className='ahead'; head.textContent='Approval needed · '+a.surface;
     const q=document.createElement('div'); q.className='q';
     let body=a.tool;
-    for(const k in (a.args||{})) body+='\n'+k+': '+String(a.args[k]).slice(0,300);
-    if(a.reason) body+='\n('+a.reason+')';
+    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]).slice(0,300);
+    if(a.reason) body+='\\n('+a.reason+')';
     q.textContent=body;
     const actions=document.createElement('div'); actions.className='actions';
     const allow=document.createElement('button'); allow.className='allow'; allow.textContent='Allow';
