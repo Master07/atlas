@@ -17,8 +17,8 @@ to act on your machine. Built to start as a CLI and grow into Telegram / voice /
 - **Agent loop** — tool-calling with a max-turn guard, session persistence (SQLite), and a
   markdown memory/identity workspace (auto-notes each CLI session).
 - **Interfaces & automation** — `atlas chat`, `atlas run`, a **Telegram bot** (`atlas telegram`),
-  a **scheduler + heartbeat** (`atlas schedule`), a **voice loop** (`atlas voice`), and a **local
-  web cockpit** (`atlas web`).
+  a **scheduler + heartbeat** (`atlas schedule`), a **voice loop** (`atlas voice`), a **local web
+  cockpit** (`atlas web`), and **memory distillation** (`atlas maintain-memory`).
 
 ## Setup
 ```bash
@@ -145,6 +145,12 @@ unless `ATLAS_WEB_TOKEN` is set, in which case the API requires `Authorization: 
 Confirm-risk tools raise an **approval card** — the run waits while you Allow/Deny; a timeout
 denies. Decisions are logged to `workspace/approvals.log`. Only one run executes at a time — a
 concurrent `/api/run` returns **HTTP 409** (busy) rather than mixing into the shared conversation.
+
+## Memory maintenance
+`atlas maintain-memory --days 7` reads recent `workspace/memory/*.md` notes and asks the model to
+distill durable facts into `workspace/MEMORY.md` (which is injected into future sessions). Use
+`--dry-run` to preview. The command writes the file itself (no tools are granted to the model) and
+instructs it never to include secrets. Run it periodically (e.g. a weekly cron/launchd job).
 
 ## Scheduled jobs & heartbeat
 `atlas schedule` runs cron jobs plus an optional proactive heartbeat (it blocks — run it under

@@ -215,6 +215,35 @@ def web(
 
 
 @app.command()
+def maintain_memory(
+    days: int = typer.Option(7, help="Days of daily notes to distill."),
+    dry_run: bool = typer.Option(False, help="Print the result instead of writing."),
+) -> None:
+    """Distill recent daily notes into MEMORY.md."""
+    settings = load_settings()
+    from atlas.memory_maintenance import distill, save
+
+    try:
+        client = build_client(settings.provider, settings.model, temperature=0.2)
+    except ProviderError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    try:
+        text = distill(client, settings, days)
+    except httpx.HTTPError as exc:
+        console.print(f"[red]request failed: {exc}[/red]")
+        raise typer.Exit(1)
+    if not text:
+        console.print("[yellow]No recent notes to distill.[/yellow]")
+        raise typer.Exit(0)
+    if dry_run:
+        console.print(Markdown(text))
+        return
+    path = save(settings, text)
+    console.print(f"[green]Updated[/green] {path}")
+
+
+@app.command()
 def doctor() -> None:
     """Check configuration, providers, and local backends."""
     settings = load_settings()
