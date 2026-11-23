@@ -44,11 +44,24 @@ def test_search_finds_by_glob(tmp_path: Path) -> None:
     assert "two.txt" not in out
 
 
-def test_delete_moves_to_trash(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(files, "TRASH_DIR", tmp_path / "trash")
+def test_delete_uses_platform_trash(tmp_path: Path, monkeypatch) -> None:
     target = tmp_path / "doomed.txt"
     target.write_text("bye")
+    calls: list[Path] = []
+
+    class _Platform:
+        def trash(self, path: Path) -> str:
+            calls.append(path)
+            path.unlink()
+            return f"moved {path} to Trash"
+
+    monkeypatch.setattr(files.platform, "current", lambda: _Platform())
     out = get_tool("fs_delete").func(str(target))
     assert "Trash" in out
     assert not target.exists()
-    assert (tmp_path / "trash" / "doomed.txt").exists()
+    assert calls == [target]
+
+
+def test_delete_missing_file_errors(tmp_path: Path) -> None:
+    out = get_tool("fs_delete").func(str(tmp_path / "nope.txt"))
+    assert "no such path" in out

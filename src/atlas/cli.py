@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,14 +15,17 @@ from rich.table import Table
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
 from atlas.agent.session import SessionStore
-from atlas.config import find_config_file, load_settings
+from atlas.config import DEFAULT_CONFIG_DIR, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ProviderError, build_client
-from atlas.tools import all_tools
+from atlas.secrets import get_secret, set_secret, source_of
+from atlas.tools import all_tools, tool_reason
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
 console = Console()
 approvals_app = typer.Typer(help="Review approvals requested by scheduled jobs.")
 app.add_typer(approvals_app, name="approvals")
+secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS keyring.")
+app.add_typer(secrets_app, name="secrets")
 
 
 def _build(provider: str | None, model: str | None):
@@ -125,10 +129,58 @@ def run(
 
 
 @app.command()
-def tools() -> None:
+def tools(
+    include_all: bool = typer.Option(
+        False, "--all", help="Also list tools unavailable on this host, with the reason."
+    ),
+) -> None:
     """List the available tools."""
-    for t in all_tools():
-        console.print(f"[bold]{t.name}[/bold] [dim]({t.risk})[/dim] — {t.description}")
+    for t in all_tools(available_only=not include_all):
+        reason = tool_reason(t)
+        suffix = f" [yellow](unavailable — {reason})[/yellow]" if reason else ""
+        console.print(f"[bold]{t.name}[/bold] [dim]({t.risk})[/dim] — {t.description}{suffix}")
+
+
+def _known_secret_names(settings) -> list[str]:
+    names: list[str] = []
+    for spec in PROVIDERS.values():
+        env = spec.get("api_key_env")
+        if env:
+            names.append(env)
+    names.extend([settings.telegram.token_env, settings.web.token_env])
+    ordered: list[str] = []
+    for name in names:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+@secrets_app.command("set")
+def secrets_set(
+    name: str = typer.Argument(..., help="Secret name, e.g. OPENAI_API_KEY."),
+    value: str = typer.Option(None, "--value", help="Omit to be prompted (hidden input)."),
+) -> None:
+    """Store a secret in the OS keyring."""
+    if value is None:
+        value = typer.prompt(f"Value for {name}", hide_input=True, confirmation_prompt=False)
+    try:
+        set_secret(name, value)
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]stored[/green] {name} in the OS keyring")
+
+
+@secrets_app.command("list")
+def secrets_list() -> None:
+    """List known secret names and their source (keyring/env/unset) — never a value."""
+    settings = load_settings()
+    table = Table(title="Secrets")
+    table.add_column("name")
+    table.add_column("source")
+    for name in _known_secret_names(settings):
+        table.add_row(name, source_of(name) or "[dim]unset[/dim]")
+    console.print(table)
 
 
 @app.command()
@@ -346,13 +398,18 @@ def doctor() -> None:
     for name, spec in PROVIDERS.items():
         env = spec.get("api_key_env")
         if env:
-            import os
-
-            ok = bool(os.environ.get(env))
-            mark = "[green]key set[/green]" if ok else f"[yellow]needs {env}[/yellow]"
+            src = source_of(env)
+            mark = f"[green]key set ({src})[/green]" if src else f"[yellow]needs {env}[/yellow]"
         else:
             mark = "[green]no key needed[/green]"
         console.print(f"  {name:<10} {mark}")
+
+    env_file = DEFAULT_CONFIG_DIR / ".env"
+    if env_file.exists() and os.name != "nt" and (env_file.stat().st_mode & 0o077):
+        console.print(
+            f"[yellow]warning[/yellow] {env_file} is group/world-readable "
+            f"(run: chmod 600 {env_file})"
+        )
 
     console.print("\n[bold]Ollama[/bold]")
     try:

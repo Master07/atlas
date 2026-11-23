@@ -7,6 +7,8 @@ import pytest
 import atlas.tools.browser as browser  # noqa: F401
 from atlas.tools import get_tool
 
+pytestmark = pytest.mark.browser  # skipped in CI (needs `playwright install chromium`)
+
 PAGE = """<!doctype html>
 <html>
   <head><title>Atlas Test Page</title></head>

@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import threading
 
+from ..platform import current
 from .base import tool
 
 MAX_OUTPUT = 20_000
@@ -39,8 +40,7 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     timeout = _clamp_timeout(timeout)
     sink = _stream_sink
     proc = subprocess.Popen(
-        command,
-        shell=True,
+        current().shell_argv(command),
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

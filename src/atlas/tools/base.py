@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import shutil
+from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
+from ..platform import ALL_PLATFORMS, current
 from ..providers.base import ToolSpec
 
 Risk = Literal["safe", "confirm", "deny"]
+
+_PLATFORM_LABEL = {"darwin": "macOS only", "win32": "Windows only", "linux": "Linux only"}
 
 
 @dataclass
@@ -15,6 +19,8 @@ class Tool:
     parameters: dict[str, Any]
     risk: Risk
     func: Callable[..., str]
+    platforms: frozenset[str] = field(default_factory=lambda: ALL_PLATFORMS)
+    requires: tuple[str, ...] = ()
 
 
 _REGISTRY: dict[str, Tool] = {}
@@ -25,16 +31,41 @@ def tool(
     description: str,
     parameters: dict[str, Any],
     risk: Risk = "safe",
+    platforms: frozenset[str] | None = None,
+    requires: tuple[str, ...] = (),
 ) -> Callable[[Callable[..., str]], Callable[..., str]]:
     def deco(fn: Callable[..., str]) -> Callable[..., str]:
-        _REGISTRY[name] = Tool(name, description, parameters, risk, fn)
+        _REGISTRY[name] = Tool(
+            name,
+            description,
+            parameters,
+            risk,
+            fn,
+            platforms if platforms is not None else frozenset(ALL_PLATFORMS),
+            requires,
+        )
         return fn
 
     return deco
 
 
-def all_tools() -> list[Tool]:
-    return list(_REGISTRY.values())
+def tool_reason(tool_obj: Tool) -> str | None:
+    """Why this tool is unavailable on the current host, or None if it is available."""
+    platform = current()
+    if platform.name not in tool_obj.platforms:
+        missing = sorted(tool_obj.platforms - {platform.name})
+        return _PLATFORM_LABEL.get(missing[0], "unavailable") if missing else "unavailable"
+    for binary in tool_obj.requires:
+        if shutil.which(binary) is None:
+            return f"missing binary: {binary}"
+    return None
+
+
+def all_tools(available_only: bool = True) -> list[Tool]:
+    tools = list(_REGISTRY.values())
+    if available_only:
+        return [t for t in tools if tool_reason(t) is None]
+    return tools
 
 
 def get_tool(name: str) -> Tool | None:

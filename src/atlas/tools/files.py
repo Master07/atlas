@@ -3,25 +3,14 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from .. import platform
 from .base import tool
 
 MAX_READ_BYTES = 200_000
-TRASH_DIR = Path.home() / ".Trash"
 
 
 def _p(path: str) -> Path:
     return Path(path).expanduser()
-
-
-def _trash(path: Path) -> Path:
-    TRASH_DIR.mkdir(parents=True, exist_ok=True)
-    target = TRASH_DIR / path.name
-    i = 1
-    while target.exists():
-        target = TRASH_DIR / f"{path.stem}.{i}{path.suffix}"
-        i += 1
-    shutil.move(str(path), str(target))
-    return target
 
 
 @tool(
@@ -165,5 +154,4 @@ def fs_delete(path: str) -> str:
     p = _p(path)
     if not p.exists():
         return f"ERROR no such path: {p}"
-    target = _trash(p)
-    return f"moved {p} to Trash ({target})"
+    return platform.current().trash(p)

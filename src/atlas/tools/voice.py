@@ -75,6 +75,7 @@ def speak_text(text: str, backend: str = "say", voice: str | None = None) -> str
         "required": ["path"],
     },
     risk="confirm",
+    requires=("whisper",),
 )
 def voice_transcribe(path: str, model: str = "base", language: str | None = None) -> str:
     return transcribe_file(path, model, language)
