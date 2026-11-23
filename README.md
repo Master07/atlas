@@ -256,6 +256,7 @@ inferred impact, and untested possibilities. `--target` sets/overrides the targe
 - ⚠️ **Shell denylist is best-effort.** `full-auto` refuses unconstrained shell (set
   `shell_allowlist`), and deny/protected paths are scanned inside shell command text (tokenised,
   cwd-resolved, glob-expanded) — but shell remains the highest-risk tool; keep it confirmed.
+  Shell path scanning is best-effort — command substitution can hide paths; set `shell_allowlist` (which denies `$(…)`) for full-auto.
 - ⚠️ **Paths are case-folded on macOS (L2).** The default APFS volume is case-insensitive, so
   `normpath` lowercases on darwin. On a case-sensitive volume an allow-root could match a
   differently-cased folder; keep `allow_roots` specific.
