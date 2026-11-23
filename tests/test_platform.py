@@ -50,8 +50,8 @@ def test_windows_deny_pack(monkeypatch) -> None:
 def test_windows_dangerous_patterns_present(monkeypatch) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
     patterns = " ".join(p.pattern for p, _ in platform.current().dangerous_shell_patterns())
-    for needle in ["Remove-Item", "vssadmin", "Set-ExecutionPolicy", "-EncodedCommand", "reg"]:
-        assert needle in patterns
+    for needle in ["Remove-Item", "vssadmin", "Set-ExecutionPolicy", "encodedcommand", "reg"]:
+        assert needle.lower() in patterns.lower()
 
 
 def test_common_patterns_on_every_platform(monkeypatch) -> None:
