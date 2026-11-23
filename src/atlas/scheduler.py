@@ -118,7 +118,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
 def run_job(runner: AgentRunner, settings: Settings, name: str, instruction: str) -> str:
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
     reply = runner.run(instruction)
-    _log_line(settings.workspace / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
+    _log_line(settings.state_dir / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
 
@@ -127,7 +127,7 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     runner.reset()
     reply = runner.run(heartbeat_prompt(settings))
     if should_surface(reply):
-        _log_line(settings.workspace / "heartbeat.log", reply, settings.log_max_bytes)
+        _log_line(settings.state_dir / "heartbeat.log", reply, settings.log_max_bytes)
         deliver(settings, reply)
     return reply
 

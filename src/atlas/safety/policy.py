@@ -31,8 +31,20 @@ _PATH_ARG_KEYS: dict[str, tuple[str, ...]] = {
     "voice_transcribe": ("path",),
 }
 
-# fs tools that can mutate a path (reads are allowed on protected files).
-_MUTATING_FS_TOOLS = {"fs_write", "fs_mkdir", "fs_move", "fs_delete"}
+# Tools that write to a model-chosen path. Any target of these is checked against the
+# protected workspace-control files; reads (fs_read/fs_list/fs_search/voice_transcribe
+# input) are allowed. Keep this in sync with _PATH_ARG_KEYS.
+_WRITES_PATH = frozenset(
+    {
+        "fs_write",
+        "fs_mkdir",
+        "fs_move",  # src and dst
+        "fs_delete",
+        "screen_capture",
+        "peekaboo_screenshot",
+        "browser_screenshot",
+    }
+)
 
 
 def _norm(path: str | Path) -> Path:
@@ -72,9 +84,12 @@ def _protected_paths(settings: Settings) -> list[Path]:
         workspace / "USER.md",
         workspace / "MEMORY.md",
         workspace / "skills",
+        workspace / SCOPE_FILENAME,  # legacy location, still honoured; must not be writable
         state / SCOPE_FILENAME,
         state / "approvals.log",
         state / "security-log.jsonl",
+        state / "jobs.log",
+        state / "heartbeat.log",
     ]
 
 
@@ -369,7 +384,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             return "deny", f"path is on the deny list: {target}"
 
     # Workspace control files (persona, MEMORY.md, skills/, scope, logs) are never writable.
-    if tool.name in _MUTATING_FS_TOOLS:
+    if tool.name in _WRITES_PATH:
         for target in targets:
             if _is_within(target, protected):
                 return "deny", f"protected file (not writable): {target}"

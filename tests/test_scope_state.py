@@ -17,13 +17,17 @@ def test_reads_state_dir(tmp_path: Path) -> None:
     assert load_scope(settings) == ["a.example", "b.example"]
 
 
-def test_legacy_workspace_fallback_warns(tmp_path: Path) -> None:
+def test_legacy_workspace_fallback_warns_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "scope.txt").write_text("legacy.example\n")
     settings = Settings(workspace=workspace, state_dir=tmp_path / "state")
-    with pytest.warns(DeprecationWarning):
-        assert load_scope(settings) == ["legacy.example"]
+    assert load_scope(settings) == ["legacy.example"]
+    err = capsys.readouterr().err
+    assert "legacy scope file" in err
+    assert "deprecated" in err
 
 
 def test_state_file_wins_over_legacy(tmp_path: Path) -> None:

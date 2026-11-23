@@ -404,6 +404,17 @@ def doctor() -> None:
             mark = "[green]no key needed[/green]"
         console.print(f"  {name:<10} {mark}")
 
+    from atlas.safety.scope import legacy_scope_in_use, scope_file
+
+    legacy_scope = legacy_scope_in_use(settings)
+    if legacy_scope is not None:
+        console.print(
+            f"scope file  : [yellow]{legacy_scope} (legacy — move it to "
+            f"{scope_file(settings)})[/yellow]"
+        )
+    else:
+        console.print(f"scope file  : [cyan]{scope_file(settings)}[/cyan]")
+
     env_file = default_config_dir() / ".env"
     if env_file.exists() and os.name != "nt" and (env_file.stat().st_mode & 0o077):
         console.print(

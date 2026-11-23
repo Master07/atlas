@@ -132,8 +132,9 @@ Atlas runs with your user permissions, so treat it like any local tool that can 
   Microphone only for voice. Revoke in System Settings → Privacy & Security when done.
 - **Secrets:** keep API keys in `~/.config/atlas/.env` (chmod 600); the deny-list already covers it.
   `atlas secrets set` stores them in the OS keyring instead (preferred).
-- **Memory/logs can contain personal content** (`workspace/memory`, `jobs.log`, `security-log.jsonl`).
-  Keep the workspace out of cloud sync (iCloud/Dropbox) if that matters, and prune logs periodically.
+- **Memory/logs can contain personal content** (`workspace/memory`, and the state-dir logs
+  `jobs.log`, `heartbeat.log`, `security-log.jsonl`). Keep the workspace out of cloud sync
+  (iCloud/Dropbox) if that matters, and prune logs periodically.
 - **Run a local model (Ollama)** if you don't want prompts leaving the machine — a hosted provider
   sees everything the agent reads.
 - **Web cockpit** binds loopback only; don't expose it on `0.0.0.0` without a token.
@@ -152,7 +153,7 @@ queued instead of declined, the job blocks up to `approval_timeout`, and you res
 Per-surface gating (`[surfaces]`): `allow_mutations` lists surfaces that may approve non-security
 tools (default web + telegram); `allow_security` lists surfaces allowed to approve **security
 scans** (default none — so scans are blocked on web/Telegram). Cards show the tool, each argument,
-and the reason; every decision is appended to `workspace/approvals.log`.
+and the reason; every decision is appended to the state-dir `approvals.log`.
 
 ## Web cockpit
 `atlas web` serves a small local UI (loopback only by default):
@@ -164,7 +165,7 @@ It exposes `/api/health`, `/api/tools`, `/api/run`, `/api/reset`, `/api/approval
 `127.0.0.1` unless you override `host`; binding to a **non-loopback** host **refuses to start**
 unless `ATLAS_WEB_TOKEN` is set, in which case the API requires `Authorization: Bearer <token>`.
 Confirm-risk tools raise an **approval card** — the run waits while you Allow/Deny; a timeout
-denies. Decisions are logged to `workspace/approvals.log`. Only one run executes at a time — a
+denies. Decisions are logged to the state-dir `approvals.log`. Only one run executes at a time — a
 concurrent `/api/run` returns **HTTP 409** (busy) rather than mixing into the shared conversation.
 
 ## Memory maintenance
@@ -187,7 +188,8 @@ enabled = false
 every_minutes = 30
 prompt = ""                 # empty -> default: read workspace/HEARTBEAT.md, else HEARTBEAT_OK
 ```
-Results go to `workspace/jobs.log` and `workspace/heartbeat.log`, and — if Telegram is enabled —
+Results go to `jobs.log` and `heartbeat.log` in the **state dir** (`~/.local/state/atlas` on
+macOS/Linux, `%LOCALAPPDATA%\atlas` on Windows), and — if Telegram is enabled —
 are also delivered to every `telegram.allow_users` chat (plain text, truncated to 4000 chars). A
 heartbeat reply containing `HEARTBEAT_OK` (or an empty reply) is suppressed. Scheduled runs decline
 confirm-risk tools by default; set `job_approvals = true` to queue a request and block the job until
@@ -211,7 +213,7 @@ Off by default — it's a remote-control surface, so it needs explicit setup:
 
 The bot ignores anyone not in `allow_users`. When a tool needs confirmation it sends an inline
 **Allow / Deny** message and waits for your tap (timeout → deny). Decisions are logged to
-`workspace/approvals.log`.
+the state-dir `approvals.log`.
 
 ## Voice
 `atlas voice` is a push-to-talk loop: press Enter → records until you pause for `silence_seconds`
@@ -230,14 +232,15 @@ Off by default. To use them:
 security_enabled = true
 ```
 ```
-# workspace/scope.txt — one authorized target per line, '#' comments
+# <state_dir>/scope.txt — one authorized target per line, '#' comments
 example.com          # this host and its subdomains
 *.other.example      # subdomains (and the base)
 203.0.113.10         # a single IP
 203.0.113.0/24       # a CIDR range
 ```
 Only targets matching that file are allowed — anything else is refused, and every run is appended
-to `workspace/security-log.jsonl`. **Only list assets you are authorized to test.**
+to the state-dir `security-log.jsonl`. The old `workspace/scope.txt` is still read for one release
+with a loud stderr warning; `atlas doctor` flags it. **Only list assets you are authorized to test.**
 
 ## Bug-bounty triage
 `atlas triage --file report.md` (or pipe a report on stdin, or pass text inline) asks the configured
@@ -259,7 +262,7 @@ inferred impact, and untested possibilities. `--target` sets/overrides the targe
 - ⚠️ **Telegram and web ask via approval cards (timeout → deny); scheduled runs decline unless
   `job_approvals = true` (then they queue and wait).**
   "Allow session" grants the exact call (tool + args; `shell_run` and security scans are never
-  granted for a session); grants are in-memory, reset on restart. `workspace/approvals.log` records
+  granted for a session); grants are in-memory, reset on restart. The state-dir `approvals.log` records
   the tool/decision plus redacted arg shapes (type + length, no values) and an args hash.
 - ⚠️ **Never share a bot token between pollers** (e.g. OpenClaw) — they will conflict.
 - ⚠️ **Memory/persona files are agent-writable and injected into the prompt.** A poisoned

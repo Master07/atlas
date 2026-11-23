@@ -57,27 +57,28 @@ def test_job_specs_includes_enabled_jobs_and_heartbeat() -> None:
 
 
 def test_run_job_resets_logs_and_returns(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner()
     assert run_job(runner, settings, "test", "do it") == "done"
     assert runner.calls == ["do it"]
     assert runner.resets == 1  # fresh context per scheduled run
-    assert "[test] done" in (tmp_path / "jobs.log").read_text()
+    assert "[test] done" in (tmp_path / "state" / "jobs.log").read_text()
+    assert not (settings.workspace / "jobs.log").exists()
 
 
 def test_run_heartbeat_suppresses_ok(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner(reply="HEARTBEAT_OK")
     assert run_heartbeat(runner, settings) == "HEARTBEAT_OK"
     assert runner.resets == 1
-    assert not (tmp_path / "heartbeat.log").exists()
+    assert not (tmp_path / "state" / "heartbeat.log").exists()
 
 
 def test_run_heartbeat_logs_when_noteworthy(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner(reply="urgent: server down")
     run_heartbeat(runner, settings)
-    assert "urgent" in (tmp_path / "heartbeat.log").read_text()
+    assert "urgent" in (tmp_path / "state" / "heartbeat.log").read_text()
 
 
 def test_deliver_noop_when_telegram_disabled() -> None:
