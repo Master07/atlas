@@ -236,11 +236,9 @@ class BasePlatform:
         return _prefer_existing(primary, legacy)
 
     def data_dir(self) -> Path:
-        if self.name == "win32":
-            return Path(user_data_dir(APP_NAME))
-        base = os.environ.get("XDG_DATA_HOME")
-        root = Path(base).expanduser() if base else Path.home() / ".local" / "share"
-        return root / APP_NAME
+        # Only backs the default workspace; keep the pre-P1 platformdirs location so an
+        # existing <data_dir>/workspace is not orphaned. (Config/state use XDG on Unix.)
+        return Path(user_data_dir(APP_NAME))
 
     def config_state_dirs(self) -> list[Path]:
         """Every config/state directory Atlas may use, current and legacy."""
