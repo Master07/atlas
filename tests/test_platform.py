@@ -47,18 +47,37 @@ def test_windows_deny_pack(monkeypatch) -> None:
     assert any("System32\\config" in n for n in names)
 
 
-def test_windows_dangerous_patterns_present(monkeypatch) -> None:
+def test_windows_pack_denies_representative_commands(monkeypatch) -> None:
+    """Behaviour, not pattern presence: each representative command is denied (F19)."""
+    import atlas.tools  # noqa: F401  (registers tools)
+    from atlas.config import Settings
+    from atlas.safety.policy import decide
+    from atlas.tools import get_tool
+
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
-    patterns = " ".join(p.pattern for p, _ in platform.current().dangerous_shell_patterns())
-    for needle in ["Remove-Item", "vssadmin", "Set-ExecutionPolicy", "encodedcommand", "reg"]:
-        assert needle.lower() in patterns.lower()
+    settings = Settings(workspace=Path("/tmp/atlas-win-ws"), state_dir=Path("/tmp/atlas-win-st"))
+    for command in (
+        "Remove-Item C:\\temp -Recurse",
+        "vssadmin delete shadows /all",
+        "Set-ExecutionPolicy Bypass",
+        "powershell -EncodedCommand AA==",
+        "reg delete HKCU\\X /f",
+    ):
+        decision, _ = decide(get_tool("shell_run"), {"command": command}, settings)
+        assert decision == "deny", command
 
 
 def test_common_patterns_on_every_platform(monkeypatch) -> None:
+    import atlas.tools  # noqa: F401
+    from atlas.config import Settings
+    from atlas.safety.policy import decide
+    from atlas.tools import get_tool
+
+    settings = Settings(workspace=Path("/tmp/atlas-ws"), state_dir=Path("/tmp/atlas-st"))
     for name in ("darwin", "win32", "linux"):
         monkeypatch.setenv("ATLAS_PLATFORM", name)
-        patterns = [p.pattern for p, _ in platform.current().dangerous_shell_patterns()]
-        assert any("sudo" in p for p in patterns)
+        decision, _ = decide(get_tool("shell_run"), {"command": "sudo ls"}, settings)
+        assert decision == "deny", name
 
 
 def test_trash_uses_send2trash(monkeypatch, tmp_path: Path) -> None:
