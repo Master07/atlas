@@ -8,9 +8,15 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-DEFAULT_CONFIG_DIR = Path.home() / ".config" / "atlas"
-DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "atlas"
-DEFAULT_WORKSPACE = Path.home() / "CommandCode" / "atlas" / "workspace"
+from . import platform
+
+DEFAULT_CONFIG_DIR = platform.current().config_dir()
+DEFAULT_STATE_DIR = platform.current().state_dir()
+# Not hard-coded: use the legacy path if it already exists, else the per-user data dir.
+_LEGACY_WORKSPACE = Path.home() / "CommandCode" / "atlas" / "workspace"
+DEFAULT_WORKSPACE = (
+    _LEGACY_WORKSPACE if _LEGACY_WORKSPACE.exists() else platform.current().data_dir() / "workspace"
+)
 
 
 def _expand(p: str | Path) -> Path:
@@ -20,18 +26,9 @@ def _expand(p: str | Path) -> Path:
 class PolicyConfig(BaseModel):
     mode: Literal["normal", "readonly", "full-auto"] = "normal"
     allow_roots: list[Path] = Field(default_factory=list)
+    # Per-platform default deny pack (DESIGN_V2 §1.6) — secrets, browser profiles, config/state.
     deny_paths: list[Path] = Field(
-        default_factory=lambda: [
-            Path("~/.ssh"),
-            Path("~/.aws"),
-            Path("~/.gnupg"),
-            Path("~/.config/atlas"),
-            Path("~/.openclaw"),  # holds plaintext bot/gateway/API credentials
-            Path("~/Library/Messages"),
-            Path("~/Library/Mail"),
-            Path("~/Library/Calendars"),
-            Path("~/Library/Application Support/AddressBook"),
-        ]
+        default_factory=lambda: list(platform.current().default_deny_paths())
     )
     auto_approve: list[str] = Field(default_factory=list)
     # Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
