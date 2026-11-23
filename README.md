@@ -67,7 +67,8 @@ log_max_bytes = 1000000    # rotate jobs/security/approvals logs at this size
 [policy]
 mode = "normal"            # normal | readonly | full-auto
 allow_roots = ["~/Desktop", "~/Documents"]   # folders Atlas may touch (reads + writes)
-deny_paths = [ "~/.ssh", "~/.aws", "~/.openclaw", "~/Library/Messages" ]  # never touch — wins
+deny_paths = [ "~/private-notes", "~/taxes" ]  # ADDED to the built-in deny pack
+deny_paths_replace = false # true = use only deny_paths, dropping the built-in pack
 auto_approve = []          # tool names to skip the confirm prompt for
 include_cwd = true         # also allow the directory Atlas is launched from
 shell_allowlist = []       # if non-empty, shell_run commands must start with one of these
@@ -103,10 +104,10 @@ allow_security = []                     # surfaces allowed to approve security s
 ```
 
 ## Safety model
-Rules come from `[policy]`: `allow_roots` is what Atlas **may** touch, `deny_paths` is what it
-**must never** touch (deny always wins), and reads are restricted to the allowed roots just like
-writes. The workspace is always allowed; set `include_cwd = false` to stop the launch directory
-from being added too.
+Rules come from `[policy]`: `allow_roots` is what Atlas **may** touch, and the deny set — the
+built-in per-platform pack plus your `deny_paths` — is what it **must never** touch (deny always
+wins). Reads are restricted to the allowed roots just like writes. The workspace is always allowed;
+set `include_cwd = false` to stop the launch directory from being added too.
 
 Per-folder modes: `[policy.paths]` maps a folder to `auto` (no confirm), `ask` (confirm), or
 `deny` (block). The longest matching folder wins; `deny` always wins, `ask` overrides `full-auto`,
@@ -253,8 +254,11 @@ inferred impact, and untested possibilities. `--target` sets/overrides the targe
 - ⚠️ **`shell_allowlist` governs only `shell_run`.** Use `app_allowlist` to restrict the
   app/scanner/voice binaries (imsg, things, nuclei, whisper, …); empty = any.
 - ⚠️ **Shell denylist is best-effort.** `full-auto` refuses unconstrained shell (set
-  `shell_allowlist`), and `deny_paths` is scanned inside shell command text — but shell remains the
-  highest-risk tool; keep it confirmed.
+  `shell_allowlist`), and deny/protected paths are scanned inside shell command text (tokenised,
+  cwd-resolved, glob-expanded) — but shell remains the highest-risk tool; keep it confirmed.
+- ⚠️ **Paths are case-folded on macOS (L2).** The default APFS volume is case-insensitive, so
+  `normpath` lowercases on darwin. On a case-sensitive volume an allow-root could match a
+  differently-cased folder; keep `allow_roots` specific.
 - ⚠️ **Browsing can reach any host by default.** Set `browser_allowlist` to restrict
   `browser_open`/`web_fetch` (blocks localhost/SSRF); empty = any. `web_fetch` checks every redirect
   hop and `browser_open`/click/fill re-check the final URL, but **sub-resources** of a page still

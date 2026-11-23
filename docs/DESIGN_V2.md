@@ -50,7 +50,7 @@ src/atlas/platform/
 ```python
 class Platform(Protocol):
     name: Literal["darwin", "win32", "linux"]
-    def config_dir(self) -> Path: ...          # platformdirs
+    def config_dir(self) -> Path: ...          # XDG on macOS/Linux; platformdirs on Windows
     def state_dir(self) -> Path: ...
     def default_deny_paths(self) -> list[Path]: ...
     def shell_argv(self, command: str) -> list[str]: ...   # ["/bin/zsh","-lc",cmd] | ["powershell","-NoProfile","-Command",cmd]
@@ -58,10 +58,10 @@ class Platform(Protocol):
     def trash(self, path: Path) -> str: ...      # send2trash
     def screenshot(self, path: Path, app: str | None) -> str: ...   # mss; peekaboo on mac when app given
     def list_apps(self) -> list[str]: ...        # psutil
-    def speak(self, text: str, voice: str | None) -> None: ...      # say | pyttsx3(SAPI)
-    def record_audio(self, seconds: int, silence: float, noise_db: int) -> Path: ...  # sounddevice + VAD
-    def notify(self, title: str, body: str) -> None: ...
-    def service_install(self, name: str, argv: list[str]) -> str: ...  # launchd plist | schtasks XML
+    # --- Deferred to P4 (do not implement in P1) ---
+    # speak / record_audio / notify / service_install and the faster-whisper,
+    # sounddevice and soco dependencies are out of P1 scope; `atlas voice` keeps
+    # shelling to `say`/`whisper` and `atlas service` is not shipped until P4.
 ```
 
 Rule: **tools never call `subprocess` for OS features directly** — they call `platform.current()`.
@@ -78,13 +78,13 @@ Rule: **tools never call `subprocess` for OS features directly** — they call `
 | fs_* | ✅ | ✅ | `send2trash`; new `normpath()` |
 | shell_run | zsh | PowerShell 7 → Windows PowerShell fallback | per-platform deny packs |
 | browser_*, web_* | ✅ | ✅ | Playwright already portable |
-| voice_* / `atlas voice` | ✅ | ✅ | `faster-whisper` + `sounddevice` replace whisper CLI + ffmpeg avfoundation |
+| voice_* / `atlas voice` | ✅ (macOS) | **P4** | P4: `faster-whisper` + `sounddevice` replace the whisper CLI + ffmpeg avfoundation. P1 keeps the macOS `say`/`whisper` path unchanged. |
 | screenshot / list apps | ✅ | ✅ | rename `peekaboo_*` → `screen_capture`, `apps_list` (keep old names as aliases one release) |
-| sonos_* | ✅ | ✅ | switch to `soco` lib |
-| reminder_* | Reminders | Microsoft To Do (Graph, optional, off by default) | |
+| sonos_* | ✅ (macOS) | **P4** | P4: switch to the `soco` library. Not implemented in P1. |
+| reminder_* | Reminders | Microsoft To Do (Graph, optional, off by default) — **P4** | |
 | imessage_*, things_* | ✅ | ❌ hidden | |
 | security_* | ✅ | ✅ | ProjectDiscovery tools ship Windows binaries |
-| scheduler service | launchd | Task Scheduler | `atlas service install/uninstall/status` |
+| scheduler service | launchd | **P4** | P4: Task Scheduler backend + `atlas service install/uninstall/status`. Not shipped in P1. |
 
 ### 1.3 Paths — the part most likely to be wrong
 
@@ -119,7 +119,10 @@ def normpath(p: str | Path) -> Path:
 - `keyring` for provider keys, Telegram token, web token. `.env` still read as a fallback; `atlas doctor`
   warns if `.env` is world-readable (POSIX) or not owner-only ACL (Windows).
 - `atlas secrets set NAME` / `atlas secrets list` (names only).
-- Config dir via `platformdirs` (`%APPDATA%\atlas` on Windows). `DEFAULT_WORKSPACE` must not be hard-coded to
+- macOS/Linux keep the XDG-style paths Atlas has always used — config `~/.config/atlas`
+  (`XDG_CONFIG_HOME`), state `~/.local/state/atlas` (`XDG_STATE_HOME`); an existing legacy
+  directory wins when the XDG one is absent. `platformdirs` is the **primary** source only on
+  Windows (`%APPDATA%\atlas`). `DEFAULT_WORKSPACE` must not be hard-coded to
   `~/CommandCode/atlas/workspace`; default to `<data_dir>/workspace`, keep existing path if it exists.
 
 ### 1.6 Default deny packs
@@ -127,7 +130,7 @@ def normpath(p: str | Path) -> Path:
 - **All:** `~/.ssh ~/.aws ~/.gnupg ~/.kube ~/.docker ~/.netrc ~/.git-credentials ~/.npmrc ~/.pypirc ~/.config/gh <config_dir> <state_dir>`
 - **macOS:** `~/Library/Keychains ~/Library/Cookies ~/Library/Messages ~/Library/Mail ~/Library/Calendars ~/Library/Application Support/AddressBook ~/Library/Application Support/{Google/Chrome,Firefox,Arc,BraveSoftware} ~/Library/Safari`
 - **Windows:** `%APPDATA%\Microsoft\Credentials %LOCALAPPDATA%\Microsoft\Credentials %APPDATA%\Microsoft\Protect %LOCALAPPDATA%\Google\Chrome\User Data %LOCALAPPDATA%\Microsoft\Edge\User Data %APPDATA%\Mozilla\Firefox C:\Windows\System32\config`
-- **Protected (internal, not user-removable):** `workspace/{IDENTITY,SOUL,USER,MEMORY}.md`, `workspace/skills/`, scope file, logs. Readable by `fs_read`, writable only by dedicated code paths (memory maintenance, skill manager), each behind its own approval.
+- **Protected (internal, not user-removable):** `workspace/{IDENTITY,SOUL,USER,MEMORY}.md`, `workspace/skills/`, the scope file (state dir *and* legacy `workspace/scope.txt`), and the `approvals`/`security`/`jobs`/`heartbeat` logs. Readable by `fs_read`, writable only by dedicated code paths (memory maintenance, skill manager), each behind its own approval. Every tool that writes a path — including screenshots — is checked against this list; user `deny_paths` extend the platform pack (they never replace it).
 
 ### 1.7 CI
 
@@ -275,7 +278,7 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
 | **P1 Platform + policy hardening** | §1 + R1, R3, R4, R7, R8 | `platform/` exists; no tool calls OS commands directly; path matrix tests pass; Windows deny pack tests pass (run on mac via `ATLAS_PLATFORM=win32` for pure-logic tests); protected files can't be written by `fs_write`/`shell_run`; CI matrix file added |
 | **P2 Skills** | §2 + R6 | `skill_use`, `skill_propose`, skill manager with git history, provenance gate, `atlas teach`, `atlas skills …`, steps runner; tests for narrowing, provenance denial, rollback |
 | **P3 Cockpit v2** | §3 + R2, R5, R9 | SSE, sessions, skills screens, Host/Origin checks with tests, approval card shows full URL with taint flag |
-| P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend | — |
+| P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
 
 Order matters: P2 depends on P1's protected-path list; P3 depends on P2's skills API.
 
