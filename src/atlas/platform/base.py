@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Protocol, runtime_checkable
 
 import psutil
@@ -93,25 +93,69 @@ def _expand_short_name(s: str) -> str:
     return s
 
 
-def normpath(p: str | Path) -> Path:
+_SHORT_NAME = re.compile(r"~\d")
+
+
+def _normpath_windows(s: str) -> PurePath:
+    """Windows path normalisation using ntpath/PureWindowsPath (testable off Windows)."""
+    import ntpath
+
+    s = s.replace("/", "\\")  # so //?/ and //./ hit the same device-prefix check
+    if s.startswith(("\\\\?\\", "\\\\.\\")):
+        raise PolicyError("device/long-path prefix")
+
+    drive, rest = ntpath.splitdrive(s)
+    # Any ':' left after the drive is an alternate data stream (relative, drive or UNC).
+    if ":" in rest:
+        raise PolicyError("alternate data stream")
+
+    host_is_windows = _host_name() == "win32"
+    if host_is_windows:
+        s = _expand_short_name(s)
+        drive, rest = ntpath.splitdrive(s)
+
+    cleaned: list[str] = []
+    for component in rest.split("\\"):
+        if component in {"", ".", ".."}:
+            cleaned.append(component)
+            continue
+        stripped = component.rstrip(" .")  # Windows aliases MEMORY.md. / 'MEMORY.md '
+        if _SHORT_NAME.search(stripped):
+            # 8.3 name that could not be expanded above: fail closed.
+            raise PolicyError("unexpanded 8.3 short name")
+        cleaned.append(stripped)
+    s = drive + "\\".join(cleaned)
+
+    if host_is_windows:
+        try:
+            s = str(Path(s).resolve(strict=False))  # resolves symlinks/junctions on a real host
+        except OSError:
+            pass
+    return PureWindowsPath(ntpath.normcase(ntpath.normpath(s)))
+
+
+def normpath(p: str | Path) -> PurePath:
     """The single normaliser every policy check uses (DESIGN_V2 §1.3).
 
     Expands ~ and env vars, rejects Windows device/long-path prefixes and alternate
     data streams, resolves symlinks/junctions, and case-folds on Windows (and macOS,
     whose default APFS volume is case-insensitive).
+
+    Windows semantics are selected by the *effective* platform (``ATLAS_PLATFORM``),
+    so the Windows rules can run and be tested on any host; filesystem resolution is
+    only done when the effective platform matches the host.
     """
     s = os.path.expandvars(os.path.expanduser(str(p)))
-    if os.name == "nt":
-        if s.startswith(("\\\\?\\", "\\\\.\\")):
-            raise PolicyError("device/long-path prefix")
-        if re.search(r"^[A-Za-z]:.*:", s):
-            raise PolicyError("alternate data stream")
-        s = _expand_short_name(s)
-    path = Path(s).resolve(strict=False)
-    if os.name == "nt":
-        return Path(os.path.normcase(str(path)))  # lowercases + backslashes
-    if sys.platform == "darwin":
-        return Path(str(path).lower())  # APFS default volume is case-insensitive
+    name = effective_platform()
+    if name == "win32":
+        return _normpath_windows(s)
+
+    if name == _host_name():
+        path = Path(s).resolve(strict=False)
+    else:
+        path = Path(os.path.normpath(s))
+    if name == "darwin":
+        return PurePosixPath(str(path).lower())  # APFS default volume is case-insensitive
     return path
 
 

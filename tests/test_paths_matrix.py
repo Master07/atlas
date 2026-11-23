@@ -7,8 +7,16 @@ import pytest
 
 from atlas.platform import PolicyError, normpath
 
-windows_on = pytest.mark.skipif(os.name != "nt", reason="Windows path semantics")
+windows_on = pytest.mark.skipif(os.name != "nt", reason="needs a real Windows host")
 posix_on = pytest.mark.skipif(os.name == "nt", reason="POSIX path semantics")
+
+
+@pytest.fixture
+def win32(monkeypatch):
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+
+
+# --- POSIX ------------------------------------------------------------------
 
 
 def test_result_is_absolute(tmp_path: Path) -> None:
@@ -37,15 +45,71 @@ def test_posix_path_unchanged(tmp_path: Path) -> None:
     assert normpath(str(tmp_path / "KeepCase")).name in {"KeepCase", "keepcase"}
 
 
-@windows_on
-def test_device_prefix_rejected() -> None:
+# --- Windows matrix (runs everywhere via ATLAS_PLATFORM=win32) ---------------
+
+
+@pytest.mark.usefixtures("win32")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"\\?\C:\Windows",
+        r"\\.\C:\Windows",
+        "//?/C:/Windows",
+        "//./C:/Windows",
+    ],
+)
+def test_device_prefix_rejected(raw: str) -> None:
     with pytest.raises(PolicyError):
-        normpath("\\\\?\\C:\\Windows")
+        normpath(raw)
+
+
+@pytest.mark.usefixtures("win32")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"C:\file.txt:secret",
+        "notes.txt:hidden",  # relative ADS
+        r"\\server\share\file.txt:stream",  # UNC ADS
+    ],
+)
+def test_alternate_data_stream_rejected(raw: str) -> None:
     with pytest.raises(PolicyError):
-        normpath("\\\\.\\C:\\Windows")
+        normpath(raw)
+
+
+@pytest.mark.usefixtures("win32")
+@pytest.mark.parametrize("raw", [r"C:\temp\MEMORY.md.", r"C:\temp\MEMORY.md "])
+def test_trailing_dots_and_spaces_stripped(raw: str) -> None:
+    assert normpath(raw) == normpath(r"C:\temp\MEMORY.md")
+    assert normpath(raw).name == "memory.md"
+
+
+@pytest.mark.usefixtures("win32")
+def test_unexpandable_short_name_fails_closed() -> None:
+    with pytest.raises(PolicyError):
+        normpath(r"C:\PROGRA~1\thing")
+
+
+@pytest.mark.usefixtures("win32")
+def test_slashes_normalise_to_backslashes() -> None:
+    forward = normpath("C:/Windows/System32")
+    back = normpath(r"C:\Windows\System32")
+    assert forward == back
+    assert forward.parts[0] == "c:\\"
+
+
+@pytest.mark.usefixtures("win32")
+def test_windows_is_case_folded() -> None:
+    assert normpath(r"C:\Users\X") == normpath(r"c:\users\x")
+
+
+@pytest.mark.usefixtures("win32")
+def test_windows_traversal_resolves() -> None:
+    parts = normpath(r"C:\temp\a\..\b").parts
+    assert "b" in parts and ".." not in parts
 
 
 @windows_on
-def test_alternate_data_stream_rejected() -> None:
-    with pytest.raises(PolicyError):
-        normpath("C:\\file.txt:secret")
+def test_long_name_expanded_on_real_windows() -> None:
+    # GetLongPathNameW only exists on a real Windows host.
+    assert normpath(r"C:\PROGRA~1").name
