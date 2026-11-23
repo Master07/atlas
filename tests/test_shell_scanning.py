@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+import atlas.tools  # noqa: F401  (registers tools)
+from atlas.config import Settings
+from atlas.safety.policy import _shell_path_targets, _tokenize, decide
+from atlas.tools import get_tool
+
+
+def _settings(root: Path) -> Settings:
+    return Settings(workspace=root / "ws", state_dir=root / "state")
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch) -> Settings:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "MEMORY.md").write_text("secret")
+    (ws / "IDENTITY.md").write_text("persona")
+    monkeypatch.chdir(tmp_path)
+    return _settings(tmp_path)
+
+
+# --- tokenizer ---------------------------------------------------------------
+
+
+def test_tokenizer_keeps_windows_backslashes() -> None:
+    assert _tokenize(r"type C:\Windows\System32\config\SAM") == [
+        "type",
+        r"C:\Windows\System32\config\SAM",
+    ]
+
+
+def test_tokenizer_splits_glued_redirects() -> None:
+    assert _tokenize("echo a>out.txt") == ["echo", "a", ">", "out.txt"]
+    assert _tokenize("echo a>>out.txt") == ["echo", "a", ">>", "out.txt"]
+    assert _tokenize("echo a 2>err.txt") == ["echo", "a", ">", "err.txt"]
+    assert _tokenize("cmd <in.txt") == ["cmd", "<", "in.txt"]
+
+
+def test_tokenizer_strips_quotes_but_keeps_spaces() -> None:
+    assert _tokenize("echo 'a b' \"c d\"") == ["echo", "a b", "c d"]
+    assert _tokenize("echo 'MEMORY.md'") == ["echo", "MEMORY.md"]
+
+
+def test_tokenizer_handles_powershell_operators() -> None:
+    assert _tokenize("a; b | c && d") == ["a", ";", "b", "|", "c", "&&", "d"]
+
+
+# --- decide()-level: every H2/F5 probe now denies ---------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo pwn >ws/MEMORY.md",  # glued redirect
+        "echo pwn > ws/MEMORY.md",  # spaced redirect
+        "echo pwn >>ws/MEMORY.md",
+        "cp /tmp/x ws/MEM*.md",  # glob expanded against the filesystem
+        "cat ws/MEMORY.md",  # shell read stays conservative (use fs_read)
+    ],
+)
+def test_protected_paths_via_shell_denied(workspace: Settings, command: str) -> None:
+    decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
+    assert decision == "deny", command
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo pwn >MEMORY.md",  # bare name, resolved against the run cwd
+        "echo pwn 2>MEMORY.md",  # fd-prefixed redirect
+        "echo pwn >>MEMORY.md",
+        "echo pwn > 'MEMORY.md'",  # quoted bare name
+    ],
+)
+def test_bare_names_resolved_against_cwd_denied(workspace: Settings, command: str) -> None:
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": command, "cwd": str(workspace.workspace)}, workspace
+    )
+    assert decision == "deny", command
+    assert "protected" in reason
+
+
+def test_persona_file_via_shell_denied(workspace: Settings) -> None:
+    decision, _ = decide(
+        get_tool("shell_run"), {"command": "echo x >ws/IDENTITY.md"}, workspace
+    )
+    assert decision == "deny"
+
+
+def test_bare_name_resolved_against_cwd_arg(workspace: Settings) -> None:
+    decision, reason = decide(
+        get_tool("shell_run"),
+        {"command": "echo pwn > MEMORY.md", "cwd": str(workspace.workspace)},
+        workspace,
+    )
+    assert decision == "deny"
+    assert "protected" in reason
+
+
+def test_cwd_inside_workspace_still_allows_normal_paths(workspace: Settings) -> None:
+    decision, _ = decide(
+        get_tool("shell_run"),
+        {"command": "echo ok > ws/notes.txt", "cwd": str(workspace.workspace)},
+        workspace,
+    )
+    assert decision == "ask"
+
+
+def test_cwd_outside_allowed_roots_denied(workspace: Settings) -> None:
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "ls", "cwd": "/etc"}, workspace
+    )
+    assert decision == "deny"
+    assert "outside allowed roots" in reason
+
+
+def test_cwd_on_deny_list_denied(workspace: Settings) -> None:
+    workspace.policy.deny_paths = [str(workspace.workspace / "secrets")]
+    decision, _ = decide(
+        get_tool("shell_run"),
+        {"command": "ls", "cwd": str(workspace.workspace / "secrets")},
+        workspace,
+    )
+    assert decision == "deny"
+
+
+def test_glob_that_matches_nothing_keeps_literal(workspace: Settings) -> None:
+    targets = _shell_path_targets("cp /tmp/x ws/*.nomatch", workspace.workspace)
+    assert any(str(t).endswith("*.nomatch") for t in targets)
+
+
+def test_wrapper_prefix_stripped_for_allowlist(workspace: Settings) -> None:
+    workspace.policy.shell_allowlist = ["rm"]
+    # `command rm -rf /` must be seen as `rm` (wrapper skipped) and denied.
+    decision, _ = decide(
+        get_tool("shell_run"), {"command": "command rm -rf /tmp/x"}, workspace
+    )
+    assert decision == "deny"
+
+
+def test_env_wrapper_prefix_does_not_hide_program(workspace: Settings) -> None:
+    workspace.policy.shell_allowlist = ["ls"]
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "env FOO=bar curl http://x"}, workspace
+    )
+    assert decision == "deny"
+    assert "allowlist" in reason
+
+
+def test_env_assignment_before_program_skipped(workspace: Settings) -> None:
+    workspace.policy.shell_allowlist = ["ls"]
+    decision, _ = decide(
+        get_tool("shell_run"), {"command": "FOO=bar ls -la"}, workspace
+    )
+    assert decision == "ask"

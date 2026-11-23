@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import glob
 import os
 import re
-import shlex
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -155,67 +155,200 @@ def _program_name(token: str) -> str:
     return _PROGRAM_SUFFIX.sub("", name).lower()
 
 
+_SHELL_OPERATORS = "|;&<>"
+# Wrapper programs that run another program; skipped when finding the real target (F18).
+_WRAPPERS = frozenset({"command", "env", "builtin", "exec", "nohup", "time"})
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WINDOWS_ABS = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+
+
+def _tokenize(command: str) -> list[str]:
+    """Split a shell command into tokens, keeping Windows backslashes.
+
+    - Quotes are stripped; quoted content stays one token.
+    - ``\\`` escapes the next character (kept literally so ``C:\\Windows`` survives).
+    - Operators (``;`` ``|`` ``&&`` ``&`` ``<`` ``>``) become their own tokens, and a
+      glued redirect (``>x``, ``>>x``, ``2>x``) is split into operator + path.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            tokens.append("".join(buf))
+            buf.clear()
+
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            while i < n:
+                c = command[i]
+                if c == "\\" and quote == '"' and i + 1 < n:
+                    buf.append(c)
+                    buf.append(command[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            if i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch.isspace():
+            flush()
+            i += 1
+            continue
+        if ch in _SHELL_OPERATORS:
+            # `2>` / `1>>`: a purely numeric buffer before a redirect is a file descriptor.
+            if ch in "<>" and buf and "".join(buf).isdigit():
+                buf.clear()
+            flush()
+            op = ch
+            i += 1
+            while i < n and command[i] == ch and ch in "<>&|":
+                op += command[i]
+                i += 1
+            tokens.append(op)
+            continue
+        buf.append(ch)
+        i += 1
+    flush()
+    return tokens
+
+
+def _is_operator(token: str) -> bool:
+    return bool(token) and all(c in _SHELL_OPERATORS for c in token)
+
+
+def _is_separator(token: str) -> bool:
+    return token in {"|", "||", ";", "&", "&&"}
+
+
+def _is_redirect(token: str) -> bool:
+    return token in {">", ">>", "<", "<<"}
+
+
+def _segments(tokens: list[str]) -> list[list[str]]:
+    """Split tokens into command segments at ``;`` ``|`` ``&&`` ``&`` boundaries."""
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if _is_separator(token):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _program_index(tokens: list[str]) -> int | None:
+    """Index of the program each segment runs, skipping fd redirect targets and wrappers."""
+    i, n = 0, len(tokens)
+    seen_wrapper = False
+    while i < n:
+        token = tokens[i]
+        if _is_redirect(token):
+            i += 2  # skip the redirect target too
+            continue
+        if _is_operator(token) or not token:
+            i += 1
+            continue
+        if _ENV_ASSIGN.match(token):
+            i += 1
+            continue
+        name = _program_name(token)
+        if name in _WRAPPERS:
+            seen_wrapper = True
+            i += 1
+            # `env -i FOO=bar`, `time -p`, `command -v`: skip the wrapper's own options
+            while i < n and tokens[i].startswith("-"):
+                i += 1
+            continue
+        return i
+    return None
+
+
 def _shell_programs(command: str) -> list[str]:
-    """First program of every `;`/`|`/`&` segment, env assignments skipped."""
+    """First real program of every command segment, wrappers/env assignments skipped."""
     programs: list[str] = []
-    for segment in re.split(r"[|&;]+", command):
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            tokens = segment.split()
-        for token in tokens:
-            if not token:
-                continue
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
-                continue
-            programs.append(_program_name(token))
-            break
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is not None:
+            programs.append(_program_name(segment[idx]))
     return programs
 
 
 def _dangerous_rm(command: str) -> str | None:
-    """Detect rm with recursive/force flags, including `-R` and long flags."""
+    """Detect rm with recursive/force flags, including `-R`, long flags and `.exe`."""
     label = "recursive/force delete (rm -rf)"
-    for segment in re.split(r"[|&;]+", command):
-        try:
-            tokens = shlex.split(segment)
-        except ValueError:
-            tokens = segment.split()
-        if not tokens or os.path.basename(tokens[0]) != "rm":
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is None or _program_name(segment[idx]) != "rm":
             continue
-        for token in tokens[1:]:
+        for token in segment[idx + 1 :]:
             if token in {"--recursive", "--force"}:
                 return label
             if token.startswith("-") and not token.startswith("--"):
-                flags = token.lower()
-                if "r" in flags or "f" in flags:
+                if "r" in token.lower() or "f" in token.lower():
                     return label
     return None
 
 
-def _looks_like_path(token: str) -> bool:
-    if not token:
-        return False
-    if token.startswith(("~", "/", "./", "../", ".\\", "..\\", "\\\\")):
-        return True
-    if "/" in token or "\\" in token:
-        return True
-    return bool(re.match(r"^[A-Za-z]:[\\/]", token))  # C:\ or C:/
+def _is_absolute_token(token: str) -> bool:
+    return os.path.isabs(token) or bool(_WINDOWS_ABS.match(token))
 
 
-def _shell_path_targets(command: str) -> list[Path]:
-    """Best-effort path-like tokens in a shell command, for deny/protected checks."""
+def _expand_glob(token: str, cwd: Path) -> list[str]:
+    """Expand a glob token against the filesystem (F5); keep it literal when nothing matches."""
+    if not any(c in token for c in "*?["):
+        return [token]
+    expanded = os.path.expanduser(os.path.expandvars(token))
+    pattern = expanded if _is_absolute_token(expanded) else str(cwd / expanded)
     try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
+        matches = glob.glob(pattern)
+    except OSError:
+        matches = []
+    return matches or [token]
+
+
+def _resolve_token(token: str, cwd: Path) -> Path | None:
+    expanded = os.path.expanduser(os.path.expandvars(token))
+    if not _is_absolute_token(expanded):
+        expanded = str(cwd / expanded)
+    return _safe_norm(expanded)
+
+
+def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
+    """Path-ish tokens in a shell command, resolved against the run cwd.
+
+    Bare names count (so ``echo x > MEMORY.md`` is caught when ``cwd`` is the workspace),
+    flags/operators/env assignments are skipped, and globs are expanded first.
+    """
+    base = Path(cwd) if cwd else Path.cwd()
     out: list[Path] = []
-    for token in tokens:
-        if not _looks_like_path(token):
+    for token in _tokenize(command):
+        if not token or _is_operator(token) or token.startswith("-"):
             continue
-        path = _safe_norm(token)
-        if path is not None:
-            out.append(path)
+        if _ENV_ASSIGN.match(token):
+            continue
+        for candidate in _expand_glob(token, base):
+            path = _resolve_token(candidate, base)
+            if path is not None:
+                out.append(path)
     return out
 
 
@@ -277,6 +410,8 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     if mode == "readonly" and tool.risk != "safe":
         return "deny", "policy mode is read-only"
 
+    roots = settings.allowed_roots()
+
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
         for pattern, label in platform.dangerous_shell_patterns():
@@ -287,12 +422,29 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             return "deny", f"blocked dangerous command: {rm}"
         if settings.policy.shell_allowlist and _CMD_SUBST.search(command):
             return "deny", "command substitution not allowed with shell_allowlist"
+
+        # Gate the working directory itself before it can relocate relative tokens.
+        cwd_arg = args.get("cwd")
+        run_cwd = Path.cwd()
+        if cwd_arg:
+            resolved_cwd = _safe_norm(str(cwd_arg))
+            if resolved_cwd is None:
+                return "deny", "invalid path: cwd"
+            if _is_within(resolved_cwd, deny_roots):
+                return "deny", f"path is on the deny list: {resolved_cwd}"
+            if not _is_within(resolved_cwd, roots):
+                return "deny", f"path outside allowed roots: {resolved_cwd}"
+            run_cwd = Path(os.path.expanduser(str(cwd_arg)))
+            if not run_cwd.is_absolute():
+                run_cwd = Path.cwd() / run_cwd
+
         # Deny-list / protected must win even for paths used inside a shell command.
-        for target in _shell_path_targets(command):
+        # Reads stay conservative: protected files are denied in the shell, use fs_read.
+        for target in _shell_path_targets(command, run_cwd):
             if _is_within(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
             if _is_within(target, protected):
-                return "deny", f"protected file (not writable): {target}"
+                return "deny", f"protected file: {target} (use fs_read to read it)"
             if folder_modes and _folder_mode(target, folder_modes) == "deny":
                 return "deny", f"folder policy denies: {target}"
         if settings.policy.shell_allowlist:
@@ -301,7 +453,6 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             if not programs or any(p not in allowed for p in programs):
                 return "deny", f"command not in shell allowlist: {programs}"
 
-    roots = settings.allowed_roots()
     for target in targets:
         if not _is_within(target, roots):
             return "deny", f"path outside allowed roots: {target}"
