@@ -25,11 +25,6 @@ def _default_workspace() -> Path:
     return legacy if legacy.exists() else platform.current().data_dir() / "workspace"
 
 
-DEFAULT_CONFIG_DIR = default_config_dir()
-DEFAULT_STATE_DIR = default_state_dir()
-DEFAULT_WORKSPACE = _default_workspace()
-
-
 def _expand(p: str | Path) -> Path:
     return Path(os.path.expanduser(str(p))).resolve()
 
