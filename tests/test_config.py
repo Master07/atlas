@@ -189,6 +189,89 @@ def test_windows_uses_platformdirs(tmp_path: Path, monkeypatch) -> None:
     assert len({str(p) for p in names}) == len(names)
 
 
+# --- N8: prefer the dir that actually holds config/state ----------------------
+
+
+def _legacy_dir(home: Path) -> Path:
+    return home / "Library" / "Application Support" / "atlas"
+
+
+def test_n8_empty_xdg_config_loses_to_legacy_with_config(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Exact N8 repro: XDG dir exists but is empty while legacy holds config."""
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    (home / ".config" / "atlas").mkdir(parents=True)  # exists, but empty
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / "config.toml").write_text('provider = "openai"\n')
+
+    from atlas.platform import current
+
+    assert current().config_dir() == legacy
+    assert "legacy" in capsys.readouterr().err
+
+
+def test_n8_legacy_env_only_counts_as_config(tmp_path: Path, monkeypatch, capsys) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    (home / ".config" / "atlas").mkdir(parents=True)
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / ".env").write_text("OPENAI_API_KEY=x\n")
+
+    from atlas.platform import current
+
+    assert current().config_dir() == legacy
+    assert "legacy" in capsys.readouterr().err
+
+
+def test_n8_primary_with_config_wins_over_legacy(tmp_path: Path, monkeypatch, capsys) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    primary = home / ".config" / "atlas"
+    primary.mkdir(parents=True)
+    (primary / "config.toml").write_text('provider = "openai"\n')
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / "config.toml").write_text('provider = "gemini"\n')
+
+    from atlas.platform import current
+
+    assert current().config_dir() == primary
+    assert "legacy" not in capsys.readouterr().err
+
+
+def test_n8_empty_xdg_state_loses_to_legacy_with_files(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    (home / ".local" / "state" / "atlas").mkdir(parents=True)
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / "approvals.log").write_text("ok\n")
+
+    from atlas.platform import current
+
+    assert current().state_dir() == legacy
+    assert "legacy" in capsys.readouterr().err
+
+
+def test_n8_fresh_home_uses_primary_without_notice(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+
+    from atlas.platform import current
+
+    assert current().config_dir() == home / ".config" / "atlas"
+    assert current().state_dir() == home / ".local" / "state" / "atlas"
+    assert "legacy" not in capsys.readouterr().err
+
+
 def test_deny_pack_covers_legacy_and_current_dirs(tmp_path: Path, monkeypatch) -> None:
     home = _fake_home(tmp_path, monkeypatch)
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
