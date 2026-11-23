@@ -220,15 +220,50 @@ def _tokenize(command: str) -> list[str]:
             flush()
             i += 1
             continue
-        if ch in _SHELL_OPERATORS:
+        if ch in "<>":
             # `2>` / `1>>`: a purely numeric buffer before a redirect is a file descriptor.
-            if ch in "<>" and buf and "".join(buf).isdigit():
+            if buf and "".join(buf).isdigit():
                 buf.clear()
             flush()
             op = ch
             i += 1
-            while i < n and command[i] == ch and ch in "<>&|":
+            if i < n and command[i] == ch:  # >> or <<
                 op += command[i]
+                i += 1
+            if i < n and ch == ">" and command[i] == "|":  # >|
+                op += command[i]
+                i += 1
+            if i < n and command[i] == "&":  # fd duplication: >&1, <&0, >&-
+                op += "&"
+                i += 1
+                start = i
+                while i < n and (command[i].isdigit() or command[i] == "-"):
+                    i += 1
+                op += command[start:i]
+            tokens.append(op)
+            continue
+        if ch == "&":
+            flush()
+            if i + 1 < n and command[i + 1] == ">":  # &> / &>> redirect both streams
+                op = "&>"
+                i += 2
+                if i < n and command[i] == ">":
+                    op += ">"
+                    i += 1
+            elif i + 1 < n and command[i + 1] == "&":
+                op = "&&"
+                i += 2
+            else:
+                op = "&"
+                i += 1
+            tokens.append(op)
+            continue
+        if ch in "|;":
+            flush()
+            op = ch
+            i += 1
+            if op == "|" and i < n and command[i] == "|":
+                op = "||"
                 i += 1
             tokens.append(op)
             continue
@@ -246,8 +281,17 @@ def _is_separator(token: str) -> bool:
     return token in {"|", "||", ";", "&", "&&"}
 
 
+_REDIRECT_TOKENS = re.compile(r"^(?:&>>|&>|>>|>&|>\||<<|<&|<|>)")
+_DUP_REDIRECT = re.compile(r"&(?:[0-9]+|-)$")
+
+
 def _is_redirect(token: str) -> bool:
-    return token in {">", ">>", "<", "<<"}
+    return bool(_REDIRECT_TOKENS.match(token))
+
+
+def _redirect_is_dup(token: str) -> bool:
+    """True for fd-duplication redirects (`>&1`, `<&0`, `>&-`) that take no file target."""
+    return bool(_DUP_REDIRECT.search(token))
 
 
 def _segments(tokens: list[str]) -> list[list[str]]:
@@ -272,7 +316,8 @@ def _program_index(tokens: list[str]) -> int | None:
     while i < n:
         token = tokens[i]
         if _is_redirect(token):
-            i += 2  # skip the redirect target too
+            # fd-duplication (`>&1`, `<&0`) has no file target; other redirects do.
+            i += 1 if _redirect_is_dup(token) else 2
             continue
         if _is_operator(token) or not token:
             i += 1
@@ -350,7 +395,7 @@ def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Pat
     base = Path(cwd) if cwd else Path.cwd()
     out: list[Path] = []
     for token in _tokenize(command):
-        if not token or _is_operator(token) or token.startswith("-"):
+        if not token or _is_operator(token) or _is_redirect(token) or token.startswith("-"):
             continue
         if _ENV_ASSIGN.match(token):
             continue

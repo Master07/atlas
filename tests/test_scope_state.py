@@ -17,6 +17,13 @@ def test_reads_state_dir(tmp_path: Path) -> None:
     assert load_scope(settings) == ["a.example", "b.example"]
 
 
+@pytest.fixture(autouse=True)
+def _reset_legacy_warning() -> None:
+    from atlas.safety import scope
+
+    scope._warned_legacy.clear()
+
+
 def test_legacy_workspace_fallback_warns_on_stderr(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -28,6 +35,18 @@ def test_legacy_workspace_fallback_warns_on_stderr(
     err = capsys.readouterr().err
     assert "legacy scope file" in err
     assert "deprecated" in err
+
+
+def test_legacy_warning_prints_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "scope.txt").write_text("legacy.example\n")
+    settings = Settings(workspace=workspace, state_dir=tmp_path / "state")
+    load_scope(settings)
+    load_scope(settings)
+    assert capsys.readouterr().err.count("WARNING") == 1
 
 
 def test_state_file_wins_over_legacy(tmp_path: Path) -> None:

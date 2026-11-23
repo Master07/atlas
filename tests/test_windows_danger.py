@@ -150,6 +150,7 @@ def test_pipe_to_shell_denied(command: str) -> None:
     "command",
     [
         "format.com C:",
+        "format.exe C:",
         "Format-Volume -DriveLetter C",
         "format-volume.exe -DriveLetter C",
         "diskpart.exe",
@@ -161,6 +162,32 @@ def test_pipe_to_shell_denied(command: str) -> None:
     ],
 )
 def test_system_tools_with_exe_suffix_denied(command: str) -> None:
+    assert _decide(command)[0] == "deny", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "DISKPART",
+        "DiskPart",
+        "BCDEDIT /set x",
+        "BcdEdit",
+        "VSSADMIN DELETE SHADOWS /ALL",
+        "WBADMIN DELETE BACKUP",
+        "CIPHER /W C:",
+        "REG DELETE HKCU\\X /F",
+        "FORMAT C:",
+        "FORMAT.EXE C:",
+        "REMOVE-ITEM X -RECURSE",
+        "DEL X -RECURSE",
+        "ERASE /S X",
+        "RD /S X",
+        "RMDIR X /S",
+        "FORMAT-VOLUME X",
+    ],
+)
+def test_windows_rules_are_case_insensitive(command: str) -> None:
+    """Windows is case-insensitive; uppercase must not slip past the pack."""
     assert _decide(command)[0] == "deny", command
 
 

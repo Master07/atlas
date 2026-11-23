@@ -26,12 +26,12 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
         "recursive delete",
     ),
     (
-        re.compile(r"(?<![\w.-])format(?:\.com)?\b\s+[A-Za-z]:", re.IGNORECASE),
+        re.compile(r"(?<![\w.-])format(?:\.(?:exe|com))?\b\s+[A-Za-z]:", re.IGNORECASE),
         "filesystem format",
     ),
     (re.compile(_WIN_PROGRAM.format(name="format-volume"), re.IGNORECASE), "filesystem format (Format-Volume)"),
-    (re.compile(_WIN_PROGRAM.format(name="diskpart")), "disk partitioning"),
-    (re.compile(_WIN_PROGRAM.format(name="bcdedit")), "boot configuration edit"),
+    (re.compile(_WIN_PROGRAM.format(name="diskpart"), re.IGNORECASE), "disk partitioning"),
+    (re.compile(_WIN_PROGRAM.format(name="bcdedit"), re.IGNORECASE), "boot configuration edit"),
     (
         re.compile(r"(?<![\w.-])vssadmin(?:\.exe)?\b[^\n]*\bdelete\b", re.IGNORECASE),
         "shadow copy delete",

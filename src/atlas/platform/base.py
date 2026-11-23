@@ -30,11 +30,18 @@ def _host_name() -> PlatformName:
 
 
 def effective_platform() -> PlatformName:
-    """The platform the policy layer should reason about (``ATLAS_PLATFORM`` override)."""
+    """The platform the policy layer should reason about (``ATLAS_PLATFORM`` override).
+
+    Mirrors :func:`atlas.platform.current` exactly: no override uses the host, a known
+    override selects it, and an unknown override falls back to ``linux`` — so ``normpath``
+    semantics can never disagree with the deny pack / shell that is actually in use.
+    """
     name = os.environ.get("ATLAS_PLATFORM", "").strip()
+    if not name:
+        return _host_name()
     if name in ALL_PLATFORMS:
         return name  # type: ignore[return-value]
-    return _host_name()
+    return "linux"
 
 
 # --- Config / state locations -------------------------------------------------

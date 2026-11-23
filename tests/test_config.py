@@ -72,17 +72,16 @@ def test_replace_drops_pack_deny(tmp_path: Path, monkeypatch) -> None:
     from pathlib import Path as _Path
 
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
-    settings = Settings(
-        workspace=_Path.home(), state_dir=tmp_path / "state"
-    )
+    settings = Settings(workspace=_Path.home(), state_dir=tmp_path / "state")
     settings.policy.deny_paths = [tmp_path / "only"]
     settings.policy.deny_paths_replace = True
-    decision, reason = decide(
+    # With the pack dropped and home as an allowed root, the read is no longer denied.
+    decision, _ = decide(
         get_tool("fs_read"),
         {"path": str(_Path.home() / "Library" / "Messages" / "chat.db")},
         settings,
     )
-    assert decision != "deny" or "deny list" not in reason
+    assert decision == "allow"
 
 
 def test_job_approvals_default_off() -> None:

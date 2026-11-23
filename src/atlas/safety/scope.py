@@ -8,6 +8,10 @@ from ..config import Settings
 
 SCOPE_FILENAME = "scope.txt"
 
+# The legacy-scope warning is emitted once per path per process (load_scope runs on
+# every security decision and again inside the tool).
+_warned_legacy: set[str] = set()
+
 
 def scope_file(settings: Settings) -> Path:
     """The authorized-targets file, in the state dir (outside the writable workspace)."""
@@ -32,6 +36,10 @@ def warn_if_legacy_scope(settings: Settings) -> None:
     legacy = legacy_scope_in_use(settings)
     if legacy is None:
         return
+    key = str(legacy)
+    if key in _warned_legacy:
+        return
+    _warned_legacy.add(key)
     print(
         f"atlas: WARNING legacy scope file {legacy} is deprecated; "
         f"move it to {scope_file(settings)}",

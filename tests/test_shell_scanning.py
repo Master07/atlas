@@ -7,7 +7,7 @@ import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.config import Settings
-from atlas.safety.policy import _shell_path_targets, _tokenize, decide
+from atlas.safety.policy import _shell_path_targets, _shell_programs, _tokenize, decide
 from atlas.tools import get_tool
 
 
@@ -49,6 +49,35 @@ def test_tokenizer_strips_quotes_but_keeps_spaces() -> None:
 
 def test_tokenizer_handles_powershell_operators() -> None:
     assert _tokenize("a; b | c && d") == ["a", ";", "b", "|", "c", "&&", "d"]
+
+
+def test_tokenizer_keeps_fd_duplication_intact() -> None:
+    # Regression: `2>&1` must stay one token, or `1` is mistaken for a program and
+    # `make > log 2>&1` is denied under shell_allowlist.
+    assert _tokenize("make > build.log 2>&1") == ["make", ">", "build.log", ">&1"]
+    assert _tokenize("ls 2>&1") == ["ls", ">&1"]
+    assert _tokenize("foo >&2") == ["foo", ">&2"]
+    assert _tokenize("exec 3>&1") == ["exec", ">&1"]
+
+
+def test_tokenizer_handles_both_stream_redirects() -> None:
+    assert _tokenize("cmd &> out.txt") == ["cmd", "&>", "out.txt"]
+    assert _tokenize("cmd &>> out.txt") == ["cmd", "&>>", "out.txt"]
+    assert _tokenize("cmd >| out.txt") == ["cmd", ">|", "out.txt"]
+
+
+def test_fd_duplication_is_not_treated_as_a_program_or_path() -> None:
+    assert _shell_programs("make > build.log 2>&1") == ["make"]
+    assert _shell_programs("foo >&2") == ["foo"]
+    paths = [str(p).rsplit("/", 1)[-1] for p in _shell_path_targets("make 2>&1", Path("/w"))]
+    assert "1" not in paths
+
+
+def test_allowlist_permits_everyday_redirect_usage(workspace: Settings) -> None:
+    workspace.policy.shell_allowlist = ["make", "cat", "grep"]
+    for command in ["make > build.log 2>&1", "cat x 2>&1 | grep foo"]:
+        decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
+        assert decision == "ask", (command, reason)
 
 
 # --- decide()-level: every H2/F5 probe now denies ---------------------------
