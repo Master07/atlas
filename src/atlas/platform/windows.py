@@ -70,10 +70,12 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         # The parameter form `-ExecutionPolicy Bypass` (any prefix from `-ex`,
-        # space or colon separator, `Bypass` or `Unrestricted`). The `Set-` cmdlet
-        # form is covered by the `Set-ExecutionPolicy` rule below.
+        # plus the `-ep` alias; space or colon separator; `Bypass` or
+        # `Unrestricted`, quoted or not). The `Set-` cmdlet form is covered by
+        # the `Set-ExecutionPolicy` rule below.
         re.compile(
-            rf"(?<![\w.-])-(?:{_EXECPOL_PREFIXES})(?:\s*:\s*|\s+)(?:Bypass|Unrestricted)\b",
+            rf"(?<![\w.-])-(?:{_EXECPOL_PREFIXES}|ep)(?:\s*:\s*|\s+)"
+            r"[\"']?(?:Bypass|Unrestricted)\b[\"']?",
             re.IGNORECASE,
         ),
         "execution policy bypass",

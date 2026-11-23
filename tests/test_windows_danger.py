@@ -351,3 +351,30 @@ def test_n6_quoted_pipe_interpreter_denied(command: str) -> None:
 def test_n6_plain_delete_and_pipe_ask() -> None:
     assert _decide("rd C:\\temp")[0] == "ask"
     assert _decide("iwr http://x | Select-Object")[0] == "ask"
+
+
+# --- quoted -ExecutionPolicy values + the -ep alias ---------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'powershell -ExecutionPolicy "Bypass" -File a.ps1',  # exact repro
+        "powershell -ExecutionPolicy 'Bypass'",
+        'powershell -ExecutionPolicy:"Bypass"',
+        'powershell -ex "unrestricted"',
+        "powershell -EXEC 'BYPASS'",
+        "pwsh.exe -ep Bypass",  # -ep is a real PowerShell alias
+        'pwsh -ep "Bypass"',
+        'powershell -executionpolicy "bypass"',
+    ],
+)
+def test_quoted_execution_policy_bypass_denied(command: str) -> None:
+    decision, reason = _decide(command)
+    assert decision == "deny", command
+    assert "execution policy" in reason
+
+
+def test_safe_execution_policy_values_ask() -> None:
+    assert _decide("powershell -ExecutionPolicy RemoteSigned")[0] == "ask"
+    assert _decide('powershell -ExecutionPolicy "AllSigned"')[0] == "ask"
