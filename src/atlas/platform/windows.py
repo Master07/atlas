@@ -71,10 +71,14 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         # The parameter form `-ExecutionPolicy Bypass` (any prefix from `-ex`,
         # plus the `-ep` alias; space or colon separator; `Bypass` or
-        # `Unrestricted`, quoted or not). The `Set-` cmdlet form is covered by
+        # `Unrestricted`, quoted or not). Anchored like the `-EncodedCommand`
+        # rule: only after a `powershell|pwsh` program token (optional path,
+        # optional `.exe`/`.com`), within the same pipeline segment — so
+        # `grep -ex Bypass` stays ask. The `Set-` cmdlet form is covered by
         # the `Set-ExecutionPolicy` rule below.
         re.compile(
-            rf"(?<![\w.-])-(?:{_EXECPOL_PREFIXES}|ep)(?:\s*:\s*|\s+)"
+            rf"(?<![\w.-])(?:[^\s|]*[\\/])?(?:powershell|pwsh){_WIN_SUFFIX}\b[^|\n]*"
+            rf"(?:^|\s)-(?:{_EXECPOL_PREFIXES}|ep)(?:\s*:\s*|\s+)"
             r"[\"']?(?:Bypass|Unrestricted)\b[\"']?",
             re.IGNORECASE,
         ),

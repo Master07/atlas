@@ -96,7 +96,7 @@ def test_powershell_without_encoded_flag_asks() -> None:
     [
         "Set-ExecutionPolicy Bypass",
         "set-executionpolicy -Scope Process Bypass",
-        "-ExecutionPolicy Bypass",
+        "pwsh -ExecutionPolicy Bypass",
         "powershell -ExecutionPolicy Bypass -Command x",
         "powershell -Exec Bypass x",
     ],
@@ -378,3 +378,41 @@ def test_quoted_execution_policy_bypass_denied(command: str) -> None:
 def test_safe_execution_policy_values_ask() -> None:
     assert _decide("powershell -ExecutionPolicy RemoteSigned")[0] == "ask"
     assert _decide('powershell -ExecutionPolicy "AllSigned"')[0] == "ask"
+
+
+# --- -ExecutionPolicy rule anchored to powershell/pwsh ------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -ex Bypass f",  # exact repros: no powershell program token
+        "echo -ex Bypass",
+        "curl -ex Bypass",
+        "python -ex Bypass",
+        "grep -ExecutionPolicy Bypass",
+        "grep -ex Unrestricted f",
+        "-ex Bypass",  # bare flag, no program token at all
+        "powershell Get-Date | grep -ex Bypass",  # flag in another pipeline segment
+    ],
+)
+def test_execpol_without_powershell_asks(command: str) -> None:
+    assert _decide(command)[0] == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "powershell -ex Bypass",
+        "PWSH -ex Bypass",  # case-insensitive program token
+        "pwsh.exe -ep Bypass",
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -ex Bypass",
+        "/usr/bin/pwsh -ExecutionPolicy Bypass",
+        'powershell -ExecutionPolicy "Bypass" -File a.ps1',
+        "powershell -ex Bypass | Select-Object",  # pipe after the flag, same segment
+    ],
+)
+def test_execpol_with_powershell_denied(command: str) -> None:
+    decision, reason = _decide(command)
+    assert decision == "deny", command
+    assert "execution policy" in reason
