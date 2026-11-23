@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 
 from ..agent import Agent
 from ..agent.runner import AgentBusy, AgentRunner
@@ -11,6 +10,7 @@ from ..config import Settings
 from ..job_approvals import list_pending as pending_job_approvals
 from ..job_approvals import resolve as resolve_job_approval
 from ..providers import build_client
+from ..secrets import get_secret
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
@@ -24,8 +24,11 @@ def validate_telegram(settings: Settings) -> str | None:
     """Return a human-readable problem string, or None if the bot can start."""
     if not settings.telegram.enabled:
         return "Telegram is disabled. Set telegram.enabled = true in ~/.config/atlas/config.toml."
-    if not os.environ.get(settings.telegram.token_env):
-        return f"Missing bot token: set {settings.telegram.token_env} in ~/.config/atlas/.env."
+    if not get_secret(settings.telegram.token_env):
+        return (
+            f"Missing bot token: set {settings.telegram.token_env} "
+            "via `atlas secrets set` or in ~/.config/atlas/.env."
+        )
     if not settings.telegram.allow_users:
         return "No allowed users: set telegram.allow_users to a list of numeric Telegram user IDs."
     return None
@@ -56,13 +59,13 @@ def build_application(settings: Settings):
         filters,
     )
 
-    token = os.environ[settings.telegram.token_env]
+    token = get_secret(settings.telegram.token_env, "")
     agent = _build_agent(settings)
     agent.new_session()
     runner = AgentRunner(agent)
     broker = ApprovalBroker(
         timeout=settings.approval_timeout,
-        log_path=settings.workspace / "approvals.log",
+        log_path=settings.state_dir / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +15,7 @@ from .job_approvals import request as queue_request
 from .job_approvals import wait as queue_wait
 from .logs import append_log
 from .providers import build_client
+from .secrets import get_secret
 
 HEARTBEAT_OK = "HEARTBEAT_OK"
 DEFAULT_HEARTBEAT_PROMPT = (
@@ -85,7 +85,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
     """Send a job/heartbeat result to Telegram (no-op unless Telegram is configured)."""
     if not settings.telegram.enabled:
         return False
-    token = os.environ.get(settings.telegram.token_env)
+    token = get_secret(settings.telegram.token_env)
     if not token or not settings.telegram.allow_users:
         return False
     body = (text or "").strip()
@@ -142,7 +142,7 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         settings.approval_timeout,
     )
     _log_line(
-        settings.workspace / "approvals.log",
+        settings.state_dir / "approvals.log",
         f"[schedule] pending {approval_id}: {confirmation.tool} ({confirmation.reason})",
         settings.log_max_bytes,
     )

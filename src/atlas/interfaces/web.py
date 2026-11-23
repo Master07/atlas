@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from pydantic import BaseModel
@@ -10,6 +9,7 @@ from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
 from ..config import Settings
 from ..providers import build_client
+from ..secrets import get_secret
 from ..tools import all_tools
 
 
@@ -151,7 +151,7 @@ loadHealth();
 
 
 def _token(settings: Settings) -> str:
-    return os.environ.get(settings.web.token_env, "")
+    return get_secret(settings.web.token_env, "") or ""
 
 
 def _default_runner(settings: Settings) -> AgentRunner:
@@ -188,7 +188,7 @@ def build_app(
     runner = runner if runner is not None else _default_runner(settings)
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
-        log_path=settings.workspace / "approvals.log",
+        log_path=settings.state_dir / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,

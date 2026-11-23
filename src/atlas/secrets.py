@@ -1,0 +1,69 @@
+"""Secret lookup: OS keyring first, ``.env``/environment as a fallback (DESIGN_V2 §1.5).
+
+Values are never logged or echoed — only names and their *source* are ever shown.
+"""
+
+from __future__ import annotations
+
+import os
+
+SERVICE = "atlas"
+
+
+def _keyring():
+    try:
+        import keyring
+
+        return keyring
+    except Exception:  # noqa: BLE001 - keyring is optional at runtime
+        return None
+
+
+def get_secret(name: str | None, default: str | None = None) -> str | None:
+    if not name:
+        return default
+    backend = _keyring()
+    if backend is not None:
+        try:
+            value = backend.get_password(SERVICE, name)
+        except Exception:  # noqa: BLE001 - a locked/missing backend must not break callers
+            value = None
+        if value:
+            return value
+    return os.environ.get(name, default)
+
+
+def set_secret(name: str, value: str) -> None:
+    backend = _keyring()
+    if backend is None:
+        raise RuntimeError(
+            "no keyring backend available; keep the value in ~/.config/atlas/.env instead"
+        )
+    backend.set_password(SERVICE, name, value)
+
+
+def delete_secret(name: str) -> bool:
+    backend = _keyring()
+    if backend is None:
+        return False
+    try:
+        backend.delete_password(SERVICE, name)
+        return True
+    except Exception:  # noqa: BLE001 - missing entry / unsupported backend
+        return False
+
+
+def source_of(name: str | None) -> str | None:
+    """Where a secret would come from: ``"keyring"`` | ``"env"`` | ``None`` (never a value)."""
+    if not name:
+        return None
+    backend = _keyring()
+    if backend is not None:
+        try:
+            if backend.get_password(SERVICE, name):
+                return "keyring"
+        except Exception:  # noqa: BLE001
+            pass
+    if os.environ.get(name):
+        return "env"
+    return None
