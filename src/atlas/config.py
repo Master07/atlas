@@ -37,10 +37,10 @@ def _expand(p: str | Path) -> Path:
 class PolicyConfig(BaseModel):
     mode: Literal["normal", "readonly", "full-auto"] = "normal"
     allow_roots: list[Path] = Field(default_factory=list)
-    # Per-platform default deny pack (DESIGN_V2 §1.6) — secrets, browser profiles, config/state.
-    deny_paths: list[Path] = Field(
-        default_factory=lambda: list(platform.current().default_deny_paths())
-    )
+    # Extra paths to deny, ADDED to the per-platform default pack (DESIGN_V2 §1.6) — they
+    # cannot remove an entry from it. Set deny_paths_replace to use only this list.
+    deny_paths: list[Path] = Field(default_factory=list)
+    deny_paths_replace: bool = False
     auto_approve: list[str] = Field(default_factory=list)
     # Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
     paths: dict[str, Literal["auto", "ask", "deny"]] = Field(default_factory=dict)
@@ -50,6 +50,15 @@ class PolicyConfig(BaseModel):
     security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
     browser_allowlist: list[str] = Field(default_factory=list)  # domains for browser_open/web_fetch; empty = any
     app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
+
+    def effective_deny_paths(self) -> list[Path]:
+        """The platform deny pack ∪ user deny_paths (or just the user list if replacing)."""
+        pack = [] if self.deny_paths_replace else list(platform.current().default_deny_paths())
+        out: list[Path] = []
+        for path in [*pack, *self.deny_paths]:
+            if path not in out:
+                out.append(path)
+        return out
 
 
 class TelegramConfig(BaseModel):

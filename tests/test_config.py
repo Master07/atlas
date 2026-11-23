@@ -21,9 +21,68 @@ def test_example_config_parses_and_keys_are_top_level() -> None:
 def test_default_deny_paths_cover_personal_data() -> None:
     from atlas.config import PolicyConfig
 
-    names = [str(p) for p in PolicyConfig().deny_paths]
+    names = [str(p) for p in PolicyConfig().effective_deny_paths()]
     assert any("Library/Messages" in n for n in names)
     assert any("openclaw" in n for n in names)
+
+
+def test_user_deny_paths_extend_the_pack(tmp_path: Path) -> None:
+    from atlas.config import PolicyConfig
+
+    policy = PolicyConfig(deny_paths=[tmp_path / "private"])
+    names = [str(p) for p in policy.effective_deny_paths()]
+    assert str(tmp_path / "private") in names
+    assert any("openclaw" in n for n in names)  # pack still present
+
+
+def test_deny_paths_replace_drops_the_pack(tmp_path: Path) -> None:
+    from atlas.config import PolicyConfig
+
+    policy = PolicyConfig(deny_paths=[tmp_path / "only"], deny_paths_replace=True)
+    assert policy.effective_deny_paths() == [tmp_path / "only"]
+
+
+def test_merge_keeps_pack_deny_when_user_list_set(tmp_path: Path, monkeypatch) -> None:
+    """A user deny_paths entry must not drop the pack's browser-profile denies (M3)."""
+    import atlas.tools  # noqa: F401
+    from atlas.config import Settings
+    from atlas.safety.policy import decide
+    from atlas.tools import get_tool
+
+    from pathlib import Path as _Path
+
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    settings = Settings(workspace=tmp_path, state_dir=tmp_path / "state")
+    settings.policy.deny_paths = [_Path("/some/user/path")]
+    # A macOS browser profile from the pack is still denied.
+    decision, _ = decide(
+        get_tool("fs_read"),
+        {"path": str(_Path.home() / "Library" / "Messages" / "chat.db")},
+        settings,
+    )
+    assert decision == "deny"
+
+
+def test_replace_drops_pack_deny(tmp_path: Path, monkeypatch) -> None:
+    import atlas.tools  # noqa: F401
+    from atlas.config import Settings
+    from atlas.safety.policy import decide
+    from atlas.tools import get_tool
+
+    from pathlib import Path as _Path
+
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    settings = Settings(
+        workspace=_Path.home(), state_dir=tmp_path / "state"
+    )
+    settings.policy.deny_paths = [tmp_path / "only"]
+    settings.policy.deny_paths_replace = True
+    decision, reason = decide(
+        get_tool("fs_read"),
+        {"path": str(_Path.home() / "Library" / "Messages" / "chat.db")},
+        settings,
+    )
+    assert decision != "deny" or "deny list" not in reason
 
 
 def test_job_approvals_default_off() -> None:
@@ -136,7 +195,7 @@ def test_deny_pack_covers_legacy_and_current_dirs(tmp_path: Path, monkeypatch) -
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
     from atlas.config import PolicyConfig
 
-    names = [str(p) for p in PolicyConfig().deny_paths]
+    names = [str(p) for p in PolicyConfig().effective_deny_paths()]
     assert any(n.endswith("/.config/atlas") for n in names)
     assert any(".local/state/atlas" in n for n in names)
     assert any("Application Support/atlas" in n for n in names)

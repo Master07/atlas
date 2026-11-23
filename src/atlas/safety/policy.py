@@ -375,7 +375,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     except PolicyError as exc:
         return "deny", f"invalid path: {exc}"
 
-    deny_roots = [p for p in (_safe_norm(dp) for dp in settings.policy.deny_paths) if p]
+    deny_roots = [p for p in (_safe_norm(dp) for dp in settings.policy.effective_deny_paths()) if p]
     protected = _protected_paths(settings)
 
     # The deny list always wins, for reads and writes alike.
