@@ -227,3 +227,41 @@ def test_n2_non_recursive_rm_asks(workspace: Settings, command: str) -> None:
 def test_n2_plain_rm_asks(workspace: Settings) -> None:
     decision, _ = decide(get_tool("shell_run"), {"command": "rm /tmp/ws/x"}, workspace)
     assert decision == "ask"
+
+
+# --- N9: gate the effective cwd, even when `cwd` is omitted ------------------
+
+
+def test_n9_omitted_cwd_outside_roots_denied(
+    tmp_path: Path, workspace: Settings, monkeypatch
+) -> None:
+    """Exact N9 repro: no `cwd` arg, launch dir outside roots, include_cwd=false."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    workspace.policy.include_cwd = False
+    decision, reason = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "deny"
+    assert "outside allowed roots" in reason
+
+
+def test_n9_omitted_cwd_on_deny_list_denied(workspace: Settings, monkeypatch) -> None:
+    secrets = workspace.workspace / "secrets"
+    secrets.mkdir()
+    monkeypatch.chdir(secrets)
+    workspace.policy.deny_paths = [secrets]
+    decision, reason = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "deny"
+    assert "deny list" in reason
+
+
+def test_n9_omitted_cwd_inside_workspace_asks(workspace: Settings, monkeypatch) -> None:
+    monkeypatch.chdir(workspace.workspace)
+    workspace.policy.include_cwd = False
+    decision, _ = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "ask"
+
+
+def test_n9_omitted_cwd_defaults_to_ask(workspace: Settings) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "ask"

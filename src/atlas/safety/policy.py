@@ -481,20 +481,22 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         if settings.policy.shell_allowlist and _CMD_SUBST.search(command):
             return "deny", "command substitution not allowed with shell_allowlist"
 
-        # Gate the working directory itself before it can relocate relative tokens.
+        # Gate the effective working directory before it can relocate relative
+        # tokens — the `cwd` arg when given, else the process cwd (N9).
         cwd_arg = args.get("cwd")
-        run_cwd = Path.cwd()
         if cwd_arg:
-            resolved_cwd = _safe_norm(str(cwd_arg))
-            if resolved_cwd is None:
-                return "deny", "invalid path: cwd"
-            if _is_within(resolved_cwd, deny_roots):
-                return "deny", f"path is on the deny list: {resolved_cwd}"
-            if not _is_within(resolved_cwd, roots):
-                return "deny", f"path outside allowed roots: {resolved_cwd}"
             run_cwd = Path(os.path.expanduser(str(cwd_arg)))
             if not run_cwd.is_absolute():
                 run_cwd = Path.cwd() / run_cwd
+        else:
+            run_cwd = Path.cwd()
+        resolved_cwd = _safe_norm(str(run_cwd))
+        if resolved_cwd is None:
+            return "deny", "invalid path: cwd"
+        if _is_within(resolved_cwd, deny_roots):
+            return "deny", f"path is on the deny list: {resolved_cwd}"
+        if not _is_within(resolved_cwd, roots):
+            return "deny", f"path outside allowed roots: {resolved_cwd}"
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.
