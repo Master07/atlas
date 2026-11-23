@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import threading
 
+from ..config import load_settings
 from ..platform import current
 from .base import tool
 
@@ -24,12 +25,15 @@ def _clamp_timeout(timeout: int) -> int:
 
 @tool(
     "shell_run",
-    "Run a shell command and return its output. Gated by the safety policy.",
+    "Run a shell command in the workspace and return its output. Gated by the safety policy.",
     {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run."},
-            "cwd": {"type": "string", "description": "Working directory. Optional."},
+            "cwd": {
+                "type": "string",
+                "description": "Working directory. Optional; defaults to the workspace.",
+            },
             "timeout": {"type": "integer", "default": 30, "description": "Seconds."},
         },
         "required": ["command"],
@@ -38,6 +42,8 @@ def _clamp_timeout(timeout: int) -> int:
 )
 def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     timeout = _clamp_timeout(timeout)
+    if cwd is None:
+        cwd = str(load_settings().workspace)
     sink = _stream_sink
     proc = subprocess.Popen(
         current().shell_argv(command),

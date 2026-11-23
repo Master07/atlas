@@ -389,6 +389,21 @@ def _resolve_token(token: str, cwd: Path) -> Path | None:
     return _safe_norm(expanded)
 
 
+def _effective_cwd(args: dict, settings: Settings) -> Path:
+    """The cwd a `shell_run` executes in: the explicit `cwd` arg, else the workspace.
+
+    Resolved like :meth:`Settings.allowed_roots` so the gate below compares
+    like with like even when the effective platform differs from the host.
+    """
+    cwd_arg = args.get("cwd")
+    if cwd_arg:
+        run_cwd = Path(os.path.expanduser(str(cwd_arg)))
+        if not run_cwd.is_absolute():
+            run_cwd = Path.cwd() / run_cwd
+        return run_cwd.resolve()
+    return Path(settings.workspace).resolve()
+
+
 def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
     """Path-ish tokens in a shell command, resolved against the run cwd.
 
@@ -482,14 +497,8 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             return "deny", "command substitution not allowed with shell_allowlist"
 
         # Gate the effective working directory before it can relocate relative
-        # tokens — the `cwd` arg when given, else the process cwd (N9).
-        cwd_arg = args.get("cwd")
-        if cwd_arg:
-            run_cwd = Path(os.path.expanduser(str(cwd_arg)))
-            if not run_cwd.is_absolute():
-                run_cwd = Path.cwd() / run_cwd
-        else:
-            run_cwd = Path.cwd()
+        # tokens — the `cwd` arg when given, else the workspace (N9).
+        run_cwd = _effective_cwd(args, settings)
         resolved_cwd = _safe_norm(str(run_cwd))
         if resolved_cwd is None:
             return "deny", "invalid path: cwd"
