@@ -278,3 +278,13 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
 | P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend | — |
 
 Order matters: P2 depends on P1's protected-path list; P3 depends on P2's skills API.
+
+---
+
+## 5. Figma
+
+**Atlas Cockpit v2** — https://www.figma.com/design/0RN4PUvJ7CkVvji5nEosy7
+
+- Tokens: `Atlas tokens` collection (Dark + Light modes: bg/*, line/*, text/*, accent/*, risk/*), `Atlas spacing`.
+- Components: `Button` (primary/secondary/ghost/danger), `RiskBadge` (safe/confirm/deny), `NavItem`, `ToolChip` (done/running/denied), `ApprovalCard`.
+- Screens: **Chat — approval pending** (sidebar · thread with tool chips · inline approval with tainted-query highlight · inspector), **Skills — teach a skill** (skill grid · Teach panel with SKILL.md diff and provenance checks).
