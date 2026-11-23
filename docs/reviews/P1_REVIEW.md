@@ -70,3 +70,36 @@ confirmed C1 (its F12), H2 (F5), H3 (F6), M1 (F3/F17), M2 (F7/F8) and L3 (F13) i
 7. **Deny merge (M3)** — user `deny_paths` extend the platform pack.
 8. **Scope (F15/F16)** — move voice/sonos/service items to P4 in `DESIGN_V2.md`, or implement.
 9. Push the branch so the Windows CI job actually runs.
+
+---
+
+## Re-review of fixes (commits 6e49be8..42687ea)
+
+Tests: **406 passed, 1 skipped** (403 + 3 deselected with `-m "not browser"`). Was 247.
+Both Claude and Muse re-ran every original probe; Muse's first run crashed (approval queue full) and was
+re-run with batched probes.
+
+**Fixed (both reviewers agree):** C1/F12, H1, H2/F5, H3/F6, M2/F7, M3, L1, L2 (documented), L3/F13, F1, F2,
+F4, F8, F9, F10, F11, F14, F15/F16 (deferred to P4 in the design doc), F18, F20, F21. Normal commands
+(`git status`, `ls -la`, `python3 script.py`, `grep -rn TODO src/`, `git log > out.txt`) still `ask` — no false denies.
+New `cwd` gate works: `cwd=/etc` → deny (outside roots), `cwd=~/.ssh` → deny, `cd ~/.ssh && cat id_rsa` → deny.
+
+**Partial:** M1/F3/F17 and F19 — original probes now deny, but sibling variants were missed:
+
+| ID | Sev | Where | Repro (verified by Claude with `ATLAS_PLATFORM=win32`) | Fix |
+|---|---|---|---|---|
+| N1 | High | `platform/windows.py:64` | `powershell -enco foo` → ask (also `-encoded`, `-encodedc`) | Accept every prefix of `encodedcommand` from `e` (nested optional chain, like `_RECURSE_FLAG`) |
+| N2 | Med | `safety/policy.py:357` | `rm -f /tmp/ws/x` → deny "rm -rf" — blocks routine cleanup. **Pre-existing** (original `_dangerous_rm` also matched `f`), not a regression | Deny only recursive flags (`r`/`R`/`--recursive`); keep confirm for plain `-f` |
+| N3 | Med | `platform/windows.py:48` | `powershell -ex Bypass` → ask (also `-exe`) | Prefix chain for `executionpolicy` from `ex` |
+| N4 | Med | `platform/windows.py:72` | `Start-Process cmd -Verb:RunAs` → ask (colon syntax); `-Ver RunAs`, `-vb RunAs` → ask | `-(v\|vb\|ve\|ver\|verb)(\s+\|\s*:\s*)RunAs` |
+| N5 | Low | `platform/windows.py:36` | `reg.com delete …`, `cipher.com /w` → ask | `(?:\.(?:exe\|com))?` on every listed binary |
+| N6 | Low | `platform/windows.py:22` | `rd/s C:\x`, `del/s C:\t` → ask; `\| "powershell" -` → ask | Allow glued `/s`; optional quotes around pipe interpreter |
+| N7 | Low | `platform/base.py:103` | `normpath("C:\backup~1.txt")` → PolicyError (false deny on legit names) | Only fail closed on true 8.3 shape (`^[^.]{1,6}~\d+(\.[^.]{0,3})?$`) |
+| N8 | Low | `platform/base.py:73` | XDG dir exists but empty while legacy dir holds config → legacy ignored | Prefer the dir that contains `config.toml`/`.env`; print a migration notice |
+| N9 | Low | `safety/policy.py` (cwd gate) | `cwd` omitted → process cwd isn't gated (`ls` with no cwd → ask even when launch dir is outside roots and `include_cwd=false`) | Gate the effective cwd, not only an explicit arg |
+| — | Info | shell | `cat $(echo ~/.ss)h/id_rsa` → ask. Command substitution can always hide paths; it's denied only when `shell_allowlist` is set. Expected — shell scanning stays best-effort. | Document; recommend `shell_allowlist` for full-auto |
+
+**Verdict:** P1's original findings are closed and the tests now check real allow/deny decisions.
+Fix N1–N4 (small regex changes plus regression tests) before calling the policy layer hardened; N5–N9 can
+ride along. Windows behaviour is still verified only through `ATLAS_PLATFORM=win32` on macOS — push the
+branch so the Windows CI job runs before merging.
