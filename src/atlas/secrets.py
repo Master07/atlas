@@ -36,8 +36,11 @@ def get_secret(name: str | None, default: str | None = None) -> str | None:
 def set_secret(name: str, value: str) -> None:
     backend = _keyring()
     if backend is None:
+        from .config import default_config_dir
+
         raise RuntimeError(
-            "no keyring backend available; keep the value in ~/.config/atlas/.env instead"
+            "no keyring backend available; keep the value in "
+            f"{default_config_dir() / '.env'} instead"
         )
     backend.set_password(SERVICE, name, value)
 

@@ -15,7 +15,7 @@ from rich.table import Table
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
 from atlas.agent.session import SessionStore
-from atlas.config import DEFAULT_CONFIG_DIR, find_config_file, load_settings
+from atlas.config import default_config_dir, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ProviderError, build_client
 from atlas.secrets import get_secret, set_secret, source_of
 from atlas.tools import all_tools, tool_reason
@@ -404,7 +404,7 @@ def doctor() -> None:
             mark = "[green]no key needed[/green]"
         console.print(f"  {name:<10} {mark}")
 
-    env_file = DEFAULT_CONFIG_DIR / ".env"
+    env_file = default_config_dir() / ".env"
     if env_file.exists() and os.name != "nt" and (env_file.stat().st_mode & 0o077):
         console.print(
             f"[yellow]warning[/yellow] {env_file} is group/world-readable "

@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from ..agent import Agent, AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
-from ..config import Settings
+from ..config import Settings, default_config_dir
 from ..providers import build_client
 from ..secrets import get_secret
 from ..tools import all_tools
@@ -174,7 +174,7 @@ def check_web(settings: Settings) -> str | None:
     if not loopback and not _token(settings):
         return (
             "Refusing to bind to a non-loopback host without a token. "
-            f"Set {settings.web.token_env} in ~/.config/atlas/.env, or use 127.0.0.1."
+            f"Set {settings.web.token_env} in {default_config_dir() / '.env'}, or use 127.0.0.1."
         )
     return None
 

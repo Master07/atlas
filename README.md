@@ -29,6 +29,8 @@ uv sync
 uv run playwright install chromium          # browser engine for the browser_* tools
 
 # optional: your own config + keys (Ollama needs none)
+# macOS/Linux: ~/.config/atlas  (honours XDG_CONFIG_HOME)
+# Windows:     %APPDATA%\atlas
 mkdir -p ~/.config/atlas
 cp .env.example ~/.config/atlas/.env        # then edit; chmod 600 ~/.config/atlas/.env
 cp atlas.toml.example ~/.config/atlas/config.toml
@@ -50,7 +52,8 @@ uv run atlas chat
 ```
 
 ## Config
-`~/.config/atlas/config.toml` (or `./atlas.toml`), all optional:
+`config.toml` lives in the platform config dir — `~/.config/atlas` on macOS/Linux
+(`XDG_CONFIG_HOME` honoured) and `%APPDATA%\atlas` on Windows — or `./atlas.toml`. All optional:
 ```toml
 provider = "ollama"        # ollama | openai | grok | gemini | anthropic | lmstudio
 model = "llama3.1"
@@ -117,8 +120,9 @@ and `auto` applies only when every path argument is inside an auto folder (reads
 
 ## Protecting your personal data
 Atlas runs with your user permissions, so treat it like any local tool that can read files:
-- **`deny_paths`** blocks whole locations, even inside allowed roots. Defaults guard `~/.ssh`,
-  `~/.aws`, `~/.gnupg`, `~/.config/atlas`, `~/.openclaw`, and the Messages / Mail / Calendars /
+- **`deny_paths`** adds to the built-in deny pack; it never removes from it. Defaults guard
+  `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.openclaw`, the current **and** legacy config/state dirs
+  (including `~/.config/atlas` and `~/.local/state/atlas`), and the Messages / Mail / Calendars /
   AddressBook stores. Add anything else you consider private.
 - **Personal-data tools are `confirm`** — `imessage_chats/history`, `things_search`, and
   `reminder_list` ask first (Telegram/web via approval cards; scheduled jobs can queue one with
@@ -127,6 +131,7 @@ Atlas runs with your user permissions, so treat it like any local tool that can 
 - **macOS permissions (TCC):** grant Full Disk Access only if you want the message/Things tools, and
   Microphone only for voice. Revoke in System Settings → Privacy & Security when done.
 - **Secrets:** keep API keys in `~/.config/atlas/.env` (chmod 600); the deny-list already covers it.
+  `atlas secrets set` stores them in the OS keyring instead (preferred).
 - **Memory/logs can contain personal content** (`workspace/memory`, `jobs.log`, `security-log.jsonl`).
   Keep the workspace out of cloud sync (iCloud/Dropbox) if that matters, and prune logs periodically.
 - **Run a local model (Ollama)** if you don't want prompts leaving the machine — a hosted provider
@@ -193,7 +198,8 @@ Off by default — it's a remote-control surface, so it needs explicit setup:
 
 1. Create a bot with **@BotFather**. (Don't reuse the token another poller uses — e.g. your
    OpenClaw bot; two processes can't poll the same token.)
-2. Add the token to `~/.config/atlas/.env`: `TELEGRAM_BOT_TOKEN=123456:ABC...`
+2. Add the token to the config dir's `.env` (`~/.config/atlas/.env` on macOS/Linux,
+   `%APPDATA%\atlas\.env` on Windows) or run `atlas secrets set TELEGRAM_BOT_TOKEN`:
 3. Get your **numeric** Telegram user id (message @userinfobot) and allowlist it:
    ```toml
    [telegram]

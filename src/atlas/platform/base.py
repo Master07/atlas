@@ -21,6 +21,55 @@ PlatformName = Literal["darwin", "win32", "linux"]
 APP_NAME = "atlas"
 
 
+def _host_name() -> PlatformName:
+    if sys.platform.startswith("darwin"):
+        return "darwin"
+    if sys.platform.startswith("win"):
+        return "win32"
+    return "linux"
+
+
+def effective_platform() -> PlatformName:
+    """The platform the policy layer should reason about (``ATLAS_PLATFORM`` override)."""
+    name = os.environ.get("ATLAS_PLATFORM", "").strip()
+    if name in ALL_PLATFORMS:
+        return name  # type: ignore[return-value]
+    return _host_name()
+
+
+# --- Config / state locations -------------------------------------------------
+# macOS and Linux keep the XDG-style paths Atlas has always used; platformdirs is
+# only the primary source on Windows. An earlier (P1) build moved macOS config and
+# state to ~/Library/Application Support/atlas, so an existing legacy directory
+# still wins when the XDG one is absent.
+
+def _xdg_config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".config"
+    return root / APP_NAME
+
+
+def _xdg_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME")
+    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
+    return root / APP_NAME
+
+
+def _platformdirs_config_dir() -> Path:
+    return Path(user_config_dir(APP_NAME))
+
+
+def _platformdirs_state_dir() -> Path:
+    return Path(user_state_dir(APP_NAME))
+
+
+def _prefer_existing(primary: Path, legacy: Path) -> Path:
+    """Use ``primary`` unless it is missing and ``legacy`` exists (old installs)."""
+    if primary.exists() or not legacy.exists():
+        return primary
+    return legacy
+
+
 class PolicyError(ValueError):
     """A path (or argument) that is rejected outright by the policy layer."""
 
@@ -110,6 +159,7 @@ class Platform(Protocol):
     def config_dir(self) -> Path: ...
     def state_dir(self) -> Path: ...
     def data_dir(self) -> Path: ...
+    def config_state_dirs(self) -> list[Path]: ...
     def default_deny_paths(self) -> list[Path]: ...
     def shell_argv(self, command: str) -> list[str]: ...
     def dangerous_shell_patterns(self) -> list[tuple[re.Pattern[str], str]]: ...
@@ -124,16 +174,40 @@ class BasePlatform:
     name: PlatformName = "linux"
 
     def config_dir(self) -> Path:
-        return Path(user_config_dir(APP_NAME))
+        primary = _platformdirs_config_dir() if self.name == "win32" else _xdg_config_dir()
+        legacy = _xdg_config_dir() if self.name == "win32" else _platformdirs_config_dir()
+        return _prefer_existing(primary, legacy)
 
     def state_dir(self) -> Path:
-        return Path(user_state_dir(APP_NAME))
+        primary = _platformdirs_state_dir() if self.name == "win32" else _xdg_state_dir()
+        legacy = _xdg_state_dir() if self.name == "win32" else _platformdirs_state_dir()
+        return _prefer_existing(primary, legacy)
 
     def data_dir(self) -> Path:
-        return Path(user_data_dir(APP_NAME))
+        if self.name == "win32":
+            return Path(user_data_dir(APP_NAME))
+        base = os.environ.get("XDG_DATA_HOME")
+        root = Path(base).expanduser() if base else Path.home() / ".local" / "share"
+        return root / APP_NAME
+
+    def config_state_dirs(self) -> list[Path]:
+        """Every config/state directory Atlas may use, current and legacy."""
+        candidates = [
+            self.config_dir(),
+            self.state_dir(),
+            _xdg_config_dir(),
+            _xdg_state_dir(),
+            _platformdirs_config_dir(),
+            _platformdirs_state_dir(),
+        ]
+        out: list[Path] = []
+        for path in candidates:
+            if path not in out:
+                out.append(path)
+        return out
 
     def default_deny_paths(self) -> list[Path]:
-        return [Path(p) for p in COMMON_DENY] + [self.config_dir(), self.state_dir()]
+        return [Path(p) for p in COMMON_DENY] + self.config_state_dirs()
 
     def shell_argv(self, command: str) -> list[str]:
         return ["/bin/sh", "-c", command]

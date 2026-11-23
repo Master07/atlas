@@ -10,13 +10,24 @@ from pydantic import BaseModel, Field
 
 from . import platform
 
-DEFAULT_CONFIG_DIR = platform.current().config_dir()
-DEFAULT_STATE_DIR = platform.current().state_dir()
-# Not hard-coded: use the legacy path if it already exists, else the per-user data dir.
-_LEGACY_WORKSPACE = Path.home() / "CommandCode" / "atlas" / "workspace"
-DEFAULT_WORKSPACE = (
-    _LEGACY_WORKSPACE if _LEGACY_WORKSPACE.exists() else platform.current().data_dir() / "workspace"
-)
+
+def default_config_dir() -> Path:
+    return platform.current().config_dir()
+
+
+def default_state_dir() -> Path:
+    return platform.current().state_dir()
+
+
+def _default_workspace() -> Path:
+    # Not hard-coded: use the legacy path if it already exists, else the per-user data dir.
+    legacy = Path.home() / "CommandCode" / "atlas" / "workspace"
+    return legacy if legacy.exists() else platform.current().data_dir() / "workspace"
+
+
+DEFAULT_CONFIG_DIR = default_config_dir()
+DEFAULT_STATE_DIR = default_state_dir()
+DEFAULT_WORKSPACE = _default_workspace()
 
 
 def _expand(p: str | Path) -> Path:
@@ -89,8 +100,8 @@ class Settings(BaseModel):
     model: str = "llama3.1"
     temperature: float = 0.2
     max_turns: int = 12
-    workspace: Path = DEFAULT_WORKSPACE
-    state_dir: Path = DEFAULT_STATE_DIR
+    workspace: Path = Field(default_factory=_default_workspace)
+    state_dir: Path = Field(default_factory=default_state_dir)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     memory_autolog: bool = True
@@ -134,14 +145,15 @@ def find_config_file() -> Path | None:
     if env:
         p = Path(os.path.expanduser(env))
         return p if p.exists() else None
-    for candidate in (DEFAULT_CONFIG_DIR / "config.toml", Path.cwd() / "atlas.toml"):
+    config_dir = default_config_dir()
+    for candidate in (config_dir / "config.toml", Path.cwd() / "atlas.toml"):
         if candidate.exists():
             return candidate
     return None
 
 
 def load_settings() -> Settings:
-    load_dotenv(DEFAULT_CONFIG_DIR / ".env")
+    load_dotenv(default_config_dir() / ".env")
     load_dotenv()
 
     data: dict = {}

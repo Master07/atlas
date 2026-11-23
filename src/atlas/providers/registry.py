@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import httpx
 
+from ..config import default_config_dir
 from ..secrets import get_secret
 from .anthropic import AnthropicClient
 from .base import LLMClient
@@ -66,7 +67,7 @@ def build_client(
         if not api_key:
             raise ProviderError(
                 f"Provider {provider!r} needs {spec['api_key_env']} set "
-                f"(keyring via `atlas secrets set`, or ~/.config/atlas/.env)."
+                f"(keyring via `atlas secrets set`, or {default_config_dir() / '.env'})."
             )
 
     if spec["kind"] == "anthropic":

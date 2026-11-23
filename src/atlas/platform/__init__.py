@@ -17,6 +17,8 @@ from .base import (
     BasePlatform,
     Platform,
     PolicyError,
+    _host_name,
+    effective_platform,
     normpath,
 )
 from .linux import LinuxPlatform
@@ -41,16 +43,9 @@ __all__ = [
     "PolicyError",
     "WindowsPlatform",
     "current",
+    "effective_platform",
     "normpath",
 ]
-
-
-def _host_name() -> str:
-    if sys.platform.startswith("darwin"):
-        return "darwin"
-    if sys.platform.startswith("win"):
-        return "win32"
-    return "linux"
 
 
 def current() -> Platform:
