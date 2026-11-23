@@ -100,7 +100,10 @@ def _expand_short_name(s: str) -> str:
     return s
 
 
-_SHORT_NAME = re.compile(r"~\d")
+# True 8.3 short-name shape only (N7): 1-6 chars, `~digits`, optional short
+# extension. Anything else containing `~` (long prefixes, long extensions,
+# dots, no digits) is a legitimate long name and must not fail closed.
+_SHORT_NAME = re.compile(r"^[^.~]{1,6}~\d+(\.[^.]{0,3})?$")
 
 
 def _normpath_windows(s: str) -> PurePath:
@@ -127,7 +130,7 @@ def _normpath_windows(s: str) -> PurePath:
             cleaned.append(component)
             continue
         stripped = component.rstrip(" .")  # Windows aliases MEMORY.md. / 'MEMORY.md '
-        if _SHORT_NAME.search(stripped):
+        if _SHORT_NAME.match(stripped):
             # 8.3 name that could not be expanded above: fail closed.
             raise PolicyError("unexpanded 8.3 short name")
         cleaned.append(stripped)

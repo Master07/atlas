@@ -113,3 +113,41 @@ def test_windows_traversal_resolves() -> None:
 def test_long_name_expanded_on_real_windows() -> None:
     # GetLongPathNameW only exists on a real Windows host.
     assert normpath(r"C:\PROGRA~1").name
+
+
+# --- N7: only true 8.3 shape fails closed -------------------------------------
+
+
+@pytest.mark.usefixtures("win32")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"C:\PROGRA~1\thing",
+        r"C:\DOCUME~2.TXT",
+        # Exact N7 repro: still fails closed — `backup~1.txt` IS true 8.3 shape
+        # (6-char prefix, ~1, 3-char extension), so failing closed is correct.
+        r"C:\backup~1.txt",
+    ],
+)
+def test_n7_true_83_shape_fails_closed(raw: str) -> None:
+    with pytest.raises(PolicyError):
+        normpath(raw)
+
+
+@pytest.mark.usefixtures("win32")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        r"C:\averylongprefix~1.txt",  # prefix longer than 6 chars
+        r"C:\data~1.backup",  # extension longer than 3 chars
+        r"C:\my.report~2.txt",  # dot inside the prefix
+        r"C:\report~final.txt",  # no digits after ~
+    ],
+)
+def test_n7_non_83_tilde_names_allowed(raw: str) -> None:
+    assert normpath(raw).name == raw.rsplit("\\", 1)[-1].lower()
+
+
+@pytest.mark.usefixtures("win32")
+def test_n7_plain_name_allowed() -> None:
+    assert normpath(r"C:\Users\bob\notes.txt").name == "notes.txt"
