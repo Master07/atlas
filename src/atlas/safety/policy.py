@@ -47,10 +47,6 @@ _WRITES_PATH = frozenset(
 )
 
 
-def _norm(path: str | Path) -> Path:
-    return normpath(path)
-
-
 def _is_within(path: Path, roots: list[Path]) -> bool:
     """Compare normalised path parts, not raw strings (handles case/UNC/junctions)."""
     try:
@@ -273,7 +269,6 @@ def _segments(tokens: list[str]) -> list[list[str]]:
 def _program_index(tokens: list[str]) -> int | None:
     """Index of the program each segment runs, skipping fd redirect targets and wrappers."""
     i, n = 0, len(tokens)
-    seen_wrapper = False
     while i < n:
         token = tokens[i]
         if _is_redirect(token):
@@ -287,7 +282,6 @@ def _program_index(tokens: list[str]) -> int | None:
             continue
         name = _program_name(token)
         if name in _WRAPPERS:
-            seen_wrapper = True
             i += 1
             # `env -i FOO=bar`, `time -p`, `command -v`: skip the wrapper's own options
             while i < n and tokens[i].startswith("-"):
