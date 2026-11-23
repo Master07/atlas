@@ -347,17 +347,20 @@ def _shell_programs(command: str) -> list[str]:
 
 
 def _dangerous_rm(command: str) -> str | None:
-    """Detect rm with recursive/force flags, including `-R`, long flags and `.exe`."""
-    label = "recursive/force delete (rm -rf)"
+    """Detect rm with recursive flags: short flags containing r/R, or --recursive.
+
+    Plain `rm -f` / `rm --force` is routine cleanup and goes back to confirm (N2).
+    """
+    label = "recursive delete (rm -rf)"
     for segment in _segments(_tokenize(command)):
         idx = _program_index(segment)
         if idx is None or _program_name(segment[idx]) != "rm":
             continue
         for token in segment[idx + 1 :]:
-            if token in {"--recursive", "--force"}:
+            if token == "--recursive":
                 return label
             if token.startswith("-") and not token.startswith("--"):
-                if "r" in token.lower() or "f" in token.lower():
+                if "r" in token.lower():
                     return label
     return None
 

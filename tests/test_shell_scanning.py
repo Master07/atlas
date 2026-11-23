@@ -189,3 +189,41 @@ def test_env_assignment_before_program_skipped(workspace: Settings) -> None:
         get_tool("shell_run"), {"command": "FOO=bar ls -la"}, workspace
     )
     assert decision == "ask"
+
+
+# --- N2: _dangerous_rm denies only recursive deletes -------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/ws/x",
+        "rm -fr /tmp/ws/x",
+        "rm -R /tmp/ws/x",
+        "rm -r -f /tmp/ws/x",
+        "rm --recursive /tmp/ws/x",
+        "rm -r /tmp/ws/x",
+    ],
+)
+def test_n2_recursive_rm_still_denied(workspace: Settings, command: str) -> None:
+    decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
+    assert decision == "deny", command
+    assert "rm -rf" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -f /tmp/ws/x",  # exact N2 repro: routine cleanup goes back to confirm
+        "rm --force /tmp/ws/x",
+        "rm -f /tmp/ws/a /tmp/ws/b",
+    ],
+)
+def test_n2_non_recursive_rm_asks(workspace: Settings, command: str) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": command}, workspace)
+    assert decision == "ask", command
+
+
+def test_n2_plain_rm_asks(workspace: Settings) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": "rm /tmp/ws/x"}, workspace)
+    assert decision == "ask"
