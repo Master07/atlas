@@ -10,6 +10,22 @@ from .base import BasePlatform, COMMON_DANGEROUS
 # Windows-specific hard-deny shell patterns (DESIGN_V2 §1.4). Matched against a
 # normalised command: backtick escapes stripped and `.exe`/`.com` tolerated on programs.
 _WIN_PROGRAM = r"(?<![\w.-]){name}(?:\.(?:exe|com))?\b"
+# Suffix every Windows binary in the pack accepts (N5).
+_WIN_SUFFIX = r"(?:\.(?:exe|com))?"
+
+
+def _prefix_alternation(word: str, min_len: int = 1) -> str:
+    """Alternation of every leading substring of ``word`` from length ``min_len`` up.
+
+    PowerShell accepts any unambiguous parameter prefix, so ``-EncodedCommand`` can
+    be spelled ``-e``, ``-en``, ``-enc``, … — generate the list so it can't drift.
+    """
+    return "|".join(word[:i] for i in range(min_len, len(word) + 1))
+
+
+_ENCODED_PREFIXES = _prefix_alternation("encodedcommand", 1)  # e|en|enc|…|encodedcommand
+_EXECPOL_PREFIXES = _prefix_alternation("executionpolicy", 2)  # ex|exe|…|executionpolicy
+_VERB_PREFIXES = _prefix_alternation("verb", 1)  # v|ve|ver|verb
 
 # Recursive-delete: rm aliases with any unambiguous -Recurse prefix, or /s (with or
 # without a space, e.g. `/s`, `/s/q`).
@@ -19,8 +35,8 @@ _RECURSE_FLAG = r"(?:-(?:r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?)|/s)\b"
 WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            rf"(?<![\w.-])(?:{_RECURSE_PROGRAMS})(?:\.(?:exe|com))?\b[^\n]*"
-            rf"(?:^|\s){_RECURSE_FLAG}",
+            # Glued cmd-style `/s` (`rd/s`) or a spaced `-Recurse…`/`/s` flag later on.
+            rf"(?<![\w.-])(?:{_RECURSE_PROGRAMS}){_WIN_SUFFIX}(?:/s\b|\b[^\n]*(?:^|\s){_RECURSE_FLAG})",
             re.IGNORECASE,
         ),
         "recursive delete",
@@ -33,20 +49,31 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(_WIN_PROGRAM.format(name="diskpart"), re.IGNORECASE), "disk partitioning"),
     (re.compile(_WIN_PROGRAM.format(name="bcdedit"), re.IGNORECASE), "boot configuration edit"),
     (
-        re.compile(r"(?<![\w.-])vssadmin(?:\.exe)?\b[^\n]*\bdelete\b", re.IGNORECASE),
+        re.compile(
+            rf"(?<![\w.-])vssadmin{_WIN_SUFFIX}\b[^\n]*\bdelete\b", re.IGNORECASE
+        ),
         "shadow copy delete",
     ),
     (
-        re.compile(r"(?<![\w.-])wbadmin(?:\.exe)?\b[^\n]*\bdelete\b", re.IGNORECASE),
+        re.compile(
+            rf"(?<![\w.-])wbadmin{_WIN_SUFFIX}\b[^\n]*\bdelete\b", re.IGNORECASE
+        ),
         "backup delete",
     ),
-    (re.compile(r"(?<![\w.-])cipher(?:\.exe)?\b\s+/w", re.IGNORECASE), "free-space wipe (cipher /w)"),
-    (re.compile(r"(?<![\w.-])reg(?:\.exe)?\b\s+delete\b", re.IGNORECASE), "registry delete"),
     (
-        # `Set-ExecutionPolicy Bypass` or the parameter form `-ExecutionPolicy Bypass`
-        # (unambiguous prefix `-Exec…` accepted, e.g. `-Exec Bypass`).
+        re.compile(rf"(?<![\w.-])cipher{_WIN_SUFFIX}\b\s+/w", re.IGNORECASE),
+        "free-space wipe (cipher /w)",
+    ),
+    (
+        re.compile(rf"(?<![\w.-])reg{_WIN_SUFFIX}\b\s+delete\b", re.IGNORECASE),
+        "registry delete",
+    ),
+    (
+        # The parameter form `-ExecutionPolicy Bypass` (any prefix from `-ex`,
+        # space or colon separator, `Bypass` or `Unrestricted`). The `Set-` cmdlet
+        # form is covered by the `Set-ExecutionPolicy` rule below.
         re.compile(
-            r"(?<![\w.-])(?:Set-|-)exec[a-z]*\b[^\n]*\bBypass\b",
+            rf"(?<![\w.-])-(?:{_EXECPOL_PREFIXES})(?:\s*:\s*|\s+)(?:Bypass|Unrestricted)\b",
             re.IGNORECASE,
         ),
         "execution policy bypass",
@@ -61,15 +88,19 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?<![\w.-])(?:powershell|pwsh)(?:\.exe)?\b[^\n]*"
-            r"(?:^|\s)-(?:e|ec|en|enc|encodedcommand)\b",
+            rf"(?<![\w.-])(?:powershell|pwsh){_WIN_SUFFIX}\b[^\n]*"
+            # `ec` is not a true prefix but was historically matched; keep denying.
+            rf"(?:^|\s)-(?:{_ENCODED_PREFIXES}|ec)\b",
             re.IGNORECASE,
         ),
         "encoded command",
     ),
     (
         re.compile(
-            r"(?<![\w.-])Start-Process\b[^\n]*\s-(?:v|ve|verb)\s+RunAs\b",
+            # Every `-Verb` prefix from `-v`, plus the `-vb` alias; space or colon
+            # separator; `RunAs` quoted or not.
+            rf"(?<![\w.-])Start-Process\b[^\n]*\s-(?:{_VERB_PREFIXES}|vb)"
+            r"(?:\s*:\s*|\s+)[\"']?RunAs\b[\"']?",
             re.IGNORECASE,
         ),
         "privilege escalation (Start-Process -Verb RunAs)",
@@ -83,7 +114,7 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\|\s*(?:[^\s|]*[\\/])?(?:powershell|pwsh|cmd)(?:\.exe)?\b",
+            rf"\|\s*[\"']?(?:[^\s|]*[\\/])?(?:powershell|pwsh|cmd){_WIN_SUFFIX}\b[\"']?",
             re.IGNORECASE,
         ),
         "pipe-to-shell (powershell/pwsh/cmd)",
