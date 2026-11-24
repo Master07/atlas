@@ -54,16 +54,27 @@ def coerce_inputs(skill: Skill, raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+#: Unicode quotes PowerShell treats as string delimiters: a value holding
+#: one would close the single-quoted string early, so win32 rejects them.
+_WIN_QUOTE_CHARS = frozenset("\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f")
+
+
 def quote_shell_value(value: str, platform_name: str) -> str:
     """Quote one substituted value for ``shell_run.command``.
 
     POSIX uses :func:`shlex.quote`; win32 uses a PowerShell single-quoted
     string with ``'`` doubled. A value containing a newline or NUL is rejected
-    outright — it can never be quoted safely into one command line.
+    outright — it can never be quoted safely into one command line — as is a
+    value containing a Unicode quote on win32.
     """
     if "\n" in value or "\r" in value or "\0" in value:
         raise SkillError("a value with a newline or NUL cannot go into shell_run")
     if platform_name == "win32":
+        if any(char in _WIN_QUOTE_CHARS for char in value):
+            raise SkillError(
+                "a value with a Unicode quote (U+2018-U+201F) cannot go "
+                "into shell_run on Windows: PowerShell would close the string early"
+            )
         return "'" + value.replace("'", "''") + "'"
     return shlex.quote(value)
 

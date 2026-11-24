@@ -32,6 +32,31 @@ def test_newline_and_nul_rejected(platform: str, bad: str) -> None:
         quote_shell_value(bad, platform)
 
 
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u2018",
+        "\u2019",
+        "\u201a",
+        "\u201b",
+        "\u201c",
+        "\u201d",
+        "\u201e",
+        "\u201f",
+    ],
+)
+def test_win32_rejects_unicode_quotes(char: str) -> None:
+    """PowerShell treats U+2018-U+201F as quotes, so the string would close early."""
+    with pytest.raises(SkillError, match="Unicode quote"):
+        quote_shell_value(f"a{char}b", "win32")
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_posix_accepts_unicode_quotes(platform: str) -> None:
+    """POSIX shells give these no special meaning, so shlex quoting is safe."""
+    assert quote_shell_value("a\u2019b", platform) == shlex.quote("a\u2019b")
+
+
 def _skill():
     return build_skill(
         "echoer",
