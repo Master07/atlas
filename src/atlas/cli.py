@@ -283,7 +283,15 @@ def skills_list() -> None:
     """List taught skills: version, enabled, availability, triggers."""
     from atlas.skills.store import SkillStore
 
-    skills = SkillStore(load_settings()).list_skills()
+    store = SkillStore(load_settings())
+    state_error = store.state_error()
+    if state_error is not None:
+        console.print(
+            f"[red]warning:[/red] {escape(state_error)} "
+            "(every skill reads as disabled until it is fixed; "
+            "the next enable/disable moves it aside)",
+        )
+    skills = store.list_skills()
     if not skills:
         console.print("No skills yet. Run [bold]atlas teach[/bold] to create one.")
         return
@@ -812,15 +820,22 @@ def doctor() -> None:
 
     from atlas.skills.store import SkillStore
 
+    store = SkillStore(settings)
     try:
-        found_skills = SkillStore(settings).list_skills()
+        found_skills = store.list_skills()
     except OSError:
         found_skills = []
+    try:
+        state_error = store.state_error()
+    except OSError:
+        state_error = "corrupt skills.json: cannot be read"
     malformed = [s for s in found_skills if s.error is not None]
     enabled = sum(1 for s in found_skills if s.enabled and s.error is None)
     console.print(
         f"\nskills      : [cyan]{len(found_skills)} taught ({enabled} enabled)[/cyan]"
     )
+    if state_error is not None:
+        console.print(f"  [red]state:[/red] {escape(state_error)}")
     for skill in malformed:
         console.print(
             f"  [yellow]malformed {skill.name}/SKILL.md:[/yellow] "

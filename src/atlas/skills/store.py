@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -366,25 +367,74 @@ class SkillStore:
         return self.save(old)
 
     # --- enabled state (state dir, not frontmatter) ----------------------
-    def _read_state(self) -> dict:
+    def _load_state(self) -> tuple[dict, str | None]:
+        """The skills.json state plus a corruption description (None when fine).
+
+        A missing file means "no toggles yet" (not corrupt). Anything else that
+        stops the state from being established — a parse error, an unexpected
+        shape, an unreadable file — fails closed: every skill reads as disabled
+        until :meth:`set_enabled` quarantines the file aside.
+        """
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
-            return {}
-        return data if isinstance(data, dict) else {}
+            text = self.state_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, UnicodeDecodeError) as exc:
+            return {}, f"corrupt skills.json: cannot be read: {exc}"
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return {}, f"corrupt skills.json: invalid JSON: {exc}"
+        if not isinstance(data, dict):
+            return {}, "corrupt skills.json: top level must be an object"
+        if not isinstance(data.get("disabled", {}), dict):
+            return {}, "corrupt skills.json: 'disabled' must be an object"
+        return data, None
+
+    def state_error(self) -> str | None:
+        """Why the enabled-state file cannot be trusted, or None when it can."""
+        with exclusive_lock(self.state_path.with_suffix(".lock")):
+            return self._load_state()[1]
 
     def is_enabled(self, name: str) -> bool:
-        """Skills are enabled once approved, so unknown names default to enabled."""
+        """Skills are enabled once approved, so unknown names default to enabled.
+
+        A corrupt state file disables every skill until it is quarantined.
+        """
         with exclusive_lock(self.state_path.with_suffix(".lock")):
-            disabled = self._read_state().get("disabled", {})
+            state, error = self._load_state()
+        if error is not None:
+            return False
+        disabled = state.get("disabled", {})
         if not isinstance(disabled, dict):
-            return True
+            return False  # unreachable (_load_state rejects it); fail closed anyway
         return not disabled.get(name, False)
+
+    def _quarantine_state(self) -> None:
+        """Move a corrupt skills.json aside; never silently overwrite it.
+
+        Must be called holding the state lock.
+        """
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        target = self.state_path.with_name(f"{STATE_FILENAME}.corrupt-{stamp}")
+        counter = 0
+        while target.exists():
+            counter += 1
+            target = self.state_path.with_name(
+                f"{STATE_FILENAME}.corrupt-{stamp}-{counter}"
+            )
+        try:
+            os.replace(self.state_path, target)
+        except FileNotFoundError:
+            pass  # removed under us; nothing left to quarantine
 
     def set_enabled(self, name: str, enabled: bool) -> None:
         self.skill_path(name)  # validates the name shape
         with exclusive_lock(self.state_path.with_suffix(".lock")):
-            state = self._read_state()
+            state, error = self._load_state()
+            if error is not None:
+                self._quarantine_state()
+                state = {}
             disabled = state.get("disabled", {})
             if not isinstance(disabled, dict):
                 disabled = {}
