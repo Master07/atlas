@@ -351,6 +351,49 @@ def test_parse_still_allows_anchors_without_duplicates() -> None:
     assert set(skill.inputs) == {"a", "b"}
 
 
+def test_n7_merge_override_in_inputs_is_accepted() -> None:
+    skill = parse(
+        "---\nname: x\ndescription: d\nversion: 1\n"
+        "inputs:\n"
+        "  a: &s {type: string}\n"
+        "  b:\n"
+        "    <<: *s\n"
+        "    type: number\n"
+        "---\n"
+    )
+    assert skill.inputs["b"].type == "number"
+    assert skill.inputs["b"].default is None
+
+
+def test_n7_merge_override_in_step_args_is_accepted() -> None:
+    skill = parse(
+        "---\nname: x\ndescription: d\nversion: 1\n"
+        "steps:\n"
+        "  - tool: fs_read\n"
+        "    args: &a\n"
+        "      path: x\n"
+        "  - tool: fs_read\n"
+        "    args:\n"
+        "      <<: *a\n"
+        "      path: y\n"
+        "---\n"
+    )
+    assert skill.steps[1].args == {"path": "y"}
+
+
+def test_n7_real_duplicate_in_step_args_is_rejected() -> None:
+    with pytest.raises(SkillError, match="duplicate"):
+        parse(
+            "---\nname: x\ndescription: d\nversion: 1\n"
+            "steps:\n"
+            "  - tool: fs_read\n"
+            "    args:\n"
+            "      path: a\n"
+            "      path: b\n"
+            "---\n"
+        )
+
+
 def test_substitute_fills_from_inputs_and_save_as() -> None:
     out = substitute(
         "from {{since}} got {{commits}} ({{count}})",

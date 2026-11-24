@@ -44,19 +44,32 @@ def _construct_mapping_no_duplicates(loader: _StrictLoader, node: yaml.MappingNo
     """Build a mapping, raising :class:`yaml.YAMLError` on a duplicate key.
 
     Generator-style like the stdlib constructor it replaces, so anchored and
-    recursive structures behave exactly as they do under ``safe_load``.
+    recursive structures behave exactly as they do under ``safe_load``. The
+    duplicate check runs on the keys as written, before ``<<`` merges expand:
+    a merge override (the same key merged and explicit) is valid YAML and is
+    accepted, with the explicit value winning as usual. ``<<`` keys are
+    directives, not data, so repeats of ``<<`` itself are not duplicates.
     """
+    seen: set = set()
+    for key_node, _value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            duplicate = key in seen
+        except TypeError:
+            raise yaml.YAMLError(f"invalid frontmatter key {key!r}")
+        if duplicate:
+            raise yaml.YAMLError(f"duplicate frontmatter key {key!r}")
+        try:
+            seen.add(key)
+        except TypeError:
+            raise yaml.YAMLError(f"invalid frontmatter key {key!r}")
     loader.flatten_mapping(node)
     mapping: dict = {}
     yield mapping
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=True)
-        try:
-            seen = key in mapping
-        except TypeError:
-            raise yaml.YAMLError(f"invalid frontmatter key {key!r}")
-        if seen:
-            raise yaml.YAMLError(f"duplicate frontmatter key {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=False)
 
 
