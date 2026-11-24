@@ -33,7 +33,7 @@ class ScheduledJob:
     instruction: str
 
 
-def _make_agent(settings: Settings, confirm_fn=None) -> Agent:
+def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> Agent:
     from .tools import all_tools  # importing registers the built-in tools
 
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
@@ -45,7 +45,20 @@ def _make_agent(settings: Settings, confirm_fn=None) -> Agent:
         all_tools(),
         echo=lambda _line: None,
         confirm_fn=confirm_fn or (lambda _question: False),
+        confirm_detail_fn=confirm_detail_fn,
     )
+
+
+def _job_agent(settings: Settings) -> Agent:
+    """The scheduler's agent. With job_approvals on, a confirm-level tool queues a
+    job approval and waits for it; otherwise it is declined (C5).
+
+    job_confirm needs the whole Confirmation (tool, args, reason), so it must be
+    the agent's confirm_detail_fn: confirm_fn only gets the question string.
+    """
+    if settings.job_approvals:
+        return _make_agent(settings, confirm_detail_fn=lambda conf: job_confirm(settings, conf))
+    return _make_agent(settings)
 
 
 def heartbeat_prompt(settings: Settings) -> str:
@@ -162,8 +175,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
     from apscheduler.triggers.interval import IntervalTrigger
 
     if agent is None:
-        confirm = (lambda conf: job_confirm(settings, conf)) if settings.job_approvals else None
-        agent = _make_agent(settings, confirm)
+        agent = _job_agent(settings)
         agent.new_session()
     runner = AgentRunner(agent)
     scheduler = BlockingScheduler()
