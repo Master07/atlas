@@ -27,8 +27,12 @@ _ENCODED_PREFIXES = _prefix_alternation("encodedcommand", 1)  # e|en|enc|…|enc
 _EXECPOL_PREFIXES = _prefix_alternation("executionpolicy", 2)  # ex|exe|…|executionpolicy
 _VERB_PREFIXES = _prefix_alternation("verb", 1)  # v|ve|ver|verb
 # Gap between a program token and its flag, staying within one command segment:
-# `;`, `&` (covering `&&`), `|` and newline all start a new segment (R2).
-_SEGMENT_GAP = r"[^|;&\n]*"
+# `;`, `&` (covering `&&`), `|` and newline all start a new segment (R2) — but a
+# separator inside quotes is a literal argument character, not a boundary, so the
+# gap steps over `"..."` / `'...'` strings whole (R2 follow-up). Over-approximation:
+# a flag-shaped string inside quotes (e.g. `powershell "; -ex Bypass"`) now denies.
+# Fail-closed on pathological input is the safe direction.
+_SEGMENT_GAP = r'''(?:"[^"\n]*"|'[^'\n]*'|[^|;&\n"'])*'''
 
 # Recursive-delete: rm aliases with any unambiguous -Recurse prefix, or /s (with or
 # without a space, e.g. `/s`, `/s/q`).

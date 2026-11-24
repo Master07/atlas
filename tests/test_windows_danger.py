@@ -478,3 +478,26 @@ def test_r2_runas_flag_after_separator_asks(command: str) -> None:
 )
 def test_r2_same_segment_flags_still_denied(command: str) -> None:
     assert _decide(command)[0] == "deny", command
+
+
+# --- R2 follow-up: quoted separators must not reopen the bypass ---------------
+# A `;`/`&`/`|` inside quotes is a literal argument character, not a command
+# separator, so the gap steps over quoted strings whole and the flag still denies.
+
+
+@pytest.mark.parametrize("quoted", ['"a;b"', "'a&b'", '"x|y"'])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "powershell -c {q} -EncodedCommand x",
+        "powershell -c {q} -ex Bypass",
+        'Start-Process calc -FilePath {q} -Verb RunAs',
+    ],
+)
+def test_r2fix_quoted_separator_before_flag_denied(template: str, quoted: str) -> None:
+    command = template.format(q=quoted)
+    assert _decide(command)[0] == "deny", command
+
+
+def test_r2fix_exact_repro_denied() -> None:
+    assert _decide('powershell -c "a;b" -EncodedCommand x')[0] == "deny"
