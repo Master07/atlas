@@ -26,6 +26,9 @@ def _prefix_alternation(word: str, min_len: int = 1) -> str:
 _ENCODED_PREFIXES = _prefix_alternation("encodedcommand", 1)  # e|en|enc|…|encodedcommand
 _EXECPOL_PREFIXES = _prefix_alternation("executionpolicy", 2)  # ex|exe|…|executionpolicy
 _VERB_PREFIXES = _prefix_alternation("verb", 1)  # v|ve|ver|verb
+# Gap between a program token and its flag, staying within one command segment:
+# `;`, `&` (covering `&&`), `|` and newline all start a new segment (R2).
+_SEGMENT_GAP = r"[^|;&\n]*"
 
 # Recursive-delete: rm aliases with any unambiguous -Recurse prefix, or /s (with or
 # without a space, e.g. `/s`, `/s/q`).
@@ -73,11 +76,12 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
         # plus the `-ep` alias; space or colon separator; `Bypass` or
         # `Unrestricted`, quoted or not). Anchored like the `-EncodedCommand`
         # rule: only after a `powershell|pwsh` program token (optional path,
-        # optional `.exe`/`.com`), within the same pipeline segment — so
-        # `grep -ex Bypass` stays ask. The `Set-` cmdlet form is covered by
-        # the `Set-ExecutionPolicy` rule below.
+        # optional `.exe`/`.com`), within the same command segment — so
+        # `grep -ex Bypass` stays ask, as does `-ex Bypass` after `;`/`&`
+        # (it belongs to another program). The `Set-` cmdlet form is covered
+        # by the `Set-ExecutionPolicy` rule below.
         re.compile(
-            rf"(?<![\w.-])(?:[^\s|]*[\\/])?(?:powershell|pwsh){_WIN_SUFFIX}\b[^|\n]*"
+            rf"(?<![\w.-])(?:[^\s|]*[\\/])?(?:powershell|pwsh){_WIN_SUFFIX}\b{_SEGMENT_GAP}"
             rf"(?:^|\s)-(?:{_EXECPOL_PREFIXES}|ep)(?:\s*:\s*|\s+)"
             r"[\"']?(?:Bypass|Unrestricted)\b[\"']?",
             re.IGNORECASE,
@@ -94,7 +98,7 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            rf"(?<![\w.-])(?:powershell|pwsh){_WIN_SUFFIX}\b[^\n]*"
+            rf"(?<![\w.-])(?:powershell|pwsh){_WIN_SUFFIX}\b{_SEGMENT_GAP}"
             # `ec` is not a true prefix but was historically matched; keep denying.
             rf"(?:^|\s)-(?:{_ENCODED_PREFIXES}|ec)\b",
             re.IGNORECASE,
@@ -104,8 +108,9 @@ WINDOWS_DANGEROUS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             # Every `-Verb` prefix from `-v`, plus the `-vb` alias; space or colon
-            # separator; `RunAs` quoted or not.
-            rf"(?<![\w.-])Start-Process\b[^\n]*\s-(?:{_VERB_PREFIXES}|vb)"
+            # separator; `RunAs` quoted or not. The flag must be in the same
+            # command segment as `Start-Process` (R2).
+            rf"(?<![\w.-])Start-Process\b{_SEGMENT_GAP}\s-(?:{_VERB_PREFIXES}|vb)"
             r"(?:\s*:\s*|\s+)[\"']?RunAs\b[\"']?",
             re.IGNORECASE,
         ),

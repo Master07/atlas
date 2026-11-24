@@ -416,3 +416,65 @@ def test_execpol_with_powershell_denied(command: str) -> None:
     decision, reason = _decide(command)
     assert decision == "deny", command
     assert "execution policy" in reason
+
+
+# --- R2: the gap after powershell|pwsh ends at command separators -------------
+# `;`, `&` (covering `&&`), `|` and newline all start a new segment; a flag in
+# a later segment belongs to another program and must not deny.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "powershell -c Get-Date; grep -ex Bypass f",  # exact R2 repro
+        "pwsh -c x && echo -ex Bypass",
+        "powershell -NoProfile -File a.ps1 & curl -ex Unrestricted",
+        "powershell -c Get-Date; grep -ExecutionPolicy Bypass f",
+        "pwsh -c x | grep -ex Unrestricted f",
+    ],
+)
+def test_r2_execpol_flag_after_separator_asks(command: str) -> None:
+    assert _decide(command)[0] == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "powershell -c Get-Date; echo -enc foo",
+        "pwsh -c x && grep -e foo",
+        "powershell -c x | grep -enc foo",
+        "powershell -NoProfile -Command Get-Date & echo -encoded foo",
+    ],
+)
+def test_r2_encoded_flag_after_separator_asks(command: str) -> None:
+    assert _decide(command)[0] == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Start-Process notepad; echo -v RunAs",
+        "Start-Process calc && echo -verb RunAs",
+        "Start-Process calc | grep -v RunAs",
+        "Start-Process calc & echo -vb RunAs",
+    ],
+)
+def test_r2_runas_flag_after_separator_asks(command: str) -> None:
+    assert _decide(command)[0] == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Same-segment flags with a separator *after* them still deny.
+        "powershell -c Get-Date -ExecutionPolicy Bypass",
+        'cmd /c "powershell -ex Bypass"',
+        "powershell -ep Bypass; echo hi",
+        "powershell -enc foo; echo hi",
+        "pwsh -e foo && echo hi",
+        "Start-Process cmd -v RunAs; echo hi",
+        "Start-Process cmd -verb RunAs | Select-Object Name",
+    ],
+)
+def test_r2_same_segment_flags_still_denied(command: str) -> None:
+    assert _decide(command)[0] == "deny", command
