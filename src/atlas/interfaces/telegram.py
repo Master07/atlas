@@ -28,8 +28,9 @@ TELEGRAM_CHUNK_CHARS = 3500
 def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[str]:
     """Split ``text`` into ``<= limit`` pieces, preferably at line breaks.
 
-    The pieces join back to the original in order (with ``"\\n"``); only a
-    single line longer than the limit is hard-sliced.
+    The pieces cover the original in order without losing or reordering any
+    character; only a single line longer than the limit is hard-sliced (such
+    fragments join back directly, while line-split pieces join with ``"\\n"``).
     """
     if len(text) <= limit:
         return [text]
