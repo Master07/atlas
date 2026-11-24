@@ -160,12 +160,18 @@ def test_web_fetch_then_propose_with_teaching_words_asks(tmp_path: Path) -> None
 def test_fs_list_taints_the_turn(tmp_path: Path) -> None:
     """File names are third-party text: fs_list taints (fail-closed rule)."""
     approvals: list = []
+    # Absolute path: a bare "." never matches allowed roots under the
+    # ATLAS_PLATFORM=win32 override's lexical normpath (pre-existing artifact).
     client = ScriptedClient(
         [
             LLMResponse(
                 text=None,
                 tool_calls=[
-                    ToolCall(id="1", name="fs_list", arguments={"path": "."})
+                    ToolCall(
+                        id="1",
+                        name="fs_list",
+                        arguments={"path": str(tmp_path / "ws")},
+                    )
                 ],
             ),
             LLMResponse(text=None, tool_calls=[_propose_call()]),
