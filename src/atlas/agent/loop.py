@@ -4,7 +4,7 @@ import difflib
 import time
 import uuid
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ..approvals import Confirmation
 from ..config import Settings
@@ -115,11 +115,33 @@ class Agent:
             t for t in self.tools if t.name in self._narrowed or t.name == "skill_use"
         ]
 
-    def _execute(self, name: str, args: dict) -> str:
+    def _execute(self, name: str, args: Any) -> str:
         tool_obj = self._find_tool(name)
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"
 
+        # N2: a model can send arguments that are not an object (a list, a
+        # number, null). None means "no arguments"; anything else that is not
+        # a dict is an error result, never a crash.
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return "ERROR invalid arguments: expected an object"
+
+        try:
+            return self._execute_inner(name, tool_obj, args)
+        except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
+            # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            return f"ERROR {type(exc).__name__}: {exc}"
+
+    def _execute_inner(self, name: str, tool_obj: Tool, args: dict) -> str:
+        """Gate, confirm and run one tool call; raises to `_execute`'s guard.
+
+        Everything between `_find_tool` and `invoke` — the cwd default, the
+        narrowing and provenance gates, proposal preparation, `decide()` and
+        the confirm call — runs in here, so any failure becomes an `ERROR …`
+        result instead of escaping the loop.
+        """
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
