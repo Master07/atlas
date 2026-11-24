@@ -241,3 +241,25 @@ def test_direct_shell_run_without_cwd_uses_process_cwd(
     out = shell.shell_run("pwd")
 
     assert str(elsewhere.resolve()) in out
+
+
+def test_c2_empty_cwd_is_filled_like_missing_cwd(
+    tmp_path: Path, loop_ws: Path, monkeypatch
+) -> None:
+    """C2: `"cwd": ""` is treated as missing, not as "the process cwd"."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    settings = _settings(loop_ws, tmp_path / "state")
+    seen: list[Confirmation] = []
+    agent = _agent(settings, seen)
+
+    args: dict = {"command": "pwd", "cwd": ""}
+    result = agent._execute("shell_run", args)
+
+    assert len(seen) == 1
+    assert seen[0].args.get("cwd") == str(loop_ws)
+    assert str(loop_ws.resolve()) in result
+    assert str(elsewhere.resolve()) not in result
+    assert args == {"command": "pwd", "cwd": ""}
