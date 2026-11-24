@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import atlas.tools.shell as shell
+from atlas.tools import get_tool
 from atlas.tools.shell import MAX_TIMEOUT, _clamp_timeout
 
 
@@ -37,3 +40,32 @@ def test_shell_run_streams_to_sink() -> None:
 def test_shell_run_timeout() -> None:
     out = shell.shell_run("sleep 5", timeout=1)
     assert "timed out" in out
+
+
+def test_shell_run_description_says_workspace_default() -> None:
+    tool = get_tool("shell_run")
+    assert "workspace" in (tool.description or "").lower()
+    # C3: the cwd help names both defaults, the agent's and a direct call's.
+    cwd_help = tool.parameters["properties"]["cwd"]["description"].lower()
+    assert "workspace" in cwd_help and "process cwd" in cwd_help
+
+
+def test_shell_run_without_cwd_uses_process_cwd(tmp_path: Path, monkeypatch) -> None:
+    """No cwd arg and no loop to fill it: plain subprocess semantics (R1).
+
+    The agent loop always passes its own workspace as `cwd`; the tool itself
+    no longer re-reads config from disk (see tests/test_loop_cwd.py).
+    """
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    out = shell.shell_run("pwd")
+    assert str(elsewhere.resolve()) in out
+
+
+def test_shell_run_explicit_cwd_overrides_process_cwd(tmp_path: Path, monkeypatch) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    out = shell.shell_run("pwd", cwd=str(elsewhere))
+    assert str(elsewhere.resolve()) in out

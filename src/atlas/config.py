@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -8,9 +9,54 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-DEFAULT_CONFIG_DIR = Path.home() / ".config" / "atlas"
-DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "atlas"
-DEFAULT_WORKSPACE = Path.home() / "CommandCode" / "atlas" / "workspace"
+from . import platform
+
+
+def default_config_dir() -> Path:
+    return platform.current().config_dir()
+
+
+def default_state_dir() -> Path:
+    return platform.current().state_dir()
+
+
+_noticed_old_workspaces: set[str] = set()
+
+
+def old_workspace_notice(workspace: Path) -> str | None:
+    """A one-line notice when an old default workspace still holds files.
+
+    Before P1 option A the default workspace was <data_dir>/workspace, which on
+    Windows and macOS is inside the denied config/state dir, so tools can't use
+    it. Nothing is moved automatically; the user is told where it is.
+    """
+    old = platform.current().data_dir() / "workspace"
+    try:
+        if os.path.normcase(str(old)) == os.path.normcase(str(workspace)):
+            return None
+        if not old.is_dir() or not any(old.iterdir()):
+            return None
+    except OSError:
+        return None
+    return (
+        f"atlas: your old workspace {old} is inside a protected folder and can't be "
+        f"used by tools; move its contents to {workspace} (or point `workspace` in "
+        "config.toml at another folder)"
+    )
+
+
+def _default_workspace() -> Path:
+    # ~/CommandCode/atlas/workspace (pre-P1 installs) wins when it exists; else the
+    # platform default, which is never inside the deny list. Not created here.
+    legacy = Path.home() / "CommandCode" / "atlas" / "workspace"
+    if legacy.exists():
+        return legacy
+    workspace = platform.current().workspace_dir()
+    notice = old_workspace_notice(workspace)
+    if notice and notice not in _noticed_old_workspaces:
+        _noticed_old_workspaces.add(notice)
+        print(notice, file=sys.stderr)
+    return workspace
 
 
 def _expand(p: str | Path) -> Path:
@@ -20,19 +66,10 @@ def _expand(p: str | Path) -> Path:
 class PolicyConfig(BaseModel):
     mode: Literal["normal", "readonly", "full-auto"] = "normal"
     allow_roots: list[Path] = Field(default_factory=list)
-    deny_paths: list[Path] = Field(
-        default_factory=lambda: [
-            Path("~/.ssh"),
-            Path("~/.aws"),
-            Path("~/.gnupg"),
-            Path("~/.config/atlas"),
-            Path("~/.openclaw"),  # holds plaintext bot/gateway/API credentials
-            Path("~/Library/Messages"),
-            Path("~/Library/Mail"),
-            Path("~/Library/Calendars"),
-            Path("~/Library/Application Support/AddressBook"),
-        ]
-    )
+    # Extra paths to deny, ADDED to the per-platform default pack (DESIGN_V2 §1.6) — they
+    # cannot remove an entry from it. Set deny_paths_replace to use only this list.
+    deny_paths: list[Path] = Field(default_factory=list)
+    deny_paths_replace: bool = False
     auto_approve: list[str] = Field(default_factory=list)
     # Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
     paths: dict[str, Literal["auto", "ask", "deny"]] = Field(default_factory=dict)
@@ -42,6 +79,15 @@ class PolicyConfig(BaseModel):
     security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
     browser_allowlist: list[str] = Field(default_factory=list)  # domains for browser_open/web_fetch; empty = any
     app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
+
+    def effective_deny_paths(self) -> list[Path]:
+        """The platform deny pack ∪ user deny_paths (or just the user list if replacing)."""
+        pack = [] if self.deny_paths_replace else list(platform.current().default_deny_paths())
+        out: list[Path] = []
+        for path in [*pack, *self.deny_paths]:
+            if path not in out:
+                out.append(path)
+        return out
 
 
 class TelegramConfig(BaseModel):
@@ -92,8 +138,8 @@ class Settings(BaseModel):
     model: str = "llama3.1"
     temperature: float = 0.2
     max_turns: int = 12
-    workspace: Path = DEFAULT_WORKSPACE
-    state_dir: Path = DEFAULT_STATE_DIR
+    workspace: Path = Field(default_factory=_default_workspace)
+    state_dir: Path = Field(default_factory=default_state_dir)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     memory_autolog: bool = True
@@ -137,20 +183,21 @@ def find_config_file() -> Path | None:
     if env:
         p = Path(os.path.expanduser(env))
         return p if p.exists() else None
-    for candidate in (DEFAULT_CONFIG_DIR / "config.toml", Path.cwd() / "atlas.toml"):
+    config_dir = default_config_dir()
+    for candidate in (config_dir / "config.toml", Path.cwd() / "atlas.toml"):
         if candidate.exists():
             return candidate
     return None
 
 
 def load_settings() -> Settings:
-    load_dotenv(DEFAULT_CONFIG_DIR / ".env")
+    load_dotenv(default_config_dir() / ".env")
     load_dotenv()
 
     data: dict = {}
     cfg = find_config_file()
     if cfg is not None:
-        data = tomllib.loads(cfg.read_text())
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
 
     settings = Settings(**data)
     settings.workspace = _expand(settings.workspace)

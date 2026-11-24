@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from pydantic import BaseModel
@@ -8,8 +7,9 @@ from pydantic import BaseModel
 from ..agent import Agent, AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
-from ..config import Settings
+from ..config import Settings, default_config_dir
 from ..providers import build_client
+from ..secrets import get_secret
 from ..tools import all_tools
 
 
@@ -151,7 +151,7 @@ loadHealth();
 
 
 def _token(settings: Settings) -> str:
-    return os.environ.get(settings.web.token_env, "")
+    return get_secret(settings.web.token_env, "") or ""
 
 
 def _default_runner(settings: Settings) -> AgentRunner:
@@ -174,7 +174,7 @@ def check_web(settings: Settings) -> str | None:
     if not loopback and not _token(settings):
         return (
             "Refusing to bind to a non-loopback host without a token. "
-            f"Set {settings.web.token_env} in ~/.config/atlas/.env, or use 127.0.0.1."
+            f"Set {settings.web.token_env} in {default_config_dir() / '.env'}, or use 127.0.0.1."
         )
     return None
 
@@ -188,7 +188,7 @@ def build_app(
     runner = runner if runner is not None else _default_runner(settings)
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
-        log_path=settings.workspace / "approvals.log",
+        log_path=settings.state_dir / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,

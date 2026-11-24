@@ -5,6 +5,8 @@ from .base import tool
 
 _run = run_cli
 
+MACOS = frozenset({"darwin"})
+
 
 # --- Messages (imsg) -------------------------------------------------------
 
@@ -13,6 +15,8 @@ _run = run_cli
     "List recent iMessage/SMS conversations (needs Full Disk Access).",
     {"type": "object", "properties": {}},
     risk="confirm",
+    platforms=MACOS,
+    requires=("imsg",),
 )
 def imessage_chats() -> str:
     return _run(["imsg", "chats"])
@@ -27,6 +31,8 @@ def imessage_chats() -> str:
         "required": ["chat_id"],
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("imsg",),
 )
 def imessage_history(chat_id: str, limit: int = 10) -> str:
     return _run(["imsg", "history", "--chat-id", str(chat_id), "--limit", str(int(limit))])
@@ -45,6 +51,8 @@ def imessage_history(chat_id: str, limit: int = 10) -> str:
         "required": ["to", "text"],
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("imsg",),
 )
 def imessage_send(to: str, text: str, service: str = "auto") -> str:
     if service not in {"auto", "imessage", "sms"}:
@@ -59,6 +67,8 @@ def imessage_send(to: str, text: str, service: str = "auto") -> str:
     "List Apple Reminder lists, or the reminders within one list.",
     {"type": "object", "properties": {"list_name": {"type": "string"}}},
     risk="confirm",
+    platforms=MACOS,
+    requires=("remindctl",),
 )
 def reminder_list(list_name: str | None = None) -> str:
     argv = ["remindctl", "list"]
@@ -83,6 +93,8 @@ def reminder_list(list_name: str | None = None) -> str:
         "required": ["title"],
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("remindctl",),
 )
 def reminder_add(
     title: str,
@@ -143,6 +155,8 @@ def _things_add_argv(
         "required": ["query"],
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("things",),
 )
 def things_search(query: str, limit: int = 25) -> str:
     return _run(_things_search_argv(query, limit))
@@ -164,6 +178,8 @@ def things_search(query: str, limit: int = 25) -> str:
         "required": ["title"],
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("things",),
 )
 def things_add(
     title: str,
@@ -183,6 +199,8 @@ def things_add(
     "Show Sonos playback status (optionally for one speaker).",
     {"type": "object", "properties": {"name": {"type": "string"}}},
     risk="safe",
+    platforms=MACOS,
+    requires=("sonos",),
 )
 def sonos_status(name: str | None = None) -> str:
     argv = ["sonos", "status", "--format", "json"]
@@ -199,6 +217,8 @@ def sonos_status(name: str | None = None) -> str:
         "properties": {"name": {"type": "string"}, "level": {"type": "integer"}},
     },
     risk="confirm",
+    platforms=MACOS,
+    requires=("sonos",),
 )
 def sonos_volume(name: str | None = None, level: int | None = None) -> str:
     if level is None:
@@ -211,36 +231,3 @@ def sonos_volume(name: str | None = None, level: int | None = None) -> str:
             argv += ["--name", name]
         argv.append(str(max(0, min(100, int(level)))))
     return _run(argv)
-
-
-# --- Peekaboo (screen capture) --------------------------------------------
-
-@tool(
-    "peekaboo_list_apps",
-    "List running applications via Peekaboo.",
-    {"type": "object", "properties": {}},
-    risk="safe",
-)
-def peekaboo_list_apps() -> str:
-    return _run(["peekaboo", "list", "apps", "--json"])
-
-
-@tool(
-    "peekaboo_screenshot",
-    "Capture a screenshot to a file via Peekaboo.",
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "output image path"},
-            "app": {"type": "string", "description": "target app name or 'frontmost'"},
-        },
-    },
-    risk="confirm",
-)
-def peekaboo_screenshot(path: str | None = None, app: str | None = None) -> str:
-    argv = ["peekaboo", "image"]
-    if path:
-        argv += ["--path", path]
-    if app:
-        argv += ["--app", app]
-    return _run(argv, timeout=60)

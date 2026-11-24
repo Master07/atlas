@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import os
-
 import httpx
 
+from ..config import default_config_dir
+from ..secrets import get_secret
 from .anthropic import AnthropicClient
 from .base import LLMClient
 from .openai_compat import OpenAICompatClient
@@ -63,11 +63,11 @@ def build_client(
 
     api_key = spec.get("default_key", "")
     if spec.get("api_key_env"):
-        api_key = os.environ.get(spec["api_key_env"], "")
+        api_key = get_secret(spec["api_key_env"], "")
         if not api_key:
             raise ProviderError(
                 f"Provider {provider!r} needs {spec['api_key_env']} set "
-                f"(e.g. in ~/.config/atlas/.env)."
+                f"(keyring via `atlas secrets set`, or {default_config_dir() / '.env'})."
             )
 
     if spec["kind"] == "anthropic":

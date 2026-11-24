@@ -7,7 +7,7 @@ import time
 
 from ..config import load_settings
 from ..logs import append_log
-from ..safety.scope import in_scope, load_scope
+from ..safety.scope import in_scope, load_scope, scope_file
 from ._cli import run_cli
 from .base import tool
 
@@ -44,9 +44,9 @@ def _authorize(target: str) -> str | None:
     settings = load_settings()
     if not settings.policy.security_enabled:
         return "ERROR security tools are disabled (set policy.security_enabled = true)"
-    entries = load_scope(settings.workspace)
+    entries = load_scope(settings)
     if not entries:
-        return "ERROR no authorized targets in the scope file (workspace/scope.txt)"
+        return f"ERROR no authorized targets in the scope file ({scope_file(settings)})"
     if not in_scope(target, entries):
         return f"ERROR target not in scope: {target}"
     return None
@@ -55,7 +55,7 @@ def _authorize(target: str) -> str | None:
 def _log(name: str, target: str, argv: list[str]) -> None:
     settings = load_settings()
     append_log(
-        settings.workspace / "security-log.jsonl",
+        settings.state_dir / "security-log.jsonl",
         json.dumps(
             {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

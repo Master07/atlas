@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +15,7 @@ from .job_approvals import request as queue_request
 from .job_approvals import wait as queue_wait
 from .logs import append_log
 from .providers import build_client
+from .secrets import get_secret
 
 HEARTBEAT_OK = "HEARTBEAT_OK"
 DEFAULT_HEARTBEAT_PROMPT = (
@@ -33,7 +33,7 @@ class ScheduledJob:
     instruction: str
 
 
-def _make_agent(settings: Settings, confirm_fn=None) -> Agent:
+def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> Agent:
     from .tools import all_tools  # importing registers the built-in tools
 
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
@@ -45,7 +45,20 @@ def _make_agent(settings: Settings, confirm_fn=None) -> Agent:
         all_tools(),
         echo=lambda _line: None,
         confirm_fn=confirm_fn or (lambda _question: False),
+        confirm_detail_fn=confirm_detail_fn,
     )
+
+
+def _job_agent(settings: Settings) -> Agent:
+    """The scheduler's agent. With job_approvals on, a confirm-level tool queues a
+    job approval and waits for it; otherwise it is declined (C5).
+
+    job_confirm needs the whole Confirmation (tool, args, reason), so it must be
+    the agent's confirm_detail_fn: confirm_fn only gets the question string.
+    """
+    if settings.job_approvals:
+        return _make_agent(settings, confirm_detail_fn=lambda conf: job_confirm(settings, conf))
+    return _make_agent(settings)
 
 
 def heartbeat_prompt(settings: Settings) -> str:
@@ -85,7 +98,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
     """Send a job/heartbeat result to Telegram (no-op unless Telegram is configured)."""
     if not settings.telegram.enabled:
         return False
-    token = os.environ.get(settings.telegram.token_env)
+    token = get_secret(settings.telegram.token_env)
     if not token or not settings.telegram.allow_users:
         return False
     body = (text or "").strip()
@@ -118,7 +131,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
 def run_job(runner: AgentRunner, settings: Settings, name: str, instruction: str) -> str:
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
     reply = runner.run(instruction)
-    _log_line(settings.workspace / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
+    _log_line(settings.state_dir / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
 
@@ -127,7 +140,7 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     runner.reset()
     reply = runner.run(heartbeat_prompt(settings))
     if should_surface(reply):
-        _log_line(settings.workspace / "heartbeat.log", reply, settings.log_max_bytes)
+        _log_line(settings.state_dir / "heartbeat.log", reply, settings.log_max_bytes)
         deliver(settings, reply)
     return reply
 
@@ -142,7 +155,7 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         settings.approval_timeout,
     )
     _log_line(
-        settings.workspace / "approvals.log",
+        settings.state_dir / "approvals.log",
         f"[schedule] pending {approval_id}: {confirmation.tool} ({confirmation.reason})",
         settings.log_max_bytes,
     )
@@ -162,8 +175,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
     from apscheduler.triggers.interval import IntervalTrigger
 
     if agent is None:
-        confirm = (lambda conf: job_confirm(settings, conf)) if settings.job_approvals else None
-        agent = _make_agent(settings, confirm)
+        agent = _job_agent(settings)
         agent.new_session()
     runner = AgentRunner(agent)
     scheduler = BlockingScheduler()

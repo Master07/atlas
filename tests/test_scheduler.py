@@ -57,27 +57,28 @@ def test_job_specs_includes_enabled_jobs_and_heartbeat() -> None:
 
 
 def test_run_job_resets_logs_and_returns(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner()
     assert run_job(runner, settings, "test", "do it") == "done"
     assert runner.calls == ["do it"]
     assert runner.resets == 1  # fresh context per scheduled run
-    assert "[test] done" in (tmp_path / "jobs.log").read_text()
+    assert "[test] done" in (tmp_path / "state" / "jobs.log").read_text()
+    assert not (settings.workspace / "jobs.log").exists()
 
 
 def test_run_heartbeat_suppresses_ok(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner(reply="HEARTBEAT_OK")
     assert run_heartbeat(runner, settings) == "HEARTBEAT_OK"
     assert runner.resets == 1
-    assert not (tmp_path / "heartbeat.log").exists()
+    assert not (tmp_path / "state" / "heartbeat.log").exists()
 
 
 def test_run_heartbeat_logs_when_noteworthy(tmp_path: Path) -> None:
-    settings = Settings(workspace=tmp_path)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     runner = _FakeRunner(reply="urgent: server down")
     run_heartbeat(runner, settings)
-    assert "urgent" in (tmp_path / "heartbeat.log").read_text()
+    assert "urgent" in (tmp_path / "state" / "heartbeat.log").read_text()
 
 
 def test_deliver_noop_when_telegram_disabled() -> None:
@@ -115,3 +116,55 @@ def test_invalid_cron_reports_job_name() -> None:
     with pytest.raises(ValueError) as excinfo:
         build_scheduler(settings, agent=object())
     assert "bad" in str(excinfo.value)
+
+
+# --- C5: a confirm-level tool in a job queues a job approval -------------------
+
+
+def _job_settings(tmp_path: Path) -> Settings:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    settings = Settings(workspace=ws, state_dir=tmp_path / "state", job_approvals=True)
+    settings.approval_timeout = 30.0
+    settings.policy.include_cwd = False
+    return settings
+
+
+def test_c5_job_agent_queues_pending_approval_for_confirm_tool(tmp_path: Path, monkeypatch) -> None:
+    import atlas.scheduler as scheduler
+    from atlas import job_approvals
+
+    monkeypatch.setattr(scheduler, "build_client", lambda *a, **k: None)
+    delivered: list[str] = []
+    monkeypatch.setattr(scheduler, "deliver", lambda _s, text: delivered.append(text))
+    waited: list[str] = []
+    monkeypatch.setattr(
+        scheduler, "queue_wait", lambda _s, approval_id, _t: (waited.append(approval_id), "deny")[1]
+    )
+    settings = _job_settings(tmp_path)
+
+    agent = scheduler._job_agent(settings)
+    result = agent._execute("shell_run", {"command": "echo hi"})
+
+    pending = job_approvals.list_pending(settings)
+    assert len(pending) == 1, result
+    assert pending[0]["tool"] == "shell_run"
+    assert waited == [pending[0]["id"]]
+    assert any(pending[0]["id"] in text for text in delivered)
+    assert "not approved" in result.lower()
+
+
+def test_c5_job_agent_without_job_approvals_declines_without_queueing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import atlas.scheduler as scheduler
+    from atlas import job_approvals
+
+    monkeypatch.setattr(scheduler, "build_client", lambda *a, **k: None)
+    settings = _job_settings(tmp_path)
+    settings.job_approvals = False
+
+    result = scheduler._job_agent(settings)._execute("shell_run", {"command": "echo hi"})
+
+    assert job_approvals.list_pending(settings) == []
+    assert "not approved" in result.lower()

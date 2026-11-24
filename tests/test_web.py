@@ -166,11 +166,17 @@ def test_index_script_is_valid_javascript() -> None:
         pytest.skip("node not installed")
     match = re.search(r"<script>(.*?)</script>", INDEX_HTML, re.S)
     assert match is not None
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as handle:
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
         handle.write(match.group(1))
         path = Path(handle.name)
     try:
-        result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+        result = subprocess.run(
+            [node, "--check", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     finally:
         path.unlink(missing_ok=True)
     assert result.returncode == 0, result.stderr

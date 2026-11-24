@@ -1,5 +1,7 @@
-# Copy to ~/.config/atlas/config.toml (or leave as ./atlas.toml in the project root).
-# Everything here is optional; the defaults below are what Atlas uses if absent.
+# Copy to the platform config dir — ~/.config/atlas/config.toml on macOS/Linux
+# (honours XDG_CONFIG_HOME), %APPDATA%\atlas\config.toml on Windows — or leave as
+# ./atlas.toml in the project root. Everything here is optional; the defaults below
+# are what Atlas uses if absent.
 
 provider = "ollama"        # ollama | openai | grok | gemini | anthropic | lmstudio
 model = "llama3.1"
@@ -22,13 +24,12 @@ log_max_bytes = 1000000
 mode = "normal"            # normal | readonly | full-auto
 # Folders Atlas may touch (reads AND writes). The workspace is always allowed.
 allow_roots = ["~/Desktop", "~/Documents"]
-# Paths Atlas must NEVER touch, even if inside allow_roots. Wins over allow_roots.
-# Includes secrets (~/.ssh, ~/.openclaw) and personal data stores. Add your own.
-deny_paths = [
-  "~/.ssh", "~/.aws", "~/.gnupg", "~/.config/atlas", "~/.openclaw",
-  "~/Library/Messages", "~/Library/Mail", "~/Library/Calendars",
-  "~/Library/Application Support/AddressBook",
-]
+# Extra paths Atlas must NEVER touch, even if inside allow_roots. These are ADDED to the
+# built-in deny pack (secrets, config/state dirs, browser profiles, personal data stores) —
+# they cannot remove an entry from it. Set policy.deny_paths_replace = true to replace the
+# pack entirely (not recommended).
+deny_paths = ["~/private-notes", "~/taxes"]
+# deny_paths_replace = false   # true = use ONLY deny_paths above, dropping the built-in pack
 auto_approve = []          # tool names to skip confirmation for, e.g. ["fs_write"]
 include_cwd = true         # also allow the directory Atlas is launched from
 # If non-empty, shell commands may only start with these programs (e.g. ["ls","cat","git"]).
@@ -37,7 +38,8 @@ shell_allowlist = []
 # Browser automation tools (browser_*) reach the network. Set false to disable them entirely.
 allow_browser = true
 # Security tools (security_*). Off by default; when true, targets must be listed in
-# workspace/scope.txt. Only ever list assets you are authorized to test.
+# <state_dir>/scope.txt (~/.local/state/atlas/scope.txt on macOS/Linux). Only ever list
+# assets you are authorized to test.
 security_enabled = false
 # If non-empty, browser_open / web_fetch may only reach these hosts (domains/wildcards/IPs).
 browser_allowlist = []
@@ -55,7 +57,8 @@ app_allowlist = []
 
 [telegram]
 # Off by default. To run `atlas telegram`, set enabled = true, put TELEGRAM_BOT_TOKEN in
-# ~/.config/atlas/.env, and list the numeric Telegram user IDs allowed to talk to the bot.
+# the config dir's .env (or `atlas secrets set`), and list the numeric Telegram user IDs
+# allowed to talk to the bot.
 enabled = false
 allow_users = []
 token_env = "TELEGRAM_BOT_TOKEN"
