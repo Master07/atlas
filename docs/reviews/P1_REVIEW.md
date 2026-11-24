@@ -103,3 +103,24 @@ New `cwd` gate works: `cwd=/etc` → deny (outside roots), `cwd=~/.ssh` → deny
 Fix N1–N4 (small regex changes plus regression tests) before calling the policy layer hardened; N5–N9 can
 ride along. Windows behaviour is still verified only through `ATLAS_PLATFORM=win32` on macOS — push the
 branch so the Windows CI job runs before merging.
+
+---
+
+## Final: N1–N9 + pre-merge fixes (merged b1e4a6f)
+
+- Muse fixed N1–N9; Command Code reviewed and blocked on a regression (quoted `-ExecutionPolicy "Bypass"`
+  went from deny → ask) plus two smaller items. Muse fixed all three; Claude reviewed and merged.
+- Tests: **508 passed, 1 skipped** (full suite on the merged branch).
+- Verified: quoted/aliased/full-path ExecutionPolicy bypasses deny (`"Bypass"`, `-ep:'Unrestricted'`,
+  `…\powershell.exe -EXEC "BYPASS"`, `cmd /c "powershell -ex Bypass"`); `grep -ex Bypass`, `echo -ex`,
+  `-ExecutionPolicy RemoteSigned` ask; `shell_run` without `cwd` runs in and is gated against the workspace.
+
+### Follow-ups (not blocking)
+
+| ID | Sev | Where | Finding | Fix |
+|---|---|---|---|---|
+| R1 | Low-Med | `tools/shell.py:45`, `agent/loop.py:89` | Gate and execution can disagree on the default cwd: `decide()` uses the runner's `settings.workspace`, but `shell_run` calls `load_settings()` at run time. Same value in normal CLI use; differs when a runner is built with injected/custom Settings (tests, web/Telegram/scheduler with a non-default config). Also re-reads config + `.env` on every shell call. | In `AgentLoop`, set `args["cwd"] = str(self.settings.workspace)` for `shell_run` before `decide()` so policy, approval card and execution share one value; drop `load_settings()` from the tool. |
+| R2 | Low | `platform/windows.py:79` | Rule spans `;` within a segment: `powershell -c Get-Date; grep -ex Bypass f` → deny (false deny). | Stop the `[^|\n]*` gap at `;` and `&` too. |
+| R3 | Med (design) | `safety/policy.py:349` | With full-auto + `shell_allowlist=["rm"]`, `rm -f /etc/passwd` auto-allows. | Hard-deny `rm` on absolute targets outside allow_roots, or document. |
+| R4 | Low | carried over | `del /f/s/q` combined flags; config split across legacy/new dirs; Windows-aware `is_absolute`/`_expand` for override testing. | Follow-up batch. |
+| R5 | — | CI | Windows behaviour verified only via `ATLAS_PLATFORM=win32` on macOS. | Push the branch so the Windows CI job runs. |
