@@ -382,9 +382,11 @@ def test_app_allowlist_checks_voice_backend() -> None:
 
 
 def test_rm_uppercase_and_long_flags_denied() -> None:
-    for command in ["rm -R /tmp/x", "rm -r /tmp/x", "rm --recursive /tmp/x", "rm --force /tmp/x"]:
+    # N2: only recursive flags deny; plain --force goes back to confirm.
+    for command in ["rm -R /tmp/x", "rm -r /tmp/x", "rm --recursive /tmp/x"]:
         decision, _ = decide(get_tool("shell_run"), {"command": command}, make_settings())
         assert decision == "deny", command
+    assert decide(get_tool("shell_run"), {"command": "rm --force /tmp/x"}, make_settings())[0] == "ask"
 
 
 def test_pipe_to_absolute_shell_or_interpreter_denied() -> None:

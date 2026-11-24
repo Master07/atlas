@@ -347,17 +347,20 @@ def _shell_programs(command: str) -> list[str]:
 
 
 def _dangerous_rm(command: str) -> str | None:
-    """Detect rm with recursive/force flags, including `-R`, long flags and `.exe`."""
-    label = "recursive/force delete (rm -rf)"
+    """Detect rm with recursive flags: short flags containing r/R, or --recursive.
+
+    Plain `rm -f` / `rm --force` is routine cleanup and goes back to confirm (N2).
+    """
+    label = "recursive delete (rm -rf)"
     for segment in _segments(_tokenize(command)):
         idx = _program_index(segment)
         if idx is None or _program_name(segment[idx]) != "rm":
             continue
         for token in segment[idx + 1 :]:
-            if token in {"--recursive", "--force"}:
+            if token == "--recursive":
                 return label
             if token.startswith("-") and not token.startswith("--"):
-                if "r" in token.lower() or "f" in token.lower():
+                if "r" in token.lower():
                     return label
     return None
 
@@ -384,6 +387,21 @@ def _resolve_token(token: str, cwd: Path) -> Path | None:
     if not _is_absolute_token(expanded):
         expanded = str(cwd / expanded)
     return _safe_norm(expanded)
+
+
+def _effective_cwd(args: dict, settings: Settings) -> Path:
+    """The cwd a `shell_run` executes in: the explicit `cwd` arg, else the workspace.
+
+    Resolved like :meth:`Settings.allowed_roots` so the gate below compares
+    like with like even when the effective platform differs from the host.
+    """
+    cwd_arg = args.get("cwd")
+    if cwd_arg:
+        run_cwd = Path(os.path.expanduser(str(cwd_arg)))
+        if not run_cwd.is_absolute():
+            run_cwd = Path.cwd() / run_cwd
+        return run_cwd.resolve()
+    return Path(settings.workspace).resolve()
 
 
 def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
@@ -478,20 +496,16 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         if settings.policy.shell_allowlist and _CMD_SUBST.search(command):
             return "deny", "command substitution not allowed with shell_allowlist"
 
-        # Gate the working directory itself before it can relocate relative tokens.
-        cwd_arg = args.get("cwd")
-        run_cwd = Path.cwd()
-        if cwd_arg:
-            resolved_cwd = _safe_norm(str(cwd_arg))
-            if resolved_cwd is None:
-                return "deny", "invalid path: cwd"
-            if _is_within(resolved_cwd, deny_roots):
-                return "deny", f"path is on the deny list: {resolved_cwd}"
-            if not _is_within(resolved_cwd, roots):
-                return "deny", f"path outside allowed roots: {resolved_cwd}"
-            run_cwd = Path(os.path.expanduser(str(cwd_arg)))
-            if not run_cwd.is_absolute():
-                run_cwd = Path.cwd() / run_cwd
+        # Gate the effective working directory before it can relocate relative
+        # tokens — the `cwd` arg when given, else the workspace (N9).
+        run_cwd = _effective_cwd(args, settings)
+        resolved_cwd = _safe_norm(str(run_cwd))
+        if resolved_cwd is None:
+            return "deny", "invalid path: cwd"
+        if _is_within(resolved_cwd, deny_roots):
+            return "deny", f"path is on the deny list: {resolved_cwd}"
+        if not _is_within(resolved_cwd, roots):
+            return "deny", f"path outside allowed roots: {resolved_cwd}"
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.

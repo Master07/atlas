@@ -77,6 +77,52 @@ def _prefer_existing(primary: Path, legacy: Path) -> Path:
     return legacy
 
 
+def _dir_has_config(path: Path) -> bool:
+    """True when ``path`` holds Atlas config (``config.toml`` or ``.env``)."""
+    try:
+        return (path / "config.toml").is_file() or (path / ".env").is_file()
+    except OSError:
+        return False
+
+
+def _dir_has_state(path: Path) -> bool:
+    """True when ``path`` holds any state file."""
+    try:
+        return path.is_dir() and any(child.is_file() for child in path.iterdir())
+    except OSError:
+        return False
+
+
+_noticed_legacy: set[tuple[str, str]] = set()
+
+
+def _note_legacy_dir(kind: str, path: Path) -> None:
+    """One-line stderr notice when the legacy dir wins, once per (kind, path)."""
+    key = (kind, str(path))
+    if key not in _noticed_legacy:
+        _noticed_legacy.add(key)
+        print(f"atlas: using legacy {kind} dir {path}", file=sys.stderr)
+
+
+def _prefer_with_content(primary: Path, legacy: Path, kind: str) -> Path:
+    """Pick the candidate that actually holds Atlas data (N8).
+
+    A dir containing config (``config.toml``/``.env``) or state (any file) wins
+    over an empty one; otherwise fall back to :func:`_prefer_existing`. Prints a
+    one-line stderr notice whenever the legacy dir is chosen.
+    """
+    has = _dir_has_config if kind == "config" else _dir_has_state
+    if has(primary):
+        return primary
+    if has(legacy):
+        _note_legacy_dir(kind, legacy)
+        return legacy
+    chosen = _prefer_existing(primary, legacy)
+    if chosen == legacy and primary != legacy:
+        _note_legacy_dir(kind, legacy)
+    return chosen
+
+
 class PolicyError(ValueError):
     """A path (or argument) that is rejected outright by the policy layer."""
 
@@ -100,7 +146,10 @@ def _expand_short_name(s: str) -> str:
     return s
 
 
-_SHORT_NAME = re.compile(r"~\d")
+# True 8.3 short-name shape only (N7): 1-6 chars, `~digits`, optional short
+# extension. Anything else containing `~` (long prefixes, long extensions,
+# dots, no digits) is a legitimate long name and must not fail closed.
+_SHORT_NAME = re.compile(r"^[^.~]{1,6}~\d+(\.[^.]{0,3})?$")
 
 
 def _normpath_windows(s: str) -> PurePath:
@@ -127,7 +176,7 @@ def _normpath_windows(s: str) -> PurePath:
             cleaned.append(component)
             continue
         stripped = component.rstrip(" .")  # Windows aliases MEMORY.md. / 'MEMORY.md '
-        if _SHORT_NAME.search(stripped):
+        if _SHORT_NAME.match(stripped):
             # 8.3 name that could not be expanded above: fail closed.
             raise PolicyError("unexpanded 8.3 short name")
         cleaned.append(stripped)
@@ -228,12 +277,12 @@ class BasePlatform:
     def config_dir(self) -> Path:
         primary = _platformdirs_config_dir() if self.name == "win32" else _xdg_config_dir()
         legacy = _xdg_config_dir() if self.name == "win32" else _platformdirs_config_dir()
-        return _prefer_existing(primary, legacy)
+        return _prefer_with_content(primary, legacy, "config")
 
     def state_dir(self) -> Path:
         primary = _platformdirs_state_dir() if self.name == "win32" else _xdg_state_dir()
         legacy = _xdg_state_dir() if self.name == "win32" else _platformdirs_state_dir()
-        return _prefer_existing(primary, legacy)
+        return _prefer_with_content(primary, legacy, "state")
 
     def data_dir(self) -> Path:
         # Only backs the default workspace; keep the pre-P1 platformdirs location so an

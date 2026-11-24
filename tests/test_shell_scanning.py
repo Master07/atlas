@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
-from atlas.config import Settings
+from atlas.config import PolicyConfig, Settings
 from atlas.safety.policy import _shell_path_targets, _shell_programs, _tokenize, decide
 from atlas.tools import get_tool
 
@@ -93,8 +93,12 @@ def test_allowlist_permits_everyday_redirect_usage(workspace: Settings) -> None:
         "cat ws/MEMORY.md",  # shell read stays conservative (use fs_read)
     ],
 )
-def test_protected_paths_via_shell_denied(workspace: Settings, command: str) -> None:
-    decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
+def test_protected_paths_via_shell_denied(
+    tmp_path: Path, workspace: Settings, command: str
+) -> None:
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": command, "cwd": str(tmp_path)}, workspace
+    )
     assert decision == "deny", command
     assert "protected" in reason
 
@@ -116,9 +120,13 @@ def test_bare_names_resolved_against_cwd_denied(workspace: Settings, command: st
     assert "protected" in reason
 
 
-def test_persona_file_via_shell_denied(workspace: Settings) -> None:
+def test_persona_file_via_shell_denied(
+    tmp_path: Path, workspace: Settings
+) -> None:
     decision, _ = decide(
-        get_tool("shell_run"), {"command": "echo x >ws/IDENTITY.md"}, workspace
+        get_tool("shell_run"),
+        {"command": "echo x >ws/IDENTITY.md", "cwd": str(tmp_path)},
+        workspace,
     )
     assert decision == "deny"
 
@@ -189,3 +197,156 @@ def test_env_assignment_before_program_skipped(workspace: Settings) -> None:
         get_tool("shell_run"), {"command": "FOO=bar ls -la"}, workspace
     )
     assert decision == "ask"
+
+
+# --- N2: _dangerous_rm denies only recursive deletes -------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/ws/x",
+        "rm -fr /tmp/ws/x",
+        "rm -R /tmp/ws/x",
+        "rm -r -f /tmp/ws/x",
+        "rm --recursive /tmp/ws/x",
+        "rm -r /tmp/ws/x",
+    ],
+)
+def test_n2_recursive_rm_still_denied(workspace: Settings, command: str) -> None:
+    decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
+    assert decision == "deny", command
+    assert "rm -rf" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -f /tmp/ws/x",  # exact N2 repro: routine cleanup goes back to confirm
+        "rm --force /tmp/ws/x",
+        "rm -f /tmp/ws/a /tmp/ws/b",
+    ],
+)
+def test_n2_non_recursive_rm_asks(workspace: Settings, command: str) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": command}, workspace)
+    assert decision == "ask", command
+
+
+def test_n2_plain_rm_asks(workspace: Settings) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": "rm /tmp/ws/x"}, workspace)
+    assert decision == "ask"
+
+
+# --- N9: gate the effective cwd, even when `cwd` is omitted ------------------
+# (The effective cwd is now the workspace; the process cwd no longer matters.)
+
+
+def test_n9_omitted_cwd_ignores_denied_process_cwd(
+    workspace: Settings, monkeypatch
+) -> None:
+    """No `cwd` arg: the process cwd being denied must not deny the run."""
+    secrets = workspace.workspace / "secrets"
+    secrets.mkdir()
+    monkeypatch.chdir(secrets)
+    workspace.policy.deny_paths = [secrets]
+    decision, _ = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "ask"
+
+
+def test_n9_omitted_cwd_inside_workspace_asks(workspace: Settings, monkeypatch) -> None:
+    monkeypatch.chdir(workspace.workspace)
+    workspace.policy.include_cwd = False
+    decision, _ = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "ask"
+
+
+def test_n9_omitted_cwd_defaults_to_ask(workspace: Settings) -> None:
+    decision, _ = decide(get_tool("shell_run"), {"command": "ls"}, workspace)
+    assert decision == "ask"
+
+
+# --- omitted cwd runs in the workspace ----------------------------------------
+
+
+def _repro_settings(workspace: Settings) -> Settings:
+    """Exact repro settings: include_cwd=false, allow_roots=[workspace]."""
+    workspace.policy.include_cwd = False
+    workspace.policy.allow_roots = [workspace.workspace]
+    return workspace
+
+
+@pytest.mark.parametrize("command", ["ls", "git status", "python3 x.py"])
+def test_omitted_cwd_runs_in_workspace_asks(
+    tmp_path: Path, workspace: Settings, monkeypatch, command: str
+) -> None:
+    """No `cwd` arg, process cwd outside the workspace → ask, not deny."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    settings = _repro_settings(workspace)
+    decision, reason = decide(get_tool("shell_run"), {"command": command}, settings)
+    assert decision == "ask", (command, reason)
+
+
+def test_omitted_cwd_resolves_to_workspace(
+    tmp_path: Path, workspace: Settings, monkeypatch
+) -> None:
+    from atlas.safety.policy import _effective_cwd
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    settings = _repro_settings(workspace)
+    assert _effective_cwd({}, settings) == Path(settings.workspace).resolve()
+
+
+def test_omitted_cwd_resolves_tokens_against_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Relative tokens resolve against the workspace when `cwd` is omitted."""
+    ws = tmp_path / "a" / "b"
+    ws.mkdir(parents=True)
+    denied = tmp_path / ".ssh"
+    denied.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    settings = Settings(
+        workspace=ws,
+        state_dir=tmp_path / "state",
+        policy=PolicyConfig(include_cwd=False, allow_roots=[ws], deny_paths=[denied]),
+    )
+    # ws/../../.ssh/id_rsa == tmp_path/.ssh/id_rsa → on the deny list.
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "cat ../../.ssh/id_rsa"}, settings
+    )
+    assert decision == "deny"
+    assert "deny list" in reason
+
+
+def test_omitted_cwd_workspace_on_deny_list_denied(
+    tmp_path: Path, workspace: Settings, monkeypatch
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    settings = _repro_settings(workspace)
+    settings.policy.deny_paths = [settings.workspace]
+    decision, reason = decide(get_tool("shell_run"), {"command": "ls"}, settings)
+    assert decision == "deny"
+    assert "deny list" in reason
+
+
+def test_explicit_cwd_outside_roots_still_denied(
+    tmp_path: Path, workspace: Settings, monkeypatch
+) -> None:
+    """An explicit `cwd` keeps the existing gate."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    settings = _repro_settings(workspace)
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "ls", "cwd": str(elsewhere)}, settings
+    )
+    assert decision == "deny"
+    assert "outside allowed roots" in reason

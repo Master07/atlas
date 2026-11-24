@@ -21,7 +21,7 @@ def workspace(tmp_path: Path, monkeypatch) -> Settings:
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "MEMORY.md").write_text("secret")
-    monkeypatch.chdir(tmp_path)  # relative `ws/...` tokens resolve here
+    monkeypatch.chdir(tmp_path)  # keeps tmp_path in allowed roots (include_cwd)
     return Settings(workspace=ws, state_dir=tmp_path / "state")
 
 
@@ -37,10 +37,14 @@ def workspace(tmp_path: Path, monkeypatch) -> Settings:
         ("cp /tmp/x ws/MEM*.md", False),
     ],
 )
-def test_h2_shell_redirection_denies(workspace: Settings, command: str, cwd_ws: bool) -> None:
+def test_h2_shell_redirection_denies(
+    tmp_path: Path, workspace: Settings, command: str, cwd_ws: bool
+) -> None:
     args: dict = {"command": command}
     if cwd_ws:
         args["cwd"] = str(workspace.workspace)
+    else:
+        args["cwd"] = str(tmp_path)
     decision, _ = decide(get_tool("shell_run"), args, workspace)
     assert decision == "deny", command
 
@@ -116,9 +120,13 @@ def test_f18_wrapper_prefix_denies(workspace: Settings, command: str) -> None:
 # --- L1 message wording -----------------------------------------------------
 
 
-def test_l1_protected_shell_read_message_is_clear(workspace: Settings) -> None:
+def test_l1_protected_shell_read_message_is_clear(
+    tmp_path: Path, workspace: Settings
+) -> None:
     decision, reason = decide(
-        get_tool("shell_run"), {"command": "cat ws/MEMORY.md"}, workspace
+        get_tool("shell_run"),
+        {"command": "cat ws/MEMORY.md", "cwd": str(tmp_path)},
+        workspace,
     )
     assert decision == "deny"
     assert "protected file" in reason
