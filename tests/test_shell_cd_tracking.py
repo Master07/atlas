@@ -1,0 +1,138 @@
+"""N3: `cd` must not hide protected-path writes from the shell scan."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import atlas.tools  # noqa: F401  (registers tools)
+from atlas.config import PolicyConfig, Settings
+from atlas.safety.policy import _shell_path_targets, decide
+from atlas.tools import get_tool
+
+
+@pytest.fixture
+def n3ws(tmp_path: Path) -> Settings:
+    ws = tmp_path / "ws"
+    (ws / "notes").mkdir(parents=True)
+    (ws / "skills" / "a").mkdir(parents=True)
+    (ws / "skills" / "b").mkdir(parents=True)
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    (ws / "README.md").write_text("r", encoding="utf-8")
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _decide(settings: Settings, command: str, mode: str) -> tuple[str, str]:
+    settings.policy.mode = mode
+    settings.policy.shell_allowlist = ["echo", "cd", "cat", "pushd", "popd"]
+    return decide(
+        get_tool("shell_run"),
+        {"command": command, "cwd": str(settings.workspace)},
+        settings,
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd notes && echo x > ../skills/a/SKILL.md",
+        "cd notes && echo x > ../MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_n3_repros_deny(n3ws: Settings, command: str, mode: str) -> None:
+    decision, reason = _decide(n3ws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_n3_cd_then_clean_read_matches_no_cd(n3ws: Settings, mode: str) -> None:
+    plain, _ = _decide(n3ws, "cat ../README.md", mode)
+    assert plain in ("allow", "ask")
+    decision, _ = _decide(n3ws, "cd notes && cat ../README.md", mode)
+    assert decision == plain
+
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_n3_unresolvable_cd_then_protected_basename_denies(
+    n3ws: Settings, mode: str
+) -> None:
+    decision, reason = _decide(n3ws, "cd $X && echo x > MEMORY.md", mode)
+    assert decision == "deny", (mode, reason)
+    assert "protected" in reason
+
+
+def test_n3_unresolvable_cd_then_clean_asks_in_full_auto(n3ws: Settings) -> None:
+    decision, reason = _decide(n3ws, "cd $X && echo x > out.txt", "full-auto")
+    assert decision == "ask", reason
+
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_n3_pushd_tracks_cwd(n3ws: Settings, mode: str) -> None:
+    decision, reason = _decide(
+        n3ws, "pushd notes; echo x > ../skills/b/SKILL.md", mode
+    )
+    assert decision == "deny", (mode, reason)
+    assert "protected" in reason
+
+
+def test_n3_win32_set_location_tracks_cwd(
+    n3ws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    for mode in ("normal", "full-auto"):
+        decision, reason = _decide(
+            n3ws, "Set-Location notes; echo x > ..\\MEMORY.md", mode
+        )
+        assert decision == "deny", (mode, reason)
+        assert "protected" in reason
+
+
+def test_n3_chained_cds_resolve_against_final_cwd(n3ws: Settings) -> None:
+    (n3ws.workspace / "notes" / "sub").mkdir()
+    decision, reason = _decide(
+        n3ws, "cd notes && cd sub && echo x > ../../MEMORY.md", "full-auto"
+    )
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+def test_n3_cd_dotdot_moves_up(n3ws: Settings) -> None:
+    targets = _shell_path_targets("cd .. && cat MEMORY.md", n3ws.workspace / "notes")
+    assert any(
+        str(t).replace("\\", "/").lower().endswith("/ws/memory.md") for t in targets
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd - && echo x > out.txt",
+        "cd not* && echo x > out.txt",
+        "pushd notes; popd; echo x > out.txt",
+    ],
+)
+def test_n3_unresolvable_movers_ask_in_full_auto(
+    n3ws: Settings, command: str
+) -> None:
+    decision, reason = _decide(n3ws, command, "full-auto")
+    assert decision == "ask", (command, reason)
+
+
+def test_n3_failed_cd_with_semicolon_still_denies(n3ws: Settings) -> None:
+    # `cd` to a missing dir fails, so with `;` the rest runs in the old cwd.
+    decision, reason = _decide(
+        n3ws, "cd note && echo x > skills/a/SKILL.md", "full-auto"
+    )
+    assert decision == "deny", reason
+
+
+def test_n3_win32_drive_letter_cd_parses(
+    n3ws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    for command in ("cd D:\\x && echo hi > out.txt", "cd /d D:\\x && echo hi > out.txt"):
+        decision, reason = _decide(n3ws, command, "normal")
+        assert decision in ("allow", "ask"), (command, reason)

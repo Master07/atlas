@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
 from ..job_approvals import JOB_APPROVALS_FILENAME
-from ..platform import PolicyError, current, normpath
+from ..platform import PolicyError, current, effective_platform, normpath
 from ..skills.store import STATE_FILENAME as SKILLS_STATE_FILENAME
 from ..tools.base import Tool
 from .scope import SCOPE_FILENAME, in_scope, load_scope, scope_file
@@ -385,12 +385,12 @@ def _is_absolute_token(token: str) -> bool:
     return os.path.isabs(token) or bool(_WINDOWS_ABS.match(token))
 
 
-def _expand_glob(token: str, cwd: Path) -> list[str]:
+def _expand_glob(token: str, cwd: str | Path) -> list[str]:
     """Expand a glob token against the filesystem (F5); keep it literal when nothing matches."""
     if not any(c in token for c in "*?["):
         return [token]
     expanded = os.path.expanduser(os.path.expandvars(token))
-    pattern = expanded if _is_absolute_token(expanded) else str(cwd / expanded)
+    pattern = expanded if _is_absolute_token(expanded) else str(Path(cwd) / expanded)
     try:
         matches = glob.glob(pattern)
     except OSError:
@@ -398,10 +398,10 @@ def _expand_glob(token: str, cwd: Path) -> list[str]:
     return matches or [token]
 
 
-def _resolve_token(token: str, cwd: Path) -> Path | None:
+def _resolve_token(token: str, cwd: str | Path) -> Path | None:
     expanded = os.path.expanduser(os.path.expandvars(token))
     if not _is_absolute_token(expanded):
-        expanded = str(cwd / expanded)
+        expanded = str(Path(cwd) / expanded)
     return _safe_norm(expanded)
 
 
@@ -420,24 +420,171 @@ def _effective_cwd(args: dict, settings: Settings) -> Path:
     return Path(settings.workspace).resolve()
 
 
+# Programs that move the shell's working directory. `cd` is universal; `pushd`
+# and `popd` are bash/cmd builtins and `chdir` is cmd's spelling of `cd`.
+# Under win32 rules PowerShell's Set-Location (alias sl), Push-Location and
+# Pop-Location count too (matched case-insensitively via _program_name).
+_SHELL_CWD_MOVERS = frozenset({"cd", "chdir", "pushd", "popd"})
+_WIN32_CWD_MOVERS = frozenset({"set-location", "sl", "push-location", "pop-location"})
+# popd/Pop-Location depend on the directory stack, which the scan does not
+# model, so they always leave the running cwd unknown (fail closed).
+_CWD_STACK_POPS = frozenset({"popd", "pop-location"})
+
+
+def _cd_target(segment: list[str], prog_idx: int, win32: bool) -> str | None:
+    """The cwd-mover's target directory token, or None when there is none.
+
+    Skips the mover's own flags (`cd -P /x`, `cd /d D:\\x`) and redirections;
+    `--` ends flag parsing so `cd -- -odd` keeps `-odd` as its target.
+    """
+    verbatim = False
+    i, n = prog_idx + 1, len(segment)
+    while i < n:
+        token = segment[i]
+        if _is_redirect(token):
+            i += 1 if _redirect_is_dup(token) else 2
+            continue
+        if _is_operator(token) or not token:
+            i += 1
+            continue
+        if verbatim:
+            return token
+        if token == "--":
+            verbatim = True
+            i += 1
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        if win32 and token.lower() == "/d":
+            i += 1
+            continue
+        return token
+    return None
+
+
+def _cd_target_unresolvable(target: str, win32: bool) -> bool:
+    """True when a cwd-mover target cannot be resolved statically (N3).
+
+    Variables, command substitution, backticks, `-`, and globs all depend on
+    run-time state; under win32 rules `%…%` expands too.
+    """
+    if target == "-" or "$" in target or "`" in target:
+        return True
+    if any(c in target for c in "*?["):
+        return True
+    return win32 and "%" in target
+
+
+def _scan_shell_paths(
+    command: str, cwd: str | Path | None = None
+) -> tuple[list[Path], list[str]]:
+    """Path targets plus relative tokens seen while the cwd is unknown (N3).
+
+    Tracks a running cwd across segments: a literal mover target (`cd`,
+    `pushd`, …) updates it when it names an existing directory, and every
+    later relative token resolves against it — so `cd notes && echo x >
+    ../MEMORY.md` is caught. A mover with an unresolvable target (a variable,
+    `$(…)`, a backtick, `-`, `popd`, a glob) — or a literal target that does
+    not exist yet, which may still exist when the command runs (`mkdir -p sub
+    && cd sub …`) — leaves every later relative token unknown: the caller
+    caps those at ask and denies protected basenames. Absolute tokens always
+    resolve exactly. Drive/UNC targets (`cd D:\\x`) cannot be probed from
+    another platform, so they update the running cwd lexically.
+
+    Best-effort like all shell scanning: it assumes an existing literal
+    target still exists when the command runs (a failed mover followed by `;`
+    runs the rest in the old cwd), and a mover hidden behind a wrapper
+    (`env`/`command`/…) or a path (`./cd`) leaves the cwd unknown instead of
+    guessing which shell it runs in.
+    """
+    base = Path(cwd) if cwd else Path.cwd()
+    win32 = effective_platform() == "win32"
+    movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
+    running: str | Path = base
+    unknown = False
+    targets: list[Path] = []
+    unknown_tokens: list[str] = []
+    for segment in _segments(_tokenize(command)):
+        for token in segment:
+            if (
+                not token
+                or _is_operator(token)
+                or _is_redirect(token)
+                or token.startswith("-")
+                or _ENV_ASSIGN.match(token)
+            ):
+                continue
+            if unknown and not _is_absolute_token(token):
+                unknown_tokens.append(token)
+                continue
+            for candidate in _expand_glob(token, running):
+                path = _resolve_token(candidate, running)
+                if path is not None:
+                    targets.append(path)
+        if unknown:
+            continue
+        idx = _program_index(segment)
+        if idx is None:
+            continue
+        program = _program_name(segment[idx])
+        if program not in movers:
+            continue
+        if "/" in segment[idx] or "\\" in segment[idx]:
+            continue  # `./cd` is a subprocess, not the builtin: cwd unchanged
+        if any(_program_name(t) in _WRAPPERS for t in segment[:idx]):
+            # `command cd` moves but `env cd` does not; fail closed instead of
+            # guessing which wrapper runs.
+            unknown = True
+            continue
+        if program in _CWD_STACK_POPS:
+            unknown = True
+            continue
+        target = _cd_target(segment, idx, win32)
+        if target is None or _cd_target_unresolvable(target, win32):
+            unknown = True
+            continue
+        if _WINDOWS_ABS.match(target):
+            running = target  # drive/UNC: lexical (unprobeable off Windows)
+            continue
+        probe = Path(os.path.expanduser(target))
+        if not probe.is_absolute():
+            probe = Path(running) / target
+        try:
+            exists = probe.is_dir()
+        except OSError:
+            unknown = True
+            continue
+        if not exists:
+            unknown = True
+            continue
+        running = probe
+    return targets, unknown_tokens
+
+
 def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
-    """Path-ish tokens in a shell command, resolved against the run cwd.
+    """Path-ish tokens in a shell command, resolved against the running cwd.
 
     Bare names count (so ``echo x > MEMORY.md`` is caught when ``cwd`` is the workspace),
     flags/operators/env assignments are skipped, and globs are expanded first.
+    ``cd``/``pushd`` targets move the running cwd for later segments (see
+    :func:`_scan_shell_paths`); tokens seen while it is unknown are dropped
+    here — ``decide()`` handles them via the full scan.
     """
-    base = Path(cwd) if cwd else Path.cwd()
-    out: list[Path] = []
-    for token in _tokenize(command):
-        if not token or _is_operator(token) or _is_redirect(token) or token.startswith("-"):
-            continue
-        if _ENV_ASSIGN.match(token):
-            continue
-        for candidate in _expand_glob(token, base):
-            path = _resolve_token(candidate, base)
-            if path is not None:
-                out.append(path)
-    return out
+    return _scan_shell_paths(command, cwd)[0]
+
+
+def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> bool:
+    """True when any path component of ``token`` names a protected file or dir.
+
+    Used for tokens seen while the shell cwd is unknown: the token may point
+    anywhere, so a protected basename anywhere in it denies (fail closed).
+    """
+    parts = token.replace("\\", "/").split("/")
+    if fold_case:
+        names = {n.lower() for n in names}
+        parts = [p.lower() for p in parts]
+    return any(p in names for p in parts)
 
 
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
@@ -499,6 +646,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         return "deny", "policy mode is read-only"
 
     roots = settings.allowed_roots()
+    shell_unknown = False
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
@@ -524,13 +672,24 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.
-        for target in _shell_path_targets(command, run_cwd):
+        shell_targets, shell_unknown_tokens = _scan_shell_paths(command, run_cwd)
+        for target in shell_targets:
             if _is_within(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
             if _is_within(target, protected):
                 return "deny", f"protected file: {target} (use fs_read to read it)"
             if folder_modes and _folder_mode(target, folder_modes) == "deny":
                 return "deny", f"folder policy denies: {target}"
+        if shell_unknown_tokens:
+            # The cwd is unknown after an unresolvable `cd`: a protected
+            # basename anywhere in a token denies (fail closed); the rest cap
+            # the verdict at ask below, never allow.
+            protected_names = {p.name for p in protected}
+            fold = platform.name in ("darwin", "win32")
+            for token in shell_unknown_tokens:
+                if _matches_protected_name(token, protected_names, fold):
+                    return "deny", f"protected file: {token} (cwd unknown after cd)"
+            shell_unknown = True
         if settings.policy.shell_allowlist:
             allowed = {_program_name(p) for p in settings.policy.shell_allowlist}
             programs = _shell_programs(command)
@@ -555,6 +714,11 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         if mode == "readonly":
             return "deny", "policy mode is read-only"
         return "ask", "skill changes always need confirmation"
+
+    # N3: tokens seen while the shell cwd is unknown (`cd` with an
+    # unresolvable target) can be ask at most, never allow.
+    if tool.name == "shell_run" and shell_unknown:
+        return "ask", "cwd unknown after cd with an unresolvable target"
 
     if folder_modes and targets and tool.risk == "confirm":
         modes = [_folder_mode(target, folder_modes) for target in targets]
