@@ -18,11 +18,39 @@ def test_example_config_parses_and_keys_are_top_level() -> None:
     assert settings.jobs == []
 
 
-def test_default_deny_paths_cover_personal_data() -> None:
+def _norm(p: Path) -> str:
+    """Separator-insensitive path string: the same test runs on all CI hosts."""
+    return str(p).replace("\\", "/")
+
+
+def test_default_deny_paths_cover_personal_data(tmp_path: Path, monkeypatch) -> None:
     from atlas.config import PolicyConfig
 
-    names = [str(p) for p in PolicyConfig().effective_deny_paths()]
+    _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
     assert any("Library/Messages" in n for n in names)
+    assert any("openclaw" in n for n in names)
+
+
+def test_default_deny_paths_on_linux(tmp_path: Path, monkeypatch) -> None:
+    from atlas.config import PolicyConfig
+
+    _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
+    assert not any("Library/" in n for n in names)
+    assert any(".ssh" in n for n in names)
+    assert any("openclaw" in n for n in names)
+
+
+def test_default_deny_paths_on_windows(tmp_path: Path, monkeypatch) -> None:
+    from atlas.config import PolicyConfig
+
+    _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
+    assert any("Microsoft/Credentials" in n for n in names)
     assert any("openclaw" in n for n in names)
 
 
@@ -277,8 +305,54 @@ def test_deny_pack_covers_legacy_and_current_dirs(tmp_path: Path, monkeypatch) -
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
     from atlas.config import PolicyConfig
 
-    names = [str(p) for p in PolicyConfig().effective_deny_paths()]
+    names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
     assert any(n.endswith("/.config/atlas") for n in names)
     assert any(".local/state/atlas" in n for n in names)
     assert any("Application Support/atlas" in n for n in names)
-    assert str(home) in " ".join(names)
+    assert _norm(home) in " ".join(names)
+
+
+# --- Host-independence: the darwin legacy dir is a historical constant --------
+# Setting XDG_CONFIG_HOME/XDG_STATE_HOME makes host platformdirs return the XDG
+# dirs (its XDGMixin); on a Linux host it returns XDG paths outright. Either way
+# the pre-fix code collapsed the legacy candidate onto the XDG primary and never
+# consulted ~/Library — so these fail on the pre-fix code on macOS too.
+
+
+def test_darwin_legacy_config_wins_despite_xdg_env(tmp_path: Path, monkeypatch) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-cfg"))
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / "config.toml").write_text('provider = "openai"\n')
+
+    from atlas.platform import current
+
+    assert current().config_dir() == legacy
+
+
+def test_darwin_legacy_state_wins_despite_xdg_env(tmp_path: Path, monkeypatch) -> None:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    legacy = _legacy_dir(home)
+    legacy.mkdir(parents=True)
+    (legacy / "approvals.log").write_text("ok\n")
+
+    from atlas.platform import current
+
+    assert current().state_dir() == legacy
+
+
+def test_darwin_deny_pack_covers_library_despite_xdg_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-cfg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    from atlas.config import PolicyConfig
+
+    names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
+    assert any("Application Support/atlas" in n for n in names)

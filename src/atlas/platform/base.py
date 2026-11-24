@@ -7,7 +7,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Protocol, runtime_checkable
 
 import psutil
-from platformdirs import user_config_dir, user_data_dir, user_state_dir
+from platformdirs import user_data_dir
 from send2trash import send2trash
 
 try:  # mss needs a display to *use*, but should import headlessly
@@ -45,10 +45,13 @@ def effective_platform() -> PlatformName:
 
 
 # --- Config / state locations -------------------------------------------------
-# macOS and Linux keep the XDG-style paths Atlas has always used; platformdirs is
-# only the primary source on Windows. An earlier (P1) build moved macOS config and
-# state to ~/Library/Application Support/atlas, so an existing legacy directory
-# still wins when the XDG one is absent.
+# Candidates are computed from the *effective* platform (ATLAS_PLATFORM), never
+# from host platformdirs: platformdirs dispatches on the host at import time, so
+# consulting it under an override returns the wrong platform's paths. macOS and
+# Linux primaries are the XDG-style paths Atlas has always used; an earlier (P1)
+# build moved macOS config and state to ~/Library/Application Support/atlas, so
+# that legacy directory still wins when the XDG one is absent. On Windows the
+# primary is the platformdirs location (%LOCALAPPDATA%\atlas) with XDG as legacy.
 
 def _xdg_config_dir() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
@@ -62,12 +65,25 @@ def _xdg_state_dir() -> Path:
     return root / APP_NAME
 
 
-def _platformdirs_config_dir() -> Path:
-    return Path(user_config_dir(APP_NAME))
+def _library_dir() -> Path:
+    """The macOS Application Support dir (the pre-XDG legacy location).
+
+    A historical constant: unlike platformdirs it deliberately ignores
+    XDG_CONFIG_HOME/XDG_STATE_HOME, so the legacy candidate can never collapse
+    onto the XDG primary.
+    """
+    return Path.home() / "Library" / "Application Support" / APP_NAME
 
 
-def _platformdirs_state_dir() -> Path:
-    return Path(user_state_dir(APP_NAME))
+def _windows_appdata_dir() -> Path:
+    """What platformdirs returns on Windows (LOCALAPPDATA; roaming=False default).
+
+    Off Windows, LOCALAPPDATA is usually unset and the conventional
+    %USERPROFILE%\\AppData\\Local location under the home dir is used.
+    """
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base).expanduser() if base else Path.home() / "AppData" / "Local"
+    return root / APP_NAME
 
 
 def _prefer_existing(primary: Path, legacy: Path) -> Path:
@@ -275,14 +291,18 @@ class BasePlatform:
     name: PlatformName = "linux"
 
     def config_dir(self) -> Path:
-        primary = _platformdirs_config_dir() if self.name == "win32" else _xdg_config_dir()
-        legacy = _xdg_config_dir() if self.name == "win32" else _platformdirs_config_dir()
-        return _prefer_with_content(primary, legacy, "config")
+        if self.name == "win32":
+            return _prefer_with_content(_windows_appdata_dir(), _xdg_config_dir(), "config")
+        if self.name == "darwin":
+            return _prefer_with_content(_xdg_config_dir(), _library_dir(), "config")
+        return _xdg_config_dir()
 
     def state_dir(self) -> Path:
-        primary = _platformdirs_state_dir() if self.name == "win32" else _xdg_state_dir()
-        legacy = _xdg_state_dir() if self.name == "win32" else _platformdirs_state_dir()
-        return _prefer_with_content(primary, legacy, "state")
+        if self.name == "win32":
+            return _prefer_with_content(_windows_appdata_dir(), _xdg_state_dir(), "state")
+        if self.name == "darwin":
+            return _prefer_with_content(_xdg_state_dir(), _library_dir(), "state")
+        return _xdg_state_dir()
 
     def data_dir(self) -> Path:
         # Only backs the default workspace; keep the pre-P1 platformdirs location so an
@@ -296,9 +316,11 @@ class BasePlatform:
             self.state_dir(),
             _xdg_config_dir(),
             _xdg_state_dir(),
-            _platformdirs_config_dir(),
-            _platformdirs_state_dir(),
         ]
+        if self.name == "darwin":
+            candidates.append(_library_dir())
+        elif self.name == "win32":
+            candidates.append(_windows_appdata_dir())
         out: list[Path] = []
         for path in candidates:
             if path not in out:
