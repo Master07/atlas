@@ -20,38 +20,63 @@ from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
 
-#: Approval chunks stay well under send_message's 4096-character limit, so a
+#: Approval chunks stay well under send_message's 4096-unit limit, so a
 #: long skill preview is always delivered instead of failing the call.
+#: Telegram counts UTF-16 code units (an emoji is 2), so the budget below is
+#: in units, not Python characters.
 TELEGRAM_CHUNK_CHARS = 3500
 
 
+def _utf16_units(text: str) -> int:
+    """The length Telegram's 4096 limit is measured in: UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _hard_slice_units(text: str, limit: int) -> list[str]:
+    """Slice ``text`` into ``<= limit`` unit pieces on code-point boundaries.
+
+    Slicing a ``str`` can never split a surrogate pair or a code point (each
+    is one element); the walk only decides where the unit budget runs out.
+    """
+    parts: list[str] = []
+    current: list[str] = []
+    current_units = 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if current and current_units + width > limit:
+            parts.append("".join(current))
+            current, current_units = [], 0
+        current.append(char)
+        current_units += width
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
 def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[str]:
-    """Split ``text`` into ``<= limit`` pieces, preferably at line breaks.
+    """Split ``text`` into ``<= limit`` UTF-16-unit pieces, at line breaks first.
 
     The pieces cover the original in order without losing or reordering any
     character; only a single line longer than the limit is hard-sliced (such
     fragments join back directly, while line-split pieces join with ``"\\n"``).
     """
-    if len(text) <= limit:
+    if _utf16_units(text) <= limit:
         return [text]
     chunks: list[str] = []
     current: list[str] = []
-    current_len = 0
+    current_units = 0
     for line in text.split("\n"):
-        extra = len(line) + 1  # the line plus its newline
-        if current and current_len + extra > limit:
+        extra = _utf16_units(line) + 1  # the line plus its newline
+        if current and current_units + extra > limit:
             chunks.append("\n".join(current))
-            current, current_len = [], 0
+            current, current_units = [], 0
         current.append(line)
-        current_len += extra
+        current_units += extra
     if current:
         chunks.append("\n".join(current))
     out: list[str] = []
     for chunk in chunks:
-        while len(chunk) > limit:
-            out.append(chunk[:limit])
-            chunk = chunk[limit:]
-        out.append(chunk)
+        out.extend(_hard_slice_units(chunk, limit))
     return out
 
 
@@ -68,7 +93,7 @@ async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_
     """Deliver one approval: a single message, or ordered chunks + a button card."""
     text = f"Approval needed:\n\n{format_confirmation(confirmation)}"
     markup = approval_keyboard(confirmation.tool, approval_id)
-    if len(text) <= TELEGRAM_CHUNK_CHARS:
+    if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
         await bot.send_message(chat_id, text, reply_markup=markup)
         return
     for chunk in split_telegram_text(text):
