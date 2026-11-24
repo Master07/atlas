@@ -501,3 +501,103 @@ def test_r2fix_quoted_separator_before_flag_denied(template: str, quoted: str) -
 
 def test_r2fix_exact_repro_denied() -> None:
     assert _decide('powershell -c "a;b" -EncodedCommand x')[0] == "deny"
+
+
+# --- A1: escaped / unbalanced quotes must not reopen the bypass ---------------
+# The quote-aware splitter fails closed: when quotes don't balance, or a `\"`
+# makes the reading depend on who parses it, the whole command is one segment.
+
+A1_DENY = [
+    'powershell -c "a\\"b" -EncodedCommand x',
+    'powershell -c "a`"b" -EncodedCommand x',
+    'pwsh -c "a\\"b" -ex Bypass',
+    'powershell -c "a;b -enc x',
+    "powershell -c 'a''b' -enc x",
+    "powershell -c 'a''b' -ex Bypass",
+    "Start-Process calc -ArgumentList 'a''b' -Verb RunAs",
+    'Start-Process calc -ArgumentList "a\\"b;" -Verb RunAs',
+    "powershell -c 'a;b -ex Bypass",
+    'powershell -c "a`";b" -enc x',
+    "powershell -c a`;b -enc x",
+    # A flag-shaped string inside quotes, in the same segment, denies (over-match
+    # on purpose); the old comment claimed this but the regex gap let it through.
+    'powershell "; -ex Bypass"',
+    'powershell -c "Write-Host x -enc"',
+]
+
+
+@pytest.mark.parametrize("command", A1_DENY)
+def test_a1_escaped_or_unbalanced_quotes_denied(command: str) -> None:
+    assert _decide(command)[0] == "deny", command
+
+
+A1_STAY_ASK = [
+    "powershell -c Get-Date; grep -ex Bypass f",
+    "pwsh -c x && echo -ex Bypass",
+    "powershell -NoProfile -File a.ps1 & curl -ex Unrestricted",
+    "powershell -c Get-Date || echo -enc x",
+    "powershell -c Get-Date\necho -ex Bypass",
+    "powershell -c 'it''s ok'; grep -ex Bypass f",
+    'powershell -c "a`"b"; grep -enc x',
+]
+
+
+@pytest.mark.parametrize("command", A1_STAY_ASK)
+def test_a1_flag_in_another_segment_still_asks(command: str) -> None:
+    assert _decide(command)[0] == "ask", command
+
+
+def test_a1_full_auto_allowlist_does_not_auto_allow_repro(monkeypatch) -> None:
+    settings = _settings()
+    settings.policy.mode = "full-auto"
+    settings.policy.shell_allowlist = ["powershell", "pwsh"]
+    for command in A1_DENY[:4]:
+        decision, _ = decide(get_tool("shell_run"), {"command": command}, settings)
+        assert decision == "deny", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"' * 5000,
+        ('"a;b" ' * 900)[:5000],
+        "powershell " + ('"x`"y" ' * 700)[:4989],
+        "powershell " + ("'a''b' ; " * 560)[:4989],
+        ("powershell -c " + '"' * 20) * 150,
+    ],
+)
+def test_a1_long_quote_heavy_command_stays_fast(command: str) -> None:
+    """The splitter and segment rules are linear. Times only the danger match:
+    the rest of decide() (path tokens) has its own known cost on long commands,
+    recorded as a follow-up. Before A1 this step took up to ~160 ms here."""
+    import time
+
+    from atlas.platform import current
+
+    t0 = time.perf_counter()
+    current().dangerous_shell_match(command)
+    assert time.perf_counter() - t0 < 0.05, len(command)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("a; b", ["a", " b"]),
+        ("a && b || c | d", ["a ", " b ", " c ", " d"]),
+        ('x "a;b" y; z', ['x "a;b" y', " z"]),
+        ("x 'a;b' y; z", ["x 'a;b' y", " z"]),
+        ("x 'it''s;' y; z", ["x 'it''s;' y", " z"]),
+        ('x "a"";" y; z', ['x "a"";" y', " z"]),
+        ('x "a`";" y; z', ['x "a`";" y', " z"]),
+        ("x a`;b; z", ["x a`;b", " z"]),
+        ("x 'a`'; z", ["x 'a`'", " z"]),  # backtick is literal inside '...'
+        ('x "a\\"; z', ['x "a\\"; z']),  # \" is ambiguous: one segment
+        ('x "a; z', ['x "a; z']),  # unbalanced: one segment
+        ("x “a; b”", ["x “a; b”"]),  # smart quotes: one segment
+        ("a\nb", ["a", "b"]),
+    ],
+)
+def test_a1_split_segments(command: str, expected: list[str]) -> None:
+    from atlas.platform.windows import split_segments
+
+    assert split_segments(command) == expected

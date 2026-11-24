@@ -486,10 +486,9 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
-        normalized = platform.normalize_command(command)
-        for pattern, label in platform.dangerous_shell_patterns():
-            if pattern.search(normalized):
-                return "deny", f"blocked dangerous command: {label}"
+        label = platform.dangerous_shell_match(command)
+        if label:
+            return "deny", f"blocked dangerous command: {label}"
         rm = _dangerous_rm(command)
         if rm:
             return "deny", f"blocked dangerous command: {rm}"
