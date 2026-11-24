@@ -228,9 +228,28 @@ def teach() -> None:
     agent.new_session()
 
     def confirm_proposal(conf) -> bool:
+        from atlas.skills.model import build_skill
+
         if conf.tool != "skill_propose":
             return _confirm(conf.question)
         preview = conf.preview or "(empty preview)"
+        # The editor always gets the full rendered SKILL.md, never the diff:
+        # a diff is not parseable, so editing an update would be a dead end.
+        try:
+            draft = build_skill(
+                conf.args.get("name"),
+                conf.args.get("description"),
+                conf.args.get("body"),
+                inputs=conf.args.get("inputs"),
+                steps=conf.args.get("steps"),
+                allowed_tools=conf.args.get("allowed_tools"),
+                triggers=conf.args.get("triggers"),
+                platforms=conf.args.get("platforms"),
+            )
+            draft.version = skill_store.next_version(draft.name)
+            full = render(draft)
+        except SkillError:
+            full = preview
         while True:
             console.print(
                 Panel(Text(preview), title="Proposed skill", border_style="cyan")
@@ -244,7 +263,7 @@ def teach() -> None:
                 agent._proposal_override = None
                 return False
             if choice in {"e", "edit"}:
-                edited = _edit_text(preview)
+                edited = _edit_text(full)
                 if edited is None:
                     continue
                 try:
@@ -255,7 +274,16 @@ def teach() -> None:
                     continue
                 agent._proposal_override = revised
                 revised.version = skill_store.next_version(revised.name)
-                preview = render(revised)
+                full = render(revised)
+                try:
+                    current = render(skill_store.load(revised.name))
+                except SkillError:
+                    current = None
+                if current is None:
+                    preview = full
+                else:
+                    diff = _skill_diff(current, full, revised.name, revised.version)
+                    preview = diff if diff.strip() else full
                 console.print(
                     f"[green]re-validated[/green] — review the edited proposal below."
                 )

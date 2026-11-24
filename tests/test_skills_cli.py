@@ -106,6 +106,39 @@ def test_teach_edit_revalidates_and_saves(monkeypatch, tmp_path: Path) -> None:
     )
 
 
+def test_teach_edit_on_update_edits_full_render_and_reshows_diff(
+    monkeypatch, tmp_path: Path
+) -> None:
+    ws, _st = _isolate(monkeypatch, tmp_path)
+    SkillStore(load_settings()).save(build_skill("day", "Summarize the day.", "OLD-BODY"))
+    side = tmp_path / "editor-input.md"
+    editor = tmp_path / "editor.py"
+    editor.write_text(
+        "import sys\n"
+        "p = sys.argv[1]\n"
+        "s = open(p, encoding='utf-8').read()\n"
+        f"open({str(side)!r}, 'w', encoding='utf-8').write(s)\n"
+        "open(p, 'w', encoding='utf-8').write(s.replace('ORIG-BODY', 'EDITED-BODY'))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EDITOR", f"{sys.executable} {editor}")
+    monkeypatch.setattr(cli, "build_client", lambda *a, **k: _teach_client())
+    result = CliRunner().invoke(cli.app, ["teach"], input="Summarize my day\nedit\ny\n")
+    assert result.exit_code == 0, result.output
+    # The editor got the full SKILL.md, not the unified diff...
+    editor_input = side.read_text(encoding="utf-8")
+    assert "ORIG-BODY" in editor_input
+    assert "@@" not in editor_input
+    assert editor_input.startswith("---\n")
+    # ... and after re-validation the diff is shown again with the edit in it.
+    assert "re-validated" in result.output
+    assert "@@" in result.output
+    assert "EDITED-BODY" in result.output
+    saved = SkillStore(load_settings()).load("day")
+    assert saved.version == 2
+    assert "EDITED-BODY" in saved.body
+
+
 def test_skills_list_shows_skills_and_malformed(
     monkeypatch, tmp_path: Path
 ) -> None:
