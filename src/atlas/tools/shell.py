@@ -24,14 +24,18 @@ def _clamp_timeout(timeout: int) -> int:
 
 @tool(
     "shell_run",
-    "Run a shell command in the workspace and return its output. Gated by the safety policy.",
+    "Run a shell command and return its output. Through the agent it runs in the "
+    "workspace unless cwd is given. Gated by the safety policy.",
     {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run."},
             "cwd": {
                 "type": "string",
-                "description": "Working directory. Optional; defaults to the workspace.",
+                "description": (
+                    "Working directory. Optional: when the agent runs the tool, a missing "
+                    "cwd means the workspace; a direct call without it uses the process cwd."
+                ),
             },
             "timeout": {"type": "integer", "default": 30, "description": "Seconds."},
         },

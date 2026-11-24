@@ -43,7 +43,11 @@ def test_shell_run_timeout() -> None:
 
 
 def test_shell_run_description_says_workspace_default() -> None:
-    assert "workspace" in (get_tool("shell_run").description or "").lower()
+    tool = get_tool("shell_run")
+    assert "workspace" in (tool.description or "").lower()
+    # C3: the cwd help names both defaults, the agent's and a direct call's.
+    cwd_help = tool.parameters["properties"]["cwd"]["description"].lower()
+    assert "workspace" in cwd_help and "process cwd" in cwd_help
 
 
 def test_shell_run_without_cwd_uses_process_cwd(tmp_path: Path, monkeypatch) -> None:
