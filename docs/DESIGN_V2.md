@@ -121,8 +121,11 @@ def normpath(p: str | Path) -> Path:
 - `atlas secrets set NAME` / `atlas secrets list` (names only).
 - macOS/Linux keep the XDG-style paths Atlas has always used — config `~/.config/atlas`
   (`XDG_CONFIG_HOME`), state `~/.local/state/atlas` (`XDG_STATE_HOME`); an existing legacy
-  directory wins when the XDG one is absent. `platformdirs` is the **primary** source only on
-  Windows (`%APPDATA%\atlas`). `DEFAULT_WORKSPACE` must not be hard-coded to
+  directory wins when the XDG one is absent. On Windows, config and state are in
+  `%LOCALAPPDATA%\atlas`. A legacy dir that holds config (or state) wins over an empty primary, checked
+  in this order: `%LOCALAPPDATA%\atlas\atlas` (what `platformdirs.user_config_dir("atlas")` returned
+  before P1, since it uses the appname as the author too), `%APPDATA%\atlas`, then the XDG dirs. All of
+  them are in the deny pack. `DEFAULT_WORKSPACE` must not be hard-coded to
   `~/CommandCode/atlas/workspace`; default to `<data_dir>/workspace`, keep existing path if it exists.
 
 ### 1.6 Default deny packs

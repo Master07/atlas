@@ -392,3 +392,87 @@ def test_darwin_deny_pack_covers_library_despite_xdg_env(
 
     names = [_norm(p) for p in PolicyConfig().effective_deny_paths()]
     assert any("Application Support/atlas" in n for n in names)
+
+
+# --- A2: Windows installs from before P1 keep their config/state ---------------
+# Base used platformdirs.user_config_dir("atlas"), which adds the appname as the
+# author: %LOCALAPPDATA%\atlas\atlas. DESIGN_V2 once said %APPDATA%\atlas. Both
+# are legacy candidates now; the primary stays %LOCALAPPDATA%\atlas.
+
+
+def _win_home(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    home = _fake_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    local = home / "AppData" / "Local"
+    roaming = home / "AppData" / "Roaming"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    return local, roaming
+
+
+def _windows_legacy_dirs(local: Path, roaming: Path) -> list[Path]:
+    return [local / "atlas" / "atlas", roaming / "atlas"]
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["localappdata-atlas-atlas", "appdata-atlas"])
+def test_a2_windows_legacy_config_wins_over_empty_primary(
+    tmp_path: Path, monkeypatch, capsys, which: int
+) -> None:
+    local, roaming = _win_home(tmp_path, monkeypatch)
+    (local / "atlas").mkdir(parents=True)  # primary exists, but empty
+    legacy = _windows_legacy_dirs(local, roaming)[which]
+    legacy.mkdir(parents=True, exist_ok=True)
+    (legacy / "config.toml").write_text('provider = "openai"\n', encoding="utf-8")
+
+    from atlas.config import find_config_file, load_settings
+    from atlas.platform import current
+
+    assert current().config_dir() == legacy
+    assert find_config_file() == legacy / "config.toml"
+    assert load_settings().provider == "openai"
+    assert "legacy" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("which", [0, 1], ids=["localappdata-atlas-atlas", "appdata-atlas"])
+def test_a2_windows_legacy_state_wins_over_empty_primary(
+    tmp_path: Path, monkeypatch, which: int
+) -> None:
+    local, roaming = _win_home(tmp_path, monkeypatch)
+    legacy = _windows_legacy_dirs(local, roaming)[which]
+    legacy.mkdir(parents=True)
+    (legacy / "approvals.log").write_text("ok\n", encoding="utf-8")
+
+    from atlas.platform import current
+
+    assert current().state_dir() == legacy
+
+
+def test_a2_windows_primary_with_config_wins_over_legacy(tmp_path: Path, monkeypatch) -> None:
+    local, roaming = _win_home(tmp_path, monkeypatch)
+    primary = local / "atlas"
+    for d in [primary, *_windows_legacy_dirs(local, roaming)]:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.toml").write_text('provider = "x"\n', encoding="utf-8")
+
+    from atlas.platform import current
+
+    assert current().config_dir() == primary
+
+
+def test_a2_windows_fresh_home_uses_primary(tmp_path: Path, monkeypatch, capsys) -> None:
+    local, _ = _win_home(tmp_path, monkeypatch)
+
+    from atlas.platform import current
+
+    assert current().config_dir() == local / "atlas"
+    assert current().state_dir() == local / "atlas"
+    assert "legacy" not in capsys.readouterr().err
+
+
+def test_a2_windows_deny_pack_covers_legacy_dirs(tmp_path: Path, monkeypatch) -> None:
+    local, roaming = _win_home(tmp_path, monkeypatch)
+    from atlas.config import PolicyConfig
+
+    denied = PolicyConfig().effective_deny_paths()
+    for d in [local / "atlas", *_windows_legacy_dirs(local, roaming)]:
+        assert d in denied, d

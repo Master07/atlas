@@ -51,7 +51,9 @@ def effective_platform() -> PlatformName:
 # Linux primaries are the XDG-style paths Atlas has always used; an earlier (P1)
 # build moved macOS config and state to ~/Library/Application Support/atlas, so
 # that legacy directory still wins when the XDG one is absent. On Windows the
-# primary is the platformdirs location (%LOCALAPPDATA%\atlas) with XDG as legacy.
+# primary is %LOCALAPPDATA%\atlas; the legacy candidates, in order, are
+# %LOCALAPPDATA%\atlas\atlas (what base's platformdirs call returned),
+# %APPDATA%\atlas (what DESIGN_V2 once named) and the XDG dirs (A2).
 
 def _xdg_config_dir() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
@@ -86,11 +88,17 @@ def _windows_appdata_dir() -> Path:
     return root / APP_NAME
 
 
-def _prefer_existing(primary: Path, legacy: Path) -> Path:
-    """Use ``primary`` unless it is missing and ``legacy`` exists (old installs)."""
-    if primary.exists() or not legacy.exists():
-        return primary
-    return legacy
+def _windows_legacy_dirs() -> list[Path]:
+    """Windows config/state dirs used before P1, most likely first (A2).
+
+    - ``%LOCALAPPDATA%\\atlas\\atlas``: base called ``platformdirs.user_config_dir
+      ("atlas")``, which also uses the appname as the author directory.
+    - ``%APPDATA%\\atlas``: the location DESIGN_V2 §1.5 used to name.
+    """
+    roaming = os.environ.get("APPDATA")
+    roaming_root = Path(roaming).expanduser() if roaming else Path.home() / "AppData" / "Roaming"
+    return [_windows_appdata_dir() / APP_NAME, roaming_root / APP_NAME]
+
 
 
 def _dir_has_config(path: Path) -> bool:
@@ -120,23 +128,30 @@ def _note_legacy_dir(kind: str, path: Path) -> None:
         print(f"atlas: using legacy {kind} dir {path}", file=sys.stderr)
 
 
-def _prefer_with_content(primary: Path, legacy: Path, kind: str) -> Path:
+def _prefer_with_content(primary: Path, legacy: Path | list[Path], kind: str) -> Path:
     """Pick the candidate that actually holds Atlas data (N8).
 
-    A dir containing config (``config.toml``/``.env``) or state (any file) wins
-    over an empty one; otherwise fall back to :func:`_prefer_existing`. Prints a
-    one-line stderr notice whenever the legacy dir is chosen.
+    ``legacy`` is one dir or an ordered list (first match wins). A dir containing
+    config (``config.toml``/``.env``) or state (any file) wins over an empty one;
+    otherwise the primary is used unless it is missing and a legacy dir exists.
+    Prints a one-line stderr notice whenever a legacy dir is chosen.
     """
+    legacies = [legacy] if isinstance(legacy, Path) else list(legacy)
+    legacies = [p for p in legacies if p != primary]
     has = _dir_has_config if kind == "config" else _dir_has_state
     if has(primary):
         return primary
-    if has(legacy):
-        _note_legacy_dir(kind, legacy)
-        return legacy
-    chosen = _prefer_existing(primary, legacy)
-    if chosen == legacy and primary != legacy:
-        _note_legacy_dir(kind, legacy)
-    return chosen
+    for candidate in legacies:
+        if has(candidate):
+            _note_legacy_dir(kind, candidate)
+            return candidate
+    if primary.exists():
+        return primary
+    for candidate in legacies:
+        if candidate.exists():
+            _note_legacy_dir(kind, candidate)
+            return candidate
+    return primary
 
 
 class PolicyError(ValueError):
@@ -293,14 +308,18 @@ class BasePlatform:
 
     def config_dir(self) -> Path:
         if self.name == "win32":
-            return _prefer_with_content(_windows_appdata_dir(), _xdg_config_dir(), "config")
+            return _prefer_with_content(
+                _windows_appdata_dir(), [*_windows_legacy_dirs(), _xdg_config_dir()], "config"
+            )
         if self.name == "darwin":
             return _prefer_with_content(_xdg_config_dir(), _library_dir(), "config")
         return _xdg_config_dir()
 
     def state_dir(self) -> Path:
         if self.name == "win32":
-            return _prefer_with_content(_windows_appdata_dir(), _xdg_state_dir(), "state")
+            return _prefer_with_content(
+                _windows_appdata_dir(), [*_windows_legacy_dirs(), _xdg_state_dir()], "state"
+            )
         if self.name == "darwin":
             return _prefer_with_content(_xdg_state_dir(), _library_dir(), "state")
         return _xdg_state_dir()
@@ -322,6 +341,7 @@ class BasePlatform:
             candidates.append(_library_dir())
         elif self.name == "win32":
             candidates.append(_windows_appdata_dir())
+            candidates.extend(_windows_legacy_dirs())
         out: list[Path] = []
         for path in candidates:
             if path not in out:
