@@ -190,7 +190,10 @@ class Agent:
         # third-party text cannot teach unless the user explicitly asked.
         if name == "skill_propose" and self._turn_is_tainted():
             if not user_message_allows_teaching(self._last_user_text()):
-                return "DENIED by policy: untrusted content in this turn"
+                return (
+                    "DENIED by policy: untrusted content in this turn "
+                    "(ask the user to confirm teaching it, then retry)"
+                )
 
         decision, reason = decide(tool_obj, args, self.settings)
         if decision == "deny":

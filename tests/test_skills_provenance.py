@@ -128,7 +128,8 @@ def test_web_fetch_then_propose_without_teaching_words_denies(tmp_path: Path) ->
     agent = _agent(tmp_path, client, approvals)
     agent.run("summarise this page")
     assert _tool_text(agent, "skill_propose") == (
-        "DENIED by policy: untrusted content in this turn"
+        "DENIED by policy: untrusted content in this turn "
+        "(ask the user to confirm teaching it, then retry)"
     )
     assert approvals == []  # denied before any approval existed
     assert not (tmp_path / "ws" / "skills" / "webnote" / "SKILL.md").exists()
@@ -216,7 +217,8 @@ def test_skill_step_running_web_fetch_counts_as_untrusted(tmp_path: Path) -> Non
     agent.run("summarise this page")
     assert "page text" in _tool_text(agent, "skill_use")
     assert _tool_text(agent, "skill_propose") == (
-        "DENIED by policy: untrusted content in this turn"
+        "DENIED by policy: untrusted content in this turn "
+        "(ask the user to confirm teaching it, then retry)"
     )
     assert approvals == []
 
@@ -307,7 +309,8 @@ def test_shell_run_then_propose_without_teaching_words_denies(tmp_path: Path) ->
         ToolCall(id="1", name="shell_run", arguments={"command": "echo hi"}),
     )
     assert _tool_text(agent, "skill_propose") == (
-        "DENIED by policy: untrusted content in this turn"
+        "DENIED by policy: untrusted content in this turn "
+        "(ask the user to confirm teaching it, then retry)"
     )
     assert [c.tool for c in approvals] == ["shell_run"]  # propose never asked
     assert not (tmp_path / "ws" / "skills" / "webnote" / "SKILL.md").exists()
@@ -357,7 +360,8 @@ def test_only_trusted_tools_still_asks(tmp_path: Path) -> None:
         ),
     )
     assert _tool_text(agent, "skill_propose") == (
-        "DENIED by policy: untrusted content in this turn"
+        "DENIED by policy: untrusted content in this turn "
+        "(ask the user to confirm teaching it, then retry)"
     )
     assert [c.tool for c in approvals] == ["fs_write"]  # propose never asked
 

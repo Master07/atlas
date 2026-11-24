@@ -211,6 +211,7 @@ Under 80 words. No preamble.
    untrusted-content tool (`web_*`, `browser_*`, `imessage_history`, `fs_read` of a file not written by you)
    *after* the last user message, unless the user's last message explicitly says "save/learn/teach". This stops
    a web page from teaching Atlas.
+After any non-skill tool in a turn, saving a skill needs one of save/learn/teach/remember/skill in the user's message; anything else is denied with a reason telling the model to ask the user to confirm first.
 4. Demonstration: `atlas skills record <name>` (or "save that as a skill") takes the successful tool calls of the
    current session, parametrises literal values the user typed, and calls `skill_propose`.
 
