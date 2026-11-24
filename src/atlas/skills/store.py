@@ -196,6 +196,11 @@ class SkillStore:
         """The version a save would assign (the current max plus one)."""
         return self._current_version(name) + 1
 
+    def validate_for_save(self, skill: Skill) -> None:
+        """Everything ``save`` checks before writing (so callers can pre-check)."""
+        validate(skill)
+        self._check_trigger_conflicts(skill)
+
     # --- writes ----------------------------------------------------------
     def save(self, skill: Skill) -> int:
         """Validate and save a skill, returning the new version number.
@@ -204,8 +209,7 @@ class SkillStore:
         ignored. Every save also appends to the ``.history`` folder, so history
         is append-only and rollbacks are just new saves.
         """
-        validate(skill)
-        self._check_trigger_conflicts(skill)
+        self.validate_for_save(skill)
         with exclusive_lock(self.skills_dir / ".lock"):
             previous = self._current_version(skill.name)
             version = previous + 1

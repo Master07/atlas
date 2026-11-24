@@ -110,6 +110,7 @@ function renderApprovals(list){
     let body=a.tool;
     for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]).slice(0,300);
     if(a.reason) body+='\\n('+a.reason+')';
+    if(a.preview) body+='\\npreview:\\n'+a.preview;
     q.textContent=body;
     const actions=document.createElement('div'); actions.className='actions';
     const allow=document.createElement('button'); allow.className='allow'; allow.textContent='Allow';

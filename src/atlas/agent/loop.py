@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import time
 import uuid
 from pathlib import Path
@@ -11,7 +12,8 @@ from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
 from ..safety import confirm as default_confirm
 from ..safety import decide
-from ..skills.model import SkillError
+from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
+from ..skills.provenance import UNTRUSTED_CONTENT_TOOLS, user_message_allows_teaching
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
@@ -33,6 +35,7 @@ class Agent:
         confirm_fn: Callable[[str], bool] = default_confirm,
         confirm_detail_fn: Callable[[Confirmation], bool] | None = None,
         max_turns: int | None = None,
+        interactive: bool = True,
     ) -> None:
         self.client = client
         self.settings = settings
@@ -42,6 +45,9 @@ class Agent:
         self.confirm_fn = confirm_fn
         self.confirm_detail_fn = confirm_detail_fn
         self.max_turns = max_turns or settings.max_turns
+        # False in unattended contexts (scheduler jobs): skill_propose and
+        # skill_forget are denied outright there — a job can never teach.
+        self.interactive = interactive
         self.session_id: str | None = None
         self.messages: list[dict] = []
         self._ended = False
@@ -50,6 +56,12 @@ class Agent:
         # when run() returns; None means the full set.
         self._narrowed: frozenset[str] | None = None
         self._active_skill: str | None = None
+        # Tools that ran since the last user message (provenance gate input).
+        # Skill steps run through _execute too, so they count as tool runs.
+        self._turn_tools: list[str] = []
+        # `atlas teach` parks an editor-revised proposal here: the approved
+        # save uses it instead of the model's original. Cleared after each use.
+        self._proposal_override: Skill | None = None
 
     def new_session(self) -> str:
         self.session_id = self.store.new()
@@ -124,24 +136,68 @@ class Agent:
                 f"{name} is outside allowed_tools"
             )
 
+        # skill_propose is prepared before the gate: an invalid proposal is an
+        # error (nothing valid to approve), and the approval card needs the
+        # preview. skill_forget only needs its name to exist.
+        proposal: Skill | None = None
+        preview = ""
+        if name == "skill_propose":
+            try:
+                proposal, preview = self._prepare_proposal(args)
+            except SkillError as exc:
+                return f"ERROR invalid skill proposal: {exc}"
+        elif name == "skill_forget":
+            missing = self._check_forgettable(args.get("name"))
+            if missing is not None:
+                return missing
+
+        # Unattended contexts (scheduler jobs, loops without an interactive
+        # confirm) can never teach or forget — denied before any approval
+        # exists to queue.
+        if not self.interactive and name in ("skill_propose", "skill_forget"):
+            return (
+                f"DENIED by policy: {name} needs an interactive session "
+                "(denied for scheduled jobs)"
+            )
+
+        # Provenance gate (security-critical): a turn tainted by
+        # third-party text cannot teach unless the user explicitly asked.
+        if name == "skill_propose" and self._turn_is_tainted():
+            if not user_message_allows_teaching(self._last_user_text()):
+                return "DENIED by policy: untrusted content in this turn"
+
         decision, reason = decide(tool_obj, args, self.settings)
         if decision == "deny":
             return f"DENIED by policy: {reason}"
         if decision == "ask":
-            preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            question = f"Allow {name}({preview})? ({reason})"
+            arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
+            question = f"Allow {name}({arg_preview})? ({reason})"
+            if preview:
+                question += f"\n\n{preview}"
             if self.confirm_detail_fn is not None:
                 approved = self.confirm_detail_fn(
-                    Confirmation(tool=name, question=question, args=args, reason=reason)
+                    Confirmation(
+                        tool=name,
+                        question=question,
+                        args=args,
+                        reason=reason,
+                        preview=preview,
+                    )
                 )
             else:
                 approved = self.confirm_fn(question)
             if not approved:
                 return "Tool not approved (declined or blocked by policy)."
 
+        self._turn_tools.append(name)
         self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
         if name == "skill_use":
             return self._run_skill_use(args)
+        if name == "skill_propose":
+            assert proposal is not None  # prepared above; invalid ones returned early
+            return self._save_proposal(proposal)
+        if name == "skill_forget":
+            return self._do_forget(args)
         return invoke(tool_obj, args)
 
     def _run_skill_use(self, args: dict) -> str:
@@ -169,11 +225,93 @@ class Agent:
             self._active_skill = name
         return execute_skill(skill, values, self._execute, platform_name=effective_platform())
 
+    def _prepare_proposal(self, args: dict) -> tuple[Skill, str]:
+        """Build the proposed skill and its approval preview.
+
+        The preview is the full rendered SKILL.md, or a unified diff against
+        the current version when updating. Raises :class:`SkillError` when the
+        proposal could not be saved.
+        """
+        store = SkillStore(self.settings)
+        skill = build_skill(
+            args.get("name"),
+            args.get("description"),
+            args.get("body"),
+            inputs=args.get("inputs"),
+            steps=args.get("steps"),
+            allowed_tools=args.get("allowed_tools"),
+            triggers=args.get("triggers"),
+            platforms=args.get("platforms"),
+        )
+        store.validate_for_save(skill)
+        try:
+            current = render(store.load(skill.name))
+        except SkillError:
+            # Missing or malformed current file: a full preview, and the save
+            # repairs (or creates) the file.
+            current = None
+        skill.version = store.next_version(skill.name)
+        full = render(skill)
+        if current is None:
+            return skill, full
+        diff = "\n".join(
+            difflib.unified_diff(
+                current.splitlines(),
+                full.splitlines(),
+                fromfile=f"{skill.name} (current)",
+                tofile=f"{skill.name} v{skill.version}",
+                lineterm="",
+            )
+        )
+        return skill, diff if diff.strip() else full
+
+    def _save_proposal(self, proposal: Skill) -> str:
+        store = SkillStore(self.settings)
+        skill = self._proposal_override or proposal
+        self._proposal_override = None
+        try:
+            version = store.save(skill)
+        except SkillError as exc:
+            return f"ERROR could not save skill: {exc}"
+        return f"saved {skill.name} v{version}"
+
+    def _check_forgettable(self, name: object) -> str | None:
+        """An error result when ``name`` cannot be forgotten, else None.
+
+        Only the file's existence is checked, not its validity: a malformed
+        skill can still be forgotten.
+        """
+        if not isinstance(name, str):
+            return f"ERROR skill_forget needs a skill name, got {name!r}"
+        try:
+            exists = SkillStore(self.settings).skill_path(name).is_file()
+        except SkillNotFound:
+            return f"ERROR no such skill: {name!r}"
+        if not exists:
+            return f"ERROR no such skill: {name!r}"
+        return None
+
+    def _do_forget(self, args: dict) -> str:
+        name = args.get("name")
+        assert isinstance(name, str)  # checked before the gate
+        SkillStore(self.settings).set_enabled(name, False)
+        return f"forgot skill '{name}' (disabled; history kept)"
+
+    def _last_user_text(self) -> str:
+        for message in reversed(self.messages):
+            if message.get("role") == "user":
+                return str(message.get("content") or "")
+        return ""
+
+    def _turn_is_tainted(self) -> bool:
+        return any(t in UNTRUSTED_CONTENT_TOOLS for t in self._turn_tools)
+
     def run(self, user_text: str) -> str:
         if self.session_id is None:
             self.new_session()
 
         self.messages.append({"role": "user", "content": user_text})
+        self._turn_tools = []
         return self._model_loop()
 
     def run_triggered_skill(
@@ -188,6 +326,7 @@ class Agent:
             self.new_session()
 
         self.messages.append({"role": "user", "content": user_text})
+        self._turn_tools = []
         call = ToolCall(
             id=f"trigger-{uuid.uuid4().hex[:8]}",
             name="skill_use",

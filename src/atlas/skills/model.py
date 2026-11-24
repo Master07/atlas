@@ -275,6 +275,77 @@ def parse(text: str) -> Skill:
     return skill
 
 
+def build_skill(
+    name: Any,
+    description: Any,
+    body: Any,
+    inputs: Any = None,
+    steps: Any = None,
+    allowed_tools: Any = None,
+    triggers: Any = None,
+    platforms: Any = None,
+    known_tools: set[str] | None = None,
+) -> Skill:
+    """Build a validated :class:`Skill` from ``skill_propose`` arguments.
+
+    Model-supplied values are checked structurally (right shapes, right scalar
+    types) and then by :func:`validate`; anything off is a :class:`SkillError`.
+    The version is provisional — the store assigns the real one at save time.
+    """
+    if not isinstance(name, str):
+        raise SkillError(f"skill name must be a string, got {name!r}")
+    if not isinstance(description, str):
+        raise SkillError("skill description must be a string")
+    if not isinstance(body, str):
+        raise SkillError("skill body must be a string")
+
+    parsed_inputs: dict[str, SkillInput] = {}
+    if inputs is not None:
+        if not isinstance(inputs, dict):
+            raise SkillError("skill inputs must be an object of name -> spec")
+        for input_name, spec in inputs.items():
+            if not isinstance(spec, dict):
+                raise SkillError(
+                    f"skill input {input_name!r} must be an object with a type"
+                )
+            parsed_inputs[input_name] = SkillInput(
+                type=spec.get("type", ""),
+                default=spec.get("default"),
+                description=spec.get("description", "") or "",
+            )
+
+    parsed_steps: list[SkillStep] = []
+    if steps is not None:
+        if not isinstance(steps, list):
+            raise SkillError("skill steps must be a list of {tool, args?, save_as?}")
+        for entry in steps:
+            if not isinstance(entry, dict):
+                raise SkillError("skill steps must be objects with a tool")
+            parsed_steps.append(
+                SkillStep(
+                    tool=entry.get("tool", ""),
+                    args=entry.get("args") or {},
+                    save_as=entry.get("save_as"),
+                )
+            )
+
+    if triggers is not None and not isinstance(triggers, list):
+        raise SkillError("skill triggers must be a list of phrases")
+    skill = Skill(
+        name=name,
+        description=description,
+        body=body,
+        version=1,
+        platforms=platforms,
+        allowed_tools=allowed_tools,
+        inputs=parsed_inputs,
+        steps=parsed_steps,
+        triggers=list(triggers) if triggers is not None else [],
+    )
+    validate(skill, known_tools)
+    return skill
+
+
 def render(skill: Skill) -> str:
     """Render a :class:`Skill` back to ``SKILL.md`` source.
 

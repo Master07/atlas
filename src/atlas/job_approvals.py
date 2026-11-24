@@ -47,7 +47,14 @@ def _mutate(settings: Settings, fn):
         return result
 
 
-def request(settings: Settings, tool: str, args: dict, reason: str, timeout: float) -> str:
+def request(
+    settings: Settings,
+    tool: str,
+    args: dict,
+    reason: str,
+    timeout: float,
+    preview: str = "",
+) -> str:
     approval_id = uuid.uuid4().hex[:12]
     record = {
         "id": approval_id,
@@ -55,6 +62,7 @@ def request(settings: Settings, tool: str, args: dict, reason: str, timeout: flo
         "surface": "schedule",
         "reason": reason,
         "args": _redact_args(args),
+        "preview": preview,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "expires": time.time() + max(0.2, float(timeout)),
         "status": PENDING,

@@ -19,6 +19,10 @@ class Confirmation:
     question: str
     args: dict = field(default_factory=dict)
     reason: str = ""
+    # Full review text for tools whose args don't show what they do — currently
+    # the rendered SKILL.md (or its diff) for skill_propose. Always displayed
+    # untruncated: truncation here would hide what the user is approving.
+    preview: str = ""
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
@@ -31,6 +35,9 @@ def format_confirmation(confirmation: Confirmation) -> str:
         lines.append(f"  {key}: {text}")
     if confirmation.reason:
         lines.append(f"({confirmation.reason})")
+    if confirmation.preview:
+        lines.append("preview:")
+        lines.append(confirmation.preview)
     return "\n".join(lines)
 
 
@@ -165,6 +172,7 @@ class ApprovalBroker:
                     "args": a.confirmation.args,
                     "reason": a.confirmation.reason,
                     "question": a.confirmation.question,
+                    "preview": a.confirmation.preview,
                     "created_at": a.created_at,
                 }
                 for a in self._pending.values()
