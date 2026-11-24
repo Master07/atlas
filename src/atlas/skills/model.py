@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -119,8 +120,33 @@ def _registry_names() -> set[str]:
     return set(_REGISTRY)
 
 
+#: Unicode categories rejected in skill names, descriptions and triggers:
+#: control (Cc: newlines, U+0085 NEL, DEL), format (Cf: zero-width
+#: characters), and line/paragraph separators (Zl/Zp: U+2028/U+2029).
+_INVISIBLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _invisible_char(text: str) -> str | None:
+    """The first control/format/separator character in ``text``, or None."""
+    for char in text:
+        if unicodedata.category(char) in _INVISIBLE_CATEGORIES:
+            return char
+    return None
+
+
+def _invisible_error(what: str, value: str, char: str) -> SkillError:
+    return SkillError(
+        f"{what} {value!r} must not contain newlines, control or invisible "
+        f"format characters (found U+{ord(char):04X})"
+    )
+
+
 def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
     """Reject an invalid skill, raising :class:`SkillError`."""
+    if isinstance(skill.name, str):
+        bad_name = _invisible_char(skill.name)
+        if bad_name is not None:
+            raise _invisible_error("skill name", skill.name, bad_name)
     if not isinstance(skill.name, str) or not NAME_RE.match(skill.name):
         raise SkillError(
             f"invalid skill name {skill.name!r}: use 1-41 chars of a-z, 0-9 and '-'"
@@ -132,10 +158,10 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
             f"skill {skill.name!r} description is {len(skill.description)} chars "
             f"(max {MAX_DESCRIPTION_CHARS})"
         )
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in skill.description):
-        raise SkillError(
-            f"skill {skill.name!r} description must not contain newlines "
-            "or control characters"
+    bad_description = _invisible_char(skill.description)
+    if bad_description is not None:
+        raise _invisible_error(
+            f"skill {skill.name!r} description", skill.description, bad_description
         )
     if not isinstance(skill.version, int) or isinstance(skill.version, bool):
         raise SkillError(f"skill {skill.name!r} version must be an integer")
@@ -239,6 +265,12 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
         not isinstance(t, str) or not t.strip() for t in skill.triggers
     ):
         raise SkillError(f"skill {skill.name!r} triggers must be a list of phrases")
+    for trigger in skill.triggers:
+        bad_trigger = _invisible_char(trigger)
+        if bad_trigger is not None:
+            raise _invisible_error(
+                f"skill {skill.name!r} trigger", trigger, bad_trigger
+            )
 
     # Last: the structure above is sound, so rendering is safe (and rendering
     # here does not re-validate, so there is no recursion).

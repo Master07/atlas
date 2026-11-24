@@ -117,6 +117,36 @@ def test_parse_rejects_multiline_description() -> None:
         parse('---\nname: x\ndescription: "line one\\nline two"\nversion: 1\n---\n')
 
 
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u0085",  # NEL (Cc)
+        "\u2028",  # line separator (Zl)
+        "\u2029",  # paragraph separator (Zp)
+        "\u200b",  # zero-width space (Cf)
+        "\u200c",  # zero-width non-joiner (Cf)
+        "\u200d",  # zero-width joiner (Cf)
+        "\ufeff",  # zero-width no-break space (Cf)
+    ],
+)
+@pytest.mark.parametrize("field", ["description", "name", "triggers"])
+def test_n6_rejects_invisible_chars_in_description_name_triggers(
+    field: str, char: str
+) -> None:
+    kwargs: dict = {"description": "d", "body": "b"}
+    if field == "description":
+        kwargs["description"] = f"a{char}b"
+        name = "x"
+    elif field == "name":
+        name = f"a{char}b"
+    else:
+        name = "x"
+        kwargs["triggers"] = [f"go{char}"]
+    with pytest.raises(SkillError, match="control|invisible"):
+        build_skill(name, kwargs["description"], kwargs["body"],
+                    triggers=kwargs.get("triggers"))
+
+
 def test_rejects_skill_md_over_64kb() -> None:
     with pytest.raises(SkillError, match="64 KB"):
         build_skill("x", "d", "x" * 70000)
