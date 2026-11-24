@@ -49,6 +49,7 @@ def record_until_silence(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
     if proc.stderr is not None:

@@ -9,7 +9,7 @@ def run_cli(argv: list[str], timeout: int = 30, max_output: int = DEFAULT_MAX_OU
     """Run an installed CLI with an argv list (never a shell)."""
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, errors="replace", timeout=timeout
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
         )
     except FileNotFoundError:
         return f"ERROR '{argv[0]}' is not installed"

@@ -86,6 +86,13 @@ class Agent:
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"
 
+        # R1: one default cwd for the gate, the approval card and execution.
+        # Copy first so the caller's dict is never mutated. A missing, None or
+        # empty cwd all mean "the workspace" (C2).
+        args = dict(args)
+        if name == "shell_run" and not args.get("cwd"):
+            args["cwd"] = str(self.settings.workspace)
+
         decision, reason = decide(tool_obj, args, self.settings)
         if decision == "deny":
             return f"DENIED by policy: {reason}"

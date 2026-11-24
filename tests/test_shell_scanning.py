@@ -216,7 +216,9 @@ def test_env_assignment_before_program_skipped(workspace: Settings) -> None:
 def test_n2_recursive_rm_still_denied(workspace: Settings, command: str) -> None:
     decision, reason = decide(get_tool("shell_run"), {"command": command}, workspace)
     assert decision == "deny", command
-    assert "rm -rf" in reason
+    # The common pack says "recursive delete (rm -rf)"; on a Windows host the
+    # Windows pack can match first and says "recursive delete" (B4).
+    assert "recursive delete" in reason
 
 
 @pytest.mark.parametrize(

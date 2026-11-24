@@ -49,7 +49,7 @@ def warn_if_legacy_scope(settings: Settings) -> None:
 
 def _parse(path: Path) -> list[str]:
     entries: list[str] = []
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.split("#", 1)[0].strip().lower()
         if line:
             entries.append(line)

@@ -53,7 +53,7 @@ def transcribe_file(audio: str, model: str = "base", language: str | None = None
         txt = Path(out_dir) / f"{Path(audio).stem}.txt"
         if not txt.exists():
             return f"ERROR transcription produced no output ({result[:200]})"
-        return txt.read_text().strip()
+        return txt.read_text(encoding="utf-8").strip()
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
 

@@ -355,7 +355,7 @@ def triage(
     from atlas.triage import triage as run_triage
 
     if file is not None:
-        text = file.read_text()
+        text = file.read_text(encoding="utf-8")
     elif report:
         text = report
     elif not sys.stdin.isatty():
@@ -390,6 +390,20 @@ def doctor() -> None:
     console.print(f"provider    : [cyan]{settings.provider}[/cyan]")
     console.print(f"model       : [cyan]{settings.model}[/cyan]")
     console.print(f"workspace   : [cyan]{settings.workspace}[/cyan]")
+    from atlas.config import old_workspace_notice
+    from atlas.safety.policy import deny_path_containing
+
+    denied = deny_path_containing(settings.workspace, settings)
+    if denied is not None:
+        console.print(
+            f"[yellow]warning[/yellow] workspace is inside a deny path ({denied}); "
+            "file and shell tools will refuse it",
+            markup=True,
+            highlight=False,
+        )
+    notice = old_workspace_notice(settings.workspace)
+    if notice is not None:
+        console.print(f"[yellow]warning[/yellow] {notice.removeprefix('atlas: ')}", highlight=False)
     console.print(f"policy mode : [cyan]{settings.policy.mode}[/cyan]")
     console.print(f"allowed roots: {', '.join(str(p) for p in settings.allowed_roots())}")
     console.print(

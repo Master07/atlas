@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -19,10 +20,43 @@ def default_state_dir() -> Path:
     return platform.current().state_dir()
 
 
+_noticed_old_workspaces: set[str] = set()
+
+
+def old_workspace_notice(workspace: Path) -> str | None:
+    """A one-line notice when an old default workspace still holds files.
+
+    Before P1 option A the default workspace was <data_dir>/workspace, which on
+    Windows and macOS is inside the denied config/state dir, so tools can't use
+    it. Nothing is moved automatically; the user is told where it is.
+    """
+    old = platform.current().data_dir() / "workspace"
+    try:
+        if os.path.normcase(str(old)) == os.path.normcase(str(workspace)):
+            return None
+        if not old.is_dir() or not any(old.iterdir()):
+            return None
+    except OSError:
+        return None
+    return (
+        f"atlas: your old workspace {old} is inside a protected folder and can't be "
+        f"used by tools; move its contents to {workspace} (or point `workspace` in "
+        "config.toml at another folder)"
+    )
+
+
 def _default_workspace() -> Path:
-    # Not hard-coded: use the legacy path if it already exists, else the per-user data dir.
+    # ~/CommandCode/atlas/workspace (pre-P1 installs) wins when it exists; else the
+    # platform default, which is never inside the deny list. Not created here.
     legacy = Path.home() / "CommandCode" / "atlas" / "workspace"
-    return legacy if legacy.exists() else platform.current().data_dir() / "workspace"
+    if legacy.exists():
+        return legacy
+    workspace = platform.current().workspace_dir()
+    notice = old_workspace_notice(workspace)
+    if notice and notice not in _noticed_old_workspaces:
+        _noticed_old_workspaces.add(notice)
+        print(notice, file=sys.stderr)
+    return workspace
 
 
 def _expand(p: str | Path) -> Path:
@@ -163,7 +197,7 @@ def load_settings() -> Settings:
     data: dict = {}
     cfg = find_config_file()
     if cfg is not None:
-        data = tomllib.loads(cfg.read_text())
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
 
     settings = Settings(**data)
     settings.workspace = _expand(settings.workspace)

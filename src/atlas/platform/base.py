@@ -7,7 +7,6 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Protocol, runtime_checkable
 
 import psutil
-from platformdirs import user_config_dir, user_data_dir, user_state_dir
 from send2trash import send2trash
 
 try:  # mss needs a display to *use*, but should import headlessly
@@ -45,10 +44,15 @@ def effective_platform() -> PlatformName:
 
 
 # --- Config / state locations -------------------------------------------------
-# macOS and Linux keep the XDG-style paths Atlas has always used; platformdirs is
-# only the primary source on Windows. An earlier (P1) build moved macOS config and
-# state to ~/Library/Application Support/atlas, so an existing legacy directory
-# still wins when the XDG one is absent.
+# Candidates are computed from the *effective* platform (ATLAS_PLATFORM), never
+# from host platformdirs: platformdirs dispatches on the host at import time, so
+# consulting it under an override returns the wrong platform's paths. macOS and
+# Linux primaries are the XDG-style paths Atlas has always used; an earlier (P1)
+# build moved macOS config and state to ~/Library/Application Support/atlas, so
+# that legacy directory still wins when the XDG one is absent. On Windows the
+# primary is %LOCALAPPDATA%\atlas; the legacy candidates, in order, are
+# %LOCALAPPDATA%\atlas\atlas (what base's platformdirs call returned),
+# %APPDATA%\atlas (what DESIGN_V2 once named) and the XDG dirs (A2).
 
 def _xdg_config_dir() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")
@@ -62,19 +66,52 @@ def _xdg_state_dir() -> Path:
     return root / APP_NAME
 
 
-def _platformdirs_config_dir() -> Path:
-    return Path(user_config_dir(APP_NAME))
+def _effective_home(name: PlatformName) -> Path:
+    """The user's home for the *effective* platform: USERPROFILE on Windows, HOME
+    elsewhere (so an ATLAS_PLATFORM override on another OS still resolves)."""
+    var = "USERPROFILE" if name == "win32" else "HOME"
+    value = os.environ.get(var)
+    return Path(value).expanduser() if value else Path.home()
 
 
-def _platformdirs_state_dir() -> Path:
-    return Path(user_state_dir(APP_NAME))
+def _xdg_data_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME")
+    root = Path(base).expanduser() if base else _effective_home("linux") / ".local" / "share"
+    return root / APP_NAME
 
 
-def _prefer_existing(primary: Path, legacy: Path) -> Path:
-    """Use ``primary`` unless it is missing and ``legacy`` exists (old installs)."""
-    if primary.exists() or not legacy.exists():
-        return primary
-    return legacy
+def _library_dir() -> Path:
+    """The macOS Application Support dir (the pre-XDG legacy location).
+
+    A historical constant: unlike platformdirs it deliberately ignores
+    XDG_CONFIG_HOME/XDG_STATE_HOME, so the legacy candidate can never collapse
+    onto the XDG primary.
+    """
+    return Path.home() / "Library" / "Application Support" / APP_NAME
+
+
+def _windows_appdata_dir() -> Path:
+    """What platformdirs returns on Windows (LOCALAPPDATA; roaming=False default).
+
+    Off Windows, LOCALAPPDATA is usually unset and the conventional
+    %USERPROFILE%\\AppData\\Local location under the home dir is used.
+    """
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base).expanduser() if base else Path.home() / "AppData" / "Local"
+    return root / APP_NAME
+
+
+def _windows_legacy_dirs() -> list[Path]:
+    """Windows config/state dirs used before P1, most likely first (A2).
+
+    - ``%LOCALAPPDATA%\\atlas\\atlas``: base called ``platformdirs.user_config_dir
+      ("atlas")``, which also uses the appname as the author directory.
+    - ``%APPDATA%\\atlas``: the location DESIGN_V2 §1.5 used to name.
+    """
+    roaming = os.environ.get("APPDATA")
+    roaming_root = Path(roaming).expanduser() if roaming else Path.home() / "AppData" / "Roaming"
+    return [_windows_appdata_dir() / APP_NAME, roaming_root / APP_NAME]
+
 
 
 def _dir_has_config(path: Path) -> bool:
@@ -104,23 +141,30 @@ def _note_legacy_dir(kind: str, path: Path) -> None:
         print(f"atlas: using legacy {kind} dir {path}", file=sys.stderr)
 
 
-def _prefer_with_content(primary: Path, legacy: Path, kind: str) -> Path:
+def _prefer_with_content(primary: Path, legacy: Path | list[Path], kind: str) -> Path:
     """Pick the candidate that actually holds Atlas data (N8).
 
-    A dir containing config (``config.toml``/``.env``) or state (any file) wins
-    over an empty one; otherwise fall back to :func:`_prefer_existing`. Prints a
-    one-line stderr notice whenever the legacy dir is chosen.
+    ``legacy`` is one dir or an ordered list (first match wins). A dir containing
+    config (``config.toml``/``.env``) or state (any file) wins over an empty one;
+    otherwise the primary is used unless it is missing and a legacy dir exists.
+    Prints a one-line stderr notice whenever a legacy dir is chosen.
     """
+    legacies = [legacy] if isinstance(legacy, Path) else list(legacy)
+    legacies = [p for p in legacies if p != primary]
     has = _dir_has_config if kind == "config" else _dir_has_state
     if has(primary):
         return primary
-    if has(legacy):
-        _note_legacy_dir(kind, legacy)
-        return legacy
-    chosen = _prefer_existing(primary, legacy)
-    if chosen == legacy and primary != legacy:
-        _note_legacy_dir(kind, legacy)
-    return chosen
+    for candidate in legacies:
+        if has(candidate):
+            _note_legacy_dir(kind, candidate)
+            return candidate
+    if primary.exists():
+        return primary
+    for candidate in legacies:
+        if candidate.exists():
+            _note_legacy_dir(kind, candidate)
+            return candidate
+    return primary
 
 
 class PolicyError(ValueError):
@@ -259,11 +303,13 @@ class Platform(Protocol):
     def config_dir(self) -> Path: ...
     def state_dir(self) -> Path: ...
     def data_dir(self) -> Path: ...
+    def workspace_dir(self) -> Path: ...
     def config_state_dirs(self) -> list[Path]: ...
     def default_deny_paths(self) -> list[Path]: ...
     def shell_argv(self, command: str) -> list[str]: ...
     def dangerous_shell_patterns(self) -> list[tuple[re.Pattern[str], str]]: ...
     def normalize_command(self, command: str) -> str: ...
+    def dangerous_shell_match(self, command: str) -> str | None: ...
     def trash(self, path: Path) -> str: ...
     def screenshot(self, path: Path, app: str | None = None) -> str: ...
     def list_apps(self) -> list[str]: ...
@@ -275,19 +321,48 @@ class BasePlatform:
     name: PlatformName = "linux"
 
     def config_dir(self) -> Path:
-        primary = _platformdirs_config_dir() if self.name == "win32" else _xdg_config_dir()
-        legacy = _xdg_config_dir() if self.name == "win32" else _platformdirs_config_dir()
-        return _prefer_with_content(primary, legacy, "config")
+        if self.name == "win32":
+            return _prefer_with_content(
+                _windows_appdata_dir(), [*_windows_legacy_dirs(), _xdg_config_dir()], "config"
+            )
+        if self.name == "darwin":
+            return _prefer_with_content(_xdg_config_dir(), _library_dir(), "config")
+        return _xdg_config_dir()
 
     def state_dir(self) -> Path:
-        primary = _platformdirs_state_dir() if self.name == "win32" else _xdg_state_dir()
-        legacy = _xdg_state_dir() if self.name == "win32" else _platformdirs_state_dir()
-        return _prefer_with_content(primary, legacy, "state")
+        if self.name == "win32":
+            return _prefer_with_content(
+                _windows_appdata_dir(), [*_windows_legacy_dirs(), _xdg_state_dir()], "state"
+            )
+        if self.name == "darwin":
+            return _prefer_with_content(_xdg_state_dir(), _library_dir(), "state")
+        return _xdg_state_dir()
+
+    def workspace_dir(self) -> Path:
+        """The default workspace. Never inside a config/state dir (deny list).
+
+        Windows and macOS: ``~/Atlas/workspace``. Linux: ``$XDG_DATA_HOME/atlas/
+        workspace`` (default ``~/.local/share/atlas/workspace``). Computed from the
+        effective platform and env vars, not host platformdirs; never created here.
+        """
+        if self.name == "linux":
+            return _xdg_data_dir() / "workspace"
+        return _effective_home(self.name) / "Atlas" / "workspace"
 
     def data_dir(self) -> Path:
-        # Only backs the default workspace; keep the pre-P1 platformdirs location so an
-        # existing <data_dir>/workspace is not orphaned. (Config/state use XDG on Unix.)
-        return Path(user_data_dir(APP_NAME))
+        """Where ``platformdirs.user_data_dir("atlas")`` put the default workspace
+        before it moved to :meth:`workspace_dir` (P1 option A).
+
+        On Windows (``%LOCALAPPDATA%\\atlas\\atlas``) and macOS (``~/Library/
+        Application Support/atlas``) that is inside the denied config/state dir,
+        so it is only used to find an old workspace and point the user at the
+        new one. On Linux it is the same place as the current default.
+        """
+        if self.name == "win32":
+            return _windows_appdata_dir() / APP_NAME
+        if self.name == "darwin":
+            return _library_dir()
+        return _xdg_data_dir()
 
     def config_state_dirs(self) -> list[Path]:
         """Every config/state directory Atlas may use, current and legacy."""
@@ -296,9 +371,12 @@ class BasePlatform:
             self.state_dir(),
             _xdg_config_dir(),
             _xdg_state_dir(),
-            _platformdirs_config_dir(),
-            _platformdirs_state_dir(),
         ]
+        if self.name == "darwin":
+            candidates.append(_library_dir())
+        elif self.name == "win32":
+            candidates.append(_windows_appdata_dir())
+            candidates.extend(_windows_legacy_dirs())
         out: list[Path] = []
         for path in candidates:
             if path not in out:
@@ -316,6 +394,14 @@ class BasePlatform:
 
     def normalize_command(self, command: str) -> str:
         return command
+
+    def dangerous_shell_match(self, command: str) -> str | None:
+        """The label of the first hard-deny shell rule ``command`` hits, else None."""
+        normalized = self.normalize_command(command)
+        for pattern, label in self.dangerous_shell_patterns():
+            if pattern.search(normalized):
+                return label
+        return None
 
     def trash(self, path: Path) -> str:
         send2trash(str(path))

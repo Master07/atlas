@@ -63,6 +63,14 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
+    """The first effective deny path that contains ``path``, else None."""
+    for denied in settings.policy.effective_deny_paths():
+        if _is_within(Path(path), [denied]):
+            return denied
+    return None
+
+
 def _safe_norm(path: str | Path) -> Path | None:
     try:
         return normpath(path)
@@ -486,10 +494,9 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
-        normalized = platform.normalize_command(command)
-        for pattern, label in platform.dangerous_shell_patterns():
-            if pattern.search(normalized):
-                return "deny", f"blocked dangerous command: {label}"
+        label = platform.dangerous_shell_match(command)
+        if label:
+            return "deny", f"blocked dangerous command: {label}"
         rm = _dangerous_rm(command)
         if rm:
             return "deny", f"blocked dangerous command: {rm}"

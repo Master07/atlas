@@ -33,7 +33,7 @@ def test_shell_argv_per_platform(monkeypatch) -> None:
 
 def test_macos_deny_pack(monkeypatch) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
-    names = [str(p) for p in platform.current().default_deny_paths()]
+    names = [str(p).replace("\\", "/") for p in platform.current().default_deny_paths()]
     assert any("Library/Messages" in n for n in names)
     assert any(".ssh" in n for n in names)
     assert any("openclaw" in n for n in names)

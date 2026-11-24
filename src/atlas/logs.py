@@ -17,7 +17,7 @@ def append_log(path: Path, line: str, max_bytes: int = DEFAULT_MAX_BYTES) -> Non
             except FileNotFoundError:
                 pass
             path.rename(backup)
-        with path.open("a") as fh:
+        with path.open("a", encoding="utf-8") as fh:
             fh.write(line.rstrip("\n") + "\n")
     except OSError:
         pass
