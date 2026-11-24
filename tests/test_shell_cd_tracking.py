@@ -82,9 +82,17 @@ def test_n3_win32_set_location_tracks_cwd(
     n3ws: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    # The win32 movers are allowlisted, so only the path scan can deny this.
+    n3ws.policy.shell_allowlist = ["echo", "set-location", "sl", "cd"]
     for mode in ("normal", "full-auto"):
-        decision, reason = _decide(
-            n3ws, "Set-Location notes; echo x > ..\\MEMORY.md", mode
+        n3ws.policy.mode = mode
+        decision, reason = decide(
+            get_tool("shell_run"),
+            {
+                "command": "Set-Location notes; echo x > ..\\MEMORY.md",
+                "cwd": str(n3ws.workspace),
+            },
+            n3ws,
         )
         assert decision == "deny", (mode, reason)
         assert "protected" in reason
