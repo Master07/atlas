@@ -1,0 +1,365 @@
+"""Skills data model: ``SKILL.md`` parsing, rendering, validation, templating."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import yaml
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PLACEHOLDER_RE = re.compile(r"\{\{(.*?)\}\}")
+
+PLATFORMS = frozenset({"darwin", "win32", "linux"})
+INPUT_TYPES = frozenset({"string", "number", "boolean"})
+
+TOP_LEVEL_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "version",
+        "platforms",
+        "allowed_tools",
+        "inputs",
+        "steps",
+        "triggers",
+    }
+)
+
+MAX_DESCRIPTION_CHARS = 300
+
+#: A skill must never be able to teach skills (P2a brief §1).
+FORBIDDEN_SKILL_TOOL = "skill_propose"
+
+
+class SkillError(ValueError):
+    """A skill definition (or template use) that is invalid."""
+
+
+class SkillNotFound(SkillError):
+    """No skill with that name exists in the store."""
+
+
+@dataclass
+class SkillInput:
+    type: str  # "string" | "number" | "boolean"
+    default: Any = None  # None means "no default" (the input is required)
+    description: str = ""
+
+
+@dataclass
+class SkillStep:
+    tool: str
+    args: dict[str, Any] = field(default_factory=dict)
+    save_as: str | None = None
+
+
+@dataclass
+class Skill:
+    name: str
+    description: str
+    body: str = ""
+    version: int = 1
+    platforms: list[str] | None = None  # None = every platform
+    allowed_tools: list[str] | None = None  # None = no narrowing
+    inputs: dict[str, SkillInput] = field(default_factory=dict)
+    steps: list[SkillStep] = field(default_factory=list)
+    triggers: list[str] = field(default_factory=list)
+
+
+def _registry_names() -> set[str]:
+    """All registered tool names, importing the tool package so it is populated."""
+    from ..tools import get_tool  # noqa: F401  (import registers every built-in tool)
+    from ..tools.base import _REGISTRY
+
+    return set(_REGISTRY)
+
+
+def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
+    """Reject an invalid skill, raising :class:`SkillError`."""
+    if not isinstance(skill.name, str) or not NAME_RE.match(skill.name):
+        raise SkillError(
+            f"invalid skill name {skill.name!r}: use 1-41 chars of a-z, 0-9 and '-'"
+        )
+    if not isinstance(skill.description, str) or not skill.description.strip():
+        raise SkillError(f"skill {skill.name!r} is missing its description")
+    if len(skill.description) > MAX_DESCRIPTION_CHARS:
+        raise SkillError(
+            f"skill {skill.name!r} description is {len(skill.description)} chars "
+            f"(max {MAX_DESCRIPTION_CHARS})"
+        )
+    if not isinstance(skill.version, int) or isinstance(skill.version, bool):
+        raise SkillError(f"skill {skill.name!r} version must be an integer")
+    if skill.version < 1:
+        raise SkillError(f"skill {skill.name!r} version must be >= 1")
+    if not isinstance(skill.body, str):
+        raise SkillError(f"skill {skill.name!r} body must be text")
+
+    if skill.platforms is not None:
+        if not isinstance(skill.platforms, list) or any(
+            not isinstance(p, str) for p in skill.platforms
+        ):
+            raise SkillError(f"skill {skill.name!r} platforms must be a list of strings")
+        for plat in skill.platforms:
+            if plat not in PLATFORMS:
+                raise SkillError(
+                    f"skill {skill.name!r} has unknown platform {plat!r} "
+                    f"(expected one of {sorted(PLATFORMS)})"
+                )
+
+    names = known_tools if known_tools is not None else _registry_names()
+    if skill.allowed_tools is not None:
+        if not isinstance(skill.allowed_tools, list) or any(
+            not isinstance(t, str) for t in skill.allowed_tools
+        ):
+            raise SkillError(
+                f"skill {skill.name!r} allowed_tools must be a list of tool names"
+            )
+        for tool_name in skill.allowed_tools:
+            if tool_name == FORBIDDEN_SKILL_TOOL:
+                raise SkillError(
+                    f"skill {skill.name!r} must not list {FORBIDDEN_SKILL_TOOL} "
+                    "in allowed_tools: a skill can never teach skills"
+                )
+            if tool_name not in names:
+                raise SkillError(
+                    f"skill {skill.name!r} allows unknown tool {tool_name!r}"
+                )
+
+    if not isinstance(skill.inputs, dict):
+        raise SkillError(f"skill {skill.name!r} inputs must be a mapping")
+    for input_name, spec in skill.inputs.items():
+        if not isinstance(input_name, str) or not IDENT_RE.match(input_name):
+            raise SkillError(
+                f"skill {skill.name!r} has invalid input name {input_name!r}"
+            )
+        if not isinstance(spec, SkillInput):
+            raise SkillError(
+                f"skill {skill.name!r} input {input_name!r} must be a mapping "
+                "with a type"
+            )
+        if spec.type not in INPUT_TYPES:
+            raise SkillError(
+                f"skill {skill.name!r} input {input_name!r} has unknown type "
+                f"{spec.type!r} (expected one of {sorted(INPUT_TYPES)})"
+            )
+        if spec.default is not None and not _type_matches(spec.type, spec.default):
+            raise SkillError(
+                f"skill {skill.name!r} input {input_name!r} default "
+                f"{spec.default!r} is not a {spec.type}"
+            )
+
+    if not isinstance(skill.steps, list):
+        raise SkillError(f"skill {skill.name!r} steps must be a list")
+    for index, step in enumerate(skill.steps):
+        where = f"skill {skill.name!r} step {index + 1}"
+        if not isinstance(step, SkillStep):
+            raise SkillError(f"{where} must be a mapping with a tool")
+        if not isinstance(step.tool, str):
+            raise SkillError(f"{where} tool must be a tool name")
+        if step.tool == FORBIDDEN_SKILL_TOOL:
+            raise SkillError(
+                f"{where} must not call {FORBIDDEN_SKILL_TOOL}: "
+                "a skill can never teach skills"
+            )
+        if step.tool not in names:
+            raise SkillError(f"{where} calls unknown tool {step.tool!r}")
+        if skill.allowed_tools is not None and step.tool not in skill.allowed_tools:
+            raise SkillError(
+                f"{where} calls {step.tool!r} which is not in allowed_tools"
+            )
+        if not isinstance(step.args, dict) or any(
+            not isinstance(k, str) for k in step.args
+        ):
+            raise SkillError(f"{where} args must be a mapping with string keys")
+        if step.save_as is not None and (
+            not isinstance(step.save_as, str) or not IDENT_RE.match(step.save_as)
+        ):
+            raise SkillError(f"{where} has invalid save_as {step.save_as!r}")
+
+    if not isinstance(skill.triggers, list) or any(
+        not isinstance(t, str) or not t.strip() for t in skill.triggers
+    ):
+        raise SkillError(f"skill {skill.name!r} triggers must be a list of phrases")
+
+
+def value_matches_type(type_name: str, value: Any) -> bool:
+    """True when a runtime value fits an input ``type`` (string/number/boolean)."""
+    if type_name == "string":
+        return isinstance(value, str)
+    if type_name == "boolean":
+        return isinstance(value, bool)
+    if type_name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return False
+
+
+_type_matches = value_matches_type
+
+
+def _split_frontmatter(text: str) -> tuple[str, str]:
+    normalized = text.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        raise SkillError("SKILL.md must start with a '---' frontmatter fence")
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return "\n".join(lines[1:i]), "\n".join(lines[i + 1 :])
+    raise SkillError("SKILL.md frontmatter is missing its closing '---'")
+
+
+def parse(text: str) -> Skill:
+    """Parse ``SKILL.md`` source into a validated :class:`Skill`.
+
+    Only :func:`yaml.safe_load` is used, never :func:`yaml.load`.
+    """
+    front, body = _split_frontmatter(text)
+    try:
+        data = yaml.safe_load(front)
+    except yaml.YAMLError as exc:
+        raise SkillError(f"invalid SKILL.md frontmatter: {exc}") from exc
+    if data is None:
+        raise SkillError("SKILL.md frontmatter is empty")
+    if not isinstance(data, dict):
+        raise SkillError("SKILL.md frontmatter must be a mapping")
+    unknown = sorted(str(k) for k in data if k not in TOP_LEVEL_KEYS)
+    if unknown:
+        raise SkillError(f"SKILL.md has unknown frontmatter keys: {', '.join(unknown)}")
+
+    inputs: dict[str, SkillInput] = {}
+    raw_inputs = data.get("inputs", {})
+    if raw_inputs is None:
+        raw_inputs = {}
+    if not isinstance(raw_inputs, dict):
+        raise SkillError("SKILL.md inputs must be a mapping")
+    for input_name, spec in raw_inputs.items():
+        if not isinstance(spec, dict):
+            raise SkillError(f"SKILL.md input {input_name!r} must be a mapping")
+        inputs[input_name] = SkillInput(
+            type=spec.get("type", ""),
+            default=spec.get("default"),
+            description=spec.get("description", "") or "",
+        )
+
+    steps: list[SkillStep] = []
+    raw_steps = data.get("steps", [])
+    if raw_steps is None:
+        raw_steps = []
+    if not isinstance(raw_steps, list):
+        raise SkillError("SKILL.md steps must be a list")
+    for entry in raw_steps:
+        if not isinstance(entry, dict):
+            raise SkillError("SKILL.md steps must be mappings with a tool")
+        steps.append(
+            SkillStep(
+                tool=entry.get("tool", ""),
+                args=entry.get("args") or {},
+                save_as=entry.get("save_as"),
+            )
+        )
+
+    skill = Skill(
+        name=data.get("name", ""),
+        description=data.get("description", ""),
+        body=body,
+        version=data.get("version", 0),
+        platforms=data.get("platforms"),
+        allowed_tools=data.get("allowed_tools"),
+        inputs=inputs,
+        steps=steps,
+        triggers=data.get("triggers") or [],
+    )
+    validate(skill)
+    return skill
+
+
+def render(skill: Skill) -> str:
+    """Render a :class:`Skill` back to ``SKILL.md`` source.
+
+    ``parse(render(skill))`` returns an equal skill.
+    """
+    validate(skill)
+    front: dict[str, Any] = {
+        "name": skill.name,
+        "description": skill.description,
+        "version": skill.version,
+    }
+    if skill.platforms is not None:
+        front["platforms"] = list(skill.platforms)
+    if skill.allowed_tools is not None:
+        front["allowed_tools"] = list(skill.allowed_tools)
+    if skill.inputs:
+        front["inputs"] = {
+            name: {
+                key: value
+                for key, value in (
+                    ("type", spec.type),
+                    ("default", spec.default),
+                    ("description", spec.description),
+                )
+                if key == "type"
+                or (key == "default" and value is not None)
+                or (key == "description" and value)
+            }
+            for name, spec in skill.inputs.items()
+        }
+    if skill.steps:
+        front["steps"] = [
+            {
+                key: value
+                for key, value in (
+                    ("tool", step.tool),
+                    ("args", dict(step.args)),
+                    ("save_as", step.save_as),
+                )
+                if key == "tool"
+                or (key == "args" and value)
+                or (key == "save_as" and value is not None)
+            }
+            for step in skill.steps
+        ]
+    if skill.triggers:
+        front["triggers"] = list(skill.triggers)
+    dumped = yaml.safe_dump(front, sort_keys=False, allow_unicode=True)
+    return f"---\n{dumped}---\n{skill.body}"
+
+
+def _to_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def substitute(
+    value: Any,
+    values: dict[str, Any],
+    quote: Callable[[str], str] | None = None,
+) -> Any:
+    """Fill ``{{name}}`` placeholders from ``values`` (inputs + ``save_as``).
+
+    Only plain-name substitution exists: no expressions, no filters. An unknown
+    or malformed placeholder is a :class:`SkillError`. ``quote``, when given,
+    transforms every substituted value (used for shell quoting); template text
+    outside placeholders is never quoted.
+    """
+    if isinstance(value, str):
+        def replace(match: re.Match[str]) -> str:
+            raw = match.group(1)
+            name = raw.strip()
+            if not IDENT_RE.match(name):
+                raise SkillError(f"invalid placeholder '{{{{{raw}}}}}': want {{{{name}}}}")
+            if name not in values:
+                raise SkillError(f"unknown placeholder '{{{{{name}}}}}': no such input")
+            text = _to_text(values[name])
+            return quote(text) if quote is not None else text
+
+        return PLACEHOLDER_RE.sub(replace, value)
+    if isinstance(value, list):
+        return [substitute(item, values, quote) for item in value]
+    if isinstance(value, dict):
+        return {key: substitute(item, values, quote) for key, item in value.items()}
+    return value
