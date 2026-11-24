@@ -5,7 +5,12 @@ import asyncio
 from ..agent import Agent
 from ..agent.runner import AgentBusy, AgentRunner
 from ..agent.session import SessionStore
-from ..approvals import ApprovalBroker, format_confirmation, is_session_grantable
+from ..approvals import (
+    ApprovalBroker,
+    Confirmation,
+    format_confirmation,
+    is_session_grantable,
+)
 from ..config import Settings, default_config_dir
 from ..job_approvals import list_pending as pending_job_approvals
 from ..job_approvals import resolve as resolve_job_approval
@@ -14,6 +19,60 @@ from ..secrets import get_secret
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
+
+#: Approval chunks stay well under send_message's 4096-character limit, so a
+#: long skill preview is always delivered instead of failing the call.
+TELEGRAM_CHUNK_CHARS = 3500
+
+
+def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[str]:
+    """Split ``text`` into ``<= limit`` pieces, preferably at line breaks.
+
+    The pieces join back to the original in order (with ``"\\n"``); only a
+    single line longer than the limit is hard-sliced.
+    """
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in text.split("\n"):
+        extra = len(line) + 1  # the line plus its newline
+        if current and current_len + extra > limit:
+            chunks.append("\n".join(current))
+            current, current_len = [], 0
+        current.append(line)
+        current_len += extra
+    if current:
+        chunks.append("\n".join(current))
+    out: list[str] = []
+    for chunk in chunks:
+        while len(chunk) > limit:
+            out.append(chunk[:limit])
+            chunk = chunk[limit:]
+        out.append(chunk)
+    return out
+
+
+def approval_short_card(confirmation: Confirmation) -> str:
+    """The short button card sent after a chunked approval preview."""
+    reason = confirmation.reason or "confirmation required"
+    return (
+        f"Approval needed: {confirmation.tool} — {reason}\n"
+        "(full preview above; approve or deny below)"
+    )
+
+
+async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
+    """Deliver one approval: a single message, or ordered chunks + a button card."""
+    text = f"Approval needed:\n\n{format_confirmation(confirmation)}"
+    markup = approval_keyboard(confirmation.tool, approval_id)
+    if len(text) <= TELEGRAM_CHUNK_CHARS:
+        await bot.send_message(chat_id, text, reply_markup=markup)
+        return
+    for chunk in split_telegram_text(text):
+        await bot.send_message(chat_id, chunk)
+    await bot.send_message(chat_id, approval_short_card(confirmation), reply_markup=markup)
 
 
 def approval_keyboard(tool_name: str, approval_id: str = "pending"):
@@ -163,13 +222,7 @@ def build_application(settings: Settings):
 
         def notify(approval) -> None:
             asyncio.run_coroutine_threadsafe(
-                bot.send_message(
-                    chat_id,
-                    f"Approval needed:\n\n{format_confirmation(approval.confirmation)}",
-                    reply_markup=approval_keyboard(
-                        approval.confirmation.tool, approval.id
-                    ),
-                ),
+                send_approval(bot, chat_id, approval.confirmation, approval.id),
                 loop,
             )
 
