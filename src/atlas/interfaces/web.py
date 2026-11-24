@@ -116,7 +116,7 @@ function renderApprovals(list){
     const allow=document.createElement('button'); allow.className='allow'; allow.textContent='Allow';
     allow.onclick=()=>decide(a.id,'allow');
     actions.append(allow);
-    if(!a.tool.startsWith('security_')){
+    if(a.grantable){
       const sess=document.createElement('button'); sess.className='session'; sess.textContent='♾ Allow session';
       sess.style.background='#14202f'; sess.style.borderColor='#2a4a6b'; sess.style.color='#cfe2ff';
       sess.onclick=()=>decide(a.id,'session');

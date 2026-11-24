@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
 from ..platform import PolicyError, current, normpath
 from ..tools.base import Tool
@@ -539,6 +540,14 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         and not settings.policy.shell_allowlist
     ):
         return "deny", "full-auto refuses unconstrained shell; set shell_allowlist"
+
+    # Teaching or forgetting a skill always needs a human decision: never
+    # auto-approved (folder auto, full-auto, auto_approve), never session-
+    # granted (see approvals._grantable), denied outright in readonly mode.
+    if tool.name in ALWAYS_ASK_TOOLS:
+        if mode == "readonly":
+            return "deny", "policy mode is read-only"
+        return "ask", "skill changes always need confirmation"
 
     if folder_modes and targets and tool.risk == "confirm":
         modes = [_folder_mode(target, folder_modes) for target in targets]

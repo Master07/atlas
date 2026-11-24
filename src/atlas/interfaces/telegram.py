@@ -5,7 +5,7 @@ import asyncio
 from ..agent import Agent
 from ..agent.runner import AgentBusy, AgentRunner
 from ..agent.session import SessionStore
-from ..approvals import ApprovalBroker, format_confirmation
+from ..approvals import ApprovalBroker, format_confirmation, is_session_grantable
 from ..config import Settings, default_config_dir
 from ..job_approvals import list_pending as pending_job_approvals
 from ..job_approvals import resolve as resolve_job_approval
@@ -14,6 +14,24 @@ from ..secrets import get_secret
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
+
+
+def approval_keyboard(tool_name: str, approval_id: str = "pending"):
+    """The Allow/Deny buttons for an approval, plus "Allow session" when grantable."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    buttons = [
+        InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval_id}:a"),
+        InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval_id}:d"),
+    ]
+    if is_session_grantable(tool_name):
+        buttons.insert(
+            1,
+            InlineKeyboardButton(
+                "♾ Allow session", callback_data=f"ap:{approval_id}:s"
+            ),
+        )
+    return InlineKeyboardMarkup([buttons])
 
 
 def is_authorized(user_id: int | None, settings: Settings) -> bool:
@@ -52,7 +70,6 @@ def _build_agent(settings: Settings) -> Agent:
 
 def build_application(settings: Settings):
     # Lazy import so the rest of the CLI works without the telegram package.
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.ext import (
         Application,
         CallbackQueryHandler,
@@ -145,20 +162,13 @@ def build_application(settings: Settings):
         bot = context.bot
 
         def notify(approval) -> None:
-            buttons = [
-                InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval.id}:a"),
-                InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval.id}:d"),
-            ]
-            if not approval.confirmation.tool.startswith("security_"):
-                buttons.insert(
-                    1,
-                    InlineKeyboardButton("♾ Allow session", callback_data=f"ap:{approval.id}:s"),
-                )
             asyncio.run_coroutine_threadsafe(
                 bot.send_message(
                     chat_id,
                     f"Approval needed:\n\n{format_confirmation(approval.confirmation)}",
-                    reply_markup=InlineKeyboardMarkup([buttons]),
+                    reply_markup=approval_keyboard(
+                        approval.confirmation.tool, approval.id
+                    ),
                 ),
                 loop,
             )

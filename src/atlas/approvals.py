@@ -12,6 +12,21 @@ from .logs import DEFAULT_MAX_BYTES, append_log
 
 DECISIONS = {"allow", "session", "deny"}
 
+#: Tools that always need a human decision. Teaching or forgetting a skill can
+#: never be auto-approved (not even in full-auto mode or via auto_approve) and
+#: can never be session-granted ("always allow"). Enforced in
+#: :func:`atlas.safety.policy.decide` so every surface inherits it.
+ALWAYS_ASK_TOOLS = frozenset({"skill_propose", "skill_forget"})
+
+
+def is_session_grantable(tool_name: str) -> bool:
+    """Whether the "Allow session" option may be offered for a tool."""
+    return (
+        tool_name not in ALWAYS_ASK_TOOLS
+        and not tool_name.startswith("security_")
+        and tool_name != "shell_run"
+    )
+
 
 @dataclass
 class Confirmation:
@@ -42,11 +57,8 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 
 def _grantable(confirmation: Confirmation) -> bool:
-    """Only non-security, non-shell calls may be granted for a session."""
-    return (
-        not confirmation.tool.startswith("security_")
-        and confirmation.tool != "shell_run"
-    )
+    """Only non-security, non-shell, non-skill calls may be granted for a session."""
+    return is_session_grantable(confirmation.tool)
 
 
 def _args_hash(args: dict) -> str:
@@ -173,6 +185,7 @@ class ApprovalBroker:
                     "reason": a.confirmation.reason,
                     "question": a.confirmation.question,
                     "preview": a.confirmation.preview,
+                    "grantable": _grantable(a.confirmation),
                     "created_at": a.created_at,
                 }
                 for a in self._pending.values()
