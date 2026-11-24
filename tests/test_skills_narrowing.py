@@ -141,6 +141,18 @@ def test_nested_skill_use_only_narrows_further(tmp_path: Path) -> None:
     assert agent._narrowed == frozenset({"fs_list"})
 
 
+def test_stale_narrowing_is_cleared_at_turn_start(tmp_path: Path) -> None:
+    client = ScriptedClient([LLMResponse(text="hi", tool_calls=[])])
+    agent = _agent(tmp_path, client)
+    _save(agent, allowed_tools=["fs_read"])
+    agent.new_session()
+    agent._execute("skill_use", {"name": "demo"})
+    assert agent._narrowed is not None
+    agent.run("fresh turn")
+    assert {s.name for s in client.seen_specs[0]} != {"fs_read", "skill_use"}
+    assert "shell_run" in {s.name for s in client.seen_specs[0]}
+
+
 def test_narrowing_ends_even_when_model_loop_raises(tmp_path: Path) -> None:
     class ExplodingClient:
         def chat(self, messages, tools):

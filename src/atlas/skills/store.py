@@ -60,6 +60,7 @@ class SkillStore:
         return self.skills_dir / name / SKILL_FILENAME
 
     def _history_path(self, name: str, version: int) -> Path:
+        self.skill_path(name)  # validates the name shape (no ../ escapes)
         return self.history_dir / name / f"v{version}.md"
 
     # --- reads -----------------------------------------------------------
@@ -161,6 +162,8 @@ class SkillStore:
 
     def history(self, name: str) -> list[int]:
         """Saved version numbers, oldest first."""
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise SkillNotFound(f"no such skill: {name!r}")
         folder = self.history_dir / name
         if not folder.is_dir():
             return []
@@ -209,8 +212,11 @@ class SkillStore:
         ignored. Every save also appends to the ``.history`` folder, so history
         is append-only and rollbacks are just new saves.
         """
-        self.validate_for_save(skill)
+        validate(skill)
         with exclusive_lock(self.skills_dir / ".lock"):
+            # Re-checked under the lock: two concurrent saves must not both
+            # pass and then claim the same trigger.
+            self._check_trigger_conflicts(skill)
             previous = self._current_version(skill.name)
             version = previous + 1
             skill.version = version

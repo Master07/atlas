@@ -180,3 +180,13 @@ def test_next_version(tmp_path: Path) -> None:
     assert store.next_version("demo") == 1
     store.save(_skill())
     assert store.next_version("demo") == 2
+
+
+def test_history_paths_reject_traversal_names(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.save(_skill())
+    for bad in ("../demo", "..", "a/b", "", "Demo!"):
+        with pytest.raises(SkillNotFound):
+            store.history(bad)
+        with pytest.raises(SkillNotFound):
+            store.load_version(bad, 1)

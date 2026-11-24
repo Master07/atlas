@@ -312,6 +312,8 @@ class Agent:
 
         self.messages.append({"role": "user", "content": user_text})
         self._turn_tools = []
+        self._narrowed = None
+        self._active_skill = None
         return self._model_loop()
 
     def run_triggered_skill(
@@ -327,6 +329,8 @@ class Agent:
 
         self.messages.append({"role": "user", "content": user_text})
         self._turn_tools = []
+        self._narrowed = None
+        self._active_skill = None
         call = ToolCall(
             id=f"trigger-{uuid.uuid4().hex[:8]}",
             name="skill_use",

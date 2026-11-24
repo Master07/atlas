@@ -110,7 +110,7 @@ def execute_skill(
     A step that is denied, declined or errors — or whose template fails —
     stops the skill; the result names the step and the reason.
     """
-    saved: dict[str, str] = dict(values)
+    saved: dict[str, Any] = dict(values)
     outputs: list[tuple[str, str]] = []
     for index, step in enumerate(skill.steps, start=1):
         try:
