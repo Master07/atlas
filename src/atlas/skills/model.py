@@ -30,8 +30,15 @@ TOP_LEVEL_KEYS = frozenset(
 
 MAX_DESCRIPTION_CHARS = 300
 
-#: A skill must never be able to teach skills (P2a brief §1).
-FORBIDDEN_SKILL_TOOL = "skill_propose"
+#: Tools a skill must never smuggle in: it can neither teach nor forget
+#: skills (P2a brief §1), and steps cannot nest skills via ``skill_use``.
+FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget"})
+FORBIDDEN_STEP_TOOLS = frozenset({"skill_propose", "skill_forget", "skill_use"})
+
+
+def _normalized_tool_name(name: object) -> str:
+    """A tool name for forbidden-list comparison: stripped, lowercased."""
+    return name.strip().lower() if isinstance(name, str) else ""
 
 
 class SkillError(ValueError):
@@ -118,10 +125,16 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 f"skill {skill.name!r} allowed_tools must be a list of tool names"
             )
         for tool_name in skill.allowed_tools:
-            if tool_name == FORBIDDEN_SKILL_TOOL:
+            forbidden = _normalized_tool_name(tool_name)
+            if forbidden in FORBIDDEN_ALLOWED_TOOLS:
+                why = (
+                    "a skill can never teach skills"
+                    if forbidden == "skill_propose"
+                    else "a skill can never forget skills"
+                )
                 raise SkillError(
-                    f"skill {skill.name!r} must not list {FORBIDDEN_SKILL_TOOL} "
-                    "in allowed_tools: a skill can never teach skills"
+                    f"skill {skill.name!r} must not list {forbidden} "
+                    f"in allowed_tools: {why}"
                 )
             if tool_name not in names:
                 raise SkillError(
@@ -159,11 +172,14 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
             raise SkillError(f"{where} must be a mapping with a tool")
         if not isinstance(step.tool, str):
             raise SkillError(f"{where} tool must be a tool name")
-        if step.tool == FORBIDDEN_SKILL_TOOL:
-            raise SkillError(
-                f"{where} must not call {FORBIDDEN_SKILL_TOOL}: "
-                "a skill can never teach skills"
-            )
+        forbidden = _normalized_tool_name(step.tool)
+        if forbidden in FORBIDDEN_STEP_TOOLS:
+            why = {
+                "skill_propose": "a skill can never teach skills",
+                "skill_forget": "a skill can never forget skills",
+                "skill_use": "skills cannot nest",
+            }[forbidden]
+            raise SkillError(f"{where} must not call {forbidden}: {why}")
         if step.tool not in names:
             raise SkillError(f"{where} calls unknown tool {step.tool!r}")
         if skill.allowed_tools is not None and step.tool not in skill.allowed_tools:

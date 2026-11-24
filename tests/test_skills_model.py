@@ -148,6 +148,53 @@ def test_parse_rejects_skill_propose_in_steps() -> None:
         )
 
 
+def test_parse_rejects_skill_forget_in_allowed_tools() -> None:
+    with pytest.raises(SkillError, match="can never forget skills"):
+        parse(
+            "---\nname: x\ndescription: d\nversion: 1\n"
+            "allowed_tools: [skill_forget]\n---\n"
+        )
+
+
+def test_parse_rejects_skill_forget_in_steps() -> None:
+    with pytest.raises(SkillError, match="can never forget skills"):
+        parse(
+            "---\nname: x\ndescription: d\nversion: 1\n"
+            "steps:\n  - tool: skill_forget\n---\n"
+        )
+
+
+def test_parse_rejects_skill_use_in_steps() -> None:
+    with pytest.raises(SkillError, match="cannot nest"):
+        parse(
+            "---\nname: x\ndescription: d\nversion: 1\n"
+            "steps:\n  - tool: skill_use\n---\n"
+        )
+
+
+def test_parse_allows_skill_use_in_allowed_tools() -> None:
+    skill = parse(
+        "---\nname: x\ndescription: d\nversion: 1\n"
+        "allowed_tools: [skill_use, fs_read]\n---\n"
+    )
+    assert skill.allowed_tools == ["skill_use", "fs_read"]
+
+
+@pytest.mark.parametrize("smuggled", [" Skill_Forget ", "SKILL_FORGET", "\tskill_forget\n"])
+def test_forbidden_allowed_tools_match_case_insensitively(smuggled: str) -> None:
+    with pytest.raises(SkillError, match="skill_forget"):
+        build_skill("x", "d", "b", allowed_tools=[smuggled])
+
+
+@pytest.mark.parametrize(
+    "smuggled",
+    [" Skill_Propose ", "SKILL_FORGET", " skill_use\t", "Skill_Use"],
+)
+def test_forbidden_step_tools_match_case_insensitively(smuggled: str) -> None:
+    with pytest.raises(SkillError, match="must not call"):
+        build_skill("x", "d", "b", steps=[{"tool": smuggled}])
+
+
 @pytest.mark.parametrize("version", [0, -1, "3", True, 2.5])
 def test_parse_rejects_bad_version(version) -> None:
     with pytest.raises(SkillError, match="version"):
