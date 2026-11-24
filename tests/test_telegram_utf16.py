@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 
 from atlas.approvals import Confirmation
 from atlas.interfaces.telegram import (
@@ -37,6 +38,17 @@ def _confirmation(preview: str) -> Confirmation:
         reason="requires confirmation",
         preview=preview,
     )
+
+
+def _run_isolated(coro):
+    """Drive ``coro`` on a worker thread, isolated from main-thread loop state.
+
+    A crashed browser test earlier in the full run can leave a stale running
+    loop behind that makes ``asyncio.run`` refuse; this test must not depend
+    on that.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 def test_n1_emoji_preview_chunks_fit_telegram_limit() -> None:
@@ -74,7 +86,7 @@ def test_n1_mixed_long_line_never_splits_a_code_point() -> None:
 def test_n1_emoji_approval_delivers_chunks_then_button_card() -> None:
     bot = _UnitEnforcingBot()
     preview = "😀👍🎉 " * 900
-    asyncio.run(send_approval(bot, 111, _confirmation(preview), "abc123"))
+    _run_isolated(send_approval(bot, 111, _confirmation(preview), "abc123"))
     assert len(bot.sent) >= 3  # chunks + the short button card
     for call in bot.sent[:-1]:
         assert call["markup"] is None
