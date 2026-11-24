@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import time
@@ -8,6 +7,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from ._filelock import exclusive_lock
 from .approvals import _redact_args
 from .config import Settings
 
@@ -21,14 +21,8 @@ def _path(settings: Settings) -> Path:
 
 @contextmanager
 def _lock(settings: Settings):
-    path = _path(settings)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_suffix(".lock"), "a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    with exclusive_lock(_path(settings).with_suffix(".lock")):
+        yield
 
 
 def _read(path: Path) -> list[dict]:
