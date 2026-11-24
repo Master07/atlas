@@ -300,6 +300,27 @@ def test_parse_rejects_broken_yaml() -> None:
         parse("---\nname: [unclosed\ndescription: d\nversion: 1\n---\n")
 
 
+def test_parse_rejects_duplicate_top_level_keys() -> None:
+    with pytest.raises(SkillError, match="duplicate"):
+        parse("---\nname: x\nname: y\ndescription: d\nversion: 1\n---\n")
+
+
+def test_parse_rejects_duplicate_nested_keys() -> None:
+    with pytest.raises(SkillError, match="duplicate"):
+        parse(
+            "---\nname: x\ndescription: d\nversion: 1\n"
+            "inputs:\n  n: {type: string}\n  n: {type: number}\n---\n"
+        )
+
+
+def test_parse_still_allows_anchors_without_duplicates() -> None:
+    skill = parse(
+        "---\nname: x\ndescription: d\nversion: 1\n"
+        "inputs:\n  a: &s {type: string}\n  b: *s\n---\n"
+    )
+    assert set(skill.inputs) == {"a", "b"}
+
+
 def test_substitute_fills_from_inputs_and_save_as() -> None:
     out = substitute(
         "from {{since}} got {{commits}} ({{count}})",
@@ -359,11 +380,15 @@ def test_validate_accepts_explicit_known_tools() -> None:
 
 
 def test_only_safe_load_is_used() -> None:
-    """yaml.load (unsafe) must never appear; safe_load is the only loader."""
+    """Frontmatter loads through SafeLoader only (directly or via subclass)."""
     from pathlib import Path
 
     import atlas.skills.model as model
 
     text = Path(model.__file__).read_text(encoding="utf-8")
-    assert "yaml.safe_load" in text
-    assert "yaml.load(" not in text.replace("yaml.safe_load(", "")
+    assert "class _StrictLoader(yaml.SafeLoader)" in text
+    for line in text.splitlines():
+        if "yaml.load(" in line:
+            assert "Loader=_StrictLoader" in line.replace(" ", ""), line
+    assert "yaml.unsafe_load" not in text
+    assert "yaml.full_load" not in text

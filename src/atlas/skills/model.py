@@ -34,6 +34,36 @@ MAX_DESCRIPTION_CHARS = 300
 #: returns to the model at the same size.
 MAX_SKILL_FILE_BYTES = 64 * 1024
 
+
+class _StrictLoader(yaml.SafeLoader):
+    """A SafeLoader that rejects duplicate mapping keys in the frontmatter."""
+
+
+def _construct_mapping_no_duplicates(loader: _StrictLoader, node: yaml.MappingNode):
+    """Build a mapping, raising :class:`yaml.YAMLError` on a duplicate key.
+
+    Generator-style like the stdlib constructor it replaces, so anchored and
+    recursive structures behave exactly as they do under ``safe_load``.
+    """
+    loader.flatten_mapping(node)
+    mapping: dict = {}
+    yield mapping
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            seen = key in mapping
+        except TypeError:
+            raise yaml.YAMLError(f"invalid frontmatter key {key!r}")
+        if seen:
+            raise yaml.YAMLError(f"duplicate frontmatter key {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=False)
+
+
+_StrictLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_duplicates,
+)
+
 #: Tools a skill must never smuggle in: it can neither teach nor forget
 #: skills (P2a brief §1), and steps cannot nest skills via ``skill_use``.
 FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget"})
@@ -249,11 +279,12 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
 def parse(text: str) -> Skill:
     """Parse ``SKILL.md`` source into a validated :class:`Skill`.
 
-    Only :func:`yaml.safe_load` is used, never :func:`yaml.load`.
+    Only the :class:`_StrictLoader` (a :class:`yaml.SafeLoader` subclass that
+    also rejects duplicate keys) is used, never an unsafe loader.
     """
     front, body = _split_frontmatter(text)
     try:
-        data = yaml.safe_load(front)
+        data = yaml.load(front, Loader=_StrictLoader)
     except yaml.YAMLError as exc:
         raise SkillError(f"invalid SKILL.md frontmatter: {exc}") from exc
     if data is None:
