@@ -7,7 +7,6 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Protocol, runtime_checkable
 
 import psutil
-from platformdirs import user_data_dir
 from send2trash import send2trash
 
 try:  # mss needs a display to *use*, but should import headlessly
@@ -64,6 +63,20 @@ def _xdg_config_dir() -> Path:
 def _xdg_state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME")
     root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
+    return root / APP_NAME
+
+
+def _effective_home(name: PlatformName) -> Path:
+    """The user's home for the *effective* platform: USERPROFILE on Windows, HOME
+    elsewhere (so an ATLAS_PLATFORM override on another OS still resolves)."""
+    var = "USERPROFILE" if name == "win32" else "HOME"
+    value = os.environ.get(var)
+    return Path(value).expanduser() if value else Path.home()
+
+
+def _xdg_data_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME")
+    root = Path(base).expanduser() if base else _effective_home("linux") / ".local" / "share"
     return root / APP_NAME
 
 
@@ -290,6 +303,7 @@ class Platform(Protocol):
     def config_dir(self) -> Path: ...
     def state_dir(self) -> Path: ...
     def data_dir(self) -> Path: ...
+    def workspace_dir(self) -> Path: ...
     def config_state_dirs(self) -> list[Path]: ...
     def default_deny_paths(self) -> list[Path]: ...
     def shell_argv(self, command: str) -> list[str]: ...
@@ -324,10 +338,31 @@ class BasePlatform:
             return _prefer_with_content(_xdg_state_dir(), _library_dir(), "state")
         return _xdg_state_dir()
 
+    def workspace_dir(self) -> Path:
+        """The default workspace. Never inside a config/state dir (deny list).
+
+        Windows and macOS: ``~/Atlas/workspace``. Linux: ``$XDG_DATA_HOME/atlas/
+        workspace`` (default ``~/.local/share/atlas/workspace``). Computed from the
+        effective platform and env vars, not host platformdirs; never created here.
+        """
+        if self.name == "linux":
+            return _xdg_data_dir() / "workspace"
+        return _effective_home(self.name) / "Atlas" / "workspace"
+
     def data_dir(self) -> Path:
-        # Only backs the default workspace; keep the pre-P1 platformdirs location so an
-        # existing <data_dir>/workspace is not orphaned. (Config/state use XDG on Unix.)
-        return Path(user_data_dir(APP_NAME))
+        """Where ``platformdirs.user_data_dir("atlas")`` put the default workspace
+        before it moved to :meth:`workspace_dir` (P1 option A).
+
+        On Windows (``%LOCALAPPDATA%\\atlas\\atlas``) and macOS (``~/Library/
+        Application Support/atlas``) that is inside the denied config/state dir,
+        so it is only used to find an old workspace and point the user at the
+        new one. On Linux it is the same place as the current default.
+        """
+        if self.name == "win32":
+            return _windows_appdata_dir() / APP_NAME
+        if self.name == "darwin":
+            return _library_dir()
+        return _xdg_data_dir()
 
     def config_state_dirs(self) -> list[Path]:
         """Every config/state directory Atlas may use, current and legacy."""

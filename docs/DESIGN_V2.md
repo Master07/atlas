@@ -125,14 +125,29 @@ def normpath(p: str | Path) -> Path:
   `%LOCALAPPDATA%\atlas`. A legacy dir that holds config (or state) wins over an empty primary, checked
   in this order: `%LOCALAPPDATA%\atlas\atlas` (what `platformdirs.user_config_dir("atlas")` returned
   before P1, since it uses the appname as the author too), `%APPDATA%\atlas`, then the XDG dirs. All of
-  them are in the deny pack. `DEFAULT_WORKSPACE` must not be hard-coded to
-  `~/CommandCode/atlas/workspace`; default to `<data_dir>/workspace`, keep existing path if it exists.
+  them are in the deny pack.
+- **Default workspace** (never inside a config/state dir, so never on the deny list; created lazily):
+
+  | Platform | Default workspace |
+  |---|---|
+  | Windows | `%USERPROFILE%\Atlas\workspace` |
+  | macOS | `~/Atlas/workspace` |
+  | Linux | `$XDG_DATA_HOME/atlas/workspace` (default `~/.local/share/atlas/workspace`) |
+
+  An existing `~/CommandCode/atlas/workspace` (pre-P1) still wins, and an explicit `workspace = …` is used
+  as is. Before this, the default was `<platformdirs.user_data_dir("atlas")>/workspace`, which on Windows
+  and macOS is inside the denied config/state dir. If that old folder still holds files, Atlas prints a
+  one-line notice (once per process, and in `atlas doctor`) and does not move anything.
+  See `docs/reviews/P1_DEFAULT_WORKSPACE_PROPOSAL.md`.
 
 ### 1.6 Default deny packs
 
 - **All:** `~/.ssh ~/.aws ~/.gnupg ~/.kube ~/.docker ~/.netrc ~/.git-credentials ~/.npmrc ~/.pypirc ~/.config/gh <config_dir> <state_dir>`
 - **macOS:** `~/Library/Keychains ~/Library/Cookies ~/Library/Messages ~/Library/Mail ~/Library/Calendars ~/Library/Application Support/AddressBook ~/Library/Application Support/{Google/Chrome,Firefox,Arc,BraveSoftware} ~/Library/Safari`
 - **Windows:** `%APPDATA%\Microsoft\Credentials %LOCALAPPDATA%\Microsoft\Credentials %APPDATA%\Microsoft\Protect %LOCALAPPDATA%\Google\Chrome\User Data %LOCALAPPDATA%\Microsoft\Edge\User Data %APPDATA%\Mozilla\Firefox C:\Windows\System32\config`
+- **Invariant:** the default workspace is never inside a deny-pack or protected path and contains none of
+  them; inside it, only the control files listed below are protected (`tests/test_default_workspace.py`).
+  `atlas doctor` warns when a configured workspace is inside a deny path; the policy itself doesn't change.
 - **Protected (internal, not user-removable):** `workspace/{IDENTITY,SOUL,USER,MEMORY}.md`, `workspace/skills/`, the scope file (state dir *and* legacy `workspace/scope.txt`), and the `approvals`/`security`/`jobs`/`heartbeat` logs. Readable by `fs_read`, writable only by dedicated code paths (memory maintenance, skill manager), each behind its own approval. Every tool that writes a path — including screenshots — is checked against this list; user `deny_paths` extend the platform pack (they never replace it).
 
 ### 1.7 CI

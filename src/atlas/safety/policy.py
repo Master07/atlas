@@ -63,6 +63,14 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
+    """The first effective deny path that contains ``path``, else None."""
+    for denied in settings.policy.effective_deny_paths():
+        if _is_within(Path(path), [denied]):
+            return denied
+    return None
+
+
 def _safe_norm(path: str | Path) -> Path | None:
     try:
         return normpath(path)
