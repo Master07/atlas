@@ -97,6 +97,11 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
             f"skill {skill.name!r} description is {len(skill.description)} chars "
             f"(max {MAX_DESCRIPTION_CHARS})"
         )
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in skill.description):
+        raise SkillError(
+            f"skill {skill.name!r} description must not contain newlines "
+            "or control characters"
+        )
     if not isinstance(skill.version, int) or isinstance(skill.version, bool):
         raise SkillError(f"skill {skill.name!r} version must be an integer")
     if skill.version < 1:

@@ -103,6 +103,20 @@ def test_parse_rejects_long_description() -> None:
         parse(f"---\nname: x\ndescription: {'d' * 301}\nversion: 1\n---\n")
 
 
+@pytest.mark.parametrize(
+    "description",
+    ["a\nb", "a\rb", "a\r\nb", "a\tb", "a\x00b", "a\x1bb", "a\x7fb"],
+)
+def test_rejects_newlines_and_control_chars_in_description(description: str) -> None:
+    with pytest.raises(SkillError, match="control|newline"):
+        build_skill("x", description, "b")
+
+
+def test_parse_rejects_multiline_description() -> None:
+    with pytest.raises(SkillError, match="control|newline"):
+        parse('---\nname: x\ndescription: "line one\\nline two"\nversion: 1\n---\n')
+
+
 def test_parse_rejects_bad_platform() -> None:
     with pytest.raises(SkillError, match="unknown platform"):
         parse("---\nname: x\ndescription: d\nversion: 1\nplatforms: [amiga]\n---\n")

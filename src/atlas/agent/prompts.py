@@ -48,8 +48,10 @@ def _skills_section(settings: Settings) -> str:
         skills = SkillStore(settings).list_skills()
     except Exception:  # noqa: BLE001 - the prompt must always build
         return f"## Skills\n{SKILLS_INSTRUCTION}"
+    # Descriptions collapse to one line: a newline here would forge prompt
+    # lines, and older skills on disk predate the validation that rejects them.
     lines = [
-        f"{s.name}: {s.description}"
+        f"{s.name}: {' '.join(s.description.split())}"
         for s in skills
         if s.enabled and s.available and not s.error
     ]
