@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,33 @@ SKILL_FILENAME = "SKILL.md"
 HISTORY_DIRNAME = ".history"
 STATE_FILENAME = "skills.json"
 _HISTORY_RE = re.compile(r"^v(\d+)\.md$")
+
+
+def _read_text_guarded(path: Path) -> str:
+    """Read a SKILL.md/history file, refusing links (N5).
+
+    On POSIX the file is opened with ``O_NOFOLLOW`` so a symlink swapped in
+    after the guard fails with ``ELOOP`` instead of being followed. A file
+    with more than one hard link is refused outright: a second name for the
+    same bytes breaks the "one skill, one file" assumption the guard checks.
+    Raises :class:`FileNotFoundError` when missing and :class:`OSError` (or
+    :class:`UnicodeDecodeError`) otherwise, like :meth:`Path.read_text`.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+            raise OSError(
+                f"refusing {path}: {st.st_nlink} hard links to one file "
+                "(not followed)"
+            )
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        return handle.read()
 
 
 def _is_link(path: Path) -> bool:
@@ -158,7 +186,7 @@ class SkillStore:
             if not path.is_file():
                 continue
             try:
-                skill = parse(path.read_text(encoding="utf-8"))
+                skill = parse(_read_text_guarded(path))
             except (SkillError, OSError, UnicodeDecodeError) as exc:
                 out.append(
                     SkillSummary(
@@ -233,7 +261,7 @@ class SkillStore:
         """Load and validate a skill; raises :class:`SkillNotFound` or :class:`SkillError`."""
         path = self.skill_path(name)
         try:
-            text = path.read_text(encoding="utf-8")
+            text = _read_text_guarded(path)
         except FileNotFoundError:
             raise SkillNotFound(f"no such skill: {name!r}") from None
         except (OSError, UnicodeDecodeError) as exc:
@@ -248,7 +276,7 @@ class SkillStore:
     def load_version(self, name: str, version: int) -> Skill:
         path = self._history_path(name, version)
         try:
-            text = path.read_text(encoding="utf-8")
+            text = _read_text_guarded(path)
         except FileNotFoundError:
             raise SkillNotFound(f"no v{version} of skill {name!r}") from None
         except (OSError, UnicodeDecodeError) as exc:
@@ -323,6 +351,10 @@ class SkillStore:
             # History first, then SKILL.md: a crash between the two leaves the
             # attempted version in history with SKILL.md on its previous
             # version, so the current version is always in history.
+            # Follow-up (N5): make these writes dirfd-relative (open the
+            # skill dir with O_DIRECTORY|O_NOFOLLOW and write via dir_fd) so
+            # a swap after the guard above cannot redirect them; the guard
+            # narrows but does not close the TOCTOU window.
             history_path = self._history_path(skill.name, version)
             history_path.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_write(history_path, content)
@@ -336,7 +368,7 @@ class SkillStore:
         path = self.skills_dir / name / SKILL_FILENAME
         if path.is_file():
             try:
-                candidates.append(parse(path.read_text(encoding="utf-8")).version)
+                candidates.append(parse(_read_text_guarded(path)).version)
             except (SkillError, OSError, UnicodeDecodeError, ValueError):
                 pass  # unparseable file: history alone decides the next version
         return max(candidates) if candidates else 0
