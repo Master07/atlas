@@ -15,15 +15,15 @@ from atlas._filelock import exclusive_lock
 
 
 def _incr_unsafe(counter: Path) -> None:
-    value = int(counter.read_text())
+    value = int(counter.read_text(encoding="utf-8"))
     time.sleep(0.0005)  # widen the race window: an unlocked run loses updates
-    counter.write_text(str(value + 1))
+    counter.write_text(str(value + 1), encoding="utf-8")
 
 
 def test_exclusive_lock_serialises_thread_writers(tmp_path: Path) -> None:
     lock_path = tmp_path / "w.lock"
     counter = tmp_path / "counter.txt"
-    counter.write_text("0")
+    counter.write_text("0", encoding="utf-8")
     n_threads, n_incr = 8, 25
 
     def worker() -> None:
@@ -37,7 +37,7 @@ def test_exclusive_lock_serialises_thread_writers(tmp_path: Path) -> None:
     for thread in threads:
         thread.join(timeout=30)
     assert all(not thread.is_alive() for thread in threads)
-    assert int(counter.read_text()) == n_threads * n_incr
+    assert int(counter.read_text(encoding="utf-8")) == n_threads * n_incr
 
 
 def _process_worker(lock_path: str, counter_path: str, n: int) -> None:
@@ -45,15 +45,15 @@ def _process_worker(lock_path: str, counter_path: str, n: int) -> None:
 
     for _ in range(n):
         with exclusive_lock(lock_path):
-            value = int(Path(counter_path).read_text())
-            Path(counter_path).write_text(str(value + 1))
+            value = int(Path(counter_path).read_text(encoding="utf-8"))
+            Path(counter_path).write_text(str(value + 1), encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX-only; threads cover Windows")
 def test_exclusive_lock_serialises_processes_posix(tmp_path: Path) -> None:
     lock_path = tmp_path / "p.lock"
     counter = tmp_path / "counter.txt"
-    counter.write_text("0")
+    counter.write_text("0", encoding="utf-8")
     n_procs, n_incr = 4, 15
     procs = [
         mp.Process(target=_process_worker, args=(str(lock_path), str(counter), n_incr))
@@ -64,7 +64,7 @@ def test_exclusive_lock_serialises_processes_posix(tmp_path: Path) -> None:
     for proc in procs:
         proc.join(timeout=60)
     assert all(proc.exitcode == 0 for proc in procs)
-    assert int(counter.read_text()) == n_procs * n_incr
+    assert int(counter.read_text(encoding="utf-8")) == n_procs * n_incr
 
 
 def test_posix_branch_releases_lock_on_exception(tmp_path: Path) -> None:
@@ -151,7 +151,7 @@ def test_no_module_level_platform_only_imports() -> None:
     root = Path(atlas.__file__).resolve().parent
     offenders: list[str] = []
     for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in tree.body:  # direct statements only: nested imports are guarded
             if isinstance(node, ast.Import):
                 mods = [alias.name.split(".")[0] for alias in node.names]

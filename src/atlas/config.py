@@ -163,7 +163,7 @@ def load_settings() -> Settings:
     data: dict = {}
     cfg = find_config_file()
     if cfg is not None:
-        data = tomllib.loads(cfg.read_text())
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
 
     settings = Settings(**data)
     settings.workspace = _expand(settings.workspace)

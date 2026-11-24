@@ -18,14 +18,14 @@ def recent_notes(workspace: Path, days: int = 7) -> str:
         day = date.today() - timedelta(days=delta)
         path = memory_dir / f"{day.isoformat()}.md"
         if path.exists():
-            chunks.append(f"## {day.isoformat()}\n{path.read_text(errors='ignore')[:8000]}")
+            chunks.append(f"## {day.isoformat()}\n{path.read_text(encoding='utf-8', errors='ignore')[:8000]}")
     return "\n\n".join(chunks)
 
 
 def build_prompt(settings: Settings, notes: str) -> list[dict]:
     current = ""
     if settings.memory_file.exists():
-        current = settings.memory_file.read_text(errors="ignore")[:MAX_CURRENT_CHARS]
+        current = settings.memory_file.read_text(encoding="utf-8", errors="ignore")[:MAX_CURRENT_CHARS]
     system = (
         "You maintain the long-term memory file for a personal assistant. Merge durable facts, "
         "preferences, decisions, and recurring context from the recent daily notes into the "
@@ -55,5 +55,5 @@ def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
 def save(settings: Settings, text: str) -> Path:
     path = settings.memory_file
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.rstrip() + "\n")
+    path.write_text(text.rstrip() + "\n", encoding="utf-8")
     return path

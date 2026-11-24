@@ -27,7 +27,7 @@ def _lock(settings: Settings):
 
 def _read(path: Path) -> list[dict]:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return []
     return data if isinstance(data, list) else []
@@ -35,7 +35,7 @@ def _read(path: Path) -> list[dict]:
 
 def _write(path: Path, records: list[dict]) -> None:
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(records, indent=2))
+    tmp.write_text(json.dumps(records, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 
 

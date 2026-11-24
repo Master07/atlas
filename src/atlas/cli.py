@@ -355,7 +355,7 @@ def triage(
     from atlas.triage import triage as run_triage
 
     if file is not None:
-        text = file.read_text()
+        text = file.read_text(encoding="utf-8")
     elif report:
         text = report
     elif not sys.stdin.isatty():

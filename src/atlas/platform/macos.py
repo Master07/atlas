@@ -39,6 +39,7 @@ class MacOSPlatform(BasePlatform):
                     ["peekaboo", "image", "--app", app, "--path", str(path)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
                     errors="replace",
                     timeout=60,
                 )
