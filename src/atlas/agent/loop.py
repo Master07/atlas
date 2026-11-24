@@ -13,7 +13,7 @@ from ..providers.base import LLMClient, ToolCall
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
-from ..skills.provenance import UNTRUSTED_CONTENT_TOOLS, user_message_allows_teaching
+from ..skills.provenance import TRUSTED_OUTPUT_TOOLS, user_message_allows_teaching
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
@@ -304,7 +304,8 @@ class Agent:
         return ""
 
     def _turn_is_tainted(self) -> bool:
-        return any(t in UNTRUSTED_CONTENT_TOOLS for t in self._turn_tools)
+        # Fails closed: any tool not explicitly trusted taints the turn.
+        return any(t not in TRUSTED_OUTPUT_TOOLS for t in self._turn_tools)
 
     def run(self, user_text: str) -> str:
         if self.session_id is None:

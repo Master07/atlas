@@ -13,7 +13,7 @@ from atlas.config import Settings
 from atlas.providers.base import LLMResponse, ToolCall
 from atlas.skills.model import build_skill
 from atlas.skills.provenance import (
-    UNTRUSTED_CONTENT_TOOLS,
+    TRUSTED_OUTPUT_TOOLS,
     user_message_allows_teaching,
 )
 from atlas.skills.store import SkillStore
@@ -51,6 +51,19 @@ def _fake_web_fetch() -> Tool:
     )
 
 
+def _fake_reminder_list() -> Tool:
+    def run() -> str:
+        return "buy milk (from my reminders)"
+
+    return Tool(
+        name="reminder_list",
+        description="fake reminders reader (offline)",
+        parameters={"type": "object", "properties": {}},
+        risk="safe",
+        func=run,
+    )
+
+
 def _agent(tmp_path: Path, client, approvals: list | None = None) -> Agent:
     ws = tmp_path / "ws"
     ws.mkdir(parents=True, exist_ok=True)
@@ -67,8 +80,11 @@ def _agent(tmp_path: Path, client, approvals: list | None = None) -> Agent:
         SessionStore(tmp_path / "s.db"),
         [
             _fake_web_fetch(),
+            _fake_reminder_list(),
             get_tool("fs_list"),
             get_tool("fs_read"),
+            get_tool("fs_search"),
+            get_tool("fs_write"),
             get_tool("shell_run"),
             get_tool("skill_use"),
             get_tool("skill_propose"),
@@ -141,7 +157,8 @@ def test_web_fetch_then_propose_with_teaching_words_asks(tmp_path: Path) -> None
     assert _tool_text(agent, "skill_propose") == "saved webnote v1"
 
 
-def test_no_untrusted_tool_asks(tmp_path: Path) -> None:
+def test_fs_list_taints_the_turn(tmp_path: Path) -> None:
+    """File names are third-party text: fs_list taints (fail-closed rule)."""
     approvals: list = []
     client = ScriptedClient(
         [
@@ -157,8 +174,8 @@ def test_no_untrusted_tool_asks(tmp_path: Path) -> None:
     )
     agent = _agent(tmp_path, client, approvals)
     agent.run("file this away please")
-    assert [c.tool for c in approvals] == ["skill_propose"]
-    assert _tool_text(agent, "skill_propose") == "saved webnote v1"
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+    assert approvals == []
 
 
 def test_skill_step_running_web_fetch_counts_as_untrusted(tmp_path: Path) -> None:
@@ -198,7 +215,7 @@ def test_skill_step_running_web_fetch_counts_as_untrusted(tmp_path: Path) -> Non
     assert approvals == []
 
 
-def test_fs_read_taints_but_shell_run_does_not(tmp_path: Path) -> None:
+def test_fs_read_and_shell_run_both_taint(tmp_path: Path) -> None:
     approvals: list = []
     (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
     (tmp_path / "ws" / "doc.txt").write_text("hello", encoding="utf-8")
@@ -222,6 +239,7 @@ def test_fs_read_taints_but_shell_run_does_not(tmp_path: Path) -> None:
     agent.run("summarise this file")
     assert "untrusted content" in _tool_text(agent, "skill_propose")
 
+    # shell_run output can be page text piped through curl: it taints too.
     approvals2: list = []
     client2 = ScriptedClient(
         [
@@ -237,7 +255,8 @@ def test_fs_read_taints_but_shell_run_does_not(tmp_path: Path) -> None:
     )
     agent2 = _agent(tmp_path, client2, approvals2)
     agent2.run("note this down")
-    assert [c.tool for c in approvals2] == ["shell_run", "skill_propose"]
+    assert "untrusted content" in _tool_text(agent2, "skill_propose")
+    assert [c.tool for c in approvals2] == ["shell_run"]
 
 
 @pytest.mark.parametrize(
@@ -260,11 +279,141 @@ def test_teaching_words_need_word_boundaries(text, expected: bool) -> None:
     assert user_message_allows_teaching(text) is expected
 
 
-def test_taint_list_covers_every_untrusted_prefix_tool() -> None:
-    """Fails if a new web_*/browser_*/imessage_* tool is not in the taint list."""
-    for tool in all_tools(available_only=False):
-        for prefix in ("web_", "browser_", "imessage_"):
-            if tool.name.startswith(prefix):
-                assert tool.name in UNTRUSTED_CONTENT_TOOLS, tool.name
-    assert "fs_read" in UNTRUSTED_CONTENT_TOOLS
-    assert "clipboard_read" in UNTRUSTED_CONTENT_TOOLS
+def _run_two_calls(tmp_path: Path, user_text: str, first: ToolCall) -> tuple:
+    """Run a turn of [first, skill_propose]; return (agent, approvals)."""
+    approvals: list = []
+    client = ScriptedClient(
+        [
+            LLMResponse(text=None, tool_calls=[first]),
+            LLMResponse(text=None, tool_calls=[_propose_call()]),
+            LLMResponse(text="done", tool_calls=[]),
+        ]
+    )
+    agent = _agent(tmp_path, client, approvals)
+    agent.run(user_text)
+    return agent, approvals
+
+
+def test_shell_run_then_propose_without_teaching_words_denies(tmp_path: Path) -> None:
+    agent, approvals = _run_two_calls(
+        tmp_path,
+        "summarise this",
+        ToolCall(id="1", name="shell_run", arguments={"command": "echo hi"}),
+    )
+    assert _tool_text(agent, "skill_propose") == (
+        "DENIED by policy: untrusted content in this turn"
+    )
+    assert [c.tool for c in approvals] == ["shell_run"]  # propose never asked
+    assert not (tmp_path / "ws" / "skills" / "webnote" / "SKILL.md").exists()
+
+
+def test_fs_search_then_propose_without_teaching_words_denies(tmp_path: Path) -> None:
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    agent, _approvals = _run_two_calls(
+        tmp_path,
+        "summarise this",
+        ToolCall(
+            id="1",
+            name="fs_search",
+            arguments={"pattern": "*.txt", "root": str(tmp_path / "ws")},
+        ),
+    )
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+
+
+def test_reminders_reader_then_propose_without_teaching_words_denies(
+    tmp_path: Path,
+) -> None:
+    agent, _approvals = _run_two_calls(
+        tmp_path,
+        "summarise this",
+        ToolCall(id="1", name="reminder_list", arguments={}),
+    )
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+    # The real registry readers are untrusted too (not just the fake above).
+    for name in ("reminder_list", "things_search", "things_add", "reminder_add"):
+        assert name not in TRUSTED_OUTPUT_TOOLS, name
+
+
+def test_only_trusted_tools_still_asks(tmp_path: Path) -> None:
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    agent, approvals = _run_two_calls(
+        tmp_path,
+        "file this away please",
+        ToolCall(
+            id="1",
+            name="fs_write",
+            arguments={
+                "path": str(tmp_path / "ws" / "note.txt"),
+                "content": "hi",
+            },
+        ),
+    )
+    assert [c.tool for c in approvals] == ["fs_write", "skill_propose"]
+    assert _tool_text(agent, "skill_propose") == "saved webnote v1"
+
+
+@pytest.mark.parametrize("text", ["that was skillful", "I saved the page"])
+def test_near_teaching_words_still_deny(tmp_path: Path, text: str) -> None:
+    agent, _approvals = _run_two_calls(
+        tmp_path,
+        text,
+        ToolCall(
+            id="1", name="web_fetch", arguments={"url": "https://x.test"}
+        ),
+    )
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+
+
+def test_teaching_word_in_earlier_message_only_still_denies(tmp_path: Path) -> None:
+    approvals: list = []
+    client = ScriptedClient(
+        [
+            LLMResponse(text="noted", tool_calls=[]),
+            LLMResponse(
+                text=None,
+                tool_calls=[
+                    ToolCall(
+                        id="1", name="web_fetch", arguments={"url": "https://x.test"}
+                    )
+                ],
+            ),
+            LLMResponse(text=None, tool_calls=[_propose_call()]),
+            LLMResponse(text="done", tool_calls=[]),
+        ]
+    )
+    agent = _agent(tmp_path, client, approvals)
+    agent.run("please learn this")
+    agent.run("summarise this page")
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+    assert approvals == []
+
+
+def test_trusted_list_fails_closed_and_holds_no_readers() -> None:
+    """Every registered tool (even unavailable ones and aliases) is untrusted
+    unless explicitly trusted — and a trusted tool must not look like a reader."""
+    names = {t.name for t in all_tools(available_only=False)}
+    assert "peekaboo_screenshot" in names  # aliases are iterated too
+    assert TRUSTED_OUTPUT_TOOLS <= names
+    # Fragments match underscore-delimited segments, not raw substrings: a raw
+    # "get" would false-positive on "forget", and skill_forget must stay
+    # trusted (it is Atlas's own status text). Every real reader in the
+    # registry joins its fragment with underscores, so nothing is missed.
+    for name in sorted(names):
+        if name in TRUSTED_OUTPUT_TOOLS:
+            segments = name.lower().split("_")
+            for fragment in (
+                "read",
+                "list",
+                "search",
+                "get",
+                "fetch",
+                "history",
+                "text",
+                "open",
+                "transcribe",
+            ):
+                assert fragment not in segments, name
+    # Spot-check the realistic injection vectors from the finding.
+    for name in ("shell_run", "fs_search", "fs_read", "fs_list", "web_fetch"):
+        assert name not in TRUSTED_OUTPUT_TOOLS, name
