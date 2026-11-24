@@ -112,7 +112,8 @@ class Skill:
 
 def _registry_names() -> set[str]:
     """All registered tool names, importing the tool package so it is populated."""
-    from ..tools import get_tool  # noqa: F401  (import registers every built-in tool)
+    # Importing the base module runs the tool package's __init__ first, which
+    # registers every built-in tool as a side effect.
     from ..tools.base import _REGISTRY
 
     return set(_REGISTRY)
@@ -197,7 +198,7 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 f"skill {skill.name!r} input {input_name!r} has unknown type "
                 f"{spec.type!r} (expected one of {sorted(INPUT_TYPES)})"
             )
-        if spec.default is not None and not _type_matches(spec.type, spec.default):
+        if spec.default is not None and not value_matches_type(spec.type, spec.default):
             raise SkillError(
                 f"skill {skill.name!r} input {input_name!r} default "
                 f"{spec.default!r} is not a {spec.type}"
@@ -262,7 +263,56 @@ def value_matches_type(type_name: str, value: Any) -> bool:
     return False
 
 
-_type_matches = value_matches_type
+def _parse_inputs_block(
+    raw: Any,
+    *,
+    mapping_error: str,
+    entry_error: Callable[[Any], str],
+) -> dict[str, SkillInput]:
+    """Shape-check a raw ``inputs`` mapping into :class:`SkillInput` values.
+
+    Shared by :func:`parse` and :func:`build_skill`; only the error wording
+    differs between SKILL.md source and tool arguments.
+    """
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise SkillError(mapping_error)
+    out: dict[str, SkillInput] = {}
+    for input_name, spec in raw.items():
+        if not isinstance(spec, dict):
+            raise SkillError(entry_error(input_name))
+        out[input_name] = SkillInput(
+            type=spec.get("type", ""),
+            default=spec.get("default"),
+            description=spec.get("description", "") or "",
+        )
+    return out
+
+
+def _parse_steps_block(
+    raw: Any,
+    *,
+    list_error: str,
+    entry_error: str,
+) -> list[SkillStep]:
+    """Shape-check raw ``steps`` into :class:`SkillStep` values (shared, see above)."""
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list):
+        raise SkillError(list_error)
+    out: list[SkillStep] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise SkillError(entry_error)
+        out.append(
+            SkillStep(
+                tool=entry.get("tool", ""),
+                args=entry.get("args") or {},
+                save_as=entry.get("save_as"),
+            )
+        )
+    return out
 
 
 def _split_frontmatter(text: str) -> tuple[str, str]:
@@ -295,37 +345,16 @@ def parse(text: str) -> Skill:
     if unknown:
         raise SkillError(f"SKILL.md has unknown frontmatter keys: {', '.join(unknown)}")
 
-    inputs: dict[str, SkillInput] = {}
-    raw_inputs = data.get("inputs", {})
-    if raw_inputs is None:
-        raw_inputs = {}
-    if not isinstance(raw_inputs, dict):
-        raise SkillError("SKILL.md inputs must be a mapping")
-    for input_name, spec in raw_inputs.items():
-        if not isinstance(spec, dict):
-            raise SkillError(f"SKILL.md input {input_name!r} must be a mapping")
-        inputs[input_name] = SkillInput(
-            type=spec.get("type", ""),
-            default=spec.get("default"),
-            description=spec.get("description", "") or "",
-        )
-
-    steps: list[SkillStep] = []
-    raw_steps = data.get("steps", [])
-    if raw_steps is None:
-        raw_steps = []
-    if not isinstance(raw_steps, list):
-        raise SkillError("SKILL.md steps must be a list")
-    for entry in raw_steps:
-        if not isinstance(entry, dict):
-            raise SkillError("SKILL.md steps must be mappings with a tool")
-        steps.append(
-            SkillStep(
-                tool=entry.get("tool", ""),
-                args=entry.get("args") or {},
-                save_as=entry.get("save_as"),
-            )
-        )
+    inputs = _parse_inputs_block(
+        data.get("inputs", {}),
+        mapping_error="SKILL.md inputs must be a mapping",
+        entry_error=lambda name: f"SKILL.md input {name!r} must be a mapping",
+    )
+    steps = _parse_steps_block(
+        data.get("steps", []),
+        list_error="SKILL.md steps must be a list",
+        entry_error="SKILL.md steps must be mappings with a tool",
+    )
 
     skill = Skill(
         name=data.get("name", ""),
@@ -366,35 +395,16 @@ def build_skill(
     if not isinstance(body, str):
         raise SkillError("skill body must be a string")
 
-    parsed_inputs: dict[str, SkillInput] = {}
-    if inputs is not None:
-        if not isinstance(inputs, dict):
-            raise SkillError("skill inputs must be an object of name -> spec")
-        for input_name, spec in inputs.items():
-            if not isinstance(spec, dict):
-                raise SkillError(
-                    f"skill input {input_name!r} must be an object with a type"
-                )
-            parsed_inputs[input_name] = SkillInput(
-                type=spec.get("type", ""),
-                default=spec.get("default"),
-                description=spec.get("description", "") or "",
-            )
-
-    parsed_steps: list[SkillStep] = []
-    if steps is not None:
-        if not isinstance(steps, list):
-            raise SkillError("skill steps must be a list of {tool, args?, save_as?}")
-        for entry in steps:
-            if not isinstance(entry, dict):
-                raise SkillError("skill steps must be objects with a tool")
-            parsed_steps.append(
-                SkillStep(
-                    tool=entry.get("tool", ""),
-                    args=entry.get("args") or {},
-                    save_as=entry.get("save_as"),
-                )
-            )
+    parsed_inputs = _parse_inputs_block(
+        inputs,
+        mapping_error="skill inputs must be an object of name -> spec",
+        entry_error=lambda name: f"skill input {name!r} must be an object with a type",
+    )
+    parsed_steps = _parse_steps_block(
+        steps,
+        list_error="skill steps must be a list of {tool, args?, save_as?}",
+        entry_error="skill steps must be objects with a tool",
+    )
 
     if triggers is not None and not isinstance(triggers, list):
         raise SkillError("skill triggers must be a list of phrases")

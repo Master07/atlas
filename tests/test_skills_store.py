@@ -38,7 +38,19 @@ def test_save_writes_skill_file_and_history(tmp_path: Path) -> None:
     store.save(_skill())
     store.save(_skill(body="v2"))
     ws = tmp_path / "ws"
-    assert (ws / "skills" / "demo" / "SKILL.md").read_text(encoding="utf-8")
+    raw = (ws / "skills" / "demo" / "SKILL.md").read_text(encoding="utf-8")
+    assert raw
+    # The file content round-trips through parse/render...
+    current = store.load("demo")
+    assert parse(raw) == current
+    assert raw == render(current)
+    assert current.body == "v2" and current.version == 2
+    # ... and the history entry for the current version is identical to it.
+    history_raw = (ws / "skills" / ".history" / "demo" / "v2.md").read_text(
+        encoding="utf-8"
+    )
+    assert history_raw == raw
+    assert parse(history_raw) == current
     assert store.history("demo") == [1, 2]
     v1 = store.load_version("demo", 1)
     assert v1.body == "Do it." and v1.version == 1

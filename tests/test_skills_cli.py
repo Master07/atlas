@@ -144,14 +144,18 @@ def test_skills_list_shows_skills_and_malformed(
 ) -> None:
     ws, _st = _isolate(monkeypatch, tmp_path)
     store = SkillStore(load_settings())
-    store.save(build_skill("standup", "Prep.", "Body.", triggers=["standup"]))
+    store.save(
+        build_skill("standup", "Prep.", "Body.", triggers=["morning-briefing"])
+    )
     bad = ws / "skills" / "broken"
     bad.mkdir(parents=True)
     (bad / "SKILL.md").write_text("not frontmatter", encoding="utf-8")
     result = CliRunner().invoke(cli.app, ["skills", "list"])
     assert result.exit_code == 0, result.output
-    assert "standup" in result.output
-    assert "standup" in result.output  # trigger column
+    assert "standup" in result.output  # name column
+    # The trigger column shows the trigger, which differs from the name here
+    # (previously name == trigger, so the assertion below proved nothing).
+    assert "morning-briefing" in result.output
     assert "broken" in result.output
     assert "malformed" in result.output
 
