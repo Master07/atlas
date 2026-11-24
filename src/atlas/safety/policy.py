@@ -9,7 +9,9 @@ from urllib.parse import unquote, urlparse
 
 from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
+from ..job_approvals import JOB_APPROVALS_FILENAME
 from ..platform import PolicyError, current, normpath
+from ..skills.store import STATE_FILENAME as SKILLS_STATE_FILENAME
 from ..tools.base import Tool
 from .scope import SCOPE_FILENAME, in_scope, load_scope, scope_file
 
@@ -95,6 +97,11 @@ def _protected_paths(settings: Settings) -> list[Path]:
         state / "security-log.jsonl",
         state / "jobs.log",
         state / "heartbeat.log",
+        # The skill toggle state and the job-approval queue: writable only by
+        # the store/queue themselves, never through fs_* or shell_run — even
+        # when state_dir sits inside the workspace.
+        state / SKILLS_STATE_FILENAME,
+        state / JOB_APPROVALS_FILENAME,
     ]
 
 

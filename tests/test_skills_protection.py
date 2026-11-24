@@ -84,3 +84,55 @@ def test_fs_read_of_skill_file_still_allowed(tmp_path: Path) -> None:
     target.write_text("hello", encoding="utf-8")
     decision, _ = decide(get_tool("fs_read"), {"path": str(target)}, settings)
     assert decision == "allow"
+
+
+def _settings_state_inside_workspace(tmp_path: Path) -> Settings:
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    return Settings(workspace=ws, state_dir=ws / "state")
+
+
+def test_fs_write_to_skills_json_denied(tmp_path: Path) -> None:
+    for settings in (_settings(tmp_path), _settings_state_inside_workspace(tmp_path)):
+        target = settings.state_dir / "skills.json"
+        decision, reason = decide(
+            get_tool("fs_write"),
+            {"path": str(target), "content": "poison"},
+            settings,
+        )
+        assert decision == "deny", settings.state_dir
+        assert "protected" in reason
+
+
+def test_fs_write_to_job_approvals_denied(tmp_path: Path) -> None:
+    for settings in (_settings(tmp_path), _settings_state_inside_workspace(tmp_path)):
+        target = settings.state_dir / "job_approvals.json"
+        decision, reason = decide(
+            get_tool("fs_write"),
+            {"path": str(target), "content": "poison"},
+            settings,
+        )
+        assert decision == "deny", settings.state_dir
+        assert "protected" in reason
+
+
+def test_shell_run_targeting_state_files_denied(tmp_path: Path) -> None:
+    settings = _settings_state_inside_workspace(tmp_path)
+    for filename in ("skills.json", "job_approvals.json"):
+        target = settings.state_dir / filename
+        decision, reason = decide(
+            get_tool("shell_run"),
+            {"command": f"echo poison > {target}", "cwd": str(settings.workspace)},
+            settings,
+        )
+        assert decision == "deny", filename
+        assert "protected" in reason
+
+
+def test_fs_read_of_state_files_still_allowed(tmp_path: Path) -> None:
+    settings = _settings_state_inside_workspace(tmp_path)
+    target = settings.state_dir / "skills.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}", encoding="utf-8")
+    decision, _ = decide(get_tool("fs_read"), {"path": str(target)}, settings)
+    assert decision == "allow"

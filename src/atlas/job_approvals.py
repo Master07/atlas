@@ -13,10 +13,11 @@ from .config import Settings
 
 PENDING = "pending"
 MAX_RECORDS = 200
+JOB_APPROVALS_FILENAME = "job_approvals.json"
 
 
 def _path(settings: Settings) -> Path:
-    return settings.state_dir / "job_approvals.json"
+    return settings.state_dir / JOB_APPROVALS_FILENAME
 
 
 @contextmanager
