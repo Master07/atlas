@@ -124,3 +124,38 @@ branch so the Windows CI job runs before merging.
 | R3 | Med (design) | `safety/policy.py:349` | With full-auto + `shell_allowlist=["rm"]`, `rm -f /etc/passwd` auto-allows. | Hard-deny `rm` on absolute targets outside allow_roots, or document. |
 | R4 | Low | carried over | `del /f/s/q` combined flags; config split across legacy/new dirs; Windows-aware `is_absolute`/`_expand` for override testing. | Follow-up batch. |
 | R5 | — | CI | Windows behaviour verified only via `ATLAS_PLATFORM=win32` on macOS. | Push the branch so the Windows CI job runs. |
+
+## Round 2: R1/R2, cross-platform CI, default workspace (PR #2, merged d7c6669)
+
+Flow: Muse fixed R1/R2 and the first CI failures and checked its own work. Command Code reviewed it and
+blocked on a fail-open with escaped quotes. Claude Code on a real Windows 11 laptop fixed A1–C5 and the 21
+Windows CI failures, and proposed the default-workspace fix (option A, approved). Claude verified each
+step on macOS.
+
+- **Tests:** 648 passed, 2 skipped (macOS). CI is green on macos-latest, windows-latest and ubuntu-latest.
+- **R1 fixed:** the agent loop fills the workspace in as `cwd` for `shell_run` before `decide()`, so the
+  gate, the card, the audit log and execution agree. `cwd=""` counts as missing.
+- **R2 fixed:** PowerShell-anchored rules run per segment. A quote-aware splitter handles `\"`,
+  backtick-escaped quotes and `''`, and treats unbalanced quotes as one segment, so it fails closed.
+  Escaped/unbalanced-quote bypasses deny, including in full-auto mode. A 5k-char command takes about 2 ms.
+- **Windows:**
+  - A cross-platform lock (`_filelock`) that retries only on contention errnos and has a 60 s cap.
+  - No module-level platform-only imports (enforced by an AST test).
+  - UTF-8 for all text I/O (enforced by a guard test).
+  - The pre-P1 `%LOCALAPPDATA%\atlas\atlas` and `%APPDATA%\atlas` folders are found as legacy dirs.
+- **Linux:** legacy dirs and the deny pack follow `effective_platform()`.
+- **Scheduler (C5):** job approvals now queue; before, an AttributeError was swallowed.
+- **Default workspace (High, present since PR #1):** on macOS and Windows the default
+  `<data_dir>/workspace` was inside the denied config/state dir, so every file and shell tool was denied
+  there. It's now `~/Atlas/workspace` on Windows and macOS, with XDG data on Linux. An existing
+  `~/CommandCode/atlas/workspace` still wins. An old workspace that holds files gets a notice and is never
+  moved. `doctor` warns when a workspace set in config is inside a deny path.
+
+### Follow-ups
+| ID | Sev | Finding |
+|---|---|---|
+| R3 | Med (design) | full-auto + `shell_allowlist=["rm"]` auto-allows `rm -f /etc/passwd`. |
+| R4 | Low | `del /f/s/q` combined flags; Windows-aware `is_absolute`/`_expand` for override testing. |
+| R6 | Low | macOS: an old `~/Library/Application Support/atlas/workspace` with no `~/.config/atlas` makes the Library dir the config/state dir, because "legacy wins when XDG is missing". Count only config/state files, not the workspace subfolder. |
+| R7 | Info | `decide()` takes time quadratic in command length on path tokens (230 ms at 5k chars): cache normalized deny roots. |
+| R8 | Low | `atlas workspace migrate` to move an old workspace with confirmation. |
