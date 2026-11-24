@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import sys
 import tomllib
 from pathlib import Path
+
+import pytest
 
 from atlas.config import Settings
 
@@ -91,6 +94,15 @@ def test_merge_keeps_pack_deny_when_user_list_set(tmp_path: Path, monkeypatch) -
     assert decision == "deny"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "darwin emulation on a Windows host: normpath() builds a PurePosixPath from a "
+        "backslash path, which is a single path segment, so 'home in path.parents' "
+        "is always False. Not a deny_paths_replace bug; the host-native variant below "
+        "covers it on Windows."
+    ),
+)
 def test_replace_drops_pack_deny(tmp_path: Path, monkeypatch) -> None:
     import atlas.tools  # noqa: F401
     from atlas.config import Settings
@@ -110,6 +122,28 @@ def test_replace_drops_pack_deny(tmp_path: Path, monkeypatch) -> None:
         settings,
     )
     assert decision == "allow"
+
+
+def test_replace_drops_pack_deny_on_host_platform(tmp_path: Path, monkeypatch) -> None:
+    """Same contract with the host's own pack (no ATLAS_PLATFORM override): ~/.ssh
+    is in every platform's pack, so it is denied until deny_paths_replace drops it."""
+    import atlas.tools  # noqa: F401
+    from atlas.safety.policy import decide
+    from atlas.tools import get_tool
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("ATLAS_PLATFORM", raising=False)
+    key = str(home / ".ssh" / "id_ed25519")
+
+    settings = Settings(workspace=home, state_dir=tmp_path / "state")
+    assert decide(get_tool("fs_read"), {"path": key}, settings)[0] == "deny"
+
+    settings.policy.deny_paths = [tmp_path / "only"]
+    settings.policy.deny_paths_replace = True
+    assert decide(get_tool("fs_read"), {"path": key}, settings)[0] == "allow"
 
 
 def test_job_approvals_default_off() -> None:
@@ -151,6 +185,8 @@ def _fake_home(tmp_path: Path, monkeypatch) -> Path:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Path.home() reads USERPROFILE on Windows and ignores HOME (B2).
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     monkeypatch.delenv("ATLAS_CONFIG", raising=False)
