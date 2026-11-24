@@ -336,7 +336,7 @@ def skills_show(
         console.print(f"[yellow]malformed: {escape(str(exc))}[/yellow]")
         try:
             raw = store.skill_path(name).read_text(encoding="utf-8")
-        except OSError as read_exc:
+        except (OSError, SkillError) as read_exc:
             console.print(f"[red]{escape(str(read_exc))}[/red]")
             raise typer.Exit(1)
         console.print(raw, markup=False, highlight=False)
@@ -356,7 +356,7 @@ def skills_edit(name: str = typer.Argument(..., help="Skill name.")) -> None:
     except SkillNotFound as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
-    except OSError as exc:
+    except (OSError, SkillError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
@@ -456,7 +456,7 @@ def skills_test(
 
 
 def _set_skill_enabled(name: str, enabled: bool) -> None:
-    from atlas.skills.model import SkillNotFound
+    from atlas.skills.model import SkillError, SkillNotFound
     from atlas.skills.store import SkillStore
 
     store = SkillStore(load_settings())
@@ -464,6 +464,9 @@ def _set_skill_enabled(name: str, enabled: bool) -> None:
         exists = store.skill_path(name).is_file()
     except SkillNotFound:
         exists = False
+    except SkillError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
     if not exists:
         console.print(f"[red]no such skill: {name}[/red]")
         raise typer.Exit(1)

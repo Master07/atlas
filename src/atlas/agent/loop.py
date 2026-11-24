@@ -287,6 +287,8 @@ class Agent:
             exists = SkillStore(self.settings).skill_path(name).is_file()
         except SkillNotFound:
             return f"ERROR no such skill: {name!r}"
+        except SkillError as exc:
+            return f"ERROR {exc}"
         if not exists:
             return f"ERROR no such skill: {name!r}"
         return None
