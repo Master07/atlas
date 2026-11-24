@@ -11,7 +11,7 @@ from __future__ import annotations
 import shlex
 from typing import Any, Callable
 
-from .model import MAX_SKILL_FILE_BYTES, Skill, SkillError, substitute, value_matches_type
+from .model import MAX_SKILL_OUTPUT_CHARS, Skill, SkillError, substitute, value_matches_type
 
 #: Prefixes the agent loop uses for refused tool results. Steps classify on
 #: these; the steps tests pin them against real loop output so a wording
@@ -162,6 +162,8 @@ def execute_skill(
     text = "\n\n".join(parts)
     # Cap what reaches the model (step outputs can be arbitrarily large);
     # counted in characters so multibyte text is never split mid-character.
-    if len(text) > MAX_SKILL_FILE_BYTES:
-        text = text[:MAX_SKILL_FILE_BYTES] + "\n\n[truncated: skill output exceeded 64 KB]"
+    # The slice leaves room for the marker, so the total never exceeds the cap.
+    if len(text) > MAX_SKILL_OUTPUT_CHARS:
+        marker = "\n\n[truncated: skill output exceeded 64 KB]"
+        text = text[: MAX_SKILL_OUTPUT_CHARS - len(marker)] + marker
     return text

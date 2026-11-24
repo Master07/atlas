@@ -182,14 +182,12 @@ def test_unknown_placeholder_in_body_is_an_error(tmp_path: Path) -> None:
 
 
 def test_skill_use_caps_huge_output_with_marker() -> None:
-    from atlas.skills.model import MAX_SKILL_FILE_BYTES, Skill
+    from atlas.skills.model import MAX_SKILL_OUTPUT_CHARS, Skill
     from atlas.skills.runtime import execute_skill
 
     skill = Skill(name="big", description="d", body="y" * 70000)
     out = execute_skill(skill, {}, lambda n, a: "ok", platform_name="linux")
-    assert len(out) == MAX_SKILL_FILE_BYTES + len(
-        "\n\n[truncated: skill output exceeded 64 KB]"
-    )
+    assert len(out) <= MAX_SKILL_OUTPUT_CHARS
     assert out.startswith("y" * 100)
     assert "[truncated: skill output exceeded 64 KB]" in out
 

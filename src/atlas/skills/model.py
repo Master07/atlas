@@ -31,9 +31,12 @@ TOP_LEVEL_KEYS = frozenset(
 
 MAX_DESCRIPTION_CHARS = 300
 
-#: A rendered SKILL.md may not exceed 64 KiB; ``skill_use`` caps what it
-#: returns to the model at the same size.
+#: A rendered SKILL.md may not exceed 64 KiB.
 MAX_SKILL_FILE_BYTES = 64 * 1024
+
+#: ``skill_use`` caps what it returns to the model at 64K characters,
+#: truncation marker included.
+MAX_SKILL_OUTPUT_CHARS = 64 * 1024
 
 
 class _StrictLoader(yaml.SafeLoader):
