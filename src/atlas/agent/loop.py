@@ -56,6 +56,10 @@ class Agent:
         # when run() returns; None means the full set.
         self._narrowed: frozenset[str] | None = None
         self._active_skill: str | None = None
+        # Stack of currently executing skills (outermost first). A nested
+        # skill_use of a name already on the stack — or deeper than 3 — is
+        # refused instead of recursing until the interpreter gives up.
+        self._skill_stack: list[str] = []
         # Tools that ran since the last user message (provenance gate input).
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
@@ -191,19 +195,32 @@ class Agent:
 
         self._turn_tools.append(name)
         self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
-        if name == "skill_use":
-            return self._run_skill_use(args)
-        if name == "skill_propose":
-            assert proposal is not None  # prepared above; invalid ones returned early
-            return self._save_proposal(proposal)
-        if name == "skill_forget":
-            return self._do_forget(args)
-        return invoke(tool_obj, args)
+        try:
+            if name == "skill_use":
+                return self._run_skill_use(args)
+            if name == "skill_propose":
+                assert proposal is not None  # prepared above; invalid ones returned early
+                return self._save_proposal(proposal)
+            if name == "skill_forget":
+                return self._do_forget(args)
+            return invoke(tool_obj, args)
+        except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
+            # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            return f"ERROR {type(exc).__name__}: {exc}"
 
     def _run_skill_use(self, args: dict) -> str:
         name = args.get("name")
         if not isinstance(name, str):
             return f"ERROR skill_use needs a skill name, got {name!r}"
+        if name in self._skill_stack or len(self._skill_stack) >= 3:
+            return "ERROR skill recursion"
+        self._skill_stack.append(name)
+        try:
+            return self._run_skill_inner(name, args)
+        finally:
+            self._skill_stack.pop()
+
+    def _run_skill_inner(self, name: str, args: dict) -> str:
         store = SkillStore(self.settings)
         try:
             skill = store.load(name)
@@ -317,6 +334,7 @@ class Agent:
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
+        self._skill_stack = []
         return self._model_loop()
 
     def run_triggered_skill(
@@ -334,6 +352,7 @@ class Agent:
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
+        self._skill_stack = []
         call = ToolCall(
             id=f"trigger-{uuid.uuid4().hex[:8]}",
             name="skill_use",
@@ -388,3 +407,4 @@ class Agent:
             # Narrowing never leaks past the user message that activated it.
             self._narrowed = None
             self._active_skill = None
+            self._skill_stack = []

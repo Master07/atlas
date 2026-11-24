@@ -119,7 +119,9 @@ def execute_skill(
 
     Returns the skill body with values filled in, plus the saved step outputs.
     A step that is denied, declined or errors — or whose template fails —
-    stops the skill; the result names the step and the reason.
+    stops the skill; the result names the step and the reason. Stopped
+    results start with ``ERROR`` so an outer skill classifies a failed
+    nested skill as an error and stops too, instead of continuing.
     """
     saved: dict[str, Any] = dict(values)
     outputs: list[tuple[str, str]] = []
@@ -127,7 +129,10 @@ def execute_skill(
         try:
             args = _step_args(step.tool, step.args, saved, platform_name)
         except SkillError as exc:
-            return f"skill {skill.name!r} stopped at step {index} ({step.tool}): {exc}"
+            return (
+                f"ERROR skill {skill.name!r} stopped at step {index} "
+                f"({step.tool}): {exc}"
+            )
         result = executor(step.tool, args)
         outcome = _classify(result)
         if outcome != "ok":
@@ -136,14 +141,17 @@ def execute_skill(
                 "declined": f"declined (not approved): {result}",
                 "error": result,
             }[outcome]
-            return f"skill {skill.name!r} stopped at step {index} ({step.tool}): {why}"
+            return (
+                f"ERROR skill {skill.name!r} stopped at step {index} "
+                f"({step.tool}): {why}"
+            )
         if step.save_as:
             saved[step.save_as] = result
             outputs.append((step.save_as, result))
     try:
         body = substitute(skill.body, saved)
     except SkillError as exc:
-        return f"skill {skill.name!r} failed: {exc}"
+        return f"ERROR skill {skill.name!r} failed: {exc}"
     assert isinstance(body, str)
     parts = [body] if body.strip() else []
     if outputs:
