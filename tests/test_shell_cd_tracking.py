@@ -144,3 +144,31 @@ def test_n3_win32_drive_letter_cd_parses(
     for command in ("cd D:\\x && echo hi > out.txt", "cd /d D:\\x && echo hi > out.txt"):
         decision, reason = _decide(n3ws, command, "normal")
         assert decision in ("allow", "ask"), (command, reason)
+
+
+def test_n3_uppercase_cd_is_not_a_mover_on_posix(
+    n3ws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # POSIX shells are case-sensitive: `CD` never runs, so with `;` the rest
+    # runs in the old cwd and must resolve there.
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    decision, reason = _decide(n3ws, "CD notes; echo x > skills/a/SKILL.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+def test_n3_cd_dotdot_after_symlink_is_logical(
+    n3ws: Settings, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = n3ws.workspace / "link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlinks on this host: {exc}")
+    # `cd link && cd ..` lands back in the workspace (logical `cd`), so the
+    # write below targets the workspace MEMORY.md.
+    decision, reason = _decide(n3ws, "cd link && cd .. && echo x > MEMORY.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason

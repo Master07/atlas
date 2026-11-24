@@ -527,11 +527,16 @@ def _scan_shell_paths(
         idx = _program_index(segment)
         if idx is None:
             continue
-        program = _program_name(segment[idx])
-        if program not in movers:
-            continue
         if "/" in segment[idx] or "\\" in segment[idx]:
             continue  # `./cd` is a subprocess, not the builtin: cwd unchanged
+        if win32:
+            program = _program_name(segment[idx])
+        else:
+            # POSIX shells are case-sensitive: `CD` is not the `cd` builtin
+            # (and `cd.exe` would be a subprocess, which cannot move the cwd).
+            program = os.path.basename(segment[idx])
+        if program not in movers:
+            continue
         if any(_program_name(t) in _WRAPPERS for t in segment[:idx]):
             # `command cd` moves but `env cd` does not; fail closed instead of
             # guessing which wrapper runs.
@@ -558,7 +563,10 @@ def _scan_shell_paths(
         if not exists:
             unknown = True
             continue
-        running = probe
+        # Collapsed lexically (no symlink resolution): POSIX `cd` is logical
+        # by default, so `cd link && cd ..` lands back in the parent even
+        # when `link` points elsewhere; file tokens still resolve physically.
+        running = Path(os.path.normpath(probe))
     return targets, unknown_tokens
 
 
