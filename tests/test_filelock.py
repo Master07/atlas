@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import errno
 import multiprocessing as mp
+import subprocess
 import os
 import sys
 import threading
@@ -86,15 +88,24 @@ class _FakeMsvcrt:
     LK_LOCK = 1
     LK_NBLCK = 2
 
-    def __init__(self, failures: int = 0) -> None:
+    def __init__(
+        self,
+        failures: int = 0,
+        err: int = errno.EDEADLK,
+        unlock_error: OSError | None = None,
+    ) -> None:
         self.calls: list[tuple[int, int, int]] = []  # (fd, mode, nbytes)
-        self.failures = failures
+        self.failures = failures  # -1 = fail forever
+        self.err = err  # real msvcrt raises EDEADLOCK after LK_LOCK's ~10 s of retries
+        self.unlock_error = unlock_error
 
     def locking(self, fd: int, mode: int, nbytes: int) -> None:
         self.calls.append((fd, mode, nbytes))
-        if mode == self.LK_LOCK and self.failures > 0:
-            self.failures -= 1
-            raise OSError("locked")
+        if mode == self.LK_LOCK and self.failures != 0:
+            self.failures -= 1 if self.failures > 0 else 0
+            raise OSError(self.err, os.strerror(self.err))
+        if mode == self.LK_UNLCK and self.unlock_error is not None:
+            raise self.unlock_error
 
 
 def _use_windows_branch(monkeypatch: pytest.MonkeyPatch, fake: _FakeMsvcrt) -> None:
@@ -163,3 +174,107 @@ def test_no_module_level_platform_only_imports() -> None:
                 if mod in _PLATFORM_ONLY_MODULES:
                     offenders.append(f"{path.relative_to(root)}:{node.lineno}: {mod}")
     assert offenders == []
+
+
+# --- C1: retry only lock contention, cap the wait, keep the body's exception ---
+
+
+@pytest.mark.parametrize(
+    "err", [errno.EACCES, errno.EDEADLK, errno.EAGAIN, errno.EINTR], ids=errno.errorcode.get
+)
+def test_c1_windows_retries_contention_errnos(tmp_path: Path, monkeypatch, err: int) -> None:
+    import atlas._filelock as filelock
+
+    fake = _FakeMsvcrt(failures=2, err=err)
+    _use_windows_branch(monkeypatch, fake)
+    monkeypatch.setattr(filelock.time, "sleep", lambda _s: None)
+    with exclusive_lock(tmp_path / "w.lock"):
+        pass
+    assert [m for _, m, _ in fake.calls].count(_FakeMsvcrt.LK_LOCK) == 3
+
+
+@pytest.mark.parametrize("err", [errno.EBADF, errno.EINVAL, errno.ENOSPC], ids=errno.errorcode.get)
+def test_c1_windows_other_errnos_raise_without_looping(
+    tmp_path: Path, monkeypatch, err: int
+) -> None:
+    import atlas._filelock as filelock
+
+    fake = _FakeMsvcrt(failures=-1, err=err)
+    _use_windows_branch(monkeypatch, fake)
+    sleeps: list[float] = []
+    monkeypatch.setattr(filelock.time, "sleep", sleeps.append)
+    with pytest.raises(OSError) as excinfo:
+        with exclusive_lock(tmp_path / "w.lock"):
+            pytest.fail("body must not run")
+    assert excinfo.value.errno == err
+    assert len(fake.calls) == 1 and sleeps == []
+
+
+def test_c1_windows_total_wait_is_capped(tmp_path: Path, monkeypatch) -> None:
+    import atlas._filelock as filelock
+
+    fake = _FakeMsvcrt(failures=-1)  # never acquired
+    _use_windows_branch(monkeypatch, fake)
+    clock = iter(range(0, 10_000, 15))  # each LK_LOCK attempt "takes" 15 s
+    monkeypatch.setattr(filelock.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(filelock.time, "sleep", lambda _s: None)
+    with pytest.raises(TimeoutError):
+        with exclusive_lock(tmp_path / "w.lock"):
+            pytest.fail("body must not run")
+    assert 3 <= len(fake.calls) <= 6  # ~60 s of 15 s attempts, then give up
+
+
+def test_c1_windows_unlock_failure_does_not_hide_body_exception(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake = _FakeMsvcrt(unlock_error=OSError(errno.EBADF, "bad fd"))
+    _use_windows_branch(monkeypatch, fake)
+    with pytest.raises(RuntimeError, match="boom"):
+        with exclusive_lock(tmp_path / "w.lock"):
+            raise RuntimeError("boom")
+
+
+def test_c1_windows_unlock_failure_is_raised_when_body_succeeds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake = _FakeMsvcrt(unlock_error=OSError(errno.EBADF, "bad fd"))
+    _use_windows_branch(monkeypatch, fake)
+    with pytest.raises(OSError) as excinfo:
+        with exclusive_lock(tmp_path / "w.lock"):
+            pass
+    assert excinfo.value.errno == errno.EBADF
+
+
+_HOLDER = """
+import sys, time
+from atlas._filelock import exclusive_lock
+with exclusive_lock(sys.argv[1]):
+    print("locked", flush=True)
+    time.sleep(float(sys.argv[2]))
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="real msvcrt contention needs Windows")
+def test_c1_windows_two_processes_real_msvcrt(tmp_path: Path) -> None:
+    """A second process waits on a lock another process holds, then gets it.
+
+    Uses subprocess, not multiprocessing (some Windows hosts block
+    _multiprocessing.pyd under Application Control)."""
+    lock_path = tmp_path / "real.lock"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, str(lock_path), "1.5"],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONPATH": str(Path(atlas.__file__).resolve().parents[1])},
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        t0 = time.monotonic()
+        with exclusive_lock(lock_path):
+            waited = time.monotonic() - t0
+        assert waited >= 0.5, waited  # it really blocked on the other process
+    finally:
+        holder.communicate(timeout=30)
+    assert holder.returncode == 0
