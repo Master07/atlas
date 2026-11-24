@@ -103,6 +103,14 @@ def status(settings: Settings, approval_id: str) -> str | None:
     return None
 
 
+def get(settings: Settings, approval_id: str) -> dict | None:
+    with _lock(settings):
+        for record in _read(_path(settings)):
+            if record.get("id") == approval_id:
+                return record
+    return None
+
+
 def list_pending(settings: Settings) -> list[dict]:
     now = time.time()
     with _lock(settings):
