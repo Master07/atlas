@@ -3,7 +3,6 @@ from __future__ import annotations
 import subprocess
 import threading
 
-from ..config import load_settings
 from ..platform import current
 from .base import tool
 
@@ -41,9 +40,11 @@ def _clamp_timeout(timeout: int) -> int:
     risk="confirm",
 )
 def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
+    # A missing cwd means the process cwd (plain subprocess semantics). The agent
+    # loop always fills in its own workspace before this runs (R1), so in normal
+    # use the gate, the approval card and execution share one value — without a
+    # config + .env re-read on every shell call.
     timeout = _clamp_timeout(timeout)
-    if cwd is None:
-        cwd = str(load_settings().workspace)
     sink = _stream_sink
     proc = subprocess.Popen(
         current().shell_argv(command),
