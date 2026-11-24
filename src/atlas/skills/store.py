@@ -320,12 +320,15 @@ class SkillStore:
             version = previous + 1
             skill.version = version
             content = render(skill)
-            skill_path = self.skill_path(skill.name)
-            skill_path.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(skill_path, content)
+            # History first, then SKILL.md: a crash between the two leaves the
+            # attempted version in history with SKILL.md on its previous
+            # version, so the current version is always in history.
             history_path = self._history_path(skill.name, version)
             history_path.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_write(history_path, content)
+            skill_path = self.skill_path(skill.name)
+            skill_path.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(skill_path, content)
             return version
 
     def _current_version(self, name: str) -> int:

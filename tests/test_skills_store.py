@@ -46,6 +46,49 @@ def test_save_writes_skill_file_and_history(tmp_path: Path) -> None:
     assert list((ws / "skills").rglob("*.tmp")) == []
 
 
+def test_save_writes_history_before_skill_file(tmp_path: Path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    order: list[str] = []
+    real = SkillStore._atomic_write
+
+    def spy(path, content) -> None:
+        order.append(Path(path).name)
+        real(path, content)
+
+    monkeypatch.setattr(SkillStore, "_atomic_write", staticmethod(spy))
+    store.save(_skill())
+    assert order == ["v1.md", "SKILL.md"]
+
+
+def test_crash_between_writes_leaves_current_version_in_history(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _store(tmp_path)
+    store.save(_skill(body="v1"))
+    calls: list[str] = []
+    armed = True
+    real = SkillStore._atomic_write
+
+    def maybe_crash(path, content) -> None:
+        calls.append(Path(path).name)
+        if armed and len(calls) == 2:
+            raise OSError("crash mid-save")
+        real(path, content)
+
+    monkeypatch.setattr(SkillStore, "_atomic_write", staticmethod(maybe_crash))
+    with pytest.raises(OSError, match="crash mid-save"):
+        store.save(_skill(body="v2-attempt"))
+    armed = False
+    # History-first: the attempted v2 is in history, SKILL.md is still v1...
+    assert store.history("demo") == [1, 2]
+    assert store.load("demo").body == "v1"
+    assert store.load_version("demo", 2).body == "v2-attempt"
+    # ... and the next save keeps SKILL.md equal to its history entry.
+    store.save(_skill(body="v2-retry"))
+    assert store.load("demo").version == 3
+    assert store.load("demo").body == store.load_version("demo", 3).body
+
+
 def test_save_is_utf8_and_exact(tmp_path: Path) -> None:
     store = _store(tmp_path)
     skill = _skill(body="héllo → wörld ✓")
