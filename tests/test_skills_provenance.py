@@ -342,6 +342,7 @@ def test_reminders_reader_then_propose_without_teaching_words_denies(
 
 
 def test_only_trusted_tools_still_asks(tmp_path: Path) -> None:
+    """N4: fs_write echoes a caller-chosen path, so it taints the turn now."""
     (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
     agent, approvals = _run_two_calls(
         tmp_path,
@@ -355,8 +356,35 @@ def test_only_trusted_tools_still_asks(tmp_path: Path) -> None:
             },
         ),
     )
+    assert _tool_text(agent, "skill_propose") == (
+        "DENIED by policy: untrusted content in this turn"
+    )
+    assert [c.tool for c in approvals] == ["fs_write"]  # propose never asked
+
+
+def test_n4_write_then_save_with_teaching_words_still_asks(
+    tmp_path: Path,
+) -> None:
+    """N4 UX: 'write notes.txt, then save that as a skill called x' still asks."""
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    agent, approvals = _run_two_calls(
+        tmp_path,
+        "write notes.txt, then save that as a skill called x",
+        ToolCall(
+            id="1",
+            name="fs_write",
+            arguments={
+                "path": str(tmp_path / "ws" / "notes.txt"),
+                "content": "hi",
+            },
+        ),
+    )
     assert [c.tool for c in approvals] == ["fs_write", "skill_propose"]
     assert _tool_text(agent, "skill_propose") == "saved webnote v1"
+
+
+def test_n4_trusted_list_holds_only_skill_tools() -> None:
+    assert TRUSTED_OUTPUT_TOOLS == {"skill_use", "skill_propose", "skill_forget"}
 
 
 @pytest.mark.parametrize("text", ["that was skillful", "I saved the page"])
