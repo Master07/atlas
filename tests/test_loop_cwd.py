@@ -111,7 +111,8 @@ def test_missing_cwd_uses_loop_workspace_end_to_end(
 
     assert len(seen) == 1
     assert seen[0].args.get("cwd") == str(loop_ws)
-    assert str(loop_ws) in seen[0].question
+    # The card shows repr() of the args, which doubles every backslash on Windows (B3).
+    assert repr(str(loop_ws)) in seen[0].question
     assert str(loop_ws.resolve()) in result
     assert "cwd" not in args  # the caller's dict is never mutated
 
@@ -134,7 +135,8 @@ def test_none_cwd_is_filled_like_missing_cwd(
 
     assert len(seen) == 1
     assert seen[0].args.get("cwd") == str(loop_ws)
-    assert str(loop_ws) in seen[0].question
+    # The card shows repr() of the args, which doubles every backslash on Windows (B3).
+    assert repr(str(loop_ws)) in seen[0].question
     assert str(loop_ws.resolve()) in result
     assert args == {"command": "pwd", "cwd": None}
 
