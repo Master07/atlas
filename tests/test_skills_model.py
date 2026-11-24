@@ -117,6 +117,27 @@ def test_parse_rejects_multiline_description() -> None:
         parse('---\nname: x\ndescription: "line one\\nline two"\nversion: 1\n---\n')
 
 
+def test_rejects_skill_md_over_64kb() -> None:
+    with pytest.raises(SkillError, match="64 KB"):
+        build_skill("x", "d", "x" * 70000)
+
+
+def test_parse_rejects_skill_md_over_64kb() -> None:
+    with pytest.raises(SkillError, match="64 KB"):
+        parse(f"---\nname: x\ndescription: d\nversion: 1\n---\n{'y' * 70000}\n")
+
+
+def test_skill_md_at_exactly_64kb_is_allowed() -> None:
+    from atlas.skills.model import MAX_SKILL_FILE_BYTES
+
+    header_len = len(render(build_skill("x", "d", "")).encode("utf-8"))
+    body = "x" * (MAX_SKILL_FILE_BYTES - header_len)
+    skill = build_skill("x", "d", body)
+    assert len(render(skill).encode("utf-8")) == MAX_SKILL_FILE_BYTES
+    with pytest.raises(SkillError, match="64 KB"):
+        build_skill("x", "d", body + "x")
+
+
 def test_parse_rejects_bad_platform() -> None:
     with pytest.raises(SkillError, match="unknown platform"):
         parse("---\nname: x\ndescription: d\nversion: 1\nplatforms: [amiga]\n---\n")

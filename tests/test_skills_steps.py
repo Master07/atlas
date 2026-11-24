@@ -181,6 +181,28 @@ def test_unknown_placeholder_in_body_is_an_error(tmp_path: Path) -> None:
     assert "unknown placeholder '{{nope}}'" in out
 
 
+def test_skill_use_caps_huge_output_with_marker() -> None:
+    from atlas.skills.model import MAX_SKILL_FILE_BYTES, Skill
+    from atlas.skills.runtime import execute_skill
+
+    skill = Skill(name="big", description="d", body="y" * 70000)
+    out = execute_skill(skill, {}, lambda n, a: "ok", platform_name="linux")
+    assert len(out) == MAX_SKILL_FILE_BYTES + len(
+        "\n\n[truncated: skill output exceeded 64 KB]"
+    )
+    assert out.startswith("y" * 100)
+    assert "[truncated: skill output exceeded 64 KB]" in out
+
+
+def test_skill_use_leaves_small_output_untouched() -> None:
+    from atlas.skills.model import Skill
+    from atlas.skills.runtime import execute_skill
+
+    skill = Skill(name="small", description="d", body="just right")
+    out = execute_skill(skill, {}, lambda n, a: "ok", platform_name="linux")
+    assert out == "just right"
+
+
 def test_result_prefixes_match_real_loop_output(tmp_path: Path) -> None:
     """Pin runtime._classify against the strings the loop actually returns."""
     from atlas.skills.runtime import _classify

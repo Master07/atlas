@@ -30,6 +30,10 @@ TOP_LEVEL_KEYS = frozenset(
 
 MAX_DESCRIPTION_CHARS = 300
 
+#: A rendered SKILL.md may not exceed 64 KiB; ``skill_use`` caps what it
+#: returns to the model at the same size.
+MAX_SKILL_FILE_BYTES = 64 * 1024
+
 #: Tools a skill must never smuggle in: it can neither teach nor forget
 #: skills (P2a brief §1), and steps cannot nest skills via ``skill_use``.
 FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget"})
@@ -205,6 +209,17 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
     ):
         raise SkillError(f"skill {skill.name!r} triggers must be a list of phrases")
 
+    # Last: the structure above is sound, so rendering is safe (and rendering
+    # here does not re-validate, so there is no recursion).
+    try:
+        size = len(_render_unchecked(skill).encode("utf-8"))
+    except yaml.YAMLError as exc:
+        raise SkillError(f"skill {skill.name!r} cannot be rendered: {exc}") from exc
+    if size > MAX_SKILL_FILE_BYTES:
+        raise SkillError(
+            f"skill {skill.name!r} is {size} bytes as SKILL.md (max 64 KB)"
+        )
+
 
 def value_matches_type(type_name: str, value: Any) -> bool:
     """True when a runtime value fits an input ``type`` (string/number/boolean)."""
@@ -373,6 +388,11 @@ def render(skill: Skill) -> str:
     ``parse(render(skill))`` returns an equal skill.
     """
     validate(skill)
+    return _render_unchecked(skill)
+
+
+def _render_unchecked(skill: Skill) -> str:
+    """Render without validating (for :func:`validate`'s own size check)."""
     front: dict[str, Any] = {
         "name": skill.name,
         "description": skill.description,
