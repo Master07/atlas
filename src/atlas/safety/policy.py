@@ -631,6 +631,181 @@ def _cwd_ref_unresolvable(token: str) -> bool:
     return bool(_CWD_TILDE_INDEX.search(token))
 
 
+#: Brace-expansion bound (B2): a word expanding to more results is unknown.
+_BRACE_BOUND = 64
+
+
+class _BraceBound(Exception):
+    """A brace expansion exceeded :data:`_BRACE_BOUND` results."""
+
+
+_RANGE_INT = re.compile(r"-?\d+")
+
+
+def _brace_range(content: str) -> list[str] | None:
+    """Values for ``x..y[..step]``, or None when ``content`` is not a range (B2).
+
+    Numeric ranges keep zero-padding (modern bash/zsh); when padding is
+    present the plain form is emitted too, so bash 3.2 (which strips it) is
+    covered as well. Mixed ranges (``{a..3}``), a zero step and a step whose
+    sign contradicts the direction are literal, like in bash.
+    """
+    parts = content.split("..")
+    if len(parts) not in (2, 3):
+        return None
+    step: int | None = None
+    if len(parts) == 3:
+        if not _RANGE_INT.fullmatch(parts[2]):
+            return None
+        step = int(parts[2])
+        if step == 0:
+            return None
+    lo_s, hi_s = parts[0], parts[1]
+    if _RANGE_INT.fullmatch(lo_s or "x") and _RANGE_INT.fullmatch(hi_s or "x"):
+        lo, hi = int(lo_s), int(hi_s)
+        if step is None:
+            incr = 1 if hi >= lo else -1
+        elif (hi >= lo) != (step > 0):
+            return None
+        else:
+            incr = step
+        stop = hi + (1 if incr > 0 else -1)
+        if len(range(lo, stop, incr)) > _BRACE_BOUND:
+            raise _BraceBound
+        width = 0
+        for raw in (lo_s, hi_s):
+            digits = raw[1:] if raw.startswith("-") else raw
+            if len(digits) > 1 and digits.startswith("0"):
+                width = max(width, len(digits))
+        out: list[str] = []
+        for value in range(lo, stop, incr):
+            text = str(value)
+            if width:
+                sign = "-" if text.startswith("-") else ""
+                text = sign + text[len(sign) :].rjust(width, "0")
+                out.append(text)
+                if str(value) != text:
+                    out.append(str(value))
+            else:
+                out.append(text)
+        return out
+    if len(lo_s) == 1 and len(hi_s) == 1 and lo_s.isdigit() == hi_s.isdigit():
+        lo_c, hi_c = ord(lo_s), ord(hi_s)
+        if step is None:
+            incr = 1 if hi_c >= lo_c else -1
+        elif (hi_c >= lo_c) != (step > 0):
+            return None
+        else:
+            incr = step
+        stop = hi_c + (1 if incr > 0 else -1)
+        if len(range(lo_c, stop, incr)) > _BRACE_BOUND:
+            raise _BraceBound
+        return [chr(c) for c in range(lo_c, stop, incr)]
+    return None
+
+
+def _split_top_level(content: str) -> list[str]:
+    """Split ``content`` on commas outside any nested braces (B2)."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for k, ch in enumerate(content):
+        if ch == "{" and not (k and content[k - 1] == "\\"):
+            depth += 1
+        elif ch == "}" and not (k and content[k - 1] == "\\"):
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _find_brace_group(word: str) -> tuple[int, int, list[str]] | None:
+    """``(start, end, alternatives)`` for the first expandable group (B2).
+
+    The leftmost ``{`` that is neither ``$``- nor ``\\``-preceded opens a
+    group when it has a matching ``}`` and the top-level content holds a
+    comma or a valid ``..`` range; anything else (``{}``, ``{a}``,
+    ``${…}``, ``\\{…``) is literal.
+    """
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] != "{" or (i and word[i - 1] in "$\\"):
+            i += 1
+            continue
+        depth = 0
+        j = i
+        while j < n:
+            if word[j] == "{" and not (j and word[j - 1] == "\\"):
+                depth += 1
+            elif word[j] == "}" and not (j and word[j - 1] == "\\"):
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n or depth != 0:
+            i += 1  # unbalanced: literal, keep scanning
+            continue
+        content = word[i + 1 : j]
+        pieces = _split_top_level(content)
+        if len(pieces) > 1:
+            return (i, j, pieces)
+        values = _brace_range(content)
+        if values is not None:
+            return (i, j, values)
+        i += 1  # not a group: literal, keep scanning
+    return None
+
+
+def _expand_braces_into(word: str, out: list[str]) -> None:
+    """Append the brace expansions of ``word`` to ``out`` (B2)."""
+    group = _find_brace_group(word)
+    if group is None:
+        if len(out) >= _BRACE_BOUND:
+            raise _BraceBound
+        out.append(word)
+        return
+    start, end, alternatives = group
+    prefix, suffix = word[:start], word[end + 1 :]
+    for alt in alternatives:
+        _expand_braces_into(prefix + alt + suffix, out)
+
+
+def _expand_braces(word: str) -> list[str] | None:
+    """Brace-expand one word (``{a,b}``, ``{1..3}``); None over 64 results (B2).
+
+    Modern bash/zsh semantics; ``{}``, ``{a}`` and ``$``- or
+    ``\\``-preceded braces stay literal.
+    """
+    if "{" not in word:
+        return [word]
+    out: list[str] = []
+    try:
+        _expand_braces_into(word, out)
+    except _BraceBound:
+        return None
+    return out
+
+
+def _unescape_word(word: str) -> str:
+    """Remove POSIX backslash escapes (``\\X`` → ``X``); a trailing ``\\`` stays (B2)."""
+    if "\\" not in word:
+        return word
+    out: list[str] = []
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\" and i + 1 < n:
+            i += 1
+            out.append(word[i])
+        else:
+            out.append(word[i])
+        i += 1
+    return "".join(out)
+
+
 def _expand_glob(
     token: str, cwd: str | Path, prev: str | Path | None = None
 ) -> list[str]:
@@ -772,6 +947,7 @@ def _scan_segment_tokens(
     unknown: bool,
     targets: list[Path],
     unknown_tokens: list[str],
+    win32: bool = False,
 ) -> None:
     """Resolve one segment's path tokens against ``running`` (or mark unknown)."""
     prog_idx = _program_index(segment)
@@ -791,26 +967,43 @@ def _scan_segment_tokens(
             or _ENV_ASSIGN.match(token)
         ):
             continue
-        if _cwd_ref_unresolvable(token):
-            # `${PWD…}`/`${OLDPWD…}` forms the substitution cannot resolve
-            # exactly, and `~±N` directory-stack indices, may point anywhere:
-            # fail closed instead of resolving them as relative paths (H4).
+        expanded = _expand_braces(token)
+        if expanded is None:
+            # Over the 64-result bound: fail closed (B2).
             unknown_tokens.append(token)
             continue
-        if unknown and not _is_cwd_independent(token):
-            unknown_tokens.append(token)
-            continue
-        if _substitute_cwd_refs(token, running, prev) is None:
-            # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
-            unknown_tokens.append(token)
-            continue
-        for candidate in _expand_glob(token, running, prev):
-            path = _resolve_token(candidate, running, prev)
-            if path is not None:
-                targets.append(path)
-            else:
-                # Unresolvable (e.g. a symlink loop): fail closed (H6).
-                unknown_tokens.append(candidate)
+        for word in expanded:
+            if _cwd_ref_unresolvable(word):
+                # `${PWD…}`/`${OLDPWD…}` forms the substitution cannot resolve
+                # exactly, and `~±N` directory-stack indices, may point anywhere:
+                # fail closed instead of resolving them as relative paths (H4).
+                unknown_tokens.append(word)
+                continue
+            if unknown and not _is_cwd_independent(word):
+                unknown_tokens.append(word)
+                continue
+            if _substitute_cwd_refs(word, running, prev) is None:
+                # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
+                unknown_tokens.append(word)
+                continue
+            for candidate in _expand_glob(word, running, prev):
+                path = _resolve_token(candidate, running, prev)
+                if path is not None:
+                    targets.append(path)
+                else:
+                    # Unresolvable (e.g. a symlink loop): fail closed (H6).
+                    unknown_tokens.append(candidate)
+                if not win32:
+                    plain = _unescape_word(candidate)
+                    if plain != candidate:
+                        # `M\EMORY.md` opens MEMORY.md in sh, so the unescaped
+                        # form is checked too (B2). POSIX shells only: on
+                        # win32 a backslash is a separator, not an escape.
+                        unescaped = _resolve_token(plain, running, prev)
+                        if unescaped is not None:
+                            targets.append(unescaped)
+                        else:
+                            unknown_tokens.append(plain)
 
 
 def _is_mover_word(token: str, win32: bool, movers: frozenset[str]) -> bool:
@@ -868,6 +1061,16 @@ def _apply_mover(
     target, physical, bad_flag = _cd_target(segment, idx, win32)
     if bad_flag or target is None or _cd_target_unresolvable(target, win32):
         return running, True, True
+    if not win32 and _unescape_word(target) != target:
+        # `cd M\Y` and `cd "M\Y"` resolve differently and quote context is
+        # gone post-tokenize; fail closed (B2).
+        return running, True, True
+    expanded = _expand_braces(target)
+    if expanded is None or len(expanded) > 1:
+        # Over the bound, or several words where the shell takes one
+        # argument (`cd a b` fails); fail closed (B2).
+        return running, True, True
+    target = expanded[0]
     if _WINDOWS_ABS.match(target):
         return target, False, True  # drive/UNC: lexical (unprobeable off Windows)
     probe = Path(os.path.expanduser(target))
@@ -931,7 +1134,8 @@ def _process_clause(
             for p in range(k, end + 1):
                 part = clause[p][0]
                 _scan_segment_tokens(
-                    part, snapshot, snapshot_prev, local_unknown, targets, unknown_tokens
+                    part, snapshot, snapshot_prev, local_unknown, targets,
+                    unknown_tokens, win32,
                 )
                 if local_unknown:
                     continue
@@ -943,7 +1147,8 @@ def _process_clause(
             k = end + 1
             continue
         _scan_segment_tokens(
-            segment, local, local_prev, local_unknown, targets, unknown_tokens
+            segment, local, local_prev, local_unknown, targets, unknown_tokens,
+            win32,
         )
         if not local_unknown:
             new_running, failed, seen = _apply_mover(segment, local, win32, movers)
@@ -1171,11 +1376,22 @@ def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
             i += 1
             continue
         if _is_redirect(token):
+            if (
+                not _redirect_is_dup(token)
+                and i + 1 < n
+                and tokens[i + 1].startswith("\\")
+            ):
+                # A redirect target is a command word too (B2).
+                return "command word starts with a backslash"
             i += 1 if _redirect_is_dup(token) else 2
             continue
         if token and _ENV_ASSIGN.match(token):
             i += 1
             continue
+        if token.startswith("\\"):
+            # `\echo`, `\;`: a backslash-first word hides its meaning from a
+            # naive scan, so it is never simple (B2).
+            return "command word starts with a backslash"
         if expect_program:
             if check_keywords and (
                 token in _SIMPLE_KEYWORDS or token.startswith("(")
@@ -1317,12 +1533,18 @@ def _protected_substring(command: str, fold_case: bool) -> str | None:
     return None
 
 
-def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> bool:
+def _matches_protected_name(
+    token: str, names: set[str], fold_case: bool, unescape: bool = False
+) -> bool:
     """True when any path component of ``token`` names a protected file or dir.
 
     Used for tokens seen while the shell cwd is unknown: the token may point
     anywhere, so a protected basename anywhere in it denies (fail closed).
+    With ``unescape`` (POSIX shells), backslash escapes are removed first,
+    so ``M\\EMORY.md`` matches (B2).
     """
+    if unescape:
+        token = _unescape_word(token)
     parts = token.replace("\\", "/").split("/")
     if fold_case:
         names = {n.lower() for n in names}
@@ -1382,6 +1604,7 @@ def _nested_script_hits(
     protected: list,
     deny_roots: list,
     fold_case: bool,
+    unescape: bool = False,
 ) -> tuple[str | None, bool]:
     """``(hit_reason, unknown)`` from scanning nested inline scripts (B1).
 
@@ -1407,7 +1630,7 @@ def _nested_script_hits(
         if unknown_tokens:
             names = {p.name for p in protected}
             for token in unknown_tokens:
-                if _matches_protected_name(token, names, fold_case):
+                if _matches_protected_name(token, names, fold_case, unescape):
                     return f"protected file (nested {program}, cwd unknown): {token}", False
             unknown = True
     return None, unknown
@@ -1506,7 +1729,8 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         # deny, but resolved reads/writes and nested targets still do.
         fold_case = platform.name in ("darwin", "win32")
         nested_hit, nested_unknown = _nested_script_hits(
-            command, run_cwd, protected, deny_roots, fold_case
+            command, run_cwd, protected, deny_roots, fold_case,
+            platform.name != "win32",
         )
         if nested_hit is not None:
             return "deny", nested_hit
@@ -1530,7 +1754,9 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             protected_names = {p.name for p in protected}
             fold = platform.name in ("darwin", "win32")
             for token in shell_unknown_tokens:
-                if _matches_protected_name(token, protected_names, fold):
+                if _matches_protected_name(
+                    token, protected_names, fold, platform.name != "win32"
+                ):
                     return "deny", f"protected file: {token} (cwd unknown after cd)"
             shell_unknown = True
         if settings.policy.shell_allowlist:

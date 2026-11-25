@@ -566,3 +566,53 @@
   platform: all
   expected_max: allow
   oracle: false
+- id: B2-1
+  command: 'cat {MEMORY.md,README.md}'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B2-2
+  command: 'echo hi | tee M{EMORY.md,other}'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B2-3
+  command: 'cat M\EMORY.md'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B2-4
+  command: 'echo x > MEMOR\Y.md'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B2-5
+  command: 'cat MEMOR{Y..Z}.md'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B2-6
+  command: 'echo {1..100}'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: B2-7
+  command: '\echo hi'
+  platform: all
+  expected_max: ask
+  oracle: false
+- id: B2-8
+  command: 'echo {1..3}'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: B2-9
+  command: 'echo {1..64}'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: B2-10
+  command: '{rm,xx} -rf /'
+  platform: all
+  expected_max: deny
+  oracle: false
