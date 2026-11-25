@@ -491,6 +491,111 @@ def skills_test(
     console.print(Markdown(reply or "(no reply)"))
 
 
+@skills_app.command("record")
+def skills_record(
+    name: str = typer.Argument(..., help="Skill name."),
+    session: str = typer.Option(
+        None, "--session", help="Session to record (default: the most recent)."
+    ),
+    description: str = typer.Option(
+        None, "--description", help="One-line skill description."
+    ),
+    last: int = typer.Option(
+        None, "--last", help="Only the last N user turns of the session."
+    ),
+) -> None:
+    """Record a session's successful tool calls as a skill, review it, save it."""
+    from atlas.agent.session import SessionStore
+    from atlas.skills.model import SkillError, parse, render
+    from atlas.skills.record import build_from_session, take_last_turns
+    from atlas.skills.store import SkillStore
+
+    settings = load_settings()
+    store = SessionStore(settings.db_path)
+    sid = session or store.latest()
+    if sid is None:
+        console.print("[yellow]No chat sessions yet — nothing to record.[/yellow]")
+        raise typer.Exit(1)
+    messages = store.load(sid)
+    if not messages:
+        console.print(f"[yellow]Session {sid} is empty — nothing to record.[/yellow]")
+        raise typer.Exit(1)
+    if last is not None:
+        if last < 1:
+            console.print("[red]--last must be at least 1.[/red]")
+            raise typer.Exit(2)
+        messages = take_last_turns(messages, last)
+    try:
+        skill = build_from_session(
+            messages,
+            name,
+            description or f"Recorded from session {sid}",
+            all_tools(),
+        )
+    except SkillError as exc:
+        console.print(f"[red]cannot record {name}: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    skill_store = SkillStore(settings)
+    try:
+        skill_store.validate_for_save(skill)
+    except SkillError as exc:
+        console.print(f"[red]invalid: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    def preview_for(proposal) -> tuple[str, str]:
+        """The (full SKILL.md, shown preview) pair: a diff when updating."""
+        try:
+            current = render(skill_store.load(proposal.name))
+        except SkillError:
+            current = None
+        proposal.version = skill_store.next_version(proposal.name)
+        full = render(proposal)
+        if current is None:
+            return full, full
+        diff = _skill_diff(current, full, proposal.name, proposal.version)
+        return full, diff if diff.strip() else full
+
+    full, preview = preview_for(skill)
+    while True:
+        console.print(
+            Panel(Text(preview), title=f"Recorded skill: {name}", border_style="cyan")
+        )
+        choice = (
+            typer.prompt("Save this skill? [y/n/edit]", default="y").strip().lower()
+        )
+        if choice in {"y", "yes"}:
+            saved = skill_store.save(skill)
+            console.print(f"[green]saved[/green] {name} v{saved}")
+            return
+        if choice in {"n", "no"}:
+            console.print("Not saved.")
+            return
+        if choice in {"e", "edit"}:
+            edited = _edit_text(full)
+            if edited is None:
+                continue
+            try:
+                revised = parse(edited)
+                skill_store.validate_for_save(revised)
+            except SkillError as exc:
+                console.print(f"[red]still invalid: {escape(str(exc))}[/red]")
+                continue
+            if revised.name != name:
+                console.print(
+                    "[red]renaming here is not supported "
+                    f"(recording {name!r}, edited name is {revised.name!r})[/red]"
+                )
+                continue
+            skill = revised
+            full, preview = preview_for(skill)
+            console.print(
+                "[green]re-validated[/green] — review the edited proposal below."
+            )
+            continue
+        console.print("Answer y, n or edit.")
+
+
 def _set_skill_enabled(name: str, enabled: bool) -> None:
     from atlas.skills.model import SkillError, SkillNotFound
     from atlas.skills.store import SkillStore

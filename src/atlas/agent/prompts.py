@@ -34,6 +34,9 @@ SKILLS_INSTRUCTION = (
     "When a request matches a skill, use skill_use with that skill's name. "
     "When the user says \"learn this\", \"teach yourself\" or \"remember how to\", "
     "draft a skill with skill_propose. "
+    "When the user says \"save that as a skill called X\", call skill_propose "
+    "with record=true plus the name, description and body: the steps, inputs "
+    "and allowed_tools are filled in from this session's successful tool calls. "
     "When the user says \"forget the X skill\", call skill_forget."
 )
 

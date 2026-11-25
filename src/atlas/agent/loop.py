@@ -14,6 +14,7 @@ from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
 from ..skills.provenance import TRUSTED_OUTPUT_TOOLS, user_message_allows_teaching
+from ..skills.record import build_from_session
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
@@ -275,16 +276,32 @@ class Agent:
         proposal could not be saved.
         """
         store = SkillStore(self.settings)
-        skill = build_skill(
-            args.get("name"),
-            args.get("description"),
-            args.get("body"),
-            inputs=args.get("inputs"),
-            steps=args.get("steps"),
-            allowed_tools=args.get("allowed_tools"),
-            triggers=args.get("triggers"),
-            platforms=args.get("platforms"),
-        )
+        if args.get("record"):
+            # Teaching by demonstration: steps, inputs and allowed_tools are
+            # filled from the current session's successful tool calls, so the
+            # preview below shows the real steps. The model still writes the
+            # name, description and body; any explicit steps/inputs in the
+            # call are ignored — the recording wins.
+            skill = build_from_session(
+                self.messages,
+                args.get("name"),
+                args.get("description"),
+                self.tools,
+                body=args.get("body"),
+                triggers=args.get("triggers"),
+                platforms=args.get("platforms"),
+            )
+        else:
+            skill = build_skill(
+                args.get("name"),
+                args.get("description"),
+                args.get("body"),
+                inputs=args.get("inputs"),
+                steps=args.get("steps"),
+                allowed_tools=args.get("allowed_tools"),
+                triggers=args.get("triggers"),
+                platforms=args.get("platforms"),
+            )
         store.validate_for_save(skill)
         try:
             current = render(store.load(skill.name))
