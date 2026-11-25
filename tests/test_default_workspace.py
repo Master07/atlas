@@ -116,9 +116,18 @@ def test_default_workspace_is_outside_every_deny_and_protected_path(
     protected = _protected_paths(settings)
     for path in protected:
         assert not _within(ws, path), f"workspace {ws} is inside protected path {path}"
-    # Inside the workspace, only the control files stay protected.
+    # Inside the workspace, only the control files stay protected
+    # (MEMORY.proposed.md joined them in P2b: the staged memory proposal).
     inside = {p.name for p in protected if _within(p, ws)}
-    assert inside == {"IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "skills", "scope.txt"}
+    assert inside == {
+        "IDENTITY.md",
+        "SOUL.md",
+        "USER.md",
+        "MEMORY.md",
+        "MEMORY.proposed.md",
+        "skills",
+        "scope.txt",
+    }
 
 
 # --- the original repros ---------------------------------------------------------

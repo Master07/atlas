@@ -829,11 +829,26 @@ def web(
 @app.command()
 def maintain_memory(
     days: int = typer.Option(7, help="Days of daily notes to distill."),
-    dry_run: bool = typer.Option(False, help="Print the result instead of writing."),
+    dry_run: bool = typer.Option(False, help="Print the diff instead of writing."),
+    yes: bool = typer.Option(
+        False, "--yes", help="Apply without asking (for scripted use)."
+    ),
+    unattended: bool = typer.Option(
+        False,
+        "--unattended",
+        help="Write MEMORY.proposed.md and raise a job approval instead of asking.",
+    ),
 ) -> None:
-    """Distill recent daily notes into MEMORY.md."""
+    """Distill recent daily notes into MEMORY.md, after showing the diff."""
     settings = load_settings()
-    from atlas.memory_maintenance import distill, save
+    from atlas.memory_maintenance import (
+        MemoryProposalError,
+        distill,
+        prepare_proposal,
+        proposal_diff,
+        propose_unattended,
+        save,
+    )
 
     try:
         client = build_client(settings.provider, settings.model, temperature=0.2)
@@ -848,10 +863,36 @@ def maintain_memory(
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
         raise typer.Exit(0)
-    if dry_run:
-        console.print(Markdown(text))
+    try:
+        proposal = prepare_proposal(text)
+    except MemoryProposalError as exc:
+        console.print(f"[red]invalid proposal: {escape(str(exc))} — nothing written[/red]")
+        raise typer.Exit(1)
+    memory = settings.memory_file
+    current = (
+        memory.read_text(encoding="utf-8", errors="ignore") if memory.exists() else ""
+    )
+    if current == proposal:
+        console.print("no changes")
         return
-    path = save(settings, text)
+    diff = proposal_diff(current, proposal)
+    shown = diff if diff.strip() else "(identical except the trailing newline)"
+    if unattended:
+        approval_id = propose_unattended(settings, proposal)
+        console.print(
+            "Proposal written to MEMORY.proposed.md — "
+            f"approval requested: {approval_id}"
+        )
+        console.print(shown, markup=False, highlight=False)
+        return
+    if dry_run:
+        console.print(shown, markup=False, highlight=False)
+        return
+    console.print(shown, markup=False, highlight=False)
+    if not yes and not typer.confirm("Update MEMORY.md?", default=False):
+        console.print("Not updated.")
+        return
+    path = save(settings, proposal)
     console.print(f"[green]Updated[/green] {path}")
 
 
@@ -880,13 +921,26 @@ def approvals_list() -> None:
 
 
 def _resolve_job_approval(approval_id: str, decision: str) -> None:
-    from atlas.job_approvals import resolve
+    from atlas.job_approvals import get
+    from atlas.memory_maintenance import resolve_proposal_approval
 
-    if resolve(load_settings(), approval_id, decision):
-        console.print(f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] {approval_id}")
-    else:
+    settings = load_settings()
+    resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    if not resolved:
         console.print(f"[red]No pending approval with id {approval_id}.[/red]")
         raise typer.Exit(1)
+    if refusal is not None:
+        console.print(f"[red]not applied: {escape(refusal)}[/red]")
+        raise typer.Exit(1)
+    record = get(settings, approval_id) or {}
+    if record.get("kind") == "memory_proposal":
+        detail = "MEMORY.md updated" if decision == "allow" else "proposal discarded"
+        console.print(
+            f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] "
+            f"{approval_id} ({detail})"
+        )
+    else:
+        console.print(f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] {approval_id}")
 
 
 @approvals_app.command("allow")

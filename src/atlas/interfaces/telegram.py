@@ -13,7 +13,7 @@ from ..approvals import (
 )
 from ..config import Settings, default_config_dir
 from ..job_approvals import list_pending as pending_job_approvals
-from ..job_approvals import resolve as resolve_job_approval
+from ..memory_maintenance import resolve_proposal_approval
 from ..providers import build_client
 from ..secrets import get_secret
 from ..skills.store import SkillStore
@@ -216,27 +216,36 @@ def build_application(settings: Settings):
         lines = [f"{r['id']} — {r['tool']} — {r.get('reason', '')}" for r in items]
         await update.message.reply_text("\n".join(lines)[:MAX_TELEGRAM_CHARS])
 
+    async def _resolve_job(update, context_args: list, decision: str) -> None:
+        if not context_args:
+            await update.message.reply_text(
+                f"Usage: /{'approve' if decision == 'allow' else 'deny'} <id>"
+            )
+            return
+        resolved, refusal = await asyncio.to_thread(
+            resolve_proposal_approval, settings, context_args[0], decision
+        )
+        if not resolved:
+            await update.message.reply_text("No such pending approval.")
+        elif refusal is not None:
+            await update.message.reply_text(
+                f"{'Approved' if decision == 'allow' else 'Denied'}, "
+                f"but not applied: {refusal}"
+            )
+        else:
+            await update.message.reply_text(
+                "Approved." if decision == "allow" else "Denied."
+            )
+
     async def on_approve(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        if not context.args:
-            await update.message.reply_text("Usage: /approve <id>")
-            return
-        ok = await asyncio.to_thread(
-            resolve_job_approval, settings, context.args[0], "allow"
-        )
-        await update.message.reply_text("Approved." if ok else "No such pending approval.")
+        await _resolve_job(update, context.args, "allow")
 
     async def on_deny(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        if not context.args:
-            await update.message.reply_text("Usage: /deny <id>")
-            return
-        ok = await asyncio.to_thread(
-            resolve_job_approval, settings, context.args[0], "deny"
-        )
-        await update.message.reply_text("Denied." if ok else "No such pending approval.")
+        await _resolve_job(update, context.args, "deny")
 
     async def on_message(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):

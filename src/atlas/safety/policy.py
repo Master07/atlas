@@ -92,6 +92,9 @@ def _protected_paths(settings: Settings) -> list[Path]:
         workspace / "SOUL.md",
         workspace / "USER.md",
         workspace / "MEMORY.md",
+        # The staged memory proposal: only the approval path may apply it,
+        # otherwise the model could write one and get it approved.
+        workspace / "MEMORY.proposed.md",
         workspace / "skills",
         workspace / SCOPE_FILENAME,  # legacy location, still honoured; must not be writable
         state / SCOPE_FILENAME,

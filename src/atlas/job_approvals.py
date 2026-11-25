@@ -55,6 +55,7 @@ def request(
     reason: str,
     timeout: float,
     preview: str = "",
+    extra: dict | None = None,
 ) -> str:
     approval_id = uuid.uuid4().hex[:12]
     record = {
@@ -68,6 +69,8 @@ def request(
         "expires": time.time() + max(0.2, float(timeout)),
         "status": PENDING,
     }
+    if extra:
+        record.update(extra)
 
     def add(records: list[dict]) -> None:
         records.append(record)
