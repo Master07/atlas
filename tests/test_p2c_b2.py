@@ -25,6 +25,13 @@ def bws(tmp_path: Path) -> Settings:
     return Settings(workspace=ws, state_dir=tmp_path / "st")
 
 
+@pytest.fixture
+def posix_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Backslash escapes and brace expansion are POSIX shell semantics;
+    # pin them so they hold under a simulated platform and on Windows.
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+
+
 def _decide(settings: Settings, command: str) -> tuple[str, str]:
     settings.policy.mode = "full-auto"
     settings.policy.shell_allowlist = [
@@ -100,13 +107,26 @@ def test_unescape_word() -> None:
     [
         "cat {MEMORY.md,README.md}",
         "echo hi | tee M{EMORY.md,other}",
-        "cat M\\EMORY.md",
-        "echo x > MEMOR\\Y.md",
         "cat MEMOR{Y..Z}.md",
         "{rm,xx} -rf /",
     ],
 )
 def test_braces_and_escapes_deny(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat M\\EMORY.md",
+        "echo x > MEMOR\\Y.md",
+    ],
+)
+def test_backslash_escapes_deny_on_posix(
+    bws: Settings, posix_rules: None, command: str
+) -> None:
+    # On win32 a backslash separates, so these are plain (harmless) paths.
     decision, reason = _decide(bws, command)
     assert decision == "deny", (command, reason)
 
@@ -137,7 +157,9 @@ def test_braces_and_escapes_ask(bws: Settings, command: str) -> None:
         "echo foo\\;bar",  # mid-word escape, harmless after unescaping
     ],
 )
-def test_harmless_braces_and_escapes_allow(bws: Settings, command: str) -> None:
+def test_harmless_braces_and_escapes_allow(
+    bws: Settings, posix_rules: None, command: str
+) -> None:
     decision, reason = _decide(bws, command)
     assert decision == "allow", (command, reason)
 
@@ -148,7 +170,9 @@ def test_escaped_cd_target_is_unknown(bws: Settings) -> None:
     assert decision == "ask"
 
 
-def test_escaped_protected_name_denies_while_cwd_unknown(bws: Settings) -> None:
+def test_escaped_protected_name_denies_while_cwd_unknown(
+    bws: Settings, posix_rules: None
+) -> None:
     decision, reason = _decide(bws, "cd $X && cat M\\EMORY.md")
     assert decision == "deny", reason
     assert "protected" in reason, reason

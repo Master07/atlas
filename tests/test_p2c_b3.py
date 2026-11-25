@@ -48,6 +48,13 @@ def win32(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
 
 
+@pytest.fixture
+def posix_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests assert POSIX shell semantics; pin them so they hold
+    # under a simulated platform and on a real Windows host.
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+
+
 # --- _strip_ntfs_stream ---------------------------------------------------
 
 
@@ -177,14 +184,18 @@ def test_scan_reports_rejected_as_unknown(
 # --- POSIX shells are unaffected -------------------------------------------
 
 
-def test_posix_stream_suffix_is_a_plain_filename(bws: Settings) -> None:
+def test_posix_stream_suffix_is_a_plain_filename(
+    bws: Settings, posix_rules: None
+) -> None:
     # A colon is an ordinary filename character on POSIX: `MEMORY.md:secret`
     # is a distinct file, not a stream of MEMORY.md, so it stays allowed.
     decision, reason = _decide(bws, "cat MEMORY.md:secret")
     assert decision == "allow", reason
 
 
-def test_posix_short_name_shape_stays_unresolved(bws: Settings) -> None:
+def test_posix_short_name_shape_stays_unresolved(
+    bws: Settings, posix_rules: None
+) -> None:
     # Unchanged by B3: `~1` already trips the tilde-expansion guard, so the
     # command is ask at most on POSIX — never allowed, never denied.
     decision, reason = _decide(bws, "cat MEMOR~1.MD")

@@ -160,8 +160,12 @@ def test_dotless_protected_denies_when_present(bws: Settings) -> None:
     assert decision == "deny", reason
 
 
-def test_existing_dotless_symlink_still_resolves(bws: Settings) -> None:
+def test_existing_dotless_symlink_still_resolves(
+    bws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # An existing dotless name takes full resolution (it may be a symlink).
+    # Needs the host filesystem, so run native under any simulated platform.
+    monkeypatch.delenv("ATLAS_PLATFORM", raising=False)
     link = bws.workspace / "link"
     try:
         link.symlink_to(bws.workspace / "MEMORY.md")

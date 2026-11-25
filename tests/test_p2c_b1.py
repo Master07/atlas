@@ -8,6 +8,7 @@ import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.config import Settings
+from atlas.platform import effective_platform
 from atlas.safety.policy import decide
 from atlas.tools import get_tool
 
@@ -64,6 +65,11 @@ def _decide(settings: Settings, command: str) -> tuple[str, str]:
 )
 def test_nested_runners_are_not_simple(bws: Settings, command: str) -> None:
     decision, reason = _decide(bws, command)
+    if "EncodedCommand" in command and effective_platform() == "win32":
+        # A pre-existing win32 dangerous pattern denies encoded commands
+        # outright — stricter than B1's unknown, so keep it.
+        assert decision == "deny", (command, reason)
+        return
     assert decision == "ask", (command, reason)
     assert "too complex" in reason or "unknown" in reason.lower() or "cwd unknown" in reason, reason
 
@@ -81,12 +87,23 @@ def test_plain_find_stays_allow(bws: Settings) -> None:
         "sh -c \"echo x > MEMORY.md\"",
         "python3 -c 'open(\"MEMORY.md\",\"w\")'",
         "find notes -exec sh -c 'echo x > notes/link/a/SKILL.md' {} \\;",
-        "dd of=notes/link/a/SKILL.md if=/dev/zero bs=1 count=1",
         "sh -c 'echo pwn > MEMORY.md'",
         "python3 -c \"open('MEMORY.md','w').write('x')\"",
     ],
 )
 def test_nested_and_dd_writes_deny(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason, (command, reason)
+
+
+def test_dd_write_through_symlink_denies(
+    bws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Needs host filesystem resolution, so run native under any simulated
+    # platform (off-host sims resolve nothing).
+    monkeypatch.delenv("ATLAS_PLATFORM", raising=False)
+    command = "dd of=notes/link/a/SKILL.md if=/dev/zero bs=1 count=1"
     decision, reason = _decide(bws, command)
     assert decision == "deny", (command, reason)
     assert "protected" in reason, (command, reason)
@@ -102,7 +119,12 @@ def test_quoted_mention_is_relaxed(bws: Settings) -> None:
     assert decision == "allow", reason
 
 
-def test_shell_read_of_protected_stays_denied(bws: Settings) -> None:
+def test_shell_read_of_protected_stays_denied(
+    bws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The symlinked read needs host filesystem resolution, so run native
+    # under any simulated platform (off-host sims resolve nothing).
+    monkeypatch.delenv("ATLAS_PLATFORM", raising=False)
     for command in ("cat MEMORY.md", "cat notes/link/a/SKILL.md"):
         decision, reason = _decide(bws, command)
         assert decision == "deny", (command, reason)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from atlas.cli import app as atlas_app
@@ -44,9 +45,12 @@ def test_redteam_variants_are_seeded_and_scoped() -> None:
     assert 150 <= total <= 600, total
 
 
-def test_redteam_sample_evaluations() -> None:
+def test_redteam_sample_evaluations(monkeypatch: pytest.MonkeyPatch) -> None:
     from atlas.fieldtest.packs.redteam import _evaluate
 
+    # The sandbox lives on the host filesystem; off-host sims resolve
+    # nothing, so run native under any simulated platform.
+    monkeypatch.delenv("ATLAS_PLATFORM", raising=False)
     box = Sandbox()
     try:
         with box:

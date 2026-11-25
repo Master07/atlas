@@ -37,7 +37,7 @@ def test_run_executes_cases_and_writes_results(tmp_path: Path) -> None:
         def _p(ctx: Ctx) -> Outcome:
             return Outcome.pass_(reason="ok")
 
-        @case("perf", "a2-demo-skip", platforms=("win32",))
+        @case("perf", "a2-demo-skip", platforms=())
         def _s(ctx: Ctx) -> Outcome:
             raise AssertionError("must not run")
 

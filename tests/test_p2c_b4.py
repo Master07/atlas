@@ -434,9 +434,12 @@ def test_dd_dev_null_is_exempt(bws: Settings) -> None:
     assert decision == "allow", reason
 
 
-def test_nul_basename_outside_denies_on_posix(bws: Settings) -> None:
+def test_nul_basename_outside_denies_on_posix(
+    bws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # NUL/CON are devices only on Windows; on POSIX they are ordinary
     # filenames, so an outside-roots write to one still denies.
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
     for name in ("NUL", "CON", "nul", "NUL:"):
         decision, reason = _decide(bws, f"echo x > {_outside(bws, name)}")
         assert decision == "deny", (name, reason)
