@@ -77,7 +77,9 @@ def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
 def _safe_norm(path: str | Path) -> Path | None:
     try:
         return normpath(path)
-    except PolicyError:
+    except (PolicyError, OSError, RuntimeError):
+        # A symlink loop makes resolve() raise RuntimeError; treat it like an
+        # unresolvable path so callers fail closed instead of crashing (H6).
         return None
 
 
@@ -767,6 +769,9 @@ def _scan_segment_tokens(
             path = _resolve_token(candidate, running, prev)
             if path is not None:
                 targets.append(path)
+            else:
+                # Unresolvable (e.g. a symlink loop): fail closed (H6).
+                unknown_tokens.append(candidate)
 
 
 def _apply_mover(
@@ -816,7 +821,8 @@ def _apply_mover(
         # workspace, not in notes. (POSIX only; win32 stays lexical.)
         try:
             return probe.resolve(), False, True
-        except OSError:
+        except (OSError, RuntimeError):
+            # RuntimeError is a symlink loop; leave the cwd unknown (H6).
             return running, True, True
     # Collapsed lexically (no symlink resolution): POSIX `cd` is logical
     # by default, so `cd link && cd ..` lands back in the parent even

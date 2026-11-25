@@ -8,7 +8,13 @@ import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.config import PolicyConfig, Settings
-from atlas.safety.policy import _scan_shell_paths, _shell_path_targets, _tokenize, decide
+from atlas.safety.policy import (
+    _safe_norm,
+    _scan_shell_paths,
+    _shell_path_targets,
+    _tokenize,
+    decide,
+)
 from atlas.tools import get_tool
 
 
@@ -759,3 +765,34 @@ def test_h5_comments_and_shebang_ask_not_deny(
     decision, reason = _hdecide(hws, command, mode)
     assert decision == "ask", (command, mode, reason)
     assert "#" not in reason, (command, mode, reason)
+
+
+# --- H6: a symlink loop must never raise -----------------------------------
+
+def _make_symlink_loop(ws: Path) -> None:
+    try:
+        (ws / "loop_a").symlink_to(ws / "loop_b", target_is_directory=True)
+        (ws / "loop_b").symlink_to(ws / "loop_a", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlinks on this host: {exc}")
+
+
+def test_h6_safe_norm_returns_none_for_loop(hws: Settings) -> None:
+    _make_symlink_loop(hws.workspace)
+    assert _safe_norm(hws.workspace / "loop_a") is None
+
+
+def test_h6_loop_target_denies_on_protected_name(hws: Settings) -> None:
+    _make_symlink_loop(hws.workspace)
+    # The looped path cannot be resolved, so the token is unknown and the
+    # protected basename still denies — and nothing raises.
+    decision, reason = _hdecide(hws, "cat loop_a/MEMORY.md")
+    assert decision == "deny", reason
+    assert "protected" in reason, reason
+
+
+def test_h6_cd_physical_loop_never_raises(hws: Settings) -> None:
+    _make_symlink_loop(hws.workspace)
+    for command in ("cd -P loop_a/.. && echo x > out.txt", "cd loop_a && echo hi"):
+        decision, _ = _hdecide(hws, command)
+        assert decision in ("ask", "deny"), (command, decision)
