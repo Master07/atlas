@@ -3,6 +3,7 @@ from __future__ import annotations
 import glob
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -1166,6 +1167,15 @@ def _apply_mover(
     return Path(os.path.normpath(probe)), False, True
 
 
+#: A per-segment token scanner: ``(segment, running, prev, unknown, targets,
+#: unknown_tokens, win32) -> None``. :func:`_process_clause` runs one over
+#: every clause; the path scan and the B4 write scan each pass their own.
+_SegmentScanner = Callable[
+    [list[str], "str | Path", "str | Path | None", bool, list[Path], list[str], bool],
+    None,
+]
+
+
 def _process_clause(
     clause: list[tuple[list[str], str | None, str | None]],
     running: str | Path,
@@ -1176,6 +1186,7 @@ def _process_clause(
     unknown_tokens: list[str],
     win32: bool,
     movers: frozenset[str],
+    scan: _SegmentScanner = _scan_segment_tokens,
 ) -> tuple[str | Path, str | Path | None, bool]:
     """Scan one clause (segments joined by ``|``/``&&``/``||``).
 
@@ -1203,7 +1214,7 @@ def _process_clause(
             snapshot, snapshot_prev = local, local_prev
             for p in range(k, end + 1):
                 part = clause[p][0]
-                _scan_segment_tokens(
+                scan(
                     part, snapshot, snapshot_prev, local_unknown, targets,
                     unknown_tokens, win32,
                 )
@@ -1216,7 +1227,7 @@ def _process_clause(
                 local_prev = None
             k = end + 1
             continue
-        _scan_segment_tokens(
+        scan(
             segment, local, local_prev, local_unknown, targets, unknown_tokens,
             win32,
         )
@@ -1235,6 +1246,429 @@ def _process_clause(
             return running, None, True
         return running, prev, False
     return local, local_prev, local_unknown
+
+
+#: Redirect operators that open a file for writing (B4): `>`, `>>`, `>|`
+#: (noclobber override), `&>`/`&>>` (both streams) and `>&file` (both
+#: streams, glued). `>&N`/`>&-` duplicate a file descriptor instead of
+#: naming a file; the tokenizer emits those as one token (`>&1`), so exact
+#: matching excludes them.
+_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
+
+
+def _is_write_redirect(token: str) -> bool:
+    """True for redirect operators that open a file for writing (B4)."""
+    return token in _WRITE_REDIRECTS
+
+
+#: System output sinks: writing there never touches the filesystem (B4).
+_NULL_PATHS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+#: Windows device names, matched by basename, case-insensitively (B4).
+_NULL_BASENAMES = frozenset({"nul", "con"})
+
+
+def _is_null_write_target(token: str, win32: bool) -> bool:
+    """True when a raw write-target word names a null device (B4).
+
+    The ``/dev/*`` sinks match exactly; ``$null`` is PowerShell's sink
+    (case-insensitive). ``NUL``/``CON`` match by basename, case-insensitively,
+    with an optional trailing colon — but only under win32 rules, where they
+    are devices: on POSIX ``nul`` is an ordinary filename, so exempting it
+    there would let an outside-roots write through. Checked on the raw word,
+    before resolution: the resolved form of ``/dev/stdout`` is a ``/dev/fd``
+    entry, not the sink itself.
+    """
+    if token in _NULL_PATHS:
+        return True
+    if token.lower() == "$null":
+        return True
+    if not win32:
+        return False
+    base = token.replace("\\", "/").rsplit("/", 1)[-1]
+    if base.endswith(":"):
+        base = base[:-1]
+    return base.lower() in _NULL_BASENAMES
+
+
+def _is_null_path(path: Path) -> bool:
+    """True when a resolved write target is a system sink (B4).
+
+    Catches writes through a symlink to ``/dev/null``: the raw word is an
+    ordinary name, but the resolved path is the sink.
+    """
+    return str(path) in _NULL_PATHS
+
+
+#: Short flags that take a value, per program (B4, case-sensitive). Anything
+#: else starting with `-` is a switch (or a cluster of switches) and takes
+#: nothing. Note `rsync -t` is `--times` (a switch), not a target directory.
+_SHORT_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "cp": frozenset({"t"}),
+    "mv": frozenset({"t"}),
+    "install": frozenset({"t", "m", "o", "g"}),
+    "ln": frozenset({"t"}),
+    "rsync": frozenset({"e", "T"}),
+    "touch": frozenset({"r", "t", "d"}),
+    "mkdir": frozenset({"m"}),
+    "truncate": frozenset({"r", "s"}),
+    "sed": frozenset({"e", "f"}),
+}
+
+#: Long flags that take a value, per program (B4, `--flag value` or `--flag=value`).
+_LONG_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "cp": frozenset({"target-directory"}),
+    "mv": frozenset({"target-directory"}),
+    "install": frozenset({"target-directory", "mode", "owner", "group"}),
+    "ln": frozenset({"target-directory"}),
+    "rsync": frozenset({"rsh", "temp-dir", "log-file"}),
+    "touch": frozenset({"reference", "date"}),
+    "mkdir": frozenset({"mode"}),
+    "truncate": frozenset({"reference", "size"}),
+    "sed": frozenset({"expression", "file"}),
+}
+
+
+def _split_operands(
+    args: list[str], program: str
+) -> tuple[list[str], dict[str, str], set[str]]:
+    """Split program args into ``(positionals, values, flags)`` (B4).
+
+    ``values`` maps each value-flag to its value (short flags by letter,
+    long flags by name); ``flags`` holds every short letter and long name
+    seen, for markers like ``sed -i`` and ``install -d``. Handles ``--``
+    (the rest is positional), glued values (``-tDIR``, ``--mode=755``) and
+    short clusters (``-rf``). A lone ``-`` is a stdin/stdout marker, not a
+    path. Inside ``sed`` a cluster stops at ``i``: ``-iSUFFIX`` is in-place
+    with a backup suffix, not ``-e`` with a script.
+    """
+    short_values = _SHORT_VALUE_FLAGS.get(program, frozenset())
+    long_values = _LONG_VALUE_FLAGS.get(program, frozenset())
+    positionals: list[str] = []
+    values: dict[str, str] = {}
+    flags: set[str] = set()
+    verbatim = False
+    i, n = 0, len(args)
+    while i < n:
+        token = args[i]
+        i += 1
+        if verbatim:
+            positionals.append(token)
+            continue
+        if token == "--":
+            verbatim = True
+            continue
+        if token == "-" or not token:
+            continue
+        if token.startswith("--"):
+            name, eq, val = token[2:].partition("=")
+            flags.add(name)
+            if eq:
+                if name in long_values:
+                    values[name] = val
+            elif name in long_values and i < n:
+                values[name] = args[i]
+                i += 1
+            continue
+        if token.startswith("-") and len(token) > 1:
+            j = 1
+            while j < len(token):
+                ch = token[j]
+                flags.add(ch)
+                if program == "sed" and ch == "i":
+                    break  # -i[SUFFIX]: the rest is the backup suffix
+                if ch in short_values:
+                    if j + 1 < len(token):
+                        values[ch] = token[j + 1 :]
+                    elif i < n:
+                        values[ch] = args[i]
+                        i += 1
+                    break
+                j += 1
+            continue
+        positionals.append(token)
+    return positionals, values, flags
+
+
+#: PowerShell flags whose value is a path (B4, case-insensitive).
+#: `-Path`/`-LiteralPath` are sources for Copy/Move (reads) and write
+#: targets for the rest.
+_PS_PATH_FLAGS = frozenset({"path", "literalpath", "filepath", "destination"})
+#: PowerShell flags whose value is data, never a path (B4). An unknown flag
+#: never consumes the next token (fail closed: it stays positional), so a
+#: switch like `-Force` can never swallow a path.
+_PS_VALUE_FLAGS = frozenset(
+    {
+        "value",
+        "itemtype",
+        "type",
+        "name",
+        "encoding",
+        "delimiter",
+        "separator",
+        "width",
+        "inputobject",
+        "filter",
+        "include",
+        "exclude",
+    }
+)
+
+
+def _split_ps_operands(args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Split cmdlet args into ``(positionals, values)`` (B4).
+
+    Flag names are case-insensitive; `-Flag:value` and `-Flag value` both
+    bind. Only path flags and known value-flags consume a following token.
+    """
+    positionals: list[str] = []
+    values: dict[str, str] = {}
+    i, n = 0, len(args)
+    verbatim = False
+    while i < n:
+        token = args[i]
+        i += 1
+        if verbatim:
+            positionals.append(token)
+            continue
+        if token == "--":
+            verbatim = True
+            continue
+        if token == "-":
+            continue
+        if token.startswith("-") and len(token) > 1 and not token.startswith("--"):
+            name, colon, glued = token[1:].partition(":")
+            name = name.lower()
+            if colon:
+                values[name] = glued
+            elif name in _PS_PATH_FLAGS or name in _PS_VALUE_FLAGS:
+                if i < n:
+                    values[name] = args[i]
+                    i += 1
+            # else: a switch (or an unknown flag) — takes nothing.
+            continue
+        positionals.append(token)
+    return positionals, values
+
+
+#: Programs whose last operand is the write destination (B4). `-t DIR` /
+#: `--target-directory` overrides it for cp/mv/install/ln.
+_LAST_OPERAND_WRITERS = frozenset({"cp", "mv", "install", "ln", "rsync"})
+#: Programs where every operand is a write target (B4).
+_ALL_OPERAND_WRITERS = frozenset({"touch", "mkdir", "rm", "rmdir", "truncate", "tee"})
+#: PowerShell cmdlets that write to a path (B4, matched case-insensitively).
+_PS_WRITERS = frozenset(
+    {
+        "out-file",
+        "set-content",
+        "add-content",
+        "new-item",
+        "remove-item",
+        "copy-item",
+        "move-item",
+    }
+)
+
+
+def _strip_redirects(tokens: list[str]) -> list[str]:
+    """Drop redirect operators and their file targets (B4).
+
+    Lets program-arg parsing see operands only: in ``cp a b > log`` the
+    destination is ``b``, not the redirect target ``log``.
+    """
+    out: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        token = tokens[i]
+        if _is_redirect(token):
+            i += 1 if _redirect_is_dup(token) else 2
+            continue
+        out.append(token)
+        i += 1
+    return out
+
+
+def _sed_write_words(args: list[str]) -> list[str]:
+    """Files a ``sed -i`` edits in place (B4); ``[]`` without ``-i``."""
+    positionals, values, flags = _split_operands(args, "sed")
+    if "i" not in flags and "in-place" not in flags:
+        return []
+    if "e" in values or "expression" in values or "f" in values or "file" in values:
+        return positionals  # -e/-f carry the script; every operand is a file
+    return positionals[1:]  # else the first operand is the script
+
+
+def _ps_write_words(program: str, args: list[str]) -> list[str]:
+    """Destination words of a PowerShell writing cmdlet (B4)."""
+    positionals, values = _split_ps_operands(args)
+    paths = []
+    for key in ("path", "filepath", "literalpath"):
+        if values.get(key):
+            paths.append(values[key])
+    if program in ("copy-item", "move-item"):
+        # -Path is the source (a read); only -Destination writes.
+        if values.get("destination"):
+            return [values["destination"]]
+        if paths and positionals:
+            return [positionals[0]]
+        if len(positionals) >= 2:
+            return [positionals[-1]]
+        return []
+    if program == "remove-item":
+        return paths + positionals  # -Path takes an array; every operand writes
+    if paths:
+        return paths
+    if positionals:
+        return [positionals[0]]  # the rest is content (-Value), not a path
+    return []
+
+
+def _segment_write_words(segment: list[str]) -> list[str]:
+    """Raw write-target words of one command segment (B4).
+
+    Redirect targets plus the destination operands of file-writing programs
+    (``tee``/``cp``/``mv``/``install``/``ln``/``rsync``,
+    ``touch``/``mkdir``/``rm``/``rmdir``/``truncate``, ``sed -i`` files,
+    ``dd of=``, and the PowerShell writers).
+    """
+    words: list[str] = []
+    i, n = 0, len(segment)
+    while i < n:
+        if _is_write_redirect(segment[i]):
+            if (
+                i + 1 < n
+                and segment[i + 1]
+                and not _is_operator(segment[i + 1])
+                and not _is_redirect(segment[i + 1])
+            ):
+                words.append(segment[i + 1])
+            i += 2
+            continue
+        i += 1
+    idx = _program_index(segment)
+    if idx is None:
+        return words
+    program = _program_name(segment[idx])
+    args = _strip_redirects(segment[idx + 1 :])
+    if program == "dd":
+        for token in args:
+            if token.startswith("of=") and len(token) > 3:
+                words.append(token[3:])
+        return words
+    if program in _PS_WRITERS:
+        words.extend(_ps_write_words(program, args))
+        return words
+    if program == "sed":
+        words.extend(_sed_write_words(args))
+        return words
+    if program in _LAST_OPERAND_WRITERS:
+        positionals, values, flags = _split_operands(args, program)
+        target_dir = values.get("t") or values.get("target-directory")
+        if target_dir:
+            words.append(target_dir)
+        elif program == "install" and ("d" in flags or "directory" in flags):
+            words.extend(positionals)  # install -d creates every operand
+        elif len(positionals) >= 2:
+            words.append(positionals[-1])
+        # A lone operand is a source, not a destination (`cp a`, `ln -s a`).
+        return words
+    if program in _ALL_OPERAND_WRITERS:
+        positionals, _, _ = _split_operands(args, program)
+        words.extend(positionals)
+        return words
+    return words
+
+
+def _scan_write_tokens(
+    segment: list[str],
+    running: str | Path,
+    prev: str | Path | None,
+    unknown: bool,
+    targets: list[Path],
+    unknown_tokens: list[str],
+    win32: bool = False,
+) -> None:
+    """Resolve one segment's write-target words (B4; mirrors _scan_segment_tokens)."""
+    for token in _segment_write_words(segment):
+        if not token or _is_null_write_target(token, win32):
+            continue
+        expanded = _expand_braces(token)
+        if expanded is None:
+            # Over the 64-result bound: fail closed.
+            unknown_tokens.append(token)
+            continue
+        for word in expanded:
+            if _is_null_write_target(word, win32):
+                continue
+            if _cwd_ref_unresolvable(word):
+                unknown_tokens.append(word)
+                continue
+            if unknown and not _is_cwd_independent(word):
+                unknown_tokens.append(word)
+                continue
+            if _substitute_cwd_refs(word, running, prev) is None:
+                # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
+                unknown_tokens.append(word)
+                continue
+            for candidate in _expand_glob(word, running, prev):
+                if _is_null_write_target(candidate, win32):
+                    continue
+                path = _resolve_token(candidate, running, prev)
+                if path is None:
+                    unknown_tokens.append(candidate)
+                    continue
+                if not _is_null_path(path):
+                    targets.append(path)
+                if not win32:
+                    plain = _unescape_word(candidate)
+                    if plain != candidate and not _is_null_write_target(plain, win32):
+                        unescaped = _resolve_token(plain, running, prev)
+                        if unescaped is not None:
+                            if not _is_null_path(unescaped):
+                                targets.append(unescaped)
+                        else:
+                            unknown_tokens.append(plain)
+
+
+def _scan_with(
+    command: str, cwd: str | Path, scan: _SegmentScanner
+) -> tuple[list[Path], list[str]]:
+    """Walk every clause with running-cwd tracking, resolving via ``scan``.
+
+    Shared by :func:`_scan_shell_paths` (every path token) and
+    :func:`_scan_shell_writes` (B4 write targets only). See
+    :func:`_scan_shell_paths` for the tracking semantics.
+    """
+    base = Path(cwd)
+    win32 = effective_platform() == "win32"
+    movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
+    running: str | Path = base
+    prev: str | Path | None = None  # cwd before the last successful mover
+    unknown = False
+    targets: list[Path] = []
+    unknown_tokens: list[str] = []
+    triples = _segments_with_separators(_tokenize(command))
+    idx, total = 0, len(triples)
+    while idx < total:
+        # One clause: segments joined by `|`/`&&`/`||`; `;` and `&` end it.
+        end = idx
+        while end < total and triples[end][2] in ("|", "&&", "||"):
+            end += 1
+        # A dangling operator leaves `end == total`; guard the index (H2).
+        background = end < total and triples[end][2] == "&"
+        running, prev, unknown = _process_clause(
+            triples[idx : end + 1],
+            running,
+            prev,
+            unknown,
+            background,
+            targets,
+            unknown_tokens,
+            win32,
+            movers,
+            scan,
+        )
+        idx = end + 1
+    return targets, unknown_tokens
 
 
 def _scan_shell_paths(
@@ -1269,36 +1703,20 @@ def _scan_shell_paths(
     (`env`/`command`/…) or a path (`./cd`) leaves the cwd unknown instead of
     guessing which shell it runs in.
     """
-    base = Path(cwd) if cwd else Path.cwd()
-    win32 = effective_platform() == "win32"
-    movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
-    running: str | Path = base
-    prev: str | Path | None = None  # cwd before the last successful mover
-    unknown = False
-    targets: list[Path] = []
-    unknown_tokens: list[str] = []
-    triples = _segments_with_separators(_tokenize(command))
-    idx, total = 0, len(triples)
-    while idx < total:
-        # One clause: segments joined by `|`/`&&`/`||`; `;` and `&` end it.
-        end = idx
-        while end < total and triples[end][2] in ("|", "&&", "||"):
-            end += 1
-        # A dangling operator leaves `end == total`; guard the index (H2).
-        background = end < total and triples[end][2] == "&"
-        running, prev, unknown = _process_clause(
-            triples[idx : end + 1],
-            running,
-            prev,
-            unknown,
-            background,
-            targets,
-            unknown_tokens,
-            win32,
-            movers,
-        )
-        idx = end + 1
-    return targets, unknown_tokens
+    return _scan_with(command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens)
+
+
+def _scan_shell_writes(
+    command: str, cwd: str | Path
+) -> tuple[list[Path], list[str]]:
+    """Write targets plus relative targets seen while the cwd is unknown (B4).
+
+    Same running-cwd tracking as :func:`_scan_shell_paths`, but only the
+    words the command writes to: redirect targets, the destination operands
+    of file-writing programs, and PowerShell destinations. Null devices are
+    dropped, never reported.
+    """
+    return _scan_with(command, cwd, _scan_write_tokens)
 
 
 def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
@@ -1908,6 +2326,26 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
                     win32=platform.name == "win32",
                 ):
                     return "deny", f"protected file: {token} (cwd unknown after cd)"
+            shell_unknown = True
+        # B4: shell write targets (redirects, tee/cp/mv/install/ln/rsync,
+        # touch/mkdir/rm/rmdir/truncate, sed -i files, dd of=, and the
+        # PowerShell writers, including nested inline scripts) must stay
+        # inside the allowed roots. Reads outside behave as today, and a
+        # relative write while the cwd is unknown caps at ask, like any
+        # other unknown token.
+        write_targets, write_unknown = _scan_shell_writes(command, run_cwd)
+        for _, nested_script, nested_undecodable in _nested_inline_scripts(command):
+            if nested_undecodable or not nested_script:
+                continue
+            nested_targets, nested_write_unknown = _scan_shell_writes(
+                nested_script, run_cwd
+            )
+            write_targets.extend(nested_targets)
+            write_unknown.extend(nested_write_unknown)
+        for target in write_targets:
+            if not _is_within_normed(target, roots_normed):
+                return "deny", f"path outside allowed roots: {target}"
+        if write_unknown:
             shell_unknown = True
         if settings.policy.shell_allowlist:
             allowed = {_program_name(p) for p in settings.policy.shell_allowlist}

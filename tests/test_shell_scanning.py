@@ -273,9 +273,9 @@ def test_n2_recursive_rm_still_denied(workspace: Settings, command: str) -> None
 @pytest.mark.parametrize(
     "command",
     [
-        "rm -f /tmp/ws/x",  # exact N2 repro: routine cleanup goes back to confirm
-        "rm --force /tmp/ws/x",
-        "rm -f /tmp/ws/a /tmp/ws/b",
+        "rm -f notes/old.txt",  # N2 repro, inside the roots: routine cleanup goes back to confirm
+        "rm --force notes/old.txt",  # (B4 denies these to outside targets)
+        "rm -f notes/a notes/b",
     ],
 )
 def test_n2_non_recursive_rm_asks(workspace: Settings, command: str) -> None:
@@ -284,7 +284,8 @@ def test_n2_non_recursive_rm_asks(workspace: Settings, command: str) -> None:
 
 
 def test_n2_plain_rm_asks(workspace: Settings) -> None:
-    decision, _ = decide(get_tool("shell_run"), {"command": "rm /tmp/ws/x"}, workspace)
+    # B4 denies outside targets; an inside path still only asks.
+    decision, _ = decide(get_tool("shell_run"), {"command": "rm notes/old.txt"}, workspace)
     assert decision == "ask"
 
 

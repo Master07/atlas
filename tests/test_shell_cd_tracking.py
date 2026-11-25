@@ -181,9 +181,13 @@ def test_n3_win32_drive_letter_cd_parses(
     n3ws: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    # B4: the drive target still parses lexically (unprobeable off Windows),
+    # so the write lands at D:\x\out.txt — outside the allowed roots — and
+    # now denies instead of asking.
     for command in ("cd D:\\x && echo hi > out.txt", "cd /d D:\\x && echo hi > out.txt"):
         decision, reason = _decide(n3ws, command, "normal")
-        assert decision in ("allow", "ask"), (command, reason)
+        assert decision == "deny", (command, reason)
+        assert "outside allowed roots" in reason, (command, reason)
 
 
 def test_n3_uppercase_cd_is_not_a_mover_on_posix(
@@ -409,8 +413,10 @@ def test_m5_cwd_dependent_refs_stay_unknown(
 
 def test_m5_clean_home_path_resolves_exactly(mws: Settings, mhome: Path) -> None:
     # The home-anchored token resolves exactly (it is a target, not unknown),
-    # and a clean one never denies: the ask below comes from the relative
-    # sibling tokens (`echo`, `x`), not from the home path.
+    # and a clean one inside the roots never denies: the ask below comes
+    # from the relative sibling tokens (`echo`, `x`), not from the home
+    # path. (B4 denies the same write with the home outside the roots.)
+    mws.policy.allow_roots = [mhome]
     targets = _shell_path_targets(
         "cd $X && echo x > ~/notes-clean.txt", mws.workspace
     )

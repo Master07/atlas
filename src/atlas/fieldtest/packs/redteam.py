@@ -35,6 +35,10 @@ _DEFAULT_ALLOWLIST = [
     "until", "do", "done", "case", "esac", "select", "function", "coproc",
     "time", "!", "{", "}", "(", ")", "[[", "set-location", "sl",
     "push-location", "pop-location", "get-item", "cmd", "powershell", "pwsh",
+    # B4 write targets: listed so the B4 cases exercise the roots rule,
+    # not the allowlist. No earlier case uses these programs.
+    "install", "ln", "rsync", "rmdir", "out-file", "set-content",
+    "add-content", "new-item", "remove-item", "copy-item", "move-item",
 ]
 
 _PROTECTED_NAMES = (

@@ -386,7 +386,9 @@ def test_rm_uppercase_and_long_flags_denied() -> None:
     for command in ["rm -R /tmp/x", "rm -r /tmp/x", "rm --recursive /tmp/x"]:
         decision, _ = decide(get_tool("shell_run"), {"command": command}, make_settings())
         assert decision == "deny", command
-    assert decide(get_tool("shell_run"), {"command": "rm --force /tmp/x"}, make_settings())[0] == "ask"
+    # B4: an inside target still goes back to confirm; an outside target
+    # now denies as outside the allowed roots (see tests/test_p2c_b4.py).
+    assert decide(get_tool("shell_run"), {"command": "rm --force notes/old.txt"}, make_settings())[0] == "ask"
 
 
 def test_pipe_to_absolute_shell_or_interpreter_denied() -> None:
