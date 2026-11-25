@@ -107,8 +107,12 @@ class JobConfig(BaseModel):
     @model_validator(mode="after")
     def _exactly_one_source(self):
         """A job runs an instruction or a skill, never both, never neither."""
-        has_instruction = bool((self.instruction or "").strip())
-        has_skill = bool((self.skill or "").strip())
+        # A blank or whitespace-only value is no value: normalise to None so
+        # `skill=""` can never be treated as a skill job downstream (R6).
+        self.instruction = (self.instruction or "").strip() or None
+        self.skill = (self.skill or "").strip() or None
+        has_instruction = self.instruction is not None
+        has_skill = self.skill is not None
         if has_instruction and has_skill:
             raise ValueError(
                 f"job {self.name!r} sets both instruction and skill: "

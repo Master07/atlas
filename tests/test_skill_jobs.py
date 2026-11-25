@@ -92,6 +92,44 @@ def test_job_with_instruction_only_still_validates() -> None:
     assert job.skill is None
 
 
+def test_blank_skill_is_normalised_to_none() -> None:
+    job = JobConfig(name="ok", cron="0 8 * * *", instruction="hi", skill="")
+    assert job.skill is None
+    assert job.instruction == "hi"
+
+
+def test_blank_instruction_is_normalised_to_none() -> None:
+    job = JobConfig(name="ok", cron="0 8 * * *", skill="standup", instruction="   ")
+    assert job.instruction is None
+    assert job.skill == "standup"
+
+
+def test_blank_skill_job_runs_the_instruction(tmp_path: Path, monkeypatch) -> None:
+    import atlas.scheduler as scheduler
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(scheduler, "deliver", lambda _s, _t: False)
+    job = JobConfig(name="plain", cron="0 8 * * *", instruction="hi", skill="")
+    calls: list[str] = []
+
+    class _Runner:
+        def reset(self) -> None:
+            pass
+
+        def run(self, text: str) -> str:
+            calls.append(text)
+            return "ok"
+
+        def run_triggered(self, *_a, **_k):  # pragma: no cover - must not run
+            raise AssertionError("a blank skill must not become a skill job")
+
+    reply = scheduler.run_job(
+        _Runner(), settings, job.name, job.instruction, job.skill
+    )
+    assert reply == "ok"
+    assert calls == ["hi"]
+
+
 # --- scheduler run path -----------------------------------------------------
 
 
