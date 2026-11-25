@@ -223,12 +223,23 @@ def _unattended(monkeypatch, tmp_path: Path, text: str = PROPOSAL):
 
 
 def test_unattended_writes_proposal_and_approval(monkeypatch, tmp_path: Path) -> None:
+    import hashlib
+
+    from atlas.memory_maintenance import proposal_diff
+
     ws, settings, record = _unattended(monkeypatch, tmp_path)
+    current = f"{HEADER}\n- old\n"
     assert (ws / "MEMORY.proposed.md").read_text(encoding="utf-8") == PROPOSAL
-    assert (ws / "MEMORY.md").read_text(encoding="utf-8") == f"{HEADER}\n- old\n"
+    assert (ws / "MEMORY.md").read_text(encoding="utf-8") == current
     assert record["kind"] == "memory_proposal"
-    assert "- old" in record["preview"] and "- distilled fact" in record["preview"]
-    assert record["proposal_sha256"] and "memory_sha256" in record
+    # The approval preview is exactly the current-vs-proposal unified diff.
+    assert record["preview"] == proposal_diff(current, PROPOSAL)
+    assert record["proposal_sha256"] == hashlib.sha256(
+        PROPOSAL.encode("utf-8")
+    ).hexdigest()
+    assert record["memory_sha256"] == hashlib.sha256(
+        current.encode("utf-8")
+    ).hexdigest()
     assert get_approval(settings, record["id"]) is not None
 
 

@@ -72,6 +72,7 @@ def test_three_calls_become_three_steps(tmp_path: Path) -> None:
     assert [s.tool for s in skill.steps] == ["fs_list", "fs_read", "shell_run"]
     assert skill.allowed_tools == ["fs_list", "fs_read", "shell_run"]
     assert skill.steps[0].args == {"path": str(tmp_path / "demo")}
+    assert skill.steps[1].args == {"path": str(tmp_path / "demo" / "notes.txt")}
     assert skill.steps[2].args == {"command": "echo done"}
 
 
@@ -280,15 +281,9 @@ def test_quoted_phrase_parametrises_as_one_input(tmp_path: Path) -> None:
 def test_recorded_skill_round_trips(tmp_path: Path) -> None:
     skill = build_from_session(_session(tmp_path), "filing", "File things.", all_tools())
     again = parse(render(skill))
-    assert again.name == skill.name
-    assert again.description == skill.description
-    assert [(s.tool, s.args) for s in again.steps] == [
-        (s.tool, s.args) for s in skill.steps
-    ]
-    assert again.allowed_tools == skill.allowed_tools
-    assert {k: v.default for k, v in again.inputs.items()} == {
-        k: v.default for k, v in skill.inputs.items()
-    }
+    # The whole parsed Skill — name, description, body, version, allowed_tools,
+    # input types and defaults, steps and triggers — survives the round trip.
+    assert again == skill
 
 
 def test_default_body_is_the_template(tmp_path: Path) -> None:
@@ -408,7 +403,9 @@ def test_chat_record_asks_with_steps_in_preview(tmp_path: Path) -> None:
     assert [c.tool for c in approvals] == ["skill_propose"]
     preview = approvals[0].preview
     assert "fs_list" in preview
-    assert str(tmp_path / "ws") in preview or "{{" in preview
+    # The recorded step's typed path is shown: parametrised to {{path}}, with
+    # the path text preserved as its default in the SKILL.md inputs block.
+    assert str(tmp_path / "ws") in preview
     assert _tool_text(agent, "skill_propose") == "saved filing v1"
 
 
