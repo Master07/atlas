@@ -248,10 +248,18 @@ def build_application(settings: Settings):
         await _resolve_job(update, context.args, "deny")
 
     async def on_message(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        # Edits never re-run a turn or a skill: the handler is registered with
+        # filters.UpdateType.MESSAGE, and this guard covers direct delivery.
+        if getattr(update, "edited_message", None) is not None:
+            return
         if not await _authorized(update):
             return
-        text = (update.message.text or "").strip()
+        message = update.effective_message
+        if message is None:
+            return
+        text = (message.text or "").strip()
         if not text:
+            # A caption-only photo (or any non-text message) is not a command.
             return
         loop = asyncio.get_running_loop()
         chat_id = update.effective_chat.id
@@ -281,11 +289,11 @@ def build_application(settings: Settings):
             else:
                 reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
         except AgentBusy:
-            await update.message.reply_text(
+            await message.reply_text(
                 "Atlas is busy with another request — try again shortly."
             )
             return
-        await update.message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
+        await message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -326,7 +334,14 @@ def build_application(settings: Settings):
     app.add_handler(CommandHandler("approve", on_approve))
     app.add_handler(CommandHandler("deny", on_deny))
     app.add_handler(CallbackQueryHandler(on_approval))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    # Edits are ignored outright: re-running a turn or trigger on an edited
+    # message would repeat it. Only genuine new text messages reach the handler.
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
+            on_message,
+        )
+    )
     return app
 
 

@@ -172,6 +172,64 @@ def test_telegram_unauthorized_user_runs_nothing(
     assert client.seen == [] and client.index == 0
 
 
+# --- R3: edited and caption-only updates never run a turn -------------------
+
+
+def test_telegram_edited_message_is_ignored(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="must not run", tool_calls=[])])
+    callback = _on_message(_app(monkeypatch, settings, client))
+    message = _FakeMessage("standup")
+    update = SimpleNamespace(
+        message=None,  # an edited_message update has no .message
+        effective_message=message,
+        edited_message=message,
+        effective_user=SimpleNamespace(id=111),
+        effective_chat=SimpleNamespace(id=222),
+    )
+
+    asyncio.run(callback(update, _context()))  # must not raise
+
+    assert message.replies == []
+    assert client.seen == []
+
+
+def test_telegram_caption_only_photo_is_ignored(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _settings(tmp_path)
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="must not run", tool_calls=[])])
+    callback = _on_message(_app(monkeypatch, settings, client))
+    message = _FakeMessage("")
+    message.text = None  # a photo with only a caption: no text
+    update = SimpleNamespace(
+        message=message,
+        effective_message=message,
+        edited_message=None,
+        effective_user=SimpleNamespace(id=111),
+        effective_chat=SimpleNamespace(id=222),
+    )
+
+    asyncio.run(callback(update, _context()))
+
+    assert message.replies == []
+    assert client.seen == []
+
+
+def test_telegram_normal_message_still_runs(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="all good", tool_calls=[])])
+    callback = _on_message(_app(monkeypatch, settings, client))
+    update = _update("standup")
+
+    asyncio.run(callback(update, _context()))
+
+    assert update.message.replies == ["skill › standup\nall good"]
+
+
 # --- voice ------------------------------------------------------------------
 
 
