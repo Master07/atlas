@@ -10,6 +10,7 @@ from ..agent.session import SessionStore
 from ..config import Settings
 from ..providers import build_client
 from ..safety import confirm as default_confirm
+from ..skills.store import SkillStore
 from ..tools import all_tools
 from ..tools.voice import speak_text, transcribe_file
 
@@ -75,6 +76,19 @@ def check_voice(settings: Settings) -> str | None:
     return None
 
 
+def respond(agent: Agent, settings: Settings, text: str) -> str:
+    """Run one transcribed utterance after wake-word handling.
+
+    An exact trigger phrase runs its skill directly, without asking the
+    model to choose. Only enabled, available skills match; anything else
+    falls through to a normal model turn.
+    """
+    skill_name = SkillStore(settings).match_trigger(text)
+    if skill_name is not None:
+        return agent.run_triggered_skill(text, skill_name)
+    return agent.run(text)
+
+
 def run_voice(settings: Settings) -> None:
     problem = check_voice(settings)
     if problem:
@@ -123,7 +137,7 @@ def run_voice(settings: Settings) -> None:
             if not passes_wake_word(text, settings.voice.wake_word):
                 print(f"(wake word {settings.voice.wake_word!r} not detected — ignored)")
                 continue
-            reply = agent.run(text)
+            reply = respond(agent, settings, text)
             print(f"atlas: {reply}")
             speak_text(reply, settings.voice.tts_backend, settings.voice.tts_voice or None)
     finally:

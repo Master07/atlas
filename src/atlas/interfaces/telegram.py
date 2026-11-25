@@ -16,6 +16,7 @@ from ..job_approvals import list_pending as pending_job_approvals
 from ..job_approvals import resolve as resolve_job_approval
 from ..providers import build_client
 from ..secrets import get_secret
+from ..skills.store import SkillStore
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
@@ -168,6 +169,7 @@ def build_application(settings: Settings):
     agent = _build_agent(settings)
     agent.new_session()
     runner = AgentRunner(agent)
+    skill_store = SkillStore(settings)
     broker = ApprovalBroker(
         timeout=settings.approval_timeout,
         log_path=settings.state_dir / "approvals.log",
@@ -257,8 +259,18 @@ def build_application(settings: Settings):
                 "telegram", conf, notify=notify, requester=str(chat_id)
             )
 
+        # An exact trigger phrase runs its skill directly, without asking
+        # the model to choose. Only enabled, available skills match; anything
+        # else falls through to the normal turn below.
+        skill_name = await asyncio.to_thread(skill_store.match_trigger, text)
         try:
-            reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
+            if skill_name is not None:
+                reply = await asyncio.to_thread(
+                    runner.run_triggered, text, skill_name, None, None, confirm, False
+                )
+                reply = f"skill › {skill_name}\n{reply or '(no reply)'}"
+            else:
+                reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
         except AgentBusy:
             await update.message.reply_text(
                 "Atlas is busy with another request — try again shortly."
