@@ -5,7 +5,12 @@ import asyncio
 from ..agent import Agent
 from ..agent.runner import AgentBusy, AgentRunner
 from ..agent.session import SessionStore
-from ..approvals import ApprovalBroker, format_confirmation
+from ..approvals import (
+    ApprovalBroker,
+    Confirmation,
+    format_confirmation,
+    is_session_grantable,
+)
 from ..config import Settings, default_config_dir
 from ..job_approvals import list_pending as pending_job_approvals
 from ..job_approvals import resolve as resolve_job_approval
@@ -14,6 +19,104 @@ from ..secrets import get_secret
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
+
+#: Approval chunks stay well under send_message's 4096-unit limit, so a
+#: long skill preview is always delivered instead of failing the call.
+#: Telegram counts UTF-16 code units (an emoji is 2), so the budget below is
+#: in units, not Python characters.
+TELEGRAM_CHUNK_CHARS = 3500
+
+
+def _utf16_units(text: str) -> int:
+    """The length Telegram's 4096 limit is measured in: UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _hard_slice_units(text: str, limit: int) -> list[str]:
+    """Slice ``text`` into ``<= limit`` unit pieces on code-point boundaries.
+
+    Slicing a ``str`` can never split a surrogate pair or a code point (each
+    is one element); the walk only decides where the unit budget runs out.
+    """
+    parts: list[str] = []
+    current: list[str] = []
+    current_units = 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if current and current_units + width > limit:
+            parts.append("".join(current))
+            current, current_units = [], 0
+        current.append(char)
+        current_units += width
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[str]:
+    """Split ``text`` into ``<= limit`` UTF-16-unit pieces, at line breaks first.
+
+    The pieces cover the original in order without losing or reordering any
+    character; only a single line longer than the limit is hard-sliced (such
+    fragments join back directly, while line-split pieces join with ``"\\n"``).
+    """
+    if _utf16_units(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_units = 0
+    for line in text.split("\n"):
+        extra = _utf16_units(line) + 1  # the line plus its newline
+        if current and current_units + extra > limit:
+            chunks.append("\n".join(current))
+            current, current_units = [], 0
+        current.append(line)
+        current_units += extra
+    if current:
+        chunks.append("\n".join(current))
+    out: list[str] = []
+    for chunk in chunks:
+        out.extend(_hard_slice_units(chunk, limit))
+    return out
+
+
+def approval_short_card(confirmation: Confirmation) -> str:
+    """The short button card sent after a chunked approval preview."""
+    reason = confirmation.reason or "confirmation required"
+    return (
+        f"Approval needed: {confirmation.tool} — {reason}\n"
+        "(full preview above; approve or deny below)"
+    )
+
+
+async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
+    """Deliver one approval: a single message, or ordered chunks + a button card."""
+    text = f"Approval needed:\n\n{format_confirmation(confirmation)}"
+    markup = approval_keyboard(confirmation.tool, approval_id)
+    if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
+        await bot.send_message(chat_id, text, reply_markup=markup)
+        return
+    for chunk in split_telegram_text(text):
+        await bot.send_message(chat_id, chunk)
+    await bot.send_message(chat_id, approval_short_card(confirmation), reply_markup=markup)
+
+
+def approval_keyboard(tool_name: str, approval_id: str = "pending"):
+    """The Allow/Deny buttons for an approval, plus "Allow session" when grantable."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    buttons = [
+        InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval_id}:a"),
+        InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval_id}:d"),
+    ]
+    if is_session_grantable(tool_name):
+        buttons.insert(
+            1,
+            InlineKeyboardButton(
+                "♾ Allow session", callback_data=f"ap:{approval_id}:s"
+            ),
+        )
+    return InlineKeyboardMarkup([buttons])
 
 
 def is_authorized(user_id: int | None, settings: Settings) -> bool:
@@ -52,7 +155,6 @@ def _build_agent(settings: Settings) -> Agent:
 
 def build_application(settings: Settings):
     # Lazy import so the rest of the CLI works without the telegram package.
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.ext import (
         Application,
         CallbackQueryHandler,
@@ -145,21 +247,8 @@ def build_application(settings: Settings):
         bot = context.bot
 
         def notify(approval) -> None:
-            buttons = [
-                InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval.id}:a"),
-                InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval.id}:d"),
-            ]
-            if not approval.confirmation.tool.startswith("security_"):
-                buttons.insert(
-                    1,
-                    InlineKeyboardButton("♾ Allow session", callback_data=f"ap:{approval.id}:s"),
-                )
             asyncio.run_coroutine_threadsafe(
-                bot.send_message(
-                    chat_id,
-                    f"Approval needed:\n\n{format_confirmation(approval.confirmation)}",
-                    reply_markup=InlineKeyboardMarkup([buttons]),
-                ),
+                send_approval(bot, chat_id, approval.confirmation, approval.id),
                 loop,
             )
 

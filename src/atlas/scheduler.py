@@ -46,6 +46,9 @@ def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> 
         echo=lambda _line: None,
         confirm_fn=confirm_fn or (lambda _question: False),
         confirm_detail_fn=confirm_detail_fn,
+        # Scheduled runs are unattended: skill_propose/skill_forget are denied
+        # outright, so a job can never teach a skill (not even via the queue).
+        interactive=False,
     )
 
 
@@ -153,6 +156,7 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         confirmation.args,
         confirmation.reason,
         settings.approval_timeout,
+        confirmation.preview,
     )
     _log_line(
         settings.state_dir / "approvals.log",
