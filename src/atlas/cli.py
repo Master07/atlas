@@ -35,6 +35,9 @@ skills_app = typer.Typer(help="Teach, list and manage skills.")
 app.add_typer(skills_app, name="skills")
 jobs_app = typer.Typer(help="List scheduled jobs.")
 app.add_typer(jobs_app, name="jobs")
+from atlas.fieldtest.cli import app as fieldtest_app
+
+app.add_typer(fieldtest_app, name="fieldtest")
 
 
 def _build(provider: str | None, model: str | None):
