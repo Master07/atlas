@@ -741,3 +741,21 @@ def test_h4_exact_forms_still_resolve(hws: Settings) -> None:
         decision, reason = _hdecide(hws, command)
         assert decision == "deny", (command, reason)
         assert "protected" in reason, (command, reason)
+
+
+# --- H5: comments and shebangs are not programs -----------------------------
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo a\n# a note\necho b",
+        "#!/bin/sh\necho hi",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_h5_comments_and_shebang_ask_not_deny(
+    hws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _hdecide(hws, command, mode)
+    assert decision == "ask", (command, mode, reason)
+    assert "#" not in reason, (command, mode, reason)
