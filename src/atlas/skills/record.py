@@ -60,8 +60,10 @@ _QUOTED_PATTERNS = (
 _WORD_CHAR = "A-Za-z0-9_"
 
 
-def _registry_names(registry: Collection[str] | Collection[Any] | Mapping[str, Any]) -> set[str]:
+def _registry_names(registry: Collection[str] | Collection[Any] | Mapping[str, Any] | None) -> set[str]:
     """Tool names from a registry given as names, Tools, or a name->Tool map."""
+    if registry is None:
+        return set()  # fail closed: every call is "missing from the registry"
     if isinstance(registry, Mapping):
         return {str(key) for key in registry}
     names: set[str] = set()
@@ -261,7 +263,7 @@ def build_from_session(
     messages: list[dict],
     name: Any,
     description: Any,
-    registry: Collection[str] | Collection[Any] | Mapping[str, Any],
+    registry: Collection[str] | Collection[Any] | Mapping[str, Any] | None,
     *,
     body: Any = None,
     triggers: Any = None,

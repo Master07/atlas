@@ -520,7 +520,7 @@ def skills_record(
         raise typer.Exit(1)
     messages = store.load(sid)
     if not messages:
-        console.print(f"[yellow]Session {sid} is empty — nothing to record.[/yellow]")
+        console.print(f"[yellow]Session {sid} has no messages — nothing to record.[/yellow]")
         raise typer.Exit(1)
     if last is not None:
         if last < 1:
@@ -878,7 +878,11 @@ def maintain_memory(
     diff = proposal_diff(current, proposal)
     shown = diff if diff.strip() else "(identical except the trailing newline)"
     if unattended:
-        approval_id = propose_unattended(settings, proposal)
+        try:
+            approval_id = propose_unattended(settings, proposal)
+        except (MemoryProposalError, OSError) as exc:
+            console.print(f"[red]cannot stage the proposal: {escape(str(exc))}[/red]")
+            raise typer.Exit(1)
         console.print(
             "Proposal written to MEMORY.proposed.md — "
             f"approval requested: {approval_id}"

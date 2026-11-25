@@ -282,6 +282,15 @@ def test_empty_session_is_an_error(tmp_path: Path) -> None:
         raise AssertionError("expected SkillError")
 
 
+def test_missing_registry_fails_closed(tmp_path: Path) -> None:
+    try:
+        build_from_session(_session(tmp_path), "x", "X.", None)
+    except SkillError as exc:
+        assert "no successful tool calls" in str(exc)
+    else:
+        raise AssertionError("expected SkillError")
+
+
 def test_invalid_name_is_reported(tmp_path: Path) -> None:
     try:
         build_from_session(_session(tmp_path), "Bad Name!", "X.", all_tools())
