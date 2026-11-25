@@ -189,6 +189,12 @@ _SHELL_OPERATORS = "|;&<>"
 _WRAPPERS = frozenset({"command", "env", "builtin", "exec", "nohup", "time"})
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _WINDOWS_ABS = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+# Keywords after which the next word starts a new command. Used only so a
+# `case` used as an ordinary argument (`echo case`) is not mistaken for a
+# `case` statement.
+_COMMAND_INTRODUCERS = frozenset(
+    {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "(", "time", "coproc"}
+)
 
 
 def _tokenize(command: str) -> list[str]:
@@ -211,15 +217,16 @@ def _tokenize(command: str) -> list[str]:
     case_depth = 0  # inside a `case … esac`
     case_expect_in = False  # saw `case`, waiting for its `in`
     case_pattern = False  # inside a case pattern (after `in`/`;;`, until `)`)
+    command_start = True  # the next word is a command word (not an argument)
 
     def flush() -> None:
         nonlocal after_heredoc, heredoc_strip, case_depth, case_expect_in
-        nonlocal case_pattern
+        nonlocal case_pattern, command_start
         if buf:
             word = "".join(buf)
             tokens.append(word)
             buf.clear()
-            if word == "case":
+            if word == "case" and command_start:
                 case_depth += 1
                 case_expect_in = True
             elif word == "esac":
@@ -229,6 +236,7 @@ def _tokenize(command: str) -> list[str]:
             elif case_expect_in and word == "in":
                 case_expect_in = False
                 case_pattern = True
+            command_start = word in _COMMAND_INTRODUCERS
             if after_heredoc:
                 if word == "-" and not heredoc_strip:
                     heredoc_strip = True  # `<<- DELIM`: the delimiter still follows
@@ -333,6 +341,7 @@ def _tokenize(command: str) -> list[str]:
         if ch == "\n" or (ch == "\r" and i + 1 < n and command[i + 1] == "\n"):
             flush()
             after_heredoc, heredoc_strip = False, False
+            command_start = True
             tokens.append(";")
             i += 2 if ch == "\r" else 1
             i = skip_heredocs(i)
@@ -348,11 +357,6 @@ def _tokenize(command: str) -> list[str]:
             i += 1
             continue
         if ch in "<>":
-            if case_pattern and case_depth:
-                # `<<` in a case pattern is literal text, not a heredoc (H1).
-                buf.append(ch)
-                i += 1
-                continue
             # `2>` / `1>>`: a purely numeric buffer before a redirect is a file descriptor.
             if buf and "".join(buf).isdigit():
                 buf.clear()
@@ -373,7 +377,10 @@ def _tokenize(command: str) -> list[str]:
                     i += 1
                 op += command[start:i]
             tokens.append(op)
-            if op == "<<":
+            # In a case pattern `<<` is literal text, but still emit the
+            # operator so a later redirect target is never swallowed; just do
+            # not start a heredoc there (H1).
+            if op == "<<" and not (case_pattern and case_depth):
                 after_heredoc, heredoc_strip = True, False
             else:
                 after_heredoc, heredoc_strip = False, False
@@ -394,6 +401,8 @@ def _tokenize(command: str) -> list[str]:
                 i += 1
             tokens.append(op)
             after_heredoc, heredoc_strip = False, False
+            if not op.startswith("&>"):
+                command_start = True  # `&&` / background boundary
             continue
         if ch in "|;":
             flush()
@@ -406,6 +415,7 @@ def _tokenize(command: str) -> list[str]:
                 case_pattern = True  # `;;` starts the next case pattern
             tokens.append(op)
             after_heredoc, heredoc_strip = False, False
+            command_start = True
             continue
         buf.append(ch)
         if ch == ")" and case_pattern:
@@ -803,13 +813,13 @@ def _apply_mover(
     if idx is None:
         return running, False, False
     # A mover inside a compound command (`if`, `while`, `{ }`, `!`, `case`, …)
-    # runs conditionally/in a group the scan does not model, so the resulting
-    # cwd is unknown (fail closed).
-    for position, token in enumerate(segment):
-        if token in _SIMPLE_KEYWORDS and any(
-            _is_mover_word(t, win32, movers) for t in segment[position + 1 :]
-        ):
-            return running, True, True
+    # runs conditionally or in a group the scan does not model, so the
+    # resulting cwd is unknown (fail closed). Only a keyword in command
+    # position counts: `echo if cd` is just an `echo`.
+    if segment[idx] in _SIMPLE_KEYWORDS and any(
+        _is_mover_word(t, win32, movers) for t in segment[idx + 1 :]
+    ):
+        return running, True, True
     if "/" in segment[idx] or "\\" in segment[idx]:
         return running, False, False  # `./cd` is a subprocess: cwd unchanged
     if win32:
@@ -1138,7 +1148,11 @@ def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
             i += 1
             continue
         if expect_program:
-            if check_keywords and token in _SIMPLE_KEYWORDS:
+            if check_keywords and (
+                token in _SIMPLE_KEYWORDS or token.startswith("(")
+            ):
+                # A glued subshell `(cd …)` is a grouping in command position
+                # even though the token starts with `(`.
                 return f"shell keyword in command position: {token}"
             expect_program = False
         had_word = True

@@ -651,6 +651,22 @@ def test_s1_complex_command_naming_memory_still_denies(
     assert "protected" in reason
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(echo hi)",
+        "(cd notes; echo x > ../MEMORY.md)",
+        "cd notes && (echo x > ../MEMORY.md)",
+    ],
+)
+def test_s1_glued_subshell_mover_not_auto_allowed(
+    hws: Settings, posix: None, command: str
+) -> None:
+    # A subshell the scan does not model must never be auto-approved.
+    decision, reason = _hdecide(hws, command)
+    assert decision in ("ask", "deny"), (command, reason)
+
+
 @pytest.mark.parametrize("command", _S1_ASK)
 def test_s1_normal_mode_is_unchanged(
     hws: Settings, posix: None, command: str
@@ -695,9 +711,18 @@ def test_h1_arith_shift_is_not_a_heredoc() -> None:
 
 
 def test_h1_case_pattern_is_not_a_heredoc() -> None:
-    tokens = _tokenize("case $x in a<<b) echo hi;; esac")
-    assert "<<" not in tokens
+    # If `<<E)` started a heredoc it would swallow everything up to the `E)`
+    # line, including `rm -rf skills`. It must stay an ordinary command.
+    tokens = _tokenize("case x in a<<E)\nesac\nrm -rf skills\nE)\necho done")
+    assert "rm" in tokens and "-rf" in tokens
     assert "esac" in tokens
+
+
+def test_h1_case_word_as_argument_is_not_a_case() -> None:
+    # `case`/`in` used as ordinary arguments must not enter case-pattern mode
+    # and must not swallow the redirect target.
+    tokens = _tokenize("echo case; echo in; echo x >MEMORY.md")
+    assert ">" in tokens and "MEMORY.md" in tokens
 
 
 # --- H2: a dangling separator must not crash the scanner --------------------
@@ -843,3 +868,10 @@ def test_compound_mover_marks_cwd_unknown_and_denies(
     decision, reason = _hdecide(hws, command, mode)
     assert decision == "deny", (command, mode, reason)
     assert "protected" in reason, (command, mode, reason)
+
+
+def test_keyword_as_argument_is_not_a_compound(hws: Settings, posix: None) -> None:
+    # `cd` after an argument word (`echo if cd`) is not a compound mover.
+    for command in ("echo if cd; echo hi > out.txt", "echo done cd notes; ls"):
+        decision, reason = _hdecide(hws, command)
+        assert decision == "allow", (command, reason)
