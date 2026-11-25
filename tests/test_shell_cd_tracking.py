@@ -8,7 +8,7 @@ import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.config import PolicyConfig, Settings
-from atlas.safety.policy import _shell_path_targets, decide
+from atlas.safety.policy import _shell_path_targets, _tokenize, decide
 from atlas.tools import get_tool
 
 
@@ -259,6 +259,52 @@ def test_m2_win32_keeps_logical_cd(
         mws, "cd -P notes/link/.. && echo x > MEMORY.md", "full-auto"
     )
     assert decision == "allow", (decision, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd notes && cd ..\necho x > MEMORY.md",
+        "cd notes\necho x > ../MEMORY.md",
+        "cd notes\r\necho x > ../MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m3_newline_is_a_separator(
+    mws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason
+
+
+def test_m3_backslash_newline_is_a_continuation(mws: Settings) -> None:
+    # `cd not\<newline>es` is one word: the shell lands in notes, so the
+    # write stays inside notes and is allowed in full-auto.
+    decision, _ = _mdecide(mws, "cd not\\\nes && echo x > MEMORY.md", "full-auto")
+    assert decision == "allow"
+    # ... while a continued protected name still denies.
+    decision, reason = _mdecide(mws, "echo x > MEMO\\\nRY.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+def test_m3_quoted_newline_stays_literal() -> None:
+    assert _tokenize("echo 'a\nb' \"c\nd\"") == ["echo", "a\nb", "c\nd"]
+
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m3_heredoc_body_is_not_a_command(mws: Settings, mode: str) -> None:
+    decision, reason = _mdecide(mws, "cat <<EOF\nhello world\nEOF", mode)
+    assert decision == ("allow" if mode == "full-auto" else "ask"), reason
+
+
+def test_m3_command_after_heredoc_still_scanned(mws: Settings) -> None:
+    decision, reason = _mdecide(
+        mws, "cd notes\ncat <<EOF\nhello\nEOF\necho x > ../MEMORY.md", "full-auto"
+    )
+    assert decision == "deny", reason
+    assert "protected" in reason
 
 
 @pytest.mark.parametrize(

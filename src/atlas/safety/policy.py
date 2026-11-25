@@ -196,14 +196,57 @@ def _tokenize(command: str) -> list[str]:
     - ``\\`` escapes the next character (kept literally so ``C:\\Windows`` survives).
     - Operators (``;`` ``|`` ``&&`` ``&`` ``<`` ``>``) become their own tokens, and a
       glued redirect (``>x``, ``>>x``, ``2>x``) is split into operator + path.
+    - An unquoted newline (or ``\\r\\n``) ends the command like ``;``; a
+      backslash-newline is a line continuation (no separator). Heredoc bodies
+      (``<<DELIM`` … ``DELIM``) are skipped: they are stdin data, not commands.
     """
     tokens: list[str] = []
     buf: list[str] = []
+    after_heredoc = False  # the previous token was `<<`: next word is its delimiter
+    heredoc_strip = False  # `<<-`: ignore leading tabs when matching the delimiter
+    heredocs: list[tuple[str, bool]] = []  # recorded (delimiter, strip-tabs) pairs
 
     def flush() -> None:
+        nonlocal after_heredoc, heredoc_strip
         if buf:
-            tokens.append("".join(buf))
+            word = "".join(buf)
+            tokens.append(word)
             buf.clear()
+            if after_heredoc:
+                if word == "-" and not heredoc_strip:
+                    heredoc_strip = True  # `<<- DELIM`: the delimiter still follows
+                else:
+                    delim, strip = word, heredoc_strip
+                    if word.startswith("-") and len(word) > 1 and not heredoc_strip:
+                        strip, delim = True, word[1:]  # `<<-DELIM`
+                    heredocs.append((delim, strip))
+                    after_heredoc, heredoc_strip = False, False
+
+    def skip_heredocs(pos: int) -> int:
+        """Skip heredoc bodies starting at ``pos``; ``pos`` when unclosed."""
+        while heredocs:
+            delim, strip = heredocs[0]
+            j = pos
+            found: int | None = None
+            while True:
+                nl = command.find("\n", j)
+                line = command[j:] if nl == -1 else command[j:nl]
+                end = n if nl == -1 else nl + 1
+                if line.endswith("\r"):
+                    line = line[:-1]
+                if strip:
+                    line = line.lstrip("\t")
+                if line == delim:
+                    found = end
+                    break
+                if nl == -1:
+                    break
+                j = end
+            if found is None:
+                return pos  # unclosed: keep the rest so nothing is missed
+            heredocs.pop(0)
+            pos = found
+        return pos
 
     i, n = 0, len(command)
     while i < n:
@@ -214,8 +257,15 @@ def _tokenize(command: str) -> list[str]:
             while i < n:
                 c = command[i]
                 if c == "\\" and quote == '"' and i + 1 < n:
+                    nxt = command[i + 1]
+                    if nxt == "\n":  # line continuation inside "..."
+                        i += 2
+                        continue
+                    if nxt == "\r" and i + 2 < n and command[i + 2] == "\n":
+                        i += 3
+                        continue
                     buf.append(c)
-                    buf.append(command[i + 1])
+                    buf.append(nxt)
                     i += 2
                     continue
                 if c == quote:
@@ -225,12 +275,29 @@ def _tokenize(command: str) -> list[str]:
                 i += 1
             continue
         if ch == "\\":
+            if i + 1 < n and command[i + 1] == "\n":
+                i += 2  # line continuation: join the lines, no separator
+                continue
+            if (
+                i + 2 < n
+                and command[i + 1] == "\r"
+                and command[i + 2] == "\n"
+            ):
+                i += 3
+                continue
             buf.append(ch)
             if i + 1 < n:
                 buf.append(command[i + 1])
                 i += 2
             else:
                 i += 1
+            continue
+        if ch == "\n" or (ch == "\r" and i + 1 < n and command[i + 1] == "\n"):
+            flush()
+            after_heredoc, heredoc_strip = False, False
+            tokens.append(";")
+            i += 2 if ch == "\r" else 1
+            i = skip_heredocs(i)
             continue
         if ch.isspace():
             flush()
@@ -257,6 +324,10 @@ def _tokenize(command: str) -> list[str]:
                     i += 1
                 op += command[start:i]
             tokens.append(op)
+            if op == "<<":
+                after_heredoc, heredoc_strip = True, False
+            else:
+                after_heredoc, heredoc_strip = False, False
             continue
         if ch == "&":
             flush()
@@ -273,6 +344,7 @@ def _tokenize(command: str) -> list[str]:
                 op = "&"
                 i += 1
             tokens.append(op)
+            after_heredoc, heredoc_strip = False, False
             continue
         if ch in "|;":
             flush()
@@ -282,6 +354,7 @@ def _tokenize(command: str) -> list[str]:
                 op = "||"
                 i += 1
             tokens.append(op)
+            after_heredoc, heredoc_strip = False, False
             continue
         buf.append(ch)
         i += 1
