@@ -209,12 +209,15 @@ def build_app(
     @app.get("/api/health")
     def health(authorization: str | None = Header(default=None)) -> dict:
         require_auth(authorization)
+        from ..scheduler import describe_job
+
         return {
             "ok": True,
             "provider": settings.provider,
             "model": settings.model,
             "policy": settings.policy.mode,
             "tools": len(all_tools()),
+            "jobs": [describe_job(job) for job in settings.jobs],
         }
 
     @app.get("/api/tools")

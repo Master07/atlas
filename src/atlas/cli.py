@@ -33,6 +33,8 @@ secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS ke
 app.add_typer(secrets_app, name="secrets")
 skills_app = typer.Typer(help="Teach, list and manage skills.")
 app.add_typer(skills_app, name="skills")
+jobs_app = typer.Typer(help="List scheduled jobs.")
+app.add_typer(jobs_app, name="jobs")
 
 
 def _build(provider: str | None, model: str | None):
@@ -725,6 +727,38 @@ def telegram() -> None:
         raise typer.Exit(1)
 
 
+def _job_source(job: dict) -> str:
+    """What a job runs: its skill and inputs, or its instruction."""
+    if job["skill"] is not None:
+        inputs = " ".join(f"{k}={v}" for k, v in (job["inputs"] or {}).items())
+        return f"skill {job['skill']}" + (f" ({inputs})" if inputs else "")
+    return str(job["instruction"] or "")
+
+
+@jobs_app.command("list")
+def jobs_list() -> None:
+    """List scheduled jobs: schedule, enabled state, skill + inputs or instruction."""
+    from atlas.scheduler import describe_job
+
+    jobs = [describe_job(job) for job in load_settings().jobs]
+    if not jobs:
+        console.print("No scheduled jobs. Add a [[jobs]] entry in config.toml.")
+        return
+    table = Table(title="Scheduled jobs")
+    table.add_column("name")
+    table.add_column("cron")
+    table.add_column("enabled")
+    table.add_column("runs")
+    for job in jobs:
+        table.add_row(
+            job["name"],
+            job["cron"],
+            "yes" if job["enabled"] else "no",
+            _job_source(job),
+        )
+    console.print(table)
+
+
 @app.command()
 def schedule() -> None:
     """Run scheduled jobs and the heartbeat (blocks)."""
@@ -974,6 +1008,18 @@ def doctor() -> None:
             f"  [yellow]malformed {skill.name}/SKILL.md:[/yellow] "
             f"{escape(skill.error or '')}"
         )
+
+    from atlas.scheduler import describe_job
+
+    scheduled = [describe_job(job) for job in settings.jobs]
+    if scheduled:
+        console.print("\n[bold]Scheduled jobs[/bold]")
+        for job in scheduled:
+            state = "" if job["enabled"] else " [dim](disabled)[/dim]"
+            console.print(
+                f"  {job['name']}  {job['cron']}{state}\n"
+                f"    → {escape(_job_source(job))}"
+            )
 
     console.print("\n[bold]Providers[/bold]")
     for name, spec in PROVIDERS.items():
