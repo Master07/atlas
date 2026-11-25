@@ -33,6 +33,31 @@ def _decide(settings: Settings, command: str, mode: str) -> tuple[str, str]:
     )
 
 
+@pytest.fixture
+def mws(tmp_path: Path) -> Settings:
+    """Third-round (M1–M5) workspace: notes, a skill, MEMORY.md, notes/link→skills."""
+    ws = (tmp_path / "ws").resolve()
+    (ws / "notes").mkdir(parents=True)
+    (ws / "skills" / "a").mkdir(parents=True)
+    (ws / "skills" / "a" / "SKILL.md").write_text("s", encoding="utf-8")
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    try:
+        (ws / "notes" / "link").symlink_to(ws / "skills", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create symlinks on this host: {exc}")
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _mdecide(settings: Settings, command: str, mode: str) -> tuple[str, str]:
+    settings.policy.mode = mode
+    settings.policy.shell_allowlist = ["echo", "cd", "cat"]
+    return decide(
+        get_tool("shell_run"),
+        {"command": command, "cwd": str(settings.workspace)},
+        settings,
+    )
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -154,6 +179,42 @@ def test_n3_uppercase_cd_is_not_a_mover_on_posix(
     monkeypatch.setenv("ATLAS_PLATFORM", "linux")
     decision, reason = _decide(n3ws, "CD notes; echo x > skills/a/SKILL.md", "full-auto")
     assert decision == "deny", reason
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd notes | cat; echo x > MEMORY.md",
+        "cd notes & echo x > MEMORY.md",
+        "echo y | cd notes; echo x > MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m1_pipeline_and_background_cd_deny(
+    mws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A write inside a later pipeline part resolves against the parent cwd.
+        "cd notes | echo x > MEMORY.md",
+        # No mover in the pipeline: the parent cwd is restored, not lost.
+        "echo hi | cat; echo x > MEMORY.md",
+        "cd notes && echo hi | cat && echo x > ../MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m1_pipeline_snapshot_semantics_deny(
+    mws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
     assert "protected" in reason
 
 

@@ -326,6 +326,33 @@ def _segments(tokens: list[str]) -> list[list[str]]:
     return segments
 
 
+def _segments_with_separators(
+    tokens: list[str],
+) -> list[tuple[list[str], str | None, str | None]]:
+    """Split tokens into ``(segment, separator-before, separator-after)`` triples.
+
+    Empty segments (from leading or doubled separators) are dropped like in
+    :func:`_segments`, but a ``|`` or ``&`` next to a surviving segment is still
+    reported, so the cwd scan can tell subshell parts (pipeline parts, ``&``
+    jobs) from sequential ones. When separators run together, the closest one
+    wins on each side.
+    """
+    triples: list[tuple[list[str], str | None, str | None]] = []
+    current: list[str] = []
+    before: str | None = None
+    for token in tokens:
+        if _is_separator(token):
+            if current:
+                triples.append((current, before, token))
+                current = []
+            before = token
+            continue
+        current.append(token)
+    if current:
+        triples.append((current, before, None))
+    return triples
+
+
 def _program_index(tokens: list[str]) -> int | None:
     """Index of the program each segment runs, skipping fd redirect targets and wrappers."""
     i, n = 0, len(tokens)
@@ -476,6 +503,138 @@ def _cd_target_unresolvable(target: str, win32: bool) -> bool:
     return win32 and "%" in target
 
 
+def _scan_segment_tokens(
+    segment: list[str],
+    running: str | Path,
+    unknown: bool,
+    targets: list[Path],
+    unknown_tokens: list[str],
+) -> None:
+    """Resolve one segment's path tokens against ``running`` (or mark unknown)."""
+    for token in segment:
+        if (
+            not token
+            or _is_operator(token)
+            or _is_redirect(token)
+            or token.startswith("-")
+            or _ENV_ASSIGN.match(token)
+        ):
+            continue
+        if unknown and not _is_absolute_token(token):
+            unknown_tokens.append(token)
+            continue
+        for candidate in _expand_glob(token, running):
+            path = _resolve_token(candidate, running)
+            if path is not None:
+                targets.append(path)
+
+
+def _apply_mover(
+    segment: list[str], running: str | Path, win32: bool, movers: frozenset[str]
+) -> tuple[str | Path, bool, bool]:
+    """Apply one segment's cwd mover: ``(running, became_unknown, mover_seen)``.
+
+    ``mover_seen`` is True when the segment runs a cwd-moving builtin in this
+    shell (a path like `./cd` is a subprocess, not a mover). ``running`` only
+    changes on a successful move to an existing directory.
+    """
+    idx = _program_index(segment)
+    if idx is None:
+        return running, False, False
+    if "/" in segment[idx] or "\\" in segment[idx]:
+        return running, False, False  # `./cd` is a subprocess: cwd unchanged
+    if win32:
+        program = _program_name(segment[idx])
+    else:
+        # POSIX shells are case-sensitive: `CD` is not the `cd` builtin
+        # (and `cd.exe` would be a subprocess, which cannot move the cwd).
+        program = os.path.basename(segment[idx])
+    if program not in movers:
+        return running, False, False
+    if any(_program_name(t) in _WRAPPERS for t in segment[:idx]):
+        # `command cd` moves but `env cd` does not; fail closed instead of
+        # guessing which wrapper runs.
+        return running, True, True
+    if program in _CWD_STACK_POPS:
+        return running, True, True
+    target = _cd_target(segment, idx, win32)
+    if target is None or _cd_target_unresolvable(target, win32):
+        return running, True, True
+    if _WINDOWS_ABS.match(target):
+        return target, False, True  # drive/UNC: lexical (unprobeable off Windows)
+    probe = Path(os.path.expanduser(target))
+    if not probe.is_absolute():
+        probe = Path(running) / target
+    try:
+        exists = probe.is_dir()
+    except OSError:
+        return running, True, True
+    if not exists:
+        return running, True, True
+    # Collapsed lexically (no symlink resolution): POSIX `cd` is logical
+    # by default, so `cd link && cd ..` lands back in the parent even
+    # when `link` points elsewhere; file tokens still resolve physically.
+    return Path(os.path.normpath(probe)), False, True
+
+
+def _process_clause(
+    clause: list[tuple[list[str], str | None, str | None]],
+    running: str | Path,
+    unknown: bool,
+    background: bool,
+    targets: list[Path],
+    unknown_tokens: list[str],
+    win32: bool,
+    movers: frozenset[str],
+) -> tuple[str | Path, bool]:
+    """Scan one clause (segments joined by ``|``/``&&``/``||``).
+
+    Sequential parts propagate the running cwd; each pipeline group instead
+    resolves its parts against a snapshot taken when the group starts, and a
+    mover anywhere inside the group leaves the cwd unknown afterwards — the
+    last part runs in the parent under zsh but in a subshell under bash/dash,
+    so the parent cwd is unmodellable. A background (``&``) clause runs wholly
+    in a subshell: movers inside it propagate within the clause (so an
+    in-job write still resolves) but the parent cwd is restored afterwards,
+    or marked unknown when a mover ran inside.
+    """
+    local = running
+    local_unknown = unknown
+    subshell_mover = False
+    k, n = 0, len(clause)
+    while k < n:
+        segment, before, after = clause[k]
+        if before == "|" or after == "|":
+            end = k
+            while end + 1 < n and clause[end][2] == "|":
+                end += 1
+            snapshot = local
+            for p in range(k, end + 1):
+                part = clause[p][0]
+                _scan_segment_tokens(
+                    part, snapshot, local_unknown, targets, unknown_tokens
+                )
+                if local_unknown:
+                    continue
+                _, _, seen = _apply_mover(part, snapshot, win32, movers)
+                subshell_mover = subshell_mover or seen
+            if subshell_mover and not local_unknown:
+                local_unknown = True
+            k = end + 1
+            continue
+        _scan_segment_tokens(segment, local, local_unknown, targets, unknown_tokens)
+        if not local_unknown:
+            local, failed, seen = _apply_mover(segment, local, win32, movers)
+            if background:
+                subshell_mover = subshell_mover or seen
+            if failed:
+                local_unknown = True
+        k += 1
+    if background:
+        return running, unknown or subshell_mover
+    return local, local_unknown
+
+
 def _scan_shell_paths(
     command: str, cwd: str | Path | None = None
 ) -> tuple[list[Path], list[str]]:
@@ -492,6 +651,12 @@ def _scan_shell_paths(
     resolve exactly. Drive/UNC targets (`cd D:\\x`) cannot be probed from
     another platform, so they update the running cwd lexically.
 
+    Pipeline parts and `&` jobs run in a subshell: a mover inside one never
+    moves the parent cwd, and when a mover ran inside, the parent cwd is
+    unknown afterwards (the last pipeline part runs in the parent under zsh
+    but in a subshell under bash/dash). A clause with no mover restores the
+    parent cwd unchanged.
+
     Best-effort like all shell scanning: it assumes an existing literal
     target still exists when the command runs (a failed mover followed by `;`
     runs the rest in the old cwd), and a mover hidden behind a wrapper
@@ -505,68 +670,25 @@ def _scan_shell_paths(
     unknown = False
     targets: list[Path] = []
     unknown_tokens: list[str] = []
-    for segment in _segments(_tokenize(command)):
-        for token in segment:
-            if (
-                not token
-                or _is_operator(token)
-                or _is_redirect(token)
-                or token.startswith("-")
-                or _ENV_ASSIGN.match(token)
-            ):
-                continue
-            if unknown and not _is_absolute_token(token):
-                unknown_tokens.append(token)
-                continue
-            for candidate in _expand_glob(token, running):
-                path = _resolve_token(candidate, running)
-                if path is not None:
-                    targets.append(path)
-        if unknown:
-            continue
-        idx = _program_index(segment)
-        if idx is None:
-            continue
-        if "/" in segment[idx] or "\\" in segment[idx]:
-            continue  # `./cd` is a subprocess, not the builtin: cwd unchanged
-        if win32:
-            program = _program_name(segment[idx])
-        else:
-            # POSIX shells are case-sensitive: `CD` is not the `cd` builtin
-            # (and `cd.exe` would be a subprocess, which cannot move the cwd).
-            program = os.path.basename(segment[idx])
-        if program not in movers:
-            continue
-        if any(_program_name(t) in _WRAPPERS for t in segment[:idx]):
-            # `command cd` moves but `env cd` does not; fail closed instead of
-            # guessing which wrapper runs.
-            unknown = True
-            continue
-        if program in _CWD_STACK_POPS:
-            unknown = True
-            continue
-        target = _cd_target(segment, idx, win32)
-        if target is None or _cd_target_unresolvable(target, win32):
-            unknown = True
-            continue
-        if _WINDOWS_ABS.match(target):
-            running = target  # drive/UNC: lexical (unprobeable off Windows)
-            continue
-        probe = Path(os.path.expanduser(target))
-        if not probe.is_absolute():
-            probe = Path(running) / target
-        try:
-            exists = probe.is_dir()
-        except OSError:
-            unknown = True
-            continue
-        if not exists:
-            unknown = True
-            continue
-        # Collapsed lexically (no symlink resolution): POSIX `cd` is logical
-        # by default, so `cd link && cd ..` lands back in the parent even
-        # when `link` points elsewhere; file tokens still resolve physically.
-        running = Path(os.path.normpath(probe))
+    triples = _segments_with_separators(_tokenize(command))
+    idx, total = 0, len(triples)
+    while idx < total:
+        # One clause: segments joined by `|`/`&&`/`||`; `;` and `&` end it.
+        end = idx
+        while end < total and triples[end][2] in ("|", "&&", "||"):
+            end += 1
+        background = triples[end][2] == "&"
+        running, unknown = _process_clause(
+            triples[idx : end + 1],
+            running,
+            unknown,
+            background,
+            targets,
+            unknown_tokens,
+            win32,
+            movers,
+        )
+        idx = end + 1
     return targets, unknown_tokens
 
 
