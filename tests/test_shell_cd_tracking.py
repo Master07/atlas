@@ -8,7 +8,7 @@ import pytest
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.config import PolicyConfig, Settings
-from atlas.safety.policy import _shell_path_targets, _tokenize, decide
+from atlas.safety.policy import _scan_shell_paths, _shell_path_targets, _tokenize, decide
 from atlas.tools import get_tool
 
 
@@ -672,3 +672,22 @@ def test_h1_case_pattern_is_not_a_heredoc() -> None:
     tokens = _tokenize("case $x in a<<b) echo hi;; esac")
     assert "<<" not in tokens
     assert "esac" in tokens
+
+
+# --- H2: a dangling separator must not crash the scanner --------------------
+
+@pytest.mark.parametrize("command", ["cd notes &&", "cd notes ||", "echo hi |"])
+def test_h2_dangling_separator_asks_in_full_auto(
+    hws: Settings, command: str
+) -> None:
+    decision, reason = _hdecide(hws, command)
+    assert decision == "ask", (command, reason)
+    assert "too complex" in reason, (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command", ["cd notes &&", "cd notes ||", "echo hi |", "&& cd notes", "| cat"]
+)
+def test_h2_scan_never_raises(command: str) -> None:
+    # The scan used to index `triples[end]` past the end on a trailing operator.
+    _scan_shell_paths(command, Path.cwd())
