@@ -485,6 +485,23 @@ def _is_absolute_token(token: str) -> bool:
     return os.path.isabs(token) or bool(_WINDOWS_ABS.match(token))
 
 
+def _is_cwd_independent(token: str) -> bool:
+    """True when a token resolves without knowing the shell cwd.
+
+    Absolute paths, `~`-anchored paths (but not the cwd-tracking `~+`/`~-`),
+    and `$HOME`/`${HOME}`-anchored paths all resolve exactly even while the
+    running cwd is unknown, so they are checked against the deny list and the
+    protected paths instead of going to the unknown branch.
+    """
+    if _is_absolute_token(token):
+        return True
+    if token.startswith("~") and not token.startswith(("~+", "~-")):
+        return True
+    if token in ("$HOME", "${HOME}"):
+        return True
+    return token.startswith(("$HOME/", "$HOME\\", "${HOME}/", "${HOME}\\"))
+
+
 # `$PWD`/`${PWD}` track the shell's cwd; `$OLDPWD`/`${OLDPWD}` track the
 # directory before the last `cd`. The trailing guard keeps `$PWDX`/`$OLDPWD2`
 # (different variables) from matching.
@@ -661,7 +678,7 @@ def _scan_segment_tokens(
             or _ENV_ASSIGN.match(token)
         ):
             continue
-        if unknown and not _is_absolute_token(token):
+        if unknown and not _is_cwd_independent(token):
             unknown_tokens.append(token)
             continue
         if _substitute_cwd_refs(token, running, prev) is None:
@@ -810,9 +827,11 @@ def _scan_shell_paths(
     `$(…)`, a backtick, `-`, `popd`, a glob) — or a literal target that does
     not exist yet, which may still exist when the command runs (`mkdir -p sub
     && cd sub …`) — leaves every later relative token unknown: the caller
-    caps those at ask and denies protected basenames. Absolute tokens always
-    resolve exactly. Drive/UNC targets (`cd D:\\x`) cannot be probed from
-    another platform, so they update the running cwd lexically.
+    caps those at ask and denies protected basenames. Tokens that do not
+    depend on the cwd (absolute paths, `~`/`$HOME`-anchored ones) always
+    resolve exactly, even while the cwd is unknown. Drive/UNC targets
+    (`cd D:\\x`) cannot be probed from another platform, so they update the
+    running cwd lexically.
 
     Pipeline parts and `&` jobs run in a subshell: a mover inside one never
     moves the parent cwd, and when a mover ran inside, the parent cwd is

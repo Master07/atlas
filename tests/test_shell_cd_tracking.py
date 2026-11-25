@@ -340,6 +340,64 @@ def test_m4_pwd_glob_expands_against_the_running_cwd(mws: Settings) -> None:
     assert "protected" in reason
 
 
+@pytest.fixture
+def mhome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd $X && echo x > ~/.ssh/authorized_keys",
+        "cd $X && echo x > $HOME/.aws/credentials",
+        "cd $X && echo x > ${HOME}/.aws/credentials",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m5_deny_list_holds_while_cwd_unknown(
+    mws: Settings, mhome: Path, command: str, mode: str
+) -> None:
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "deny list" in reason
+
+
+def test_m5_absolute_deny_path_holds_while_cwd_unknown(
+    mws: Settings, mhome: Path
+) -> None:
+    command = f"cd $X && echo x > {mhome}/.ssh/authorized_keys"
+    for mode in ("normal", "full-auto"):
+        decision, reason = _mdecide(mws, command, mode)
+        assert decision == "deny", (mode, reason)
+        assert "deny list" in reason
+
+
+def test_m5_cwd_dependent_refs_stay_unknown(
+    mws: Settings, mhome: Path
+) -> None:
+    # `~+` and `$PWD` track the cwd, so they are unknown like any relative token.
+    for command in ("cd $X && echo x > ~+/out.txt", "cd $X && echo x > $PWD/out.txt"):
+        decision, _ = _mdecide(mws, command, "full-auto")
+        assert decision == "ask", command
+
+
+def test_m5_clean_home_path_resolves_exactly(mws: Settings, mhome: Path) -> None:
+    # The home-anchored token resolves exactly (it is a target, not unknown),
+    # and a clean one never denies: the ask below comes from the relative
+    # sibling tokens (`echo`, `x`), not from the home path.
+    targets = _shell_path_targets(
+        "cd $X && echo x > ~/notes-clean.txt", mws.workspace
+    )
+    assert any(
+        t.name == "notes-clean.txt" and mhome.name in t.parts for t in targets
+    ), [str(t) for t in targets]
+    decision, _ = _mdecide(mws, "cd $X && echo x > ~/notes-clean.txt", "full-auto")
+    assert decision == "ask"
+
+
 @pytest.mark.parametrize(
     "command",
     [
