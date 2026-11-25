@@ -796,3 +796,24 @@ def test_h6_cd_physical_loop_never_raises(hws: Settings) -> None:
     for command in ("cd -P loop_a/.. && echo x > out.txt", "cd loop_a && echo hi"):
         decision, _ = _hdecide(hws, command)
         assert decision in ("ask", "deny"), (command, decision)
+
+
+# --- Compound movers: a `cd` inside `if`/`while`/`{}`/`!`/`case` is unknown --
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "if cd notes; then echo x > ../MEMORY.md; fi",
+        "while cd notes; do echo x > ../MEMORY.md; done",
+        "{ cd notes; }; echo x > ../MEMORY.md",
+        "! cd notes; echo x > ../MEMORY.md",
+        "case x in a) cd notes;; esac; echo x > ../MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_compound_mover_marks_cwd_unknown_and_denies(
+    hws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _hdecide(hws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason, (command, mode, reason)

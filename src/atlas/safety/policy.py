@@ -774,6 +774,22 @@ def _scan_segment_tokens(
                 unknown_tokens.append(candidate)
 
 
+def _is_mover_word(token: str, win32: bool, movers: frozenset[str]) -> bool:
+    """True when ``token`` names a cwd-moving builtin (not a path or flag)."""
+    if (
+        not token
+        or _is_operator(token)
+        or _is_redirect(token)
+        or token.startswith("-")
+        or _ENV_ASSIGN.match(token)
+    ):
+        return False
+    if "/" in token or "\\" in token:
+        return False
+    program = _program_name(token) if win32 else os.path.basename(token)
+    return program in movers
+
+
 def _apply_mover(
     segment: list[str], running: str | Path, win32: bool, movers: frozenset[str]
 ) -> tuple[str | Path, bool, bool]:
@@ -786,6 +802,14 @@ def _apply_mover(
     idx = _program_index(segment)
     if idx is None:
         return running, False, False
+    # A mover inside a compound command (`if`, `while`, `{ }`, `!`, `case`, …)
+    # runs conditionally/in a group the scan does not model, so the resulting
+    # cwd is unknown (fail closed).
+    for position, token in enumerate(segment):
+        if token in _SIMPLE_KEYWORDS and any(
+            _is_mover_word(t, win32, movers) for t in segment[position + 1 :]
+        ):
+            return running, True, True
     if "/" in segment[idx] or "\\" in segment[idx]:
         return running, False, False  # `./cd` is a subprocess: cwd unchanged
     if win32:
