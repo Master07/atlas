@@ -862,7 +862,8 @@ def _scan_shell_paths(
         end = idx
         while end < total and triples[end][2] in ("|", "&&", "||"):
             end += 1
-        background = triples[end][2] == "&"
+        # A dangling operator leaves `end == total`; guard the index (H2).
+        background = end < total and triples[end][2] == "&"
         running, prev, unknown = _process_clause(
             triples[idx : end + 1],
             running,
@@ -888,6 +889,164 @@ def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Pat
     here — ``decide()`` handles them via the full scan.
     """
     return _scan_shell_paths(command, cwd)[0]
+
+
+# S1: full-auto may only auto-approve shell commands the scanner can model
+# completely. These are the constructs it cannot model; where any appears
+# outside single quotes the command is "complex" and is capped at ask.
+_SIMPLE_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "for",
+        "while",
+        "until",
+        "do",
+        "done",
+        "case",
+        "esac",
+        "select",
+        "function",
+        "coproc",
+        "time",
+        "!",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[[",
+    }
+)
+
+
+def _simple_char_reason(command: str, win32: bool) -> str | None:
+    """First non-simple construct in ``command`` from a raw character scan.
+
+    Only single quotes suppress expansion; double quotes still expand ``$``
+    and backticks, so those constructs are reported there too. Under ``win32``
+    the PowerShell/cmd spellings are used instead (backtick escapes, ``$(`` /
+    ``@(`` subexpressions, ``{``/``}`` script blocks, here-strings, comments).
+    """
+    i, n = 0, len(command)
+    at_word_start = True
+    while i < n:
+        ch = command[i]
+        if win32:
+            if ch in "\n\r":
+                return "newline"
+            if ch == "`":
+                return "backtick escape"
+            if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                return "command substitution"
+            if ch == "@" and i + 1 < n and command[i + 1] in "'\"":
+                return "here-string"
+            if ch == "@" and i + 1 < n and command[i + 1] == "(":
+                return "array subexpression"
+            if ch in "{}":
+                return "script block"
+            if ch == "#":
+                return "comment"
+            if ch == "<" and i + 1 < n and command[i + 1] == "#":
+                return "comment"
+            i += 1
+            continue
+        if ch == "'":
+            j = command.find("'", i + 1)
+            i = n if j == -1 else j + 1
+            at_word_start = False
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                d = command[i]
+                if d == "\\":
+                    if i + 1 < n and command[i + 1] in "\n\r":
+                        return "line continuation"
+                    i += 2
+                    continue
+                if d == '"':
+                    i += 1
+                    break
+                if d in "\n\r":
+                    return "newline"
+                if d == "`":
+                    return "backtick"
+                if d == "$" and i + 1 < n and command[i + 1] in "{(":
+                    return "parameter/command expansion"
+                i += 1
+            at_word_start = False
+            continue
+        if ch == "\\":
+            if i + 1 < n and command[i + 1] in "\n\r":
+                return "line continuation"
+            i += 2
+            at_word_start = False
+            continue
+        if ch in "\n\r":
+            return "newline"
+        if ch == "#" and at_word_start:
+            return "comment"
+        if ch == "`":
+            return "backtick"
+        if ch == "$" and i + 1 < n and command[i + 1] in "{(":
+            return "parameter/command expansion"
+        if ch in "<>" and i + 1 < n and command[i + 1] == "(":
+            return "process substitution"
+        if ch == "<" and i + 1 < n and command[i + 1] == "<":
+            return "heredoc/here-string"
+        if ch == "~" and i + 1 < n and (
+            command[i + 1] in "+-" or command[i + 1].isdigit()
+        ):
+            return "tilde expansion"
+        at_word_start = ch.isspace() or ch in "|&;()<>"
+        i += 1
+    return None
+
+
+def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
+    """Keyword-in-command-position and dangling-separator checks on tokens."""
+    expect_program = True
+    had_word = False
+    last_sep = False
+    i, n = 0, len(tokens)
+    while i < n:
+        token = tokens[i]
+        last_sep = False
+        if _is_separator(token):
+            if not had_word:
+                return "separator with an empty command before it"
+            had_word = False
+            expect_program = True
+            last_sep = True
+            i += 1
+            continue
+        if _is_redirect(token):
+            i += 1 if _redirect_is_dup(token) else 2
+            continue
+        if token and _ENV_ASSIGN.match(token):
+            i += 1
+            continue
+        if expect_program:
+            if check_keywords and token in _SIMPLE_KEYWORDS:
+                return f"shell keyword in command position: {token}"
+            expect_program = False
+        had_word = True
+        i += 1
+    if last_sep:
+        return "separator with no command after it"
+    return None
+
+
+def _shell_is_simple(command: str, platform: str) -> str | None:
+    """None when the scanner can model ``command`` completely, else a reason (S1)."""
+    win32 = platform == "win32"
+    reason = _simple_char_reason(command, win32)
+    if reason is not None:
+        return reason
+    return _simple_token_reason(_tokenize(command), check_keywords=not win32)
 
 
 def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> bool:
@@ -963,9 +1122,12 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
     roots = settings.allowed_roots()
     shell_unknown = False
+    shell_complex = ""
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
+        # S1: only fully-modelled commands may be auto-approved below.
+        shell_complex = _shell_is_simple(command, platform.name) or ""
         label = platform.dangerous_shell_match(command)
         if label:
             return "deny", f"blocked dangerous command: {label}"
@@ -1039,11 +1201,17 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     if folder_modes and targets and tool.risk == "confirm":
         modes = [_folder_mode(target, folder_modes) for target in targets]
         if all(mode == "auto" for mode in modes):
+            if tool.name == "shell_run" and shell_complex:
+                return "ask", (
+                    "shell command too complex to auto-approve: " + shell_complex
+                )
             return "allow", "folder policy auto-approves"
         if "ask" in modes:
             return "ask", "folder policy requires confirmation"
 
     if mode == "full-auto" or tool.name in settings.policy.auto_approve:
+        if tool.name == "shell_run" and shell_complex:
+            return "ask", f"shell command too complex to auto-approve: {shell_complex}"
         return "allow", "auto-approved"
 
     if tool.risk == "confirm":

@@ -280,9 +280,9 @@ def test_m3_newline_is_a_separator(
 
 def test_m3_backslash_newline_is_a_continuation(mws: Settings) -> None:
     # `cd not\<newline>es` is one word: the shell lands in notes, so the
-    # write stays inside notes and is allowed in full-auto.
+    # write stays inside notes. S1 caps the line continuation at ask though.
     decision, _ = _mdecide(mws, "cd not\\\nes && echo x > MEMORY.md", "full-auto")
-    assert decision == "allow"
+    assert decision == "ask"
     # ... while a continued protected name still denies.
     decision, reason = _mdecide(mws, "echo x > MEMO\\\nRY.md", "full-auto")
     assert decision == "deny", reason
@@ -295,8 +295,10 @@ def test_m3_quoted_newline_stays_literal() -> None:
 
 @pytest.mark.parametrize("mode", ["normal", "full-auto"])
 def test_m3_heredoc_body_is_not_a_command(mws: Settings, mode: str) -> None:
+    # A heredoc is data, but S1 treats `<<` as too complex to auto-approve:
+    # full-auto now asks instead of allowing.
     decision, reason = _mdecide(mws, "cat <<EOF\nhello world\nEOF", mode)
-    assert decision == ("allow" if mode == "full-auto" else "ask"), reason
+    assert decision == "ask", reason
 
 
 def test_m3_command_after_heredoc_still_scanned(mws: Settings) -> None:
@@ -432,3 +434,201 @@ def test_n3_cd_dotdot_after_symlink_is_logical(
     decision, reason = _decide(n3ws, "cd link && cd .. && echo x > MEMORY.md", "full-auto")
     assert decision == "deny", reason
     assert "protected" in reason
+
+
+# --- S1: full-auto only auto-approves commands the scanner can model ---------
+
+_S1_ALLOWLIST = [
+    "echo",
+    "cd",
+    "cat",
+    "rm",
+    "git",
+    "ls",
+    "true",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "fi",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "case",
+    "esac",
+    "select",
+    "function",
+    "coproc",
+    "time",
+    "!",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[[",
+]
+
+
+@pytest.fixture
+def hws(tmp_path: Path) -> Settings:
+    """S1/H workspace: ws/notes, ws/skills/a/SKILL.md, ws/MEMORY.md."""
+    ws = (tmp_path / "ws").resolve()
+    (ws / "notes").mkdir(parents=True)
+    (ws / "skills" / "a").mkdir(parents=True)
+    (ws / "skills" / "a" / "SKILL.md").write_text("s", encoding="utf-8")
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    (ws / "README.md").write_text("r", encoding="utf-8")
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _hdecide(settings: Settings, command: str, mode: str = "full-auto") -> tuple[str, str]:
+    settings.policy.mode = mode
+    settings.policy.shell_allowlist = _S1_ALLOWLIST
+    return decide(
+        get_tool("shell_run"),
+        {"command": command, "cwd": str(settings.workspace)},
+        settings,
+    )
+
+
+_S1_ASK = [
+    "echo a\necho b",  # newline
+    "echo a\rb",  # lone carriage return
+    "echo a \\\necho b",  # backslash-newline continuation
+    "echo hi # a note",  # comment
+    "cat <<EOF\nhello\nEOF",  # heredoc
+    "cat <<< hello",  # here-string
+    "echo ${PWD}",  # parameter expansion
+    "echo ~+",  # cwd tilde form
+    "echo ~-",
+    "echo ~1",
+    "if true; then echo hi; fi",
+    "for i in a; do echo hi; done",
+    "while true; do echo hi; done",
+    "until false; do echo hi; done",
+    "case x in a) echo hi;; esac",
+    "select x in a; do echo hi; done",
+    "function f { echo hi; }",
+    "coproc echo hi",
+    "time echo hi",
+    "! echo hi",
+    "{ echo hi; }",
+    "( echo hi )",
+    "[[ -f x ]]",
+    "cd notes &&",  # dangling separator
+    "cd notes ||",
+    "echo hi |",
+    "&& echo hi",  # empty command before separator
+    "| cat",
+]
+
+
+@pytest.mark.parametrize("command", _S1_ASK)
+def test_s1_complex_commands_ask_in_full_auto(hws: Settings, command: str) -> None:
+    decision, _ = _hdecide(hws, command)
+    assert decision == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command, fragment",
+    [
+        ("echo a\necho b", "newline"),
+        ("echo hi # a note", "comment"),
+        ("cat <<EOF\nhello\nEOF", "heredoc"),
+        ("cat <<< hello", "here-string"),
+        ("echo ${PWD}", "parameter"),
+        ("if true; then echo hi; fi", "keyword"),
+        ("cd notes &&", "separator"),
+    ],
+)
+def test_s1_reason_names_the_construct(
+    hws: Settings, command: str, fragment: str
+) -> None:
+    decision, reason = _hdecide(hws, command)
+    assert decision == "ask", (command, reason)
+    assert "too complex" in reason, (command, reason)
+    assert fragment in reason, (command, reason)
+
+
+# `$(`/backtick/process substitution already hard-deny under an allowlist; S1
+# must not upgrade those to ask.
+_S1_DENY_SUBST = [
+    "echo $(id)",
+    "echo `id`",
+    "cat <(echo hi)",
+    "cat >(echo hi)",
+]
+
+
+@pytest.mark.parametrize("command", _S1_DENY_SUBST)
+def test_s1_substitution_stays_deny(hws: Settings, command: str) -> None:
+    decision, _ = _hdecide(hws, command)
+    assert decision == "deny", command
+
+
+_S1_WIN32_ASK = [
+    "echo a\necho b",
+    "echo {1}",
+    "echo }",
+    "echo @(1)",
+    "echo @'x'",
+    'echo @"x"',
+    "echo # hi",
+    "echo <# hi #>",
+]
+
+
+@pytest.mark.parametrize("command", _S1_WIN32_ASK)
+def test_s1_win32_complex_commands_ask_in_full_auto(
+    hws: Settings, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    decision, reason = _hdecide(hws, command)
+    assert decision == "ask", (command, reason)
+    assert "too complex" in reason, (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo $(Get-Item)",  # command substitution (deny via allowlist guard)
+        "echo a`b",  # backtick escape
+    ],
+)
+def test_s1_win32_substitution_stays_non_allow(
+    hws: Settings, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    decision, _ = _hdecide(hws, command)
+    assert decision == "deny", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd notes && cat ../README.md",
+        "git status",
+        "cd notes | cat",
+        "ls -la notes",
+    ],
+)
+def test_s1_simple_commands_still_allow_in_full_auto(
+    hws: Settings, command: str
+) -> None:
+    decision, reason = _hdecide(hws, command)
+    assert decision == "allow", (command, reason)
+
+
+def test_s1_complex_command_naming_memory_still_denies(hws: Settings) -> None:
+    decision, reason = _hdecide(hws, "cd notes && echo x > ../MEMORY.md # note")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize("command", _S1_ASK)
+def test_s1_normal_mode_is_unchanged(hws: Settings, command: str) -> None:
+    # Anything that asked before still asks; the complex reason is not needed.
+    decision, _ = _hdecide(hws, command, mode="normal")
+    assert decision in ("ask", "deny"), command
