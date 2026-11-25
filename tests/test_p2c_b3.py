@@ -1,0 +1,222 @@
+"""B3: Windows names — NTFS streams, 8.3 short names, rejected paths stay unknown."""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+
+import atlas.tools  # noqa: F401  (registers tools)
+from atlas.config import Settings
+from atlas.platform.base import _expand_short_name
+from atlas.safety.policy import (
+    _matches_protected_name,
+    _scan_shell_paths,
+    _short_stem,
+    _strip_ntfs_stream,
+    _win83_protected_hit,
+    decide,
+)
+from atlas.tools import get_tool
+
+
+@pytest.fixture
+def bws(tmp_path: Path) -> Settings:
+    ws = (tmp_path / "ws").resolve()
+    (ws / "notes").mkdir(parents=True)
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    (ws / "README.md").write_text("r", encoding="utf-8")
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _decide(settings: Settings, command: str) -> tuple[str, str]:
+    settings.policy.mode = "full-auto"
+    settings.policy.shell_allowlist = [
+        "echo", "cat", "cd", "tee", "rm", "sh", "bash",
+    ]
+    return decide(
+        get_tool("shell_run"),
+        {"command": command, "cwd": str(settings.workspace)},
+        settings,
+    )
+
+
+@pytest.fixture
+def win32(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+
+
+# --- _strip_ntfs_stream ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "token, expected",
+    [
+        ("MEMORY.md:secret", "MEMORY.md"),
+        ("MEMORY.md:secret:$DATA", "MEMORY.md"),
+        ("notes\\MEMORY.md:s", "notes\\MEMORY.md"),
+        ("C:\\ws\\MEMORY.md:secret", "C:\\ws\\MEMORY.md"),
+        ("C:MEMORY.md:secret", "C:MEMORY.md"),
+        ("C:\\ws\\file.txt", "C:\\ws\\file.txt"),  # drive colon is not a stream
+        ("C:", "C:"),
+        ("\\\\server\\share\\a.txt:s", "\\\\server\\share\\a.txt"),
+        ("plain", "plain"),
+        (":foo", ""),
+    ],
+)
+def test_strip_ntfs_stream(token: str, expected: str) -> None:
+    assert _strip_ntfs_stream(token) == expected
+
+
+# --- _short_stem ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "component, expected",
+    [
+        ("MEMOR~1.MD", "MEMOR"),
+        ("MEMORY~12", "MEMORY"),
+        ("A~1", "A"),
+        ("SOUL.m~1", "SOUL.m"),
+        ("MEMOR~1foo", "MEMOR"),
+        ("plain.txt", None),
+        ("~1", None),  # needs 1+ chars before the ~
+        ("ABCDEFG~1", None),  # 7 chars: not 8.3 shape
+        ("no-tilde-9", None),
+    ],
+)
+def test_short_stem(component: str, expected: str | None) -> None:
+    assert _short_stem(component) == expected
+
+
+# --- _win83_protected_hit -------------------------------------------------
+
+
+_NAMES = {"MEMORY.md", "skills", "scope.txt"}
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("MEMOR~1.MD", "MEMOR~1.MD"),
+        ("sub\\memory~2.md", "memory~2.md"),
+        ("sub/MEMORY~1.MDXX", "MEMORY~1.MDXX"),
+        ("FOO~1.TXT", None),
+        ("report~2.txt", None),
+        ("MEMORY.md", None),  # exact names are for the resolved-path check
+        ("plain", None),
+    ],
+)
+def test_win83_protected_hit(text: str, expected: str | None) -> None:
+    assert _win83_protected_hit(text, _NAMES) == expected
+
+
+# --- decide(): deny under win32 -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat MEMORY.md:secret",
+        "echo x > MEMORY.md:notes",
+        "echo x > MEMORY.md:secret:$DATA",
+        "cat MEMOR~1.MD",
+        "cat memory~1.md",  # case-insensitive stem match
+        "echo x > MEMORY~1.MD",
+        "cat notes\\MEMOR~1.MD",
+        "cat SCOPE~1.TXT",
+        "cat MEMOR~1.MDXX",  # normaliser accepts it; the 8.3 rule still denies
+        "cat C:\\work\\MEMOR~1.MD",
+        "sh -c 'cat MEMOR~1.MD'",  # nested inline script
+    ],
+)
+def test_win32_names_deny(bws: Settings, win32: None, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason.lower() or "short name" in reason.lower(), reason
+
+
+# --- decide(): rejected but not protected → unknown (ask), not dropped ----
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes.txt:secret",
+        "echo x > out.txt:stream",
+        "cat FOO~1.TXT",
+    ],
+)
+def test_win32_rejected_paths_are_unknown(bws: Settings, win32: None, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "ask", (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes.txt:secret",
+        "cat FOO~1.TXT",
+    ],
+)
+def test_scan_reports_rejected_as_unknown(
+    bws: Settings, win32: None, command: str
+) -> None:
+    rejected = command.rsplit(" ", 1)[1]
+    targets, unknown = _scan_shell_paths(command, str(bws.workspace))
+    assert unknown == [rejected], (targets, unknown)
+    assert all(target.name != rejected for target in targets)
+
+
+# --- POSIX shells are unaffected -------------------------------------------
+
+
+def test_posix_stream_suffix_is_a_plain_filename(bws: Settings) -> None:
+    # A colon is an ordinary filename character on POSIX: `MEMORY.md:secret`
+    # is a distinct file, not a stream of MEMORY.md, so it stays allowed.
+    decision, reason = _decide(bws, "cat MEMORY.md:secret")
+    assert decision == "allow", reason
+
+
+def test_posix_short_name_shape_stays_unresolved(bws: Settings) -> None:
+    # Unchanged by B3: `~1` already trips the tilde-expansion guard, so the
+    # command is ask at most on POSIX — never allowed, never denied.
+    decision, reason = _decide(bws, "cat MEMOR~1.MD")
+    assert decision == "ask", reason
+    assert "tilde" in reason, reason
+
+
+def test_unknown_token_matcher_is_platform_gated() -> None:
+    names = {"MEMORY.md"}
+    assert _matches_protected_name("MEMORY.md:secret", names, True, win32=True)
+    assert not _matches_protected_name("MEMORY.md:secret", names, True)
+    assert _matches_protected_name("MEMOR~1.MD", names, True, win32=True)
+    assert not _matches_protected_name("MEMOR~1.MD", names, True)
+
+
+# --- GetLongPathNameW: lazy import, real-host resolution --------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="resolves on a real Windows host")
+def test_expand_short_name_is_noop_off_windows() -> None:
+    assert _expand_short_name("C:\\PROGRA~1\\x") == "C:\\PROGRA~1\\x"
+
+
+def test_ctypes_import_is_lazy() -> None:
+    import atlas.platform.base as base
+
+    assert base.__file__ is not None
+    source = Path(base.__file__).read_text(encoding="utf-8")
+    assert "GetLongPathNameW" in source
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(
+                (alias.name or "").split(".")[0] != "ctypes" for alias in node.names
+            ), "ctypes must be imported lazily, inside the function"
+        elif isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] != "ctypes", (
+                "ctypes must be imported lazily, inside the function"
+            )

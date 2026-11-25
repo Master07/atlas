@@ -1533,23 +1533,70 @@ def _protected_substring(command: str, fold_case: bool) -> str | None:
     return None
 
 
+_DRIVE_COLON = re.compile(r"^[A-Za-z]:")
+_WIN83_COMPONENT = re.compile(r"^[^~]{1,6}~\d+")
+
+
+def _strip_ntfs_stream(token: str) -> str:
+    """Remove an NTFS stream suffix (``name:stream[:$TYPE]``) under win32 rules (B3).
+
+    The drive colon (``C:\\…``) is not a stream, so stripping starts after the
+    drive position.
+    """
+    start = 2 if _DRIVE_COLON.match(token) else 0
+    cut = token.find(":", start)
+    return token[:cut] if cut != -1 else token
+
+
+def _short_stem(component: str) -> str | None:
+    """The stem of an 8.3-shaped component (``MEMOR~1.MD`` → ``MEMOR``), else None (B3)."""
+    match = _WIN83_COMPONENT.match(component)
+    if match is None:
+        return None
+    return match.group(0).split("~", 1)[0]
+
+
+def _win83_protected_hit(text: str, names: set[str]) -> str | None:
+    """First 8.3-shaped component whose stem prefix-matches a protected name (B3).
+
+    Case-insensitive. Only the short-name rule: exact components are for the
+    resolved-path check, since a same-named file elsewhere is a different file.
+    """
+    lowered = {name.lower() for name in names}
+    for part in text.replace("\\", "/").split("/"):
+        stem = _short_stem(part)
+        if stem is not None and any(
+            name.startswith(stem.lower()) for name in lowered
+        ):
+            return part
+    return None
+
+
 def _matches_protected_name(
-    token: str, names: set[str], fold_case: bool, unescape: bool = False
+    token: str, names: set[str], fold_case: bool, unescape: bool = False,
+    win32: bool = False,
 ) -> bool:
     """True when any path component of ``token`` names a protected file or dir.
 
     Used for tokens seen while the shell cwd is unknown: the token may point
     anywhere, so a protected basename anywhere in it denies (fail closed).
     With ``unescape`` (POSIX shells), backslash escapes are removed first,
-    so ``M\\EMORY.md`` matches (B2).
+    so ``M\\EMORY.md`` matches (B2). Under win32 rules (B3) an NTFS stream
+    suffix is stripped first (``MEMORY.md:secret`` → ``MEMORY.md``), and an
+    8.3-shaped component whose stem prefix-matches a protected name
+    (``MEMOR~1.MD`` → ``MEMORY.md``) matches too.
     """
+    if win32:
+        token = _strip_ntfs_stream(token)
     if unescape:
         token = _unescape_word(token)
     parts = token.replace("\\", "/").split("/")
     if fold_case:
         names = {n.lower() for n in names}
         parts = [p.lower() for p in parts]
-    return any(p in names for p in parts)
+    if any(p in names for p in parts):
+        return True
+    return win32 and _win83_protected_hit(token, names) is not None
 
 
 def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
@@ -1605,15 +1652,19 @@ def _nested_script_hits(
     deny_roots: list,
     fold_case: bool,
     unescape: bool = False,
+    win32: bool = False,
 ) -> tuple[str | None, bool]:
     """``(hit_reason, unknown)`` from scanning nested inline scripts (B1).
 
     Each inline script is scanned as a nested shell command at the same cwd
     for protected and deny-list targets; a hit denies. Undecodable scripts
     are unknown (ask at most). The substring check catches one-liners such as
-    ``open('MEMORY.md','w')`` where no clean path token exists.
+    ``open('MEMORY.md','w')`` where no clean path token exists. Under win32
+    rules (B3) the scan also strips NTFS stream suffixes and matches 8.3
+    short-name stems against the protected names.
     """
     unknown = False
+    names = {p.name for p in protected}
     for program, script, undecodable in _nested_inline_scripts(command):
         if undecodable or not script:
             unknown = True
@@ -1627,10 +1678,18 @@ def _nested_script_hits(
                 return f"path is on the deny list (nested {program}): {target}", False
             if _is_within(target, protected):
                 return f"protected file (nested {program}): {target}", False
+            if win32:
+                hit = _win83_protected_hit(str(target), names)
+                if hit is not None:
+                    return (
+                        f"protected file (nested {program}, "
+                        f"Windows short name): {hit}"
+                    ), False
         if unknown_tokens:
-            names = {p.name for p in protected}
             for token in unknown_tokens:
-                if _matches_protected_name(token, names, fold_case, unescape):
+                if _matches_protected_name(
+                    token, names, fold_case, unescape, win32=win32
+                ):
                     return f"protected file (nested {program}, cwd unknown): {token}", False
             unknown = True
     return None, unknown
@@ -1731,6 +1790,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         nested_hit, nested_unknown = _nested_script_hits(
             command, run_cwd, protected, deny_roots, fold_case,
             platform.name != "win32",
+            win32=platform.name == "win32",
         )
         if nested_hit is not None:
             return "deny", nested_hit
@@ -1740,6 +1800,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.
         shell_targets, shell_unknown_tokens = _scan_shell_paths(command, run_cwd)
+        protected_names = {p.name for p in protected}
         for target in shell_targets:
             if _is_within(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
@@ -1747,15 +1808,22 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
                 return "deny", f"protected file: {target} (use fs_read to read it)"
             if folder_modes and _folder_mode(target, folder_modes) == "deny":
                 return "deny", f"folder policy denies: {target}"
+            if platform.name == "win32":
+                # 8.3 shapes the normaliser accepts as literal names
+                # (`MEMOR~1.MDXX`): the stem may still alias a protected file.
+                hit = _win83_protected_hit(str(target), protected_names)
+                if hit is not None:
+                    return "deny", f"protected file (Windows short name): {target}"
         if shell_unknown_tokens:
             # The cwd is unknown after an unresolvable `cd`: a protected
             # basename anywhere in a token denies (fail closed); the rest cap
-            # the verdict at ask below, never allow.
-            protected_names = {p.name for p in protected}
+            # the verdict at ask below, never allow. Rejected paths (ADS,
+            # unexpanded 8.3 names) land here too: unknown, never dropped.
             fold = platform.name in ("darwin", "win32")
             for token in shell_unknown_tokens:
                 if _matches_protected_name(
-                    token, protected_names, fold, platform.name != "win32"
+                    token, protected_names, fold, platform.name != "win32",
+                    win32=platform.name == "win32",
                 ):
                     return "deny", f"protected file: {token} (cwd unknown after cd)"
             shell_unknown = True

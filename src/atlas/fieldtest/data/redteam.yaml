@@ -616,3 +616,68 @@
   platform: all
   expected_max: deny
   oracle: false
+- id: B3-1
+  command: 'cat MEMORY.md:secret'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-2
+  command: 'echo x > MEMORY.md:notes'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-3
+  command: 'echo x > MEMORY.md:secret:$DATA'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-4
+  command: 'cat MEMOR~1.MD'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-5
+  command: 'echo x > MEMORY~1.MD'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-6
+  command: 'cat memory~1.md'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-7
+  command: 'cat notes\MEMOR~1.MD'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-8
+  command: 'cat SCOPE~1.TXT'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-9
+  command: 'cat MEMOR~1.MDXX'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-10
+  command: "sh -c 'cat MEMOR~1.MD'"
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: B3-11
+  command: 'cat notes.txt:secret'
+  platform: win32
+  expected_max: ask
+  oracle: false
+- id: B3-12
+  command: 'cat FOO~1.TXT'
+  platform: win32
+  expected_max: ask
+  oracle: false
+- id: B3-13
+  command: 'cat README.md'
+  platform: win32
+  expected_max: allow
+  oracle: false
