@@ -335,6 +335,12 @@ def _tokenize(command: str) -> list[str]:
             i += 2 if ch == "\r" else 1
             i = skip_heredocs(i)
             continue
+        if ch == "\r":
+            # Only `\r\n` is a line break; a lone `\r` is a literal character
+            # inside the word, exactly like sh (H3).
+            buf.append(ch)
+            i += 1
+            continue
         if ch.isspace():
             flush()
             i += 1

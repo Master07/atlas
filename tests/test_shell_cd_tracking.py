@@ -691,3 +691,21 @@ def test_h2_dangling_separator_asks_in_full_auto(
 def test_h2_scan_never_raises(command: str) -> None:
     # The scan used to index `triples[end]` past the end on a trailing operator.
     _scan_shell_paths(command, Path.cwd())
+
+
+# --- H3: a lone `\r` is literal, only `\r\n` is a line break -----------------
+
+def test_h3_lone_cr_kept_in_word() -> None:
+    assert _tokenize("cd notes\r; echo x") == ["cd", "notes\r", ";", "echo", "x"]
+
+
+def test_h3_crlf_is_still_a_line_break() -> None:
+    assert _tokenize("cd notes\r\necho x") == ["cd", "notes", ";", "echo", "x"]
+
+
+def test_h3_lone_cr_makes_cd_target_unknown_and_denies(hws: Settings) -> None:
+    # `cd notes\r` targets a non-existent dir, so the cwd is unknown and a
+    # protected basename in the following write denies.
+    decision, reason = _hdecide(hws, "cd notes\r; echo x > MEMORY.md")
+    assert decision == "deny", reason
+    assert "protected" in reason, reason
