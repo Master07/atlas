@@ -224,6 +224,71 @@ def test_voice_disabled_skill_falls_through(tmp_path: Path) -> None:
     assert not _used_skill(client.seen[0])
 
 
+# --- voice: wake word is removed before matching (R1) -----------------------
+
+
+def test_voice_wake_word_is_stripped_before_matching(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.voice.wake_word = "atlas"
+    (settings.workspace / "note.txt").write_text("hi", encoding="utf-8")
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="all good", tool_calls=[])])
+    agent = _voice_agent(tmp_path, settings, client)
+
+    assert respond(agent, settings, "Atlas, standup") == "all good"
+    assert any(
+        m.get("role") == "tool" and m.get("name") == "skill_use"
+        for m in agent.messages
+    )
+
+
+def test_voice_wake_word_plus_extra_text_is_a_normal_turn(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.voice.wake_word = "atlas"
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="normal reply", tool_calls=[])])
+    agent = _voice_agent(tmp_path, settings, client)
+
+    assert respond(agent, settings, "atlas standup please") == "normal reply"
+    assert not _used_skill(client.seen[0])
+
+
+def test_voice_without_wake_word_is_ignored(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.voice.wake_word = "atlas"
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="must not run", tool_calls=[])])
+    agent = _voice_agent(tmp_path, settings, client)
+
+    assert respond(agent, settings, "standup") == ""
+    assert client.seen == []
+
+
+def test_voice_only_the_wake_word_does_nothing(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.voice.wake_word = "atlas"
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="must not run", tool_calls=[])])
+    agent = _voice_agent(tmp_path, settings, client)
+
+    assert respond(agent, settings, "Atlas") == ""
+    assert client.seen == []
+
+
+def test_voice_empty_wake_word_is_unchanged(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    (settings.workspace / "note.txt").write_text("hi", encoding="utf-8")
+    _save_standup(settings)
+    client = ScriptedClient([LLMResponse(text="all good", tool_calls=[])])
+    agent = _voice_agent(tmp_path, settings, client)
+
+    assert respond(agent, settings, "standup") == "all good"
+    assert any(
+        m.get("role") == "tool" and m.get("name") == "skill_use"
+        for m in agent.messages
+    )
+
+
 def test_voice_loop_speaks_the_triggered_reply(tmp_path: Path, monkeypatch) -> None:
     """End to end with mocked transcription: no audio, no network."""
     import atlas.interfaces.voice as voice

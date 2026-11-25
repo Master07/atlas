@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import shutil
+import string
 import subprocess
 import tempfile
 from pathlib import Path
@@ -35,6 +37,33 @@ def is_silence_event(line: str) -> bool:
 
 def passes_wake_word(text: str, wake_word: str) -> bool:
     return not wake_word or wake_word.lower() in text.lower()
+
+
+#: Punctuation and whitespace trimmed from the seams left by the wake word.
+_WAKE_TRIM = string.punctuation + "\u2026\u2014\u2013\u2018\u2019\u201c\u201d" + string.whitespace
+
+
+def strip_wake_word(text: str, wake_word: str) -> str:
+    """Remove the first wake word (case-insensitive, whole-word) and its seams.
+
+    Returns the text that remains, with punctuation and whitespace adjacent
+    to the removed word trimmed. An empty result means the utterance was only
+    the wake word (or the wake word was absent), so it should be ignored.
+    With no wake word configured the text is returned trimmed and unchanged.
+    """
+    if not wake_word:
+        return text.strip()
+    pattern = re.compile(
+        r"(?<!\w)" + re.escape(wake_word) + r"(?!\w)", re.IGNORECASE
+    )
+    match = pattern.search(text)
+    if match is None:
+        return ""
+    left = text[: match.start()].rstrip(_WAKE_TRIM)
+    right = text[match.end() :].lstrip(_WAKE_TRIM)
+    if left and right:
+        return f"{left} {right}"
+    return left or right
 
 
 def record_until_silence(
@@ -79,14 +108,19 @@ def check_voice(settings: Settings) -> str | None:
 def respond(agent: Agent, settings: Settings, text: str) -> str:
     """Run one transcribed utterance after wake-word handling.
 
-    An exact trigger phrase runs its skill directly, without asking the
-    model to choose. Only enabled, available skills match; anything else
-    falls through to a normal model turn.
+    The configured wake word is removed first (case-insensitive, whole-word);
+    an utterance that is only the wake word — or leaves nothing after it — is
+    ignored and returns "". An exact trigger phrase in the remaining text runs
+    its skill directly, without asking the model to choose. Only enabled,
+    available skills match; anything else falls through to a normal model turn.
     """
-    skill_name = SkillStore(settings).match_trigger(text)
+    spoken = strip_wake_word(text, settings.voice.wake_word)
+    if not spoken:
+        return ""
+    skill_name = SkillStore(settings).match_trigger(spoken)
     if skill_name is not None:
-        return agent.run_triggered_skill(text, skill_name)
-    return agent.run(text)
+        return agent.run_triggered_skill(spoken, skill_name)
+    return agent.run(spoken)
 
 
 def run_voice(settings: Settings) -> None:
@@ -136,6 +170,9 @@ def run_voice(settings: Settings) -> None:
                 break
             if not passes_wake_word(text, settings.voice.wake_word):
                 print(f"(wake word {settings.voice.wake_word!r} not detected — ignored)")
+                continue
+            if not strip_wake_word(text, settings.voice.wake_word):
+                print("(only the wake word — ignored)")
                 continue
             reply = respond(agent, settings, text)
             print(f"atlas: {reply}")
