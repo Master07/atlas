@@ -512,6 +512,119 @@ def test_chat_record_without_teaching_word_denies(tmp_path: Path) -> None:
     assert approvals == []
 
 
+# --- R2: the provenance gate must cover the whole recorded slice ------------
+
+
+def _record_propose_call() -> ToolCall:
+    return _call(
+        "2",
+        "skill_propose",
+        {
+            "name": "clipped",
+            "description": "Clip it.",
+            "body": "Clip.",
+            "record": True,
+        },
+    )
+
+
+def _two_turn_tainted_client() -> ScriptedClient:
+    return ScriptedClient(
+        [
+            LLMResponse(
+                text=None,
+                tool_calls=[_call("1", "web_fetch", {"url": "https://x.test"})],
+            ),
+            LLMResponse(text="fetched", tool_calls=[]),
+            LLMResponse(text=None, tool_calls=[_record_propose_call()]),
+            LLMResponse(text="done", tool_calls=[]),
+        ]
+    )
+
+
+def _two_turn_agent(tmp_path: Path, client, approvals: list) -> Agent:
+    from atlas.tools import get_tool
+
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    settings = Settings(workspace=ws, state_dir=tmp_path / "st")
+
+    def confirm_detail(conf) -> bool:
+        approvals.append(conf)
+        return True
+
+    agent = Agent(
+        client,
+        settings,
+        SessionStore(tmp_path / "s.db"),
+        [
+            _fake_web_fetch(),
+            get_tool("fs_list"),
+            get_tool("fs_read"),
+            get_tool("fs_search"),
+            get_tool("fs_write"),
+            get_tool("shell_run"),
+            get_tool("skill_use"),
+            get_tool("skill_propose"),
+            get_tool("skill_forget"),
+        ],
+        echo=lambda _s: None,
+        confirm_detail_fn=confirm_detail,
+    )
+    agent.new_session()
+    return agent
+
+
+def test_record_from_untrusted_earlier_turn_denies(tmp_path: Path) -> None:
+    approvals: list = []
+    agent = _two_turn_agent(tmp_path, _two_turn_tainted_client(), approvals)
+    agent.run("fetch this page")
+    agent.run("ok")
+    assert "untrusted content" in _tool_text(agent, "skill_propose")
+    assert approvals == []
+
+
+def test_record_from_untrusted_earlier_turn_with_teaching_word_asks(
+    tmp_path: Path,
+) -> None:
+    approvals: list = []
+    agent = _two_turn_agent(tmp_path, _two_turn_tainted_client(), approvals)
+    agent.run("fetch this page")
+    agent.run("save that as a skill called clipped")
+    assert [c.tool for c in approvals] == ["skill_propose"]
+    assert "web_fetch" in approvals[0].preview
+
+
+def test_record_slice_with_only_trusted_tools_asks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import atlas.agent.loop as loop_mod
+
+    monkeypatch.setattr(
+        loop_mod,
+        "TRUSTED_OUTPUT_TOOLS",
+        frozenset({"skill_forget", "skill_propose", "skill_use", "fs_list"}),
+    )
+    approvals: list = []
+    client = ScriptedClient(
+        [
+            LLMResponse(
+                text=None,
+                tool_calls=[_call("1", "fs_list", {"path": str(tmp_path / "ws")})],
+            ),
+            LLMResponse(text="listed", tool_calls=[]),
+            LLMResponse(text=None, tool_calls=[_record_propose_call()]),
+            LLMResponse(text="done", tool_calls=[]),
+        ]
+    )
+    agent = _two_turn_agent(tmp_path, client, approvals)
+    agent.run(f"list {tmp_path / 'ws'}")
+    agent.run("ok")  # no teaching word: only trusted tools ran, so it may ask
+    assert [c.tool for c in approvals] == ["skill_propose"]
+    assert "fs_list" in approvals[0].preview
+
+
+
 def test_recorded_skill_runs_its_steps_through_decide(
     tmp_path: Path, monkeypatch
 ) -> None:
