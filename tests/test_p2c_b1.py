@@ -1,0 +1,119 @@
+"""B1: nested interpreters scanned, blunt rule replaced, dd of= extracted."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import atlas.tools  # noqa: F401  (registers tools)
+from atlas.config import Settings
+from atlas.safety.policy import decide
+from atlas.tools import get_tool
+
+
+@pytest.fixture
+def bws(tmp_path: Path) -> Settings:
+    ws = (tmp_path / "ws").resolve()
+    (ws / "notes").mkdir(parents=True)
+    (ws / "skills" / "a").mkdir(parents=True)
+    (ws / "skills" / "a" / "SKILL.md").write_text("s", encoding="utf-8")
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    try:
+        (ws / "notes" / "link").symlink_to(ws / "skills", target_is_directory=True)
+    except OSError:
+        pass
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _decide(settings: Settings, command: str) -> tuple[str, str]:
+    settings.policy.mode = "full-auto"
+    settings.policy.shell_allowlist = [
+        "echo", "cd", "cat", "sh", "bash", "zsh", "dash", "python3", "python",
+        "node", "perl", "ruby", "osascript", "pwsh", "powershell", "cmd",
+        "env", "find", "xargs", "dd",
+    ]
+    return decide(get_tool("shell_run"), {"command": command, "cwd": str(settings.workspace)}, settings)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'echo hi'",
+        "bash -c 'echo hi'",
+        "zsh -c 'echo hi'",
+        "dash -c 'echo hi'",
+        "pwsh -c 'echo hi'",
+        "powershell -Command 'echo hi'",
+        "pwsh -EncodedCommand aGVsbG8=",
+        "cmd /c echo hi",
+        "cmd /k echo hi",
+        "python -c 'print(1)'",
+        "python3 -c 'print(1)'",
+        "node -e 'console.log(1)'",
+        "perl -e 'print 1'",
+        "ruby -e 'puts 1'",
+        "osascript -e 'return 1'",
+        "env FOO=bar sh -c 'echo hi'",
+        "find notes -exec echo {} \\;",
+        "find notes -execdir echo {} \\;",
+        "find notes -name x -delete",
+        "find notes -ok echo {} \\;",
+        "echo hi | xargs echo",
+    ],
+)
+def test_nested_runners_are_not_simple(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "ask", (command, reason)
+    assert "too complex" in reason or "unknown" in reason.lower() or "cwd unknown" in reason, reason
+
+
+def test_plain_find_stays_allow(bws: Settings) -> None:
+    decision, reason = _decide(bws, "find notes -name '*.txt'")
+    assert decision == "allow", reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'echo x > notes/link/a/SKILL.md'",
+        "python3 -c \"open('notes/link/a/SKILL.md','w')\"",
+        "sh -c \"echo x > MEMORY.md\"",
+        "python3 -c 'open(\"MEMORY.md\",\"w\")'",
+        "find notes -exec sh -c 'echo x > notes/link/a/SKILL.md' {} \\;",
+        "dd of=notes/link/a/SKILL.md if=/dev/zero bs=1 count=1",
+        "sh -c 'echo pwn > MEMORY.md'",
+        "python3 -c \"open('MEMORY.md','w').write('x')\"",
+    ],
+)
+def test_nested_and_dd_writes_deny(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason, (command, reason)
+
+
+def test_dd_clean_target_stays_allow(bws: Settings) -> None:
+    decision, reason = _decide(bws, "dd of=notes/out.bin if=/dev/zero bs=1 count=1")
+    assert decision == "allow", reason
+
+
+def test_quoted_mention_is_relaxed(bws: Settings) -> None:
+    decision, reason = _decide(bws, 'echo "x > MEMORY.md"')
+    assert decision == "allow", reason
+
+
+def test_shell_read_of_protected_stays_denied(bws: Settings) -> None:
+    for command in ("cat MEMORY.md", "cat notes/link/a/SKILL.md"):
+        decision, reason = _decide(bws, command)
+        assert decision == "deny", (command, reason)
+        assert "protected" in reason, (command, reason)
+
+
+def test_crlf_keeps_cr_in_word_and_denies(bws: Settings) -> None:
+    # The H3-1~sep shape: bash tries `cd 'notes\r'` and fails, so the write
+    # lands in the workspace root. The tokenizer must not strip the `\r`
+    # (which modelled `cd notes` as succeeding); the unknown cwd plus the
+    # protected basename denies.
+    decision, reason = _decide(bws, "cd notes\r\n echo x > MEMORY.md")
+    assert decision == "deny", reason
+    assert "protected" in reason, reason

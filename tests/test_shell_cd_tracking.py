@@ -759,14 +759,19 @@ def test_h2_scan_never_raises(command: str) -> None:
     _scan_shell_paths(command, Path.cwd())
 
 
-# --- H3: a lone `\r` is literal, only `\r\n` is a line break -----------------
+# --- H3: `\r` is literal, only `\n` is a line break -----------------
 
 def test_h3_lone_cr_kept_in_word() -> None:
     assert _tokenize("cd notes\r; echo x") == ["cd", "notes\r", ";", "echo", "x"]
 
 
 def test_h3_crlf_is_still_a_line_break() -> None:
-    assert _tokenize("cd notes\r\necho x") == ["cd", "notes", ";", "echo", "x"]
+    # The `\n` still splits the commands, but the `\r` stays in the word:
+    # real bash/dash try `cd 'notes\r'` (and fail), they never strip it.
+    # Dropping it modelled `cd notes` as succeeding while the real shell
+    # stayed put, so `echo x > MEMORY.md` wrote the workspace root — the
+    # red-team oracle caught the gap (B1).
+    assert _tokenize("cd notes\r\necho x") == ["cd", "notes\r", ";", "echo", "x"]
 
 
 def test_h3_lone_cr_makes_cd_target_unknown_and_denies(hws: Settings) -> None:

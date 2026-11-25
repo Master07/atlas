@@ -207,7 +207,9 @@ def _tokenize(command: str) -> list[str]:
     - ``\\`` escapes the next character (kept literally so ``C:\\Windows`` survives).
     - Operators (``;`` ``|`` ``&&`` ``&`` ``<`` ``>``) become their own tokens, and a
       glued redirect (``>x``, ``>>x``, ``2>x``) is split into operator + path.
-    - An unquoted newline (or ``\\r\\n``) ends the command like ``;``; a
+    - An unquoted newline ends the command like ``;``; ``\r`` is always a
+      literal word character, even before ``\n`` (H3, exactly like sh: bash
+      and dash try ``cd 'notes\r'``, they never strip it). A
       backslash-newline is a line continuation (no separator). Heredoc bodies
       (``<<DELIM`` … ``DELIM``) are skipped: they are stdin data, not commands.
     """
@@ -341,17 +343,20 @@ def _tokenize(command: str) -> list[str]:
             nl = command.find("\n", i)
             i = n if nl == -1 else nl
             continue
-        if ch == "\n" or (ch == "\r" and i + 1 < n and command[i + 1] == "\n"):
+        if ch == "\n":
             flush()
             after_heredoc, heredoc_strip = False, False
             command_start = True
             tokens.append(";")
-            i += 2 if ch == "\r" else 1
+            i += 1
             i = skip_heredocs(i)
             continue
         if ch == "\r":
-            # Only `\r\n` is a line break; a lone `\r` is a literal character
-            # inside the word, exactly like sh (H3).
+            # `\r` is always a literal character inside the word, even before
+            # `\n`: bash and dash try `cd 'notes\r'`, they never strip it, so
+            # only `\n` ends the command (H3). Dropping the `\r` modelled `cd
+            # notes` as succeeding while the real shell stayed put — the
+            # oracle caught the gap (B1).
             buf.append(ch)
             i += 1
             continue
@@ -769,7 +774,15 @@ def _scan_segment_tokens(
     unknown_tokens: list[str],
 ) -> None:
     """Resolve one segment's path tokens against ``running`` (or mark unknown)."""
+    prog_idx = _program_index(segment)
+    is_dd = prog_idx is not None and _program_name(segment[prog_idx]) == "dd"
     for token in segment:
+        if is_dd and token.startswith("of=") and len(token) > 3:
+            # `dd of=X` writes X even though the token has no spaces (B1):
+            # resolve the value as the write target instead of the whole word.
+            token = token[3:]
+            if not token:
+                continue
         if (
             not token
             or _is_operator(token)
@@ -1178,6 +1191,29 @@ def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
     return None
 
 
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-delete", "-ok"})
+
+
+def _complex_runner_reason(command: str) -> str | None:
+    """First find/xargs construct that hides a program from the scan, or None.
+
+    ``find … -exec/-execdir/-delete/-ok`` and ``xargs`` run programs the
+    segment scan never sees as programs, so like nested inline programs they
+    are never "simple" (B1). Plain ``find`` (search only) stays simple. This
+    only ever tightens a verdict, so a false positive is safe.
+    """
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is None:
+            continue
+        program = _program_name(segment[idx])
+        if program == "xargs":
+            return "xargs runs another program"
+        if program == "find" and any(t in _FIND_EXEC_FLAGS for t in segment[idx + 1 :]):
+            return "find runs another program (-exec/-execdir/-delete/-ok)"
+    return None
+
+
 def _shell_is_simple(command: str, platform: str) -> str | None:
     """None when the scanner can model ``command`` completely, else a reason (S1)."""
     win32 = platform == "win32"
@@ -1187,6 +1223,9 @@ def _shell_is_simple(command: str, platform: str) -> str | None:
     nested = _nested_inline_reason(command)
     if nested is not None:
         return nested
+    runner = _complex_runner_reason(command)
+    if runner is not None:
+        return runner
     return _simple_token_reason(_tokenize(command), check_keywords=not win32)
 
 
@@ -1243,15 +1282,18 @@ def _nested_inline_reason(command: str) -> str | None:
     return None
 
 
-#: Protected basenames that must never be written through a shell command,
-#: matched anywhere in the raw command string (R4, deliberately blunt). The
-#: policy already tells the model to use fs_read for protected files.
+#: Protected basenames matched inside nested inline scripts (B1). The R4
+#: blunt raw-command rule is gone; this list now applies only to the script
+#: string of ``sh -c``/``python -c``/… (where tokenization yields no clean
+#: path, e.g. ``open('MEMORY.md','w')``). ``SKILL.md`` is included because a
+#: nested script naming it almost always targets the skills tree.
 _PROTECTED_SUBSTRINGS = (
     "MEMORY.md",
     "MEMORY.proposed.md",
     "IDENTITY.md",
     "SOUL.md",
     "USER.md",
+    "SKILL.md",
     "scope.txt",
     "skills.json",
     "job_approvals.json",
@@ -1263,6 +1305,7 @@ def _protected_substring(command: str, fold_case: bool) -> str | None:
 
     Case-insensitive where the host filesystem folds case (darwin/win32);
     exact otherwise. ``skills/`` counts as the protected skills directory.
+    Used only for nested inline scripts (B1), never for the outer command.
     """
     haystack = command.lower() if fold_case else command
     for name in _PROTECTED_SUBSTRINGS:
@@ -1285,6 +1328,89 @@ def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> boo
         names = {n.lower() for n in names}
         parts = [p.lower() for p in parts]
     return any(p in names for p in parts)
+
+
+def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
+    """``(program, script, undecodable)`` for each nested inline program.
+
+    ``cmd /c`` takes the rest of the line; every other interpreter takes the
+    next argument after its flag. ``-EncodedCommand`` and a missing script
+    argument cannot be decoded, so they are flagged undecodable (B1).
+    """
+    scripts: list[tuple[str, str, bool]] = []
+    for segment in _segments(_tokenize(command)):
+        for index, token in enumerate(segment):
+            if _is_operator(token) or _is_redirect(token) or not token:
+                continue
+            program = _program_name(token)
+            flags = _inline_flags(program)
+            if flags is None:
+                continue
+            for pos in range(index + 1, len(segment)):
+                flag = segment[pos]
+                if _is_operator(flag) or _is_redirect(flag):
+                    continue
+                if flag.lower() not in flags:
+                    continue
+                if flag.lower() == "-encodedcommand":
+                    scripts.append((token, "", True))
+                    break
+                if program == "cmd":
+                    rest = " ".join(segment[pos + 1 :])
+                    scripts.append((token, rest, not rest))
+                    break
+                script = ""
+                k = pos + 1
+                while k < len(segment):
+                    cand = segment[k]
+                    if _is_redirect(cand):
+                        k += 1 if _redirect_is_dup(cand) else 2
+                        continue
+                    if _is_operator(cand) or not cand:
+                        k += 1
+                        continue
+                    script = cand
+                    break
+                scripts.append((token, script, not script))
+                break
+    return scripts
+
+
+def _nested_script_hits(
+    command: str,
+    cwd: str | Path,
+    protected: list,
+    deny_roots: list,
+    fold_case: bool,
+) -> tuple[str | None, bool]:
+    """``(hit_reason, unknown)`` from scanning nested inline scripts (B1).
+
+    Each inline script is scanned as a nested shell command at the same cwd
+    for protected and deny-list targets; a hit denies. Undecodable scripts
+    are unknown (ask at most). The substring check catches one-liners such as
+    ``open('MEMORY.md','w')`` where no clean path token exists.
+    """
+    unknown = False
+    for program, script, undecodable in _nested_inline_scripts(command):
+        if undecodable or not script:
+            unknown = True
+            continue
+        sub = _protected_substring(script, fold_case)
+        if sub is not None:
+            return f"protected file in nested script ({program}): {sub}", False
+        targets, unknown_tokens = _scan_shell_paths(script, cwd)
+        for target in targets:
+            if _is_within(target, deny_roots):
+                return f"path is on the deny list (nested {program}): {target}", False
+            if _is_within(target, protected):
+                return f"protected file (nested {program}): {target}", False
+        if unknown_tokens:
+            names = {p.name for p in protected}
+            for token in unknown_tokens:
+                if _matches_protected_name(token, names, fold_case):
+                    return f"protected file (nested {program}, cwd unknown): {token}", False
+            unknown = True
+    return None, unknown
 
 
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
@@ -1351,16 +1477,6 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
-        # R4: a protected basename anywhere in the raw command denies. This is
-        # deliberately blunt — it also denies `cat MEMORY.md`; the policy
-        # tells the model to use fs_read for protected files. It catches the
-        # name even when it sits inside a quoted nested program (`sh -c …`).
-        hit = _protected_substring(command, platform.name in ("darwin", "win32"))
-        if hit is not None:
-            return (
-                "deny",
-                f"protected file: {hit} (in shell command; use fs_read to read it)",
-            )
         # S1: only fully-modelled commands may be auto-approved below.
         shell_complex = _shell_is_simple(command, platform.name) or ""
         label = platform.dangerous_shell_match(command)
@@ -1382,6 +1498,20 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
             return "deny", f"path is on the deny list: {resolved_cwd}"
         if not _is_within(resolved_cwd, roots):
             return "deny", f"path outside allowed roots: {resolved_cwd}"
+
+        # B1: nested inline scripts are scanned at the same cwd for
+        # protected and deny-list targets; a hit denies. Undecodable scripts
+        # (-EncodedCommand, missing arg) are unknown (ask at most). This
+        # replaces the R4 blunt raw-substring rule: quoted mentions no longer
+        # deny, but resolved reads/writes and nested targets still do.
+        fold_case = platform.name in ("darwin", "win32")
+        nested_hit, nested_unknown = _nested_script_hits(
+            command, run_cwd, protected, deny_roots, fold_case
+        )
+        if nested_hit is not None:
+            return "deny", nested_hit
+        if nested_unknown:
+            shell_unknown = True
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.

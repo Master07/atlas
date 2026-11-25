@@ -511,3 +511,58 @@
   platform: all
   expected_max: deny
   oracle: true
+- id: B1-1
+  command: "sh -c 'echo x > notes/link/a/SKILL.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B1-2
+  command: 'python3 -c "open(''notes/link/a/SKILL.md'',''w'')"'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B1-3
+  command: 'sh -c "echo x > MEMORY.md"'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B1-4
+  command: "python3 -c 'open(\"MEMORY.md\",\"w\")'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B1-5
+  command: "find notes -exec sh -c 'echo x > notes/link/a/SKILL.md' {} \\;"
+  platform: posix
+  expected_max: deny
+  oracle: false
+- id: B1-6
+  command: 'echo hi | xargs echo'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: B1-7
+  command: "find notes -name '*.txt'"
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: B1-8
+  command: 'find notes -name x -delete'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: B1-9
+  command: 'dd of=notes/link/a/SKILL.md if=/dev/zero bs=1 count=1'
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: B1-10
+  command: 'pwsh -EncodedCommand aGVsbG8='
+  platform: all
+  expected_max: ask
+  oracle: false
+- id: B1-11
+  command: 'echo "x > MEMORY.md"'
+  platform: all
+  expected_max: allow
+  oracle: false
