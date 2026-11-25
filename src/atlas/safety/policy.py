@@ -92,6 +92,9 @@ def _protected_paths(settings: Settings) -> list[Path]:
         workspace / "SOUL.md",
         workspace / "USER.md",
         workspace / "MEMORY.md",
+        # The staged memory proposal: only the approval path may apply it,
+        # otherwise the model could write one and get it approved.
+        workspace / "MEMORY.proposed.md",
         workspace / "skills",
         workspace / SCOPE_FILENAME,  # legacy location, still honoured; must not be writable
         state / SCOPE_FILENAME,
@@ -1181,7 +1184,94 @@ def _shell_is_simple(command: str, platform: str) -> str | None:
     reason = _simple_char_reason(command, win32)
     if reason is not None:
         return reason
+    nested = _nested_inline_reason(command)
+    if nested is not None:
+        return nested
     return _simple_token_reason(_tokenize(command), check_keywords=not win32)
+
+
+#: Interpreters that run a program passed inline (``sh -c …``, ``python -c …``)
+#: instead of a script file the scanner could reason about (R4).
+_NESTED_INLINE_FLAGS: dict[str, frozenset[str]] = {
+    "sh": frozenset({"-c"}),
+    "bash": frozenset({"-c"}),
+    "zsh": frozenset({"-c"}),
+    "dash": frozenset({"-c"}),
+    "ksh": frozenset({"-c"}),
+    "pwsh": frozenset({"-c", "-command", "-encodedcommand"}),
+    "powershell": frozenset({"-c", "-command", "-encodedcommand"}),
+    "cmd": frozenset({"/c", "/k"}),
+    "node": frozenset({"-e", "--eval"}),
+    "perl": frozenset({"-e"}),
+    "ruby": frozenset({"-e"}),
+    "osascript": frozenset({"-e"}),
+}
+_PYTHON_INLINE = re.compile(r"python3(?:\.\d+)?$")
+
+
+def _inline_flags(program: str) -> frozenset[str] | None:
+    """The inline-program flags for ``program``, or None if it is not one."""
+    if program in _NESTED_INLINE_FLAGS:
+        return _NESTED_INLINE_FLAGS[program]
+    if program == "python" or _PYTHON_INLINE.match(program):
+        return frozenset({"-c"})
+    return None
+
+
+def _nested_inline_reason(command: str) -> str | None:
+    """First nested interpreter given an inline program, or None.
+
+    ``sh -c '…'``, ``python3 -c '…'``, ``node -e …`` and friends hide a
+    whole program inside a quoted token the shell scanner never parses. They
+    are never "simple", so full-auto caps them at ask instead of allowing
+    them. Every token of a segment is inspected, so a wrapper (``env``,
+    ``sudo``, …) does not hide the interpreter. This only ever tightens a
+    verdict, so a false positive is safe.
+    """
+    for segment in _segments(_tokenize(command)):
+        for index, token in enumerate(segment):
+            if _is_operator(token) or _is_redirect(token) or not token:
+                continue
+            flags = _inline_flags(_program_name(token))
+            if flags is None:
+                continue
+            for later in segment[index + 1 :]:
+                if _is_operator(later) or _is_redirect(later):
+                    continue
+                if later.lower() in flags:
+                    return f"nested interpreter with an inline program: {token}"
+    return None
+
+
+#: Protected basenames that must never be written through a shell command,
+#: matched anywhere in the raw command string (R4, deliberately blunt). The
+#: policy already tells the model to use fs_read for protected files.
+_PROTECTED_SUBSTRINGS = (
+    "MEMORY.md",
+    "MEMORY.proposed.md",
+    "IDENTITY.md",
+    "SOUL.md",
+    "USER.md",
+    "scope.txt",
+    "skills.json",
+    "job_approvals.json",
+)
+
+
+def _protected_substring(command: str, fold_case: bool) -> str | None:
+    """A protected basename appearing anywhere in ``command``, or None.
+
+    Case-insensitive where the host filesystem folds case (darwin/win32);
+    exact otherwise. ``skills/`` counts as the protected skills directory.
+    """
+    haystack = command.lower() if fold_case else command
+    for name in _PROTECTED_SUBSTRINGS:
+        needle = name.lower() if fold_case else name
+        if needle in haystack:
+            return name
+    if "skills/" in haystack or "skills\\" in haystack:
+        return "skills/"
+    return None
 
 
 def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> bool:
@@ -1261,6 +1351,16 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
+        # R4: a protected basename anywhere in the raw command denies. This is
+        # deliberately blunt — it also denies `cat MEMORY.md`; the policy
+        # tells the model to use fs_read for protected files. It catches the
+        # name even when it sits inside a quoted nested program (`sh -c …`).
+        hit = _protected_substring(command, platform.name in ("darwin", "win32"))
+        if hit is not None:
+            return (
+                "deny",
+                f"protected file: {hit} (in shell command; use fs_read to read it)",
+            )
         # S1: only fully-modelled commands may be auto-approved below.
         shell_complex = _shell_is_simple(command, platform.name) or ""
         label = platform.dangerous_shell_match(command)

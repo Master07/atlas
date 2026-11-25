@@ -77,6 +77,14 @@ class SessionStore:
                 (payload, time.time(), sid),
             )
 
+    def latest(self) -> str | None:
+        """The most recently updated session id, or None when there are none."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM sessions ORDER BY updated DESC LIMIT 1"
+            ).fetchone()
+        return row[0] if row else None
+
     def load(self, sid: str) -> list[dict]:
         with self._connect() as conn:
             row = conn.execute(

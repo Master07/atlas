@@ -33,6 +33,8 @@ secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS ke
 app.add_typer(secrets_app, name="secrets")
 skills_app = typer.Typer(help="Teach, list and manage skills.")
 app.add_typer(skills_app, name="skills")
+jobs_app = typer.Typer(help="List scheduled jobs.")
+app.add_typer(jobs_app, name="jobs")
 
 
 def _build(provider: str | None, model: str | None):
@@ -491,6 +493,111 @@ def skills_test(
     console.print(Markdown(reply or "(no reply)"))
 
 
+@skills_app.command("record")
+def skills_record(
+    name: str = typer.Argument(..., help="Skill name."),
+    session: str = typer.Option(
+        None, "--session", help="Session to record (default: the most recent)."
+    ),
+    description: str = typer.Option(
+        None, "--description", help="One-line skill description."
+    ),
+    last: int = typer.Option(
+        None, "--last", help="Only the last N user turns of the session."
+    ),
+) -> None:
+    """Record a session's successful tool calls as a skill, review it, save it."""
+    from atlas.agent.session import SessionStore
+    from atlas.skills.model import SkillError, parse, render
+    from atlas.skills.record import build_from_session, take_last_turns
+    from atlas.skills.store import SkillStore
+
+    settings = load_settings()
+    store = SessionStore(settings.db_path)
+    sid = session or store.latest()
+    if sid is None:
+        console.print("[yellow]No chat sessions yet — nothing to record.[/yellow]")
+        raise typer.Exit(1)
+    messages = store.load(sid)
+    if not messages:
+        console.print(f"[yellow]Session {sid} has no messages — nothing to record.[/yellow]")
+        raise typer.Exit(1)
+    if last is not None:
+        if last < 1:
+            console.print("[red]--last must be at least 1.[/red]")
+            raise typer.Exit(2)
+        messages = take_last_turns(messages, last)
+    try:
+        skill = build_from_session(
+            messages,
+            name,
+            description or f"Recorded from session {sid}",
+            all_tools(),
+        )
+    except SkillError as exc:
+        console.print(f"[red]cannot record {name}: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    skill_store = SkillStore(settings)
+    try:
+        skill_store.validate_for_save(skill)
+    except SkillError as exc:
+        console.print(f"[red]invalid: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    def preview_for(proposal) -> tuple[str, str]:
+        """The (full SKILL.md, shown preview) pair: a diff when updating."""
+        try:
+            current = render(skill_store.load(proposal.name))
+        except SkillError:
+            current = None
+        proposal.version = skill_store.next_version(proposal.name)
+        full = render(proposal)
+        if current is None:
+            return full, full
+        diff = _skill_diff(current, full, proposal.name, proposal.version)
+        return full, diff if diff.strip() else full
+
+    full, preview = preview_for(skill)
+    while True:
+        console.print(
+            Panel(Text(preview), title=f"Recorded skill: {name}", border_style="cyan")
+        )
+        choice = (
+            typer.prompt("Save this skill? [y/n/edit]", default="y").strip().lower()
+        )
+        if choice in {"y", "yes"}:
+            saved = skill_store.save(skill)
+            console.print(f"[green]saved[/green] {name} v{saved}")
+            return
+        if choice in {"n", "no"}:
+            console.print("Not saved.")
+            return
+        if choice in {"e", "edit"}:
+            edited = _edit_text(full)
+            if edited is None:
+                continue
+            try:
+                revised = parse(edited)
+                skill_store.validate_for_save(revised)
+            except SkillError as exc:
+                console.print(f"[red]still invalid: {escape(str(exc))}[/red]")
+                continue
+            if revised.name != name:
+                console.print(
+                    "[red]renaming here is not supported "
+                    f"(recording {name!r}, edited name is {revised.name!r})[/red]"
+                )
+                continue
+            skill = revised
+            full, preview = preview_for(skill)
+            console.print(
+                "[green]re-validated[/green] — review the edited proposal below."
+            )
+            continue
+        console.print("Answer y, n or edit.")
+
+
 def _set_skill_enabled(name: str, enabled: bool) -> None:
     from atlas.skills.model import SkillError, SkillNotFound
     from atlas.skills.store import SkillStore
@@ -620,6 +727,38 @@ def telegram() -> None:
         raise typer.Exit(1)
 
 
+def _job_source(job: dict) -> str:
+    """What a job runs: its skill and inputs, or its instruction."""
+    if job["skill"] is not None:
+        inputs = " ".join(f"{k}={v}" for k, v in (job["inputs"] or {}).items())
+        return f"skill {job['skill']}" + (f" ({inputs})" if inputs else "")
+    return str(job["instruction"] or "")
+
+
+@jobs_app.command("list")
+def jobs_list() -> None:
+    """List scheduled jobs: schedule, enabled state, skill + inputs or instruction."""
+    from atlas.scheduler import describe_job
+
+    jobs = [describe_job(job) for job in load_settings().jobs]
+    if not jobs:
+        console.print("No scheduled jobs. Add a [[jobs]] entry in config.toml.")
+        return
+    table = Table(title="Scheduled jobs")
+    table.add_column("name")
+    table.add_column("cron")
+    table.add_column("enabled")
+    table.add_column("runs")
+    for job in jobs:
+        table.add_row(
+            job["name"],
+            job["cron"],
+            "yes" if job["enabled"] else "no",
+            _job_source(job),
+        )
+    console.print(table)
+
+
 @app.command()
 def schedule() -> None:
     """Run scheduled jobs and the heartbeat (blocks)."""
@@ -690,11 +829,26 @@ def web(
 @app.command()
 def maintain_memory(
     days: int = typer.Option(7, help="Days of daily notes to distill."),
-    dry_run: bool = typer.Option(False, help="Print the result instead of writing."),
+    dry_run: bool = typer.Option(False, help="Print the diff instead of writing."),
+    yes: bool = typer.Option(
+        False, "--yes", help="Apply without asking (for scripted use)."
+    ),
+    unattended: bool = typer.Option(
+        False,
+        "--unattended",
+        help="Write MEMORY.proposed.md and raise a job approval instead of asking.",
+    ),
 ) -> None:
-    """Distill recent daily notes into MEMORY.md."""
+    """Distill recent daily notes into MEMORY.md, after showing the diff."""
     settings = load_settings()
-    from atlas.memory_maintenance import distill, save
+    from atlas.memory_maintenance import (
+        MemoryProposalError,
+        distill,
+        prepare_proposal,
+        proposal_diff,
+        propose_unattended,
+        save,
+    )
 
     try:
         client = build_client(settings.provider, settings.model, temperature=0.2)
@@ -709,10 +863,41 @@ def maintain_memory(
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
         raise typer.Exit(0)
-    if dry_run:
-        console.print(Markdown(text))
+    try:
+        proposal = prepare_proposal(text)
+    except MemoryProposalError as exc:
+        console.print(f"[red]invalid proposal: {escape(str(exc))} — nothing written[/red]")
+        raise typer.Exit(1)
+    memory = settings.memory_file
+    current = (
+        memory.read_text(encoding="utf-8", errors="ignore") if memory.exists() else ""
+    )
+    if current == proposal:
+        console.print("no changes")
         return
-    path = save(settings, text)
+    diff = proposal_diff(current, proposal)
+    shown = diff if diff.strip() else "(identical except the trailing newline)"
+    # --dry-run wins over --unattended: print the diff and write/queue nothing.
+    if dry_run:
+        console.print(shown, markup=False, highlight=False)
+        return
+    if unattended:
+        try:
+            approval_id = propose_unattended(settings, proposal)
+        except (MemoryProposalError, OSError) as exc:
+            console.print(f"[red]cannot stage the proposal: {escape(str(exc))}[/red]")
+            raise typer.Exit(1)
+        console.print(
+            "Proposal written to MEMORY.proposed.md — "
+            f"approval requested: {approval_id}"
+        )
+        console.print(shown, markup=False, highlight=False)
+        return
+    console.print(shown, markup=False, highlight=False)
+    if not yes and not typer.confirm("Update MEMORY.md?", default=False):
+        console.print("Not updated.")
+        return
+    path = save(settings, proposal)
     console.print(f"[green]Updated[/green] {path}")
 
 
@@ -741,13 +926,26 @@ def approvals_list() -> None:
 
 
 def _resolve_job_approval(approval_id: str, decision: str) -> None:
-    from atlas.job_approvals import resolve
+    from atlas.job_approvals import get
+    from atlas.memory_maintenance import resolve_proposal_approval
 
-    if resolve(load_settings(), approval_id, decision):
-        console.print(f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] {approval_id}")
-    else:
+    settings = load_settings()
+    resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    if not resolved:
         console.print(f"[red]No pending approval with id {approval_id}.[/red]")
         raise typer.Exit(1)
+    if refusal is not None:
+        console.print(f"[red]not applied: {escape(refusal)}[/red]")
+        raise typer.Exit(1)
+    record = get(settings, approval_id) or {}
+    if record.get("kind") == "memory_proposal":
+        detail = "MEMORY.md updated" if decision == "allow" else "proposal discarded"
+        console.print(
+            f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] "
+            f"{approval_id} ({detail})"
+        )
+    else:
+        console.print(f"[green]{'Approved' if decision == 'allow' else 'Denied'}[/green] {approval_id}")
 
 
 @approvals_app.command("allow")
@@ -869,6 +1067,18 @@ def doctor() -> None:
             f"  [yellow]malformed {skill.name}/SKILL.md:[/yellow] "
             f"{escape(skill.error or '')}"
         )
+
+    from atlas.scheduler import describe_job
+
+    scheduled = [describe_job(job) for job in settings.jobs]
+    if scheduled:
+        console.print("\n[bold]Scheduled jobs[/bold]")
+        for job in scheduled:
+            state = "" if job["enabled"] else " [dim](disabled)[/dim]"
+            console.print(
+                f"  {job['name']}  {job['cron']}{state}\n"
+                f"    → {escape(_job_source(job))}"
+            )
 
     console.print("\n[bold]Providers[/bold]")
     for name, spec in PROVIDERS.items():

@@ -158,6 +158,55 @@ def test_cwd_outside_allowed_roots_denied(workspace: Settings) -> None:
     assert "outside allowed roots" in reason
 
 
+# --- R4: nested inline programs and protected names in the raw command ------
+
+
+def _full_auto(workspace: Settings) -> Settings:
+    workspace.policy.mode = "full-auto"
+    workspace.policy.shell_allowlist = ["sh", "python3"]
+    return workspace
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sh -c 'echo pwn > MEMORY.md'",
+        "sh -c 'echo pwn > MEMORY.proposed.md'",
+        "python3 -c \"open('MEMORY.md','w').write('x')\"",
+    ],
+)
+def test_nested_inline_protected_write_denied(
+    workspace: Settings, command: str
+) -> None:
+    settings = _full_auto(workspace)
+    decision, reason = decide(
+        get_tool("shell_run"),
+        {"command": command, "cwd": str(settings.workspace)},
+        settings,
+    )
+    assert decision == "deny", (command, reason)
+    assert "protected file" in reason
+
+
+def test_nested_inline_program_is_capped_at_ask_in_full_auto(
+    workspace: Settings,
+) -> None:
+    settings = _full_auto(workspace)
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "sh -c 'echo hi'", "cwd": str(settings.workspace)}, settings
+    )
+    assert decision == "ask", reason
+    assert "too complex" in reason
+
+
+def test_plain_allowlisted_python_script_still_allows(workspace: Settings) -> None:
+    settings = _full_auto(workspace)
+    decision, reason = decide(
+        get_tool("shell_run"), {"command": "python3 x.py", "cwd": str(settings.workspace)}, settings
+    )
+    assert decision == "allow", reason
+
+
 def test_cwd_on_deny_list_denied(workspace: Settings) -> None:
     workspace.policy.deny_paths = [str(workspace.workspace / "secrets")]
     decision, _ = decide(

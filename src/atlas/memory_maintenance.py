@@ -1,14 +1,35 @@
 from __future__ import annotations
 
+import difflib
+import hashlib
+import unicodedata
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import job_approvals
 from .config import Settings
 from .providers.base import LLMClient
 
 MAX_NOTES_CHARS = 20000
 MAX_CURRENT_CHARS = 12000
 HEADER = "# MEMORY.md — Long-Term Memory"
+
+#: A distilled proposal may not exceed 64 KiB (the same cap as SKILL.md).
+MAX_PROPOSAL_BYTES = 64 * 1024
+
+#: Unattended runs stage the proposal here (next to MEMORY.md) instead of
+#: writing it; applying it needs a job approval. Protected (see
+#: ``policy._protected_paths``): fs_*/shell can never write it, so the model
+#: cannot plant a proposal and get it approved.
+PROPOSAL_FILENAME = "MEMORY.proposed.md"
+
+#: Tool name and record kind for the job approval that gates an apply.
+MEMORY_APPLY_TOOL = "memory_apply"
+MEMORY_PROPOSAL_KIND = "memory_proposal"
+
+
+class MemoryProposalError(ValueError):
+    """Distilled text that must never reach MEMORY.md, with the reason."""
 
 
 def recent_notes(workspace: Path, days: int = 7) -> str:
@@ -52,8 +73,155 @@ def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
     return text or None
 
 
+def _control_char(text: str) -> str | None:
+    """The first Cc/Cf control character in ``text`` (except newline/tab), or None."""
+    for char in text:
+        if char in ("\n", "\t"):
+            continue
+        if unicodedata.category(char) in ("Cc", "Cf"):
+            return char
+    return None
+
+
+def prepare_proposal(text: str) -> str:
+    """Normalize distilled output to writable form, validating it first.
+
+    The proposal must be non-empty, start with the header, fit in 64 KB,
+    and hold no NUL or Cc/Cf control characters except ``\\n`` and ``\\t``.
+    Raises :class:`MemoryProposalError` with the reason; callers save
+    nothing then.
+    """
+    proposal = text.rstrip() + "\n"
+    if not proposal.strip():
+        raise MemoryProposalError("the proposal is empty")
+    if not proposal.startswith(HEADER):
+        raise MemoryProposalError(
+            f"the proposal must start with the header {HEADER!r}"
+        )
+    size = len(proposal.encode("utf-8"))
+    if size > MAX_PROPOSAL_BYTES:
+        raise MemoryProposalError(f"the proposal is {size} bytes (max 64 KB)")
+    bad = _control_char(proposal)
+    if bad is not None:
+        raise MemoryProposalError(
+            "the proposal must not contain control characters "
+            f"(found U+{ord(bad):04X})"
+        )
+    return proposal
+
+
+def proposal_diff(current: str, proposal: str) -> str:
+    """The unified diff of MEMORY.md against the proposal (the approval preview)."""
+    return "\n".join(
+        difflib.unified_diff(
+            current.splitlines(),
+            proposal.splitlines(),
+            fromfile="MEMORY.md",
+            tofile=PROPOSAL_FILENAME,
+            lineterm="",
+        )
+    )
+
+
+def proposal_path(settings: Settings) -> Path:
+    return settings.workspace / PROPOSAL_FILENAME
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_current(settings: Settings) -> tuple[str, str | None]:
+    """The current MEMORY.md text plus its SHA-256 (None when absent)."""
+    memory = settings.memory_file
+    if not memory.exists():
+        return "", None
+    try:
+        text = memory.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        raise MemoryProposalError(f"cannot read MEMORY.md: {exc}") from exc
+    return text, _sha256(text)
+
+
+def propose_unattended(settings: Settings, proposal: str) -> str:
+    """Stage a validated proposal and raise a job approval for it.
+
+    Writes MEMORY.proposed.md and raises an approval whose preview is the
+    full diff; never touches MEMORY.md. Returns the approval id. This is the
+    entry point for ``--unattended`` and for any scheduler/heartbeat path
+    that runs maintenance.
+    """
+    current, memory_sha = _read_current(settings)
+    path = proposal_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(proposal, encoding="utf-8", newline="")
+    return job_approvals.request(
+        settings,
+        MEMORY_APPLY_TOOL,
+        {},
+        "apply the proposed MEMORY.md update",
+        settings.approval_timeout,
+        preview=proposal_diff(current, proposal),
+        extra={
+            "kind": MEMORY_PROPOSAL_KIND,
+            "proposal_sha256": _sha256(proposal),
+            "memory_sha256": memory_sha,
+        },
+    )
+
+
+def settle_proposal_approval(
+    settings: Settings, record: dict, decision: str
+) -> str | None:
+    """Apply or discard a memory proposal after its job approval resolves.
+
+    Non-memory records are ignored (None). On allow, the proposal is applied
+    only if its SHA-256 still matches the recorded one and MEMORY.md hasn't
+    changed since; otherwise nothing is applied and the reason is returned.
+    On deny the proposal file is deleted. Returns None when settled.
+    """
+    if record.get("kind") != MEMORY_PROPOSAL_KIND:
+        return None
+    path = proposal_path(settings)
+    if decision == "deny":
+        path.unlink(missing_ok=True)
+        return None
+    try:
+        proposal = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "the proposal file is gone; re-run maintain-memory"
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"cannot read the proposal file: {exc}"
+    if _sha256(proposal) != record.get("proposal_sha256"):
+        return "the proposal changed since it was raised; refusing to apply"
+    try:
+        _current, memory_sha = _read_current(settings)
+    except MemoryProposalError as exc:
+        return str(exc)
+    if memory_sha != record.get("memory_sha256"):
+        return "MEMORY.md changed since the proposal was raised; refusing to apply"
+    save(settings, proposal)
+    path.unlink(missing_ok=True)
+    return None
+
+
+def resolve_proposal_approval(
+    settings: Settings, approval_id: str, decision: str
+) -> tuple[bool, str | None]:
+    """Resolve a job approval, settling a memory proposal when it is one.
+
+    Returns ``(resolved, refusal)``: refusal is None unless an allowed
+    memory proposal could not be applied. Every surface (CLI, Telegram)
+    settles through here so none can skip the hash checks.
+    """
+    if not job_approvals.resolve(settings, approval_id, decision):
+        return False, None
+    record = job_approvals.get(settings, approval_id) or {}
+    return True, settle_proposal_approval(settings, record, decision)
+
+
 def save(settings: Settings, text: str) -> Path:
     path = settings.memory_file
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    path.write_text(text.rstrip() + "\n", encoding="utf-8", newline="")
     return path

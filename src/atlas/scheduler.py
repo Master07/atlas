@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -10,12 +11,16 @@ from .agent import Agent
 from .agent.runner import AgentRunner
 from .agent.session import SessionStore
 from .approvals import Confirmation
-from .config import Settings
+from .config import JobConfig, Settings
 from .job_approvals import request as queue_request
 from .job_approvals import wait as queue_wait
 from .logs import append_log
+from .platform.base import effective_platform
 from .providers import build_client
 from .secrets import get_secret
+from .skills.model import SkillError, SkillNotFound
+from .skills.runtime import coerce_inputs
+from .skills.store import SkillStore
 
 HEARTBEAT_OK = "HEARTBEAT_OK"
 DEFAULT_HEARTBEAT_PROMPT = (
@@ -30,7 +35,21 @@ class ScheduledJob:
     kind: str  # "cron" | "interval"
     spec: str  # crontab string, or minutes for interval
     name: str
-    instruction: str
+    instruction: str | None
+    skill: str | None = None
+    inputs: dict[str, Any] = field(default_factory=dict)
+
+
+def describe_job(job: JobConfig) -> dict[str, Any]:
+    """One job as JSON-safe data, for `atlas jobs list`, doctor and the web."""
+    return {
+        "name": job.name,
+        "cron": job.cron,
+        "enabled": job.enabled,
+        "skill": job.skill,
+        "inputs": dict(job.inputs),
+        "instruction": job.instruction,
+    }
 
 
 def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> Agent:
@@ -82,7 +101,15 @@ def job_specs(settings: Settings) -> list[ScheduledJob]:
     for job in settings.jobs:
         if job.enabled:
             specs.append(
-                ScheduledJob(f"job:{job.name}", "cron", job.cron, job.name, job.instruction)
+                ScheduledJob(
+                    f"job:{job.name}",
+                    "cron",
+                    job.cron,
+                    job.name,
+                    job.instruction,
+                    job.skill,
+                    dict(job.inputs),
+                )
             )
     if settings.heartbeat.enabled:
         specs.append(
@@ -131,9 +158,51 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
     return ok
 
 
-def run_job(runner: AgentRunner, settings: Settings, name: str, instruction: str) -> str:
+def _run_skill_job(
+    runner: AgentRunner, settings: Settings, name: str, skill_name: str, inputs: dict
+) -> str:
+    """Run a skill job's skill with a fresh context (``runner.reset`` first).
+
+    Availability is pre-checked without touching the model: a missing,
+    disabled, malformed or platform-unavailable skill — or invalid inputs —
+    returns an error the caller logs and delivers. The unattended rules are
+    unchanged: a confirm step queues a job approval when job_approvals is on,
+    else it is declined; skill_propose/skill_forget are denied outright.
+    """
+    store = SkillStore(settings)
+    try:
+        skill = store.load(skill_name)
+    except SkillNotFound:
+        return f"skill {skill_name} unavailable: no such skill: {skill_name!r}"
+    except SkillError as exc:
+        return f"skill {skill_name} unavailable: malformed SKILL.md: {exc}"
+    if not store.is_enabled(skill_name):
+        return f"skill {skill_name} unavailable: skill is disabled"
+    if skill.platforms is not None and effective_platform() not in skill.platforms:
+        return (
+            f"skill {skill_name} unavailable: "
+            f"not available on {effective_platform()}"
+        )
+    try:
+        values = coerce_inputs(skill, inputs)
+    except SkillError as exc:
+        return f"skill {skill_name} unavailable: invalid inputs: {exc}"
+    return runner.run_triggered(f"[job {name}]", skill_name, values)
+
+
+def run_job(
+    runner: AgentRunner,
+    settings: Settings,
+    name: str,
+    instruction: str | None = None,
+    skill: str | None = None,
+    inputs: dict | None = None,
+) -> str:
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
-    reply = runner.run(instruction)
+    if skill is not None:
+        reply = _run_skill_job(runner, settings, name, skill, inputs or {})
+    else:
+        reply = runner.run(instruction or "")
     _log_line(settings.state_dir / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
@@ -195,7 +264,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
             scheduler.add_job(
                 run_job,
                 trigger,
-                args=[runner, settings, spec.name, spec.instruction],
+                args=[runner, settings, spec.name, spec.instruction, spec.skill, spec.inputs],
                 id=spec.id,
                 max_instances=1,
                 replace_existing=True,

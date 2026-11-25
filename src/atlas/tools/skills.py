@@ -41,7 +41,9 @@ def skill_use(name: str, inputs: dict[str, Any] | None = None) -> str:
 @tool(
     "skill_propose",
     "Draft a new skill (or a new version) from plain English and save it after "
-    "the user approves the full SKILL.md preview. Never callable from a skill.",
+    "the user approves the full SKILL.md preview. Never callable from a skill. "
+    "With record=true the steps, inputs and allowed_tools are filled in from "
+    "this session's successful tool calls (teaching by demonstration).",
     {
         "type": "object",
         "properties": {
@@ -51,6 +53,14 @@ def skill_use(name: str, inputs: dict[str, Any] | None = None) -> str:
                 "description": "One line, shown when the skill is listed.",
             },
             "body": {"type": "string", "description": "The Markdown body."},
+            "record": {
+                "type": "boolean",
+                "description": (
+                    "Build steps/inputs/allowed_tools from this session's "
+                    "successful tool calls. The recording wins over any "
+                    "explicit steps/inputs in the call."
+                ),
+            },
             "inputs": {
                 "type": "object",
                 "description": "Name -> {type, default?, description?}.",
@@ -89,6 +99,7 @@ def skill_propose(
     allowed_tools: list[str] | None = None,
     triggers: list[str] | None = None,
     platforms: list[str] | None = None,
+    record: bool = False,
 ) -> str:
     return _LOOP_ONLY  # pragma: no cover - the loop intercepts skill_propose first
 
