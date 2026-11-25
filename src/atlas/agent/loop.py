@@ -299,6 +299,9 @@ class Agent:
                 body=args.get("body"),
                 triggers=args.get("triggers"),
                 platforms=args.get("platforms"),
+                # The current user message is the save request itself; its
+                # words (and the name/description) must not become inputs.
+                skip_last_user=True,
             )
         else:
             skill = build_skill(

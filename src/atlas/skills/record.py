@@ -53,11 +53,12 @@ _QUOTED_PATTERNS = (
     re.compile(r"\u2018([^\u2019\n]+)\u2019"),
 )
 
-#: Characters that count as "inside a word" for the boundary rule: a literal
-#: only replaces when it is not glued to identifier characters on either
-#: side, which covers both whole path segments (bounded by ``/``) and whole
-#: words (bounded by whitespace or punctuation).
-_WORD_CHAR = "A-Za-z0-9_"
+#: A literal may replace its whole arg value or a whole segment bounded by
+#: ``/``, ``\\``, whitespace, or the start/end. It never replaces a substring
+#: bounded by ``.``, ``-``, ``:`` or ``@``, so hostnames, URLs and emails are
+#: never split (R5).
+def _boundary_pattern(literal: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![^/\\\s]){re.escape(literal)}(?![^/\\\s])")
 
 
 def _registry_names(registry: Collection[str] | Collection[Any] | Mapping[str, Any] | None) -> set[str]:
@@ -134,20 +135,43 @@ def _recorded_steps(
     return steps
 
 
-def _user_literals(messages: list[dict]) -> list[str]:
+def _user_literals(
+    messages: list[dict],
+    *,
+    skip_last_user: bool = False,
+    excluded: Collection[str] = (),
+) -> list[str]:
     """Literal values the user typed: whitespace tokens (3+ chars, surrounding
     punctuation stripped) plus whole quoted strings. Tool output is never
-    consulted, so result-only text can never become an input."""
+    consulted, so result-only text can never become an input.
+
+    ``skip_last_user`` drops the current (last) user message — the save
+    request itself — from the literals. ``excluded`` removes exact strings
+    (the skill name and description) from the set (R5).
+    """
+    excluded_set = {
+        item.strip() for item in excluded if isinstance(item, str) and item.strip()
+    }
+    user_indices = [
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, dict) and message.get("role") == "user"
+    ]
+    skip_index = user_indices[-1] if (skip_last_user and user_indices) else None
     literals: list[str] = []
     seen: set[str] = set()
 
     def add(literal: str) -> None:
         literal = literal.strip()
+        if literal in excluded_set:
+            return
         if len(literal) >= _MIN_LITERAL and literal not in seen:
             seen.add(literal)
             literals.append(literal)
 
-    for message in messages:
+    for index, message in enumerate(messages):
+        if index == skip_index:
+            continue
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
         content = message.get("content")
@@ -185,12 +209,6 @@ class _InputNamer:
         self.used.add(name)
         self.by_literal[literal] = name
         return name
-
-
-def _boundary_pattern(literal: str) -> re.Pattern[str]:
-    return re.compile(
-        rf"(?<![{_WORD_CHAR}])" + re.escape(literal) + rf"(?![{_WORD_CHAR}])"
-    )
 
 
 def _parametrize_value(
@@ -268,6 +286,7 @@ def build_from_session(
     body: Any = None,
     triggers: Any = None,
     platforms: Any = None,
+    skip_last_user: bool = False,
 ) -> Skill:
     """Build a level-2 skill proposal from a session's message list.
 
@@ -282,7 +301,13 @@ def build_from_session(
     raw_steps = _recorded_steps(messages, known)
     if not raw_steps:
         raise SkillError("nothing to record: the session has no successful tool calls")
-    compiled = [(lit, _boundary_pattern(lit)) for lit in _user_literals(messages)]
+    excluded = [name, description]
+    compiled = [
+        (lit, _boundary_pattern(lit))
+        for lit in _user_literals(
+            messages, skip_last_user=skip_last_user, excluded=excluded
+        )
+    ]
     namer = _InputNamer()
     steps = [
         SkillStep(
