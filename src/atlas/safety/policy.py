@@ -458,13 +458,22 @@ _WIN32_CWD_MOVERS = frozenset({"set-location", "sl", "push-location", "pop-locat
 _CWD_STACK_POPS = frozenset({"popd", "pop-location"})
 
 
-def _cd_target(segment: list[str], prog_idx: int, win32: bool) -> str | None:
-    """The cwd-mover's target directory token, or None when there is none.
+def _cd_target(
+    segment: list[str], prog_idx: int, win32: bool
+) -> tuple[str | None, bool, bool]:
+    """The cwd-mover's ``(target, physical, bad_flag)``.
 
-    Skips the mover's own flags (`cd -P /x`, `cd /d D:\\x`) and redirections;
-    `--` ends flag parsing so `cd -- -odd` keeps `-odd` as its target.
+    `target` is the target directory token, or None when there is none.
+    `physical` is True when POSIX `-P`/`--physical` (last `-L`/`-P` wins)
+    asks the shell to resolve symlinks. `bad_flag` is True when a POSIX flag
+    outside `-L`/`-P`/`--logical`/`--physical` was seen, which leaves the cwd
+    unknown. Redirections are skipped and `--` ends flag parsing, so
+    `cd -- -odd` keeps `-odd` as its target. Under win32 rules every flag is
+    skipped as before (no physical mode, no bad flags).
     """
     verbatim = False
+    physical = False
+    bad_flag = False
     i, n = prog_idx + 1, len(segment)
     while i < n:
         token = segment[i]
@@ -475,19 +484,28 @@ def _cd_target(segment: list[str], prog_idx: int, win32: bool) -> str | None:
             i += 1
             continue
         if verbatim:
-            return token
+            return token, physical, bad_flag
         if token == "--":
             verbatim = True
             i += 1
             continue
-        if token.startswith("-"):
+        if token.startswith("-") and token != "-":
+            if win32:
+                i += 1
+                continue
+            if token in ("--physical", "--logical"):
+                physical = token == "--physical"
+            elif len(token) > 1 and all(c in "LP" for c in token[1:]):
+                physical = token[-1] == "P"
+            else:
+                bad_flag = True
             i += 1
             continue
         if win32 and token.lower() == "/d":
             i += 1
             continue
-        return token
-    return None
+        return token, physical, bad_flag
+    return None, physical, bad_flag
 
 
 def _cd_target_unresolvable(target: str, win32: bool) -> bool:
@@ -557,8 +575,8 @@ def _apply_mover(
         return running, True, True
     if program in _CWD_STACK_POPS:
         return running, True, True
-    target = _cd_target(segment, idx, win32)
-    if target is None or _cd_target_unresolvable(target, win32):
+    target, physical, bad_flag = _cd_target(segment, idx, win32)
+    if bad_flag or target is None or _cd_target_unresolvable(target, win32):
         return running, True, True
     if _WINDOWS_ABS.match(target):
         return target, False, True  # drive/UNC: lexical (unprobeable off Windows)
@@ -571,6 +589,13 @@ def _apply_mover(
         return running, True, True
     if not exists:
         return running, True, True
+    if physical:
+        # `cd -P` resolves symlinks: `cd -P notes/link/..` lands in the
+        # workspace, not in notes. (POSIX only; win32 stays lexical.)
+        try:
+            return probe.resolve(), False, True
+        except OSError:
+            return running, True, True
     # Collapsed lexically (no symlink resolution): POSIX `cd` is logical
     # by default, so `cd link && cd ..` lands back in the parent even
     # when `link` points elsewhere; file tokens still resolve physically.

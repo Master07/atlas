@@ -202,6 +202,68 @@ def test_m1_pipeline_and_background_cd_deny(
 @pytest.mark.parametrize(
     "command",
     [
+        "cd -P notes/link/.. && echo x > MEMORY.md",
+        "cd --physical notes/link/.. && echo x > MEMORY.md",
+        "cd -LP notes/link/.. && echo x > MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m2_cd_physical_resolves_symlinks(
+    mws: Settings, monkeypatch: pytest.MonkeyPatch, command: str, mode: str
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m2_cd_last_flag_wins(
+    mws: Settings, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # `-PL` ends logical: notes/link/.. stays notes, so ../MEMORY.md escapes.
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    decision, reason = _mdecide(
+        mws, "cd -PL notes/link/.. && echo x > ../MEMORY.md", mode
+    )
+    assert decision == "deny", (mode, reason)
+    assert "protected" in reason
+
+
+def test_m2_cd_explicit_logical_still_tracks(
+    mws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    decision, reason = _mdecide(mws, "cd -L notes && echo x > ../MEMORY.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+def test_m2_cd_unknown_flag_is_unknown(
+    mws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+    decision, _ = _mdecide(mws, "cd -e notes && echo x > out.txt", "full-auto")
+    assert decision == "ask"
+    decision, reason = _mdecide(mws, "cd -e notes && echo x > MEMORY.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+def test_m2_win32_keeps_logical_cd(
+    mws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Under win32 rules `-P` is just skipped like any other flag (unchanged).
+    monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    decision, reason = _mdecide(
+        mws, "cd -P notes/link/.. && echo x > MEMORY.md", "full-auto"
+    )
+    assert decision == "allow", (decision, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         # A write inside a later pipeline part resolves against the parent cwd.
         "cd notes | echo x > MEMORY.md",
         # No mover in the pipeline: the parent cwd is restored, not lost.
