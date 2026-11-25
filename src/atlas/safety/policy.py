@@ -2026,14 +2026,22 @@ _WIN83_COMPONENT = re.compile(r"^[^~]{1,6}~\d+")
 
 
 def _strip_ntfs_stream(token: str) -> str:
-    """Remove an NTFS stream suffix (``name:stream[:$TYPE]``) under win32 rules (B3).
+    """Remove NTFS stream suffixes (``name:stream[:$TYPE]``) under win32 rules (B3).
 
     The drive colon (``C:\\…``) is not a stream, so stripping starts after the
-    drive position.
+    drive position. A stream suffix belongs to one name, so each remaining
+    component is cut at its own first colon: a colon in an earlier component
+    (``${PWD:-x}/../MEMORY.md``) must not amputate the rest of the token and
+    hide a protected basename from the unknown-token check.
     """
-    start = 2 if _DRIVE_COLON.match(token) else 0
-    cut = token.find(":", start)
-    return token[:cut] if cut != -1 else token
+    prefix = ""
+    rest = token
+    if _DRIVE_COLON.match(token):
+        prefix, rest = token[:2], token[2:]
+    if ":" not in rest:
+        return token
+    sep = "\\" if "\\" in rest else "/"
+    return prefix + sep.join(part.split(":", 1)[0] for part in rest.split(sep))
 
 
 def _short_stem(component: str) -> str | None:

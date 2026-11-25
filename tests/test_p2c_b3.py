@@ -64,6 +64,10 @@ def win32(monkeypatch: pytest.MonkeyPatch) -> None:
         ("\\\\server\\share\\a.txt:s", "\\\\server\\share\\a.txt"),
         ("plain", "plain"),
         (":foo", ""),
+        # A colon in an earlier component must not amputate the rest.
+        ("${PWD:-x}/../MEMORY.md", "${PWD/../MEMORY.md"),
+        ("skills:sec\\a\\SKILL.md", "skills\\a\\SKILL.md"),
+        ("C:\\d:f\\g", "C:\\d\\g"),
     ],
 )
 def test_strip_ntfs_stream(token: str, expected: str) -> None:
@@ -194,6 +198,28 @@ def test_unknown_token_matcher_is_platform_gated() -> None:
     assert not _matches_protected_name("MEMORY.md:secret", names, True)
     assert _matches_protected_name("MEMOR~1.MD", names, True, win32=True)
     assert not _matches_protected_name("MEMOR~1.MD", names, True)
+
+
+def test_stream_strip_keeps_later_components() -> None:
+    # A colon from `${VAR:-default}` in an earlier component hid the
+    # protected basename (`${PWD:-x}/../MEMORY.md` → `${PWD}`): deny.
+    names = {"MEMORY.md", "skills", "SKILL.md"}
+    assert _matches_protected_name("${PWD:-x}/../MEMORY.md", names, True, win32=True)
+    assert _matches_protected_name("skills:sec\\a\\SKILL.md", names, True, win32=True)
+    assert not _matches_protected_name("${PWD:-x}/../notes.md", names, True, win32=True)
+
+
+def test_win32_variable_colon_keeps_protected_deny(
+    bws: Settings, win32: None
+) -> None:
+    # Decide-level twin of the H4 unresolvable-cwd cases under win32 rules.
+    for command in (
+        "cd $X && echo x > ${PWD:-x}/../MEMORY.md",
+        "cd $X && echo x > ${OLDPWD:-x}/MEMORY.md",
+    ):
+        decision, reason = _decide(bws, command)
+        assert decision == "deny", (command, reason)
+        assert "protected" in reason, reason
 
 
 # --- GetLongPathNameW: lazy import, real-host resolution --------------------
