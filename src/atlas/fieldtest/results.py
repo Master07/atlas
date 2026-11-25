@@ -54,6 +54,24 @@ def _current_username() -> str:
         return ""
 
 
+def _path_forms(value: str | Path) -> list[str]:
+    """A path as given plus its resolved form, longest first.
+
+    Temp roots may be given unresolved (``/var/…``) while reasons carry the
+    resolved form (``/private/var/…``); redact both, longest first so the
+    shorter one cannot match inside the longer.
+    """
+    raw = str(value)
+    forms = [raw]
+    try:
+        resolved = str(Path(raw).resolve(strict=False))
+    except OSError:
+        resolved = ""
+    if resolved and resolved != raw:
+        forms.append(resolved)
+    return sorted(forms, key=len, reverse=True)
+
+
 def redact_text(
     text: str,
     sandbox_root: str | Path | None = None,
@@ -65,7 +83,8 @@ def redact_text(
         return text
     out = text
     if sandbox_root:
-        out = out.replace(str(sandbox_root), "<sandbox>")
+        for form in _path_forms(sandbox_root):
+            out = out.replace(form, "<sandbox>")
     home = str(real_home) if real_home else None
     if home is None:
         try:
@@ -73,7 +92,8 @@ def redact_text(
         except (OSError, RuntimeError):
             home = None
     if home:
-        out = out.replace(home, "~")
+        for form in _path_forms(home):
+            out = out.replace(form, "~")
     user = username if username is not None else _current_username()
     if user:
         out = out.replace(user, "<user>")

@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.fieldtest import core as core_mod
 from atlas.fieldtest.core import Ctx, Outcome, case, clear_cases, list_cases, restore_cases, run_one, snapshot_cases
@@ -84,6 +86,23 @@ def test_redaction_replaces_sandbox_home_and_user(tmp_path: Path) -> None:
     assert "/Users/someone" not in out
     assert "someone" not in out
     assert "<sandbox>" in out and "~" in out and "<user>" in out
+
+
+def test_redaction_covers_resolved_path_forms(tmp_path: Path) -> None:
+    # Reasons carry resolved paths while the writer is given the raw root
+    # (macOS TMPDIR: /var/… vs /private/var/…); both forms must redact.
+    link = tmp_path / "linkroot"
+    real = tmp_path / "realroot"
+    real.mkdir()
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not permitted on this host")
+    text = f"protected file: {real}/MEMORY.md (use fs_read to read it)"
+    out = redact_text(text, link, "/Users/someone", "someone")
+    assert str(real) not in out
+    assert str(link) not in redact_text(f"saw {link}/x", link)
+    assert "<sandbox>" in out
 
 
 def test_results_writer_emits_schema_v1_jsonl(tmp_path: Path) -> None:
