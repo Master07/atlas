@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import difflib
 import os
+import shlex
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import httpx
@@ -11,6 +15,7 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
@@ -26,6 +31,8 @@ approvals_app = typer.Typer(help="Review approvals requested by scheduled jobs."
 app.add_typer(approvals_app, name="approvals")
 secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS keyring.")
 app.add_typer(secrets_app, name="secrets")
+skills_app = typer.Typer(help="Teach, list and manage skills.")
+app.add_typer(skills_app, name="skills")
 
 
 def _build(provider: str | None, model: str | None):
@@ -65,6 +72,10 @@ def chat(
     else:
         agent.new_session()
 
+    from atlas.skills.store import SkillStore
+
+    skill_store = SkillStore(settings)
+
     console.print(
         Panel.fit(
             f"[bold]Atlas[/bold] · {settings.provider}:{settings.model}\n"
@@ -87,7 +98,14 @@ def chat(
             continue
 
         try:
-            reply = agent.run(user_input)
+            # Chat-only: an exact trigger phrase activates its skill directly,
+            # without asking the model to choose.
+            triggered = skill_store.match_trigger(user_input)
+            if triggered is not None:
+                console.print(f"[dim]skill › {triggered}[/dim]")
+                reply = agent.run_triggered_skill(user_input, triggered)
+            else:
+                reply = agent.run(user_input)
         except httpx.HTTPError as exc:
             console.print(f"[red]request failed: {exc}[/red]")
             continue
@@ -139,6 +157,405 @@ def tools(
         reason = tool_reason(t)
         suffix = f" [yellow](unavailable — {reason})[/yellow]" if reason else ""
         console.print(f"[bold]{t.name}[/bold] [dim]({t.risk})[/dim] — {t.description}{suffix}")
+
+
+def _editor_argv() -> list[str]:
+    """The user's editor: $EDITOR, else notepad on Windows, else vi."""
+    editor = os.environ.get("EDITOR", "").strip()
+    if not editor:
+        editor = "notepad" if os.name == "nt" else "vi"
+    return shlex.split(editor, posix=os.name != "nt")
+
+
+def _edit_text(initial: str) -> str | None:
+    """Open the editor on a temp copy of ``initial``; return the edited text."""
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".md", delete=False, encoding="utf-8"
+    ) as handle:
+        handle.write(initial)
+        path = handle.name
+    try:
+        try:
+            subprocess.run([*_editor_argv(), path], check=False)
+        except OSError as exc:
+            console.print(f"[red]could not start the editor: {exc}[/red]")
+            return None
+        return Path(path).read_text(encoding="utf-8")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _skill_diff(old: str, new: str, name: str, version: int) -> str:
+    return "\n".join(
+        difflib.unified_diff(
+            old.splitlines(),
+            new.splitlines(),
+            fromfile=f"{name} (current)",
+            tofile=f"{name} v{version}",
+            lineterm="",
+        )
+    )
+
+
+@app.command()
+def teach() -> None:
+    """Teach Atlas a new skill in plain English: describe it, review it, save it."""
+    from atlas.skills.model import SkillError, parse, render
+    from atlas.skills.store import SkillStore
+
+    description = typer.prompt("Describe the skill in plain English").strip()
+    if not description:
+        console.print("[yellow]Nothing to teach.[/yellow]")
+        raise typer.Exit(1)
+    try:
+        settings, client, store = _build(None, None)
+    except ProviderError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+    skill_store = SkillStore(settings)
+    agent = Agent(
+        client,
+        settings,
+        store,
+        all_tools(),
+        echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
+        confirm_fn=_confirm,
+    )
+    agent.new_session()
+
+    def confirm_proposal(conf) -> bool:
+        from atlas.skills.model import build_skill
+
+        if conf.tool != "skill_propose":
+            return _confirm(conf.question)
+        preview = conf.preview or "(empty preview)"
+        # The editor always gets the full rendered SKILL.md, never the diff:
+        # a diff is not parseable, so editing an update would be a dead end.
+        try:
+            draft = build_skill(
+                conf.args.get("name"),
+                conf.args.get("description"),
+                conf.args.get("body"),
+                inputs=conf.args.get("inputs"),
+                steps=conf.args.get("steps"),
+                allowed_tools=conf.args.get("allowed_tools"),
+                triggers=conf.args.get("triggers"),
+                platforms=conf.args.get("platforms"),
+            )
+            draft.version = skill_store.next_version(draft.name)
+            full = render(draft)
+        except SkillError:
+            full = preview
+        while True:
+            console.print(
+                Panel(Text(preview), title="Proposed skill", border_style="cyan")
+            )
+            choice = (
+                typer.prompt("Save this skill? [y/n/edit]", default="y").strip().lower()
+            )
+            if choice in {"y", "yes"}:
+                return True
+            if choice in {"n", "no"}:
+                agent._proposal_override = None
+                return False
+            if choice in {"e", "edit"}:
+                edited = _edit_text(full)
+                if edited is None:
+                    continue
+                try:
+                    revised = parse(edited)
+                    skill_store.validate_for_save(revised)
+                except SkillError as exc:
+                    console.print(f"[red]still invalid: {escape(str(exc))}[/red]")
+                    continue
+                agent._proposal_override = revised
+                revised.version = skill_store.next_version(revised.name)
+                full = render(revised)
+                try:
+                    current = render(skill_store.load(revised.name))
+                except SkillError:
+                    current = None
+                if current is None:
+                    preview = full
+                else:
+                    diff = _skill_diff(current, full, revised.name, revised.version)
+                    preview = diff if diff.strip() else full
+                console.print(
+                    f"[green]re-validated[/green] — review the edited proposal below."
+                )
+                continue
+            console.print("Answer y, n or edit.")
+
+    agent.confirm_detail_fn = confirm_proposal
+    try:
+        reply = agent.run(
+            "Draft ONE skill from the description below by calling skill_propose "
+            "exactly once (pick the name, description, body, inputs and steps), "
+            "then reply with a one-line summary and stop. "
+            "Do not call any other tool unless you must read a file to get a "
+            f"fact right.\n\nDescription: {description}"
+        )
+    except httpx.HTTPError as exc:
+        console.print(f"[red]request failed: {exc}[/red]")
+        raise typer.Exit(1)
+    agent.end_session()
+    console.print(Markdown(reply or "(no reply)"))
+
+
+@skills_app.command("list")
+def skills_list() -> None:
+    """List taught skills: version, enabled, availability, triggers."""
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(load_settings())
+    state_error = store.state_error()
+    if state_error is not None:
+        console.print(
+            f"[red]warning:[/red] {escape(state_error)} "
+            "(every skill reads as disabled until it is fixed; "
+            "the next enable/disable moves it aside)",
+        )
+    skills = store.list_skills()
+    if not skills:
+        console.print("No skills yet. Run [bold]atlas teach[/bold] to create one.")
+        return
+    table = Table(title="Skills")
+    table.add_column("name")
+    table.add_column("version")
+    table.add_column("enabled")
+    table.add_column("available")
+    table.add_column("triggers")
+    for skill in skills:
+        if skill.error is not None:
+            table.add_row(
+                skill.name,
+                "—",
+                "yes" if skill.enabled else "no",
+                f"[red]malformed: {escape(skill.error)}[/red]",
+                "",
+            )
+        else:
+            table.add_row(
+                skill.name,
+                str(skill.version),
+                "yes" if skill.enabled else "no",
+                (
+                    "[green]yes[/green]"
+                    if skill.available
+                    else f"[yellow]{escape(skill.reason)}[/yellow]"
+                ),
+                Text(", ".join(skill.triggers)),
+            )
+    console.print(table)
+
+
+@skills_app.command("show")
+def skills_show(
+    name: str = typer.Argument(..., help="Skill name."),
+    version: int = typer.Option(None, "--version", "-v", help="Show a past version."),
+) -> None:
+    """Print a skill's SKILL.md (optionally a past version)."""
+    from atlas.skills.model import SkillError, SkillNotFound, render
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(load_settings())
+    try:
+        skill = store.load_version(name, version) if version else store.load(name)
+    except SkillNotFound as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    except SkillError as exc:
+        console.print(f"[yellow]malformed: {escape(str(exc))}[/yellow]")
+        try:
+            raw = store.skill_path(name).read_text(encoding="utf-8")
+        except (OSError, SkillError) as read_exc:
+            console.print(f"[red]{escape(str(read_exc))}[/red]")
+            raise typer.Exit(1)
+        console.print(raw, markup=False, highlight=False)
+        raise typer.Exit(1)
+    console.print(render(skill), markup=False, highlight=False)
+
+
+@skills_app.command("edit")
+def skills_edit(name: str = typer.Argument(..., help="Skill name.")) -> None:
+    """Edit a skill in $EDITOR, review the diff, save as a new version."""
+    from atlas.skills.model import SkillError, SkillNotFound, parse, render
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(load_settings())
+    try:
+        raw = store.skill_path(name).read_text(encoding="utf-8")
+    except SkillNotFound as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    except (OSError, SkillError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    try:
+        base = render(store.load(name))
+    except SkillError:
+        base = raw  # malformed file: edit the raw text to repair it
+    edited = _edit_text(base)
+    if edited is None:
+        raise typer.Exit(1)
+    if edited == base:
+        console.print("No changes.")
+        return
+    try:
+        skill = parse(edited)
+        store.validate_for_save(skill)
+    except SkillError as exc:
+        console.print(f"[red]invalid: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    if skill.name != name:
+        console.print(
+            f"[red]renaming via edit is not supported "
+            f"(file is {name!r}, edited name is {skill.name!r})[/red]"
+        )
+        raise typer.Exit(1)
+    skill.version = store.next_version(name)
+    new = render(skill)
+    diff = _skill_diff(base, new, name, skill.version)
+    if not diff.strip():
+        console.print("No changes.")
+        return
+    console.print(Panel(Text(diff), title="Diff", border_style="cyan"))
+    if not typer.confirm("Save as a new version?", default=False):
+        console.print("Not saved.")
+        return
+    saved = store.save(skill)
+    console.print(f"[green]saved[/green] {name} v{saved}")
+
+
+def _parse_cli_value(text: str):
+    lowered = text.lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
+@skills_app.command("test")
+def skills_test(
+    name: str = typer.Argument(..., help="Skill name."),
+    inputs: list[str] = typer.Option(
+        [], "--input", "-i", help="Skill input as k=v (repeatable)."
+    ),
+) -> None:
+    """Run a skill once in a fresh session with interactive confirmations."""
+    from atlas.skills.model import SkillError
+    from atlas.skills.store import SkillStore
+
+    values: dict = {}
+    for item in inputs:
+        if "=" not in item:
+            console.print(f"[red]each --input must be k=v, got {item!r}[/red]")
+            raise typer.Exit(2)
+        key, text = item.split("=", 1)
+        values[key] = _parse_cli_value(text)
+    try:
+        settings, client, store = _build(None, None)
+    except ProviderError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    try:
+        SkillStore(settings).load(name)
+    except SkillError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    agent = Agent(
+        client,
+        settings,
+        store,
+        all_tools(),
+        echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
+        confirm_fn=_confirm,
+    )
+    agent.new_session()
+    try:
+        reply = agent.run_triggered_skill(f"test skill {name}", name, values)
+    except httpx.HTTPError as exc:
+        console.print(f"[red]request failed: {exc}[/red]")
+        raise typer.Exit(1)
+    agent.end_session()
+    console.print(Markdown(reply or "(no reply)"))
+
+
+def _set_skill_enabled(name: str, enabled: bool) -> None:
+    from atlas.skills.model import SkillError, SkillNotFound
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(load_settings())
+    try:
+        exists = store.skill_path(name).is_file()
+    except SkillNotFound:
+        exists = False
+    except SkillError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    if not exists:
+        console.print(f"[red]no such skill: {name}[/red]")
+        raise typer.Exit(1)
+    store.set_enabled(name, enabled)
+    console.print(f"[green]{'enabled' if enabled else 'disabled'}[/green] {name}")
+
+
+@skills_app.command("enable")
+def skills_enable(name: str = typer.Argument(..., help="Skill name.")) -> None:
+    """Enable a skill."""
+    _set_skill_enabled(name, True)
+
+
+@skills_app.command("disable")
+def skills_disable(name: str = typer.Argument(..., help="Skill name.")) -> None:
+    """Disable a skill (it stays on disk with its history)."""
+    _set_skill_enabled(name, False)
+
+
+@skills_app.command("rollback")
+def skills_rollback(
+    name: str = typer.Argument(..., help="Skill name."),
+    version: int = typer.Argument(..., help="Version to roll back to."),
+) -> None:
+    """Show the diff against a past version, confirm, re-save it as new."""
+    from atlas.skills.model import SkillError, SkillNotFound, render
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(load_settings())
+    try:
+        old = store.load_version(name, version)
+    except (SkillNotFound, SkillError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    try:
+        base = render(store.load(name))
+    except SkillError as exc:
+        console.print(f"[red]current file is malformed: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    old.version = store.next_version(name)
+    new = render(old)
+    diff = _skill_diff(base, new, name, old.version)
+    if not diff.strip():
+        console.print("Already at that version — nothing to do.")
+        return
+    console.print(
+        Panel(Text(diff), title=f"Rollback {name} to v{version}", border_style="cyan")
+    )
+    if not typer.confirm(f"Roll back {name} to v{version}?", default=False):
+        console.print("Not rolled back.")
+        return
+    saved = store.rollback(name, version)
+    console.print(f"[green]rolled back[/green] {name} to v{version} (now v{saved})")
 
 
 def _known_secret_names(settings) -> list[str]:
@@ -345,6 +762,25 @@ def approvals_deny(approval_id: str) -> None:
     _resolve_job_approval(approval_id, "deny")
 
 
+@approvals_app.command("show")
+def approvals_show(approval_id: str) -> None:
+    """Show one job approval in full, including its untruncated preview."""
+    from atlas.job_approvals import get
+
+    record = get(load_settings(), approval_id)
+    if record is None:
+        console.print(f"[red]No approval with id {approval_id}.[/red]")
+        raise typer.Exit(1)
+    console.print(f"[bold]{record.get('tool')}[/bold] ({record.get('status')})")
+    if record.get("reason"):
+        console.print(f"reason: {record.get('reason')}")
+    console.print(f"created: {record.get('created', '')}")
+    if record.get("preview"):
+        console.print(
+            Panel(Text(record["preview"]), title="Preview", border_style="cyan")
+        )
+
+
 @app.command()
 def triage(
     report: str = typer.Argument(None, help="Report text (omit to use --file or stdin)."),
@@ -409,6 +845,30 @@ def doctor() -> None:
     console.print(
         f"deny paths  : {', '.join(str(p) for p in settings.policy.effective_deny_paths()) or '(none)'}"
     )
+
+    from atlas.skills.store import SkillStore
+
+    store = SkillStore(settings)
+    try:
+        found_skills = store.list_skills()
+    except OSError:
+        found_skills = []
+    try:
+        state_error = store.state_error()
+    except OSError:
+        state_error = "corrupt skills.json: cannot be read"
+    malformed = [s for s in found_skills if s.error is not None]
+    enabled = sum(1 for s in found_skills if s.enabled and s.error is None)
+    console.print(
+        f"\nskills      : [cyan]{len(found_skills)} taught ({enabled} enabled)[/cyan]"
+    )
+    if state_error is not None:
+        console.print(f"  [red]state:[/red] {escape(state_error)}")
+    for skill in malformed:
+        console.print(
+            f"  [yellow]malformed {skill.name}/SKILL.md:[/yellow] "
+            f"{escape(skill.error or '')}"
+        )
 
     console.print("\n[bold]Providers[/bold]")
     for name, spec in PROVIDERS.items():

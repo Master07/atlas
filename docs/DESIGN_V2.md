@@ -202,12 +202,16 @@ Under 80 words. No preamble.
 
 1. `skill_propose(name, description, body, steps?, inputs?)` — confirm-risk tool. Atlas drafts; the approval card
    shows the full rendered SKILL.md (or a diff vs current version).
-2. On approve, the **skill manager** (not `fs_write`) writes it under `workspace/skills/<name>/` and commits to a
-   git repo inside `skills/` (`skills: add standup v1`). Rollback = `atlas skills rollback standup`.
+2. On approve, the **skill manager** (not `fs_write`) writes it under `workspace/skills/<name>/` and keeps history
+   as plain version files: every save also writes `workspace/skills/.history/<name>/v<N>.md` (no git — git is not
+   guaranteed on Windows, and this keeps one code path). Rollback = `atlas skills rollback standup`, which re-saves
+   an older version as a new one, so history is append-only. Enabled/disabled state lives in
+   `<state_dir>/skills.json`, not in the frontmatter, so toggling never creates a version.
 3. Provenance gate: `skill_propose` is **denied** if the current turn's context contains output from an
    untrusted-content tool (`web_*`, `browser_*`, `imessage_history`, `fs_read` of a file not written by you)
    *after* the last user message, unless the user's last message explicitly says "save/learn/teach". This stops
    a web page from teaching Atlas.
+After any non-skill tool in a turn, saving a skill needs one of save/learn/teach/remember/skill in the user's message; anything else is denied with a reason telling the model to ask the user to confirm first.
 4. Demonstration: `atlas skills record <name>` (or "save that as a skill") takes the successful tool calls of the
    current session, parametrises literal values the user typed, and calls `skill_propose`.
 

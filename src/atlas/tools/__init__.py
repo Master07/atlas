@@ -6,6 +6,7 @@ from . import (  # noqa: F401  (registers @tool)
     macos,
     security,
     shell,
+    skills,
     system,
     voice,
     web,

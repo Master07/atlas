@@ -13,10 +13,11 @@ from .config import Settings
 
 PENDING = "pending"
 MAX_RECORDS = 200
+JOB_APPROVALS_FILENAME = "job_approvals.json"
 
 
 def _path(settings: Settings) -> Path:
-    return settings.state_dir / "job_approvals.json"
+    return settings.state_dir / JOB_APPROVALS_FILENAME
 
 
 @contextmanager
@@ -47,7 +48,14 @@ def _mutate(settings: Settings, fn):
         return result
 
 
-def request(settings: Settings, tool: str, args: dict, reason: str, timeout: float) -> str:
+def request(
+    settings: Settings,
+    tool: str,
+    args: dict,
+    reason: str,
+    timeout: float,
+    preview: str = "",
+) -> str:
     approval_id = uuid.uuid4().hex[:12]
     record = {
         "id": approval_id,
@@ -55,6 +63,7 @@ def request(settings: Settings, tool: str, args: dict, reason: str, timeout: flo
         "surface": "schedule",
         "reason": reason,
         "args": _redact_args(args),
+        "preview": preview,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "expires": time.time() + max(0.2, float(timeout)),
         "status": PENDING,
@@ -92,6 +101,14 @@ def status(settings: Settings, approval_id: str) -> str | None:
         for record in _read(_path(settings)):
             if record.get("id") == approval_id:
                 return record.get("status")
+    return None
+
+
+def get(settings: Settings, approval_id: str) -> dict | None:
+    with _lock(settings):
+        for record in _read(_path(settings)):
+            if record.get("id") == approval_id:
+                return record
     return None
 
 
