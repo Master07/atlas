@@ -66,6 +66,21 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+def _is_within_normed(path: Path, roots: list[Path]) -> bool:
+    """Like :func:`_is_within`, but every argument is already normalised (B5).
+
+    Compares part tuples instead of walking ``path.parents``: the parents walk
+    builds a fresh Path per ancestor per root, which dominates ``decide()``
+    time on long commands. A longer-parts prefix is exactly ancestor-or-self.
+    """
+    parts = path.parts
+    for root in roots:
+        rp = root.parts
+        if len(rp) <= len(parts) and parts[: len(rp)] == rp:
+            return True
+    return False
+
+
 def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
     """The first effective deny path that contains ``path``, else None."""
     for denied in settings.policy.effective_deny_paths():
@@ -74,13 +89,36 @@ def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
     return None
 
 
+#: Per-``decide()`` memo cache stack (B5). ``decide()`` pushes a fresh dict on
+#: entry and pops it on exit, so every ``_safe_norm`` call in one decision —
+#: roots, tokens, nested scripts — computes each distinct path once. Outside
+#: ``decide()`` the stack is empty and ``_safe_norm`` behaves exactly as before.
+_DECIDE_CACHE_STACK: list[dict[str, Path | None]] = []
+
+
+def _decide_cache() -> dict[str, Path | None] | None:
+    """The active per-``decide()`` memo cache, or None outside ``decide()``."""
+    return _DECIDE_CACHE_STACK[-1] if _DECIDE_CACHE_STACK else None
+
+
 def _safe_norm(path: str | Path) -> Path | None:
+    memo = _decide_cache()
+    if memo is None:
+        try:
+            return normpath(path)
+        except (PolicyError, OSError, RuntimeError):
+            # A symlink loop makes resolve() raise RuntimeError; treat it like an
+            # unresolvable path so callers fail closed instead of crashing (H6).
+            return None
+    key = str(path)
+    if key in memo:
+        return memo[key]
     try:
-        return normpath(path)
+        result: Path | None = normpath(path)
     except (PolicyError, OSError, RuntimeError):
-        # A symlink loop makes resolve() raise RuntimeError; treat it like an
-        # unresolvable path so callers fail closed instead of crashing (H6).
-        return None
+        result = None
+    memo[key] = result
+    return result
 
 
 def _protected_paths(settings: Settings) -> list[Path]:
@@ -847,8 +885,40 @@ def _resolve_token(
         # than resolving the literal text as a relative path.
         return None
     if not _is_absolute_token(expanded):
+        skipped = _skip_leaf(expanded, cwd)
+        if skipped is not None:
+            return skipped
         expanded = str(Path(cwd) / expanded)
     return _safe_norm(expanded)
+
+
+def _skip_leaf(expanded: str, cwd: str | Path) -> Path | None:
+    """Join a non-path token onto the already-normalised cwd (B5).
+
+    A relative word with no separator and no dot that names nothing in the cwd
+    cannot be a symlink, so resolving it would just re-resolve the cwd: return
+    ``norm(cwd)/leaf`` instead of hitting the filesystem again. The leaf is
+    still reported (so a missing ``skills`` still matches the protected dir) —
+    only the redundant ``resolve()`` is skipped. POSIX only: win32 words keep
+    the full normaliser (stream/8.3 checks). Outside ``decide()`` there is no
+    memo cache, so always take the full path.
+    """
+    if _decide_cache() is None or effective_platform() == "win32":
+        return None
+    if not expanded or "/" in expanded or "\\" in expanded or "." in expanded:
+        return None
+    parent = _safe_norm(cwd)
+    if parent is None:
+        return None
+    try:
+        exists = (Path(cwd) / expanded).exists()
+    except OSError:
+        return None
+    if exists:
+        return None
+    leaf = expanded.lower() if effective_platform() == "darwin" else expanded
+    joined: Path = parent / leaf  # type: ignore[operator]
+    return joined
 
 
 def _effective_cwd(args: dict, settings: Settings) -> Path:
@@ -1696,6 +1766,14 @@ def _nested_script_hits(
 
 
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
+    _DECIDE_CACHE_STACK.append({})
+    try:
+        return _decide_inner(tool, args, settings)
+    finally:
+        _DECIDE_CACHE_STACK.pop()
+
+
+def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     mode = settings.policy.mode
     platform = current()
     try:
@@ -1703,18 +1781,21 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     except PolicyError as exc:
         return "deny", f"invalid path: {exc}"
 
+    # B5: the deny, protected and allowed roots are normalised once here, not
+    # once per token; every check below compares already-normalised paths.
     deny_roots = [p for p in (_safe_norm(dp) for dp in settings.policy.effective_deny_paths()) if p]
     protected = _protected_paths(settings)
+    protected_normed = [p for p in (_safe_norm(p) for p in protected) if p]
 
     # The deny list always wins, for reads and writes alike.
     for target in targets:
-        if _is_within(target, deny_roots):
+        if _is_within_normed(target, deny_roots):
             return "deny", f"path is on the deny list: {target}"
 
     # Workspace control files (persona, MEMORY.md, skills/, scope, logs) are never writable.
     if tool.name in _WRITES_PATH:
         for target in targets:
-            if _is_within(target, protected):
+            if _is_within_normed(target, protected_normed):
                 return "deny", f"protected file (not writable): {target}"
 
     folder_modes = settings.policy.paths
@@ -1754,6 +1835,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         return "deny", "policy mode is read-only"
 
     roots = settings.allowed_roots()
+    roots_normed = [p for p in (_safe_norm(r) for r in roots) if p]
     shell_unknown = False
     shell_complex = ""
 
@@ -1776,9 +1858,9 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         resolved_cwd = _safe_norm(str(run_cwd))
         if resolved_cwd is None:
             return "deny", "invalid path: cwd"
-        if _is_within(resolved_cwd, deny_roots):
+        if _is_within_normed(resolved_cwd, deny_roots):
             return "deny", f"path is on the deny list: {resolved_cwd}"
-        if not _is_within(resolved_cwd, roots):
+        if not _is_within_normed(resolved_cwd, roots_normed):
             return "deny", f"path outside allowed roots: {resolved_cwd}"
 
         # B1: nested inline scripts are scanned at the same cwd for
@@ -1802,9 +1884,9 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         shell_targets, shell_unknown_tokens = _scan_shell_paths(command, run_cwd)
         protected_names = {p.name for p in protected}
         for target in shell_targets:
-            if _is_within(target, deny_roots):
+            if _is_within_normed(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
-            if _is_within(target, protected):
+            if _is_within_normed(target, protected_normed):
                 return "deny", f"protected file: {target} (use fs_read to read it)"
             if folder_modes and _folder_mode(target, folder_modes) == "deny":
                 return "deny", f"folder policy denies: {target}"
@@ -1834,7 +1916,7 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
                 return "deny", f"command not in shell allowlist: {programs}"
 
     for target in targets:
-        if not _is_within(target, roots):
+        if not _is_within_normed(target, roots_normed):
             return "deny", f"path outside allowed roots: {target}"
 
     if (
