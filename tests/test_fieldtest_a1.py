@@ -8,7 +8,7 @@ from pathlib import Path
 
 import atlas.tools  # noqa: F401  (registers tools)
 from atlas.fieldtest import core as core_mod
-from atlas.fieldtest.core import Ctx, Outcome, case, clear_cases, list_cases, run_one
+from atlas.fieldtest.core import Ctx, Outcome, case, clear_cases, list_cases, restore_cases, run_one, snapshot_cases
 from atlas.fieldtest.machine import fingerprint, is_admin
 from atlas.fieldtest.results import Result, ResultsWriter, load_jsonl, redact_text, write_junit
 from atlas.fieldtest.sandbox import Sandbox, SandboxRefusal
@@ -128,6 +128,7 @@ def test_write_junit_groups_by_pack(tmp_path: Path) -> None:
 
 
 def test_case_registry_platform_skip_and_error() -> None:
+    before = snapshot_cases()
     clear_cases()
     try:
 
@@ -156,10 +157,11 @@ def test_case_registry_platform_skip_and_error() -> None:
         finally:
             box.cleanup()
     finally:
-        clear_cases()
+        restore_cases(before)
 
 
 def test_ctx_settings_decide_and_timer() -> None:
+    before = snapshot_cases()
     clear_cases()
     box = Sandbox()
     try:
@@ -178,7 +180,7 @@ def test_ctx_settings_decide_and_timer() -> None:
         assert response.text == "hi"
     finally:
         box.cleanup()
-        clear_cases()
+        restore_cases(before)
 
 
 def test_ctx_real_shell_detects_protected_write() -> None:

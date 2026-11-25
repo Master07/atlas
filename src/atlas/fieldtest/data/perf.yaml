@@ -1,0 +1,19 @@
+# Perf budgets: each case runs 20 iterations and reports p50/p95.
+# Verdict is pass when p95 is under budget_ms.
+- id: decide-5k
+  budget_ms: 100
+  iterations: 20
+  description: decide() on a 5,000-character cd-heavy command, p95 under 100ms
+- id: startup-help
+  budget_ms: 2000
+  iterations: 20
+  description: atlas --help startup under 2s
+- id: prompt-50-skills
+  budget_ms: 500
+  max_chars: 15000
+  iterations: 20
+  description: system-prompt build with 50 skills under 500ms and 15k chars
+- id: skill-run-3step
+  budget_ms: 10000
+  iterations: 20
+  description: 3-step skill run with the fake model under 10s

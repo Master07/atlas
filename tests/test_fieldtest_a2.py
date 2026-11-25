@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 
 from atlas.cli import app as atlas_app
 from atlas.fieldtest.cli import parse_duration
-from atlas.fieldtest.core import Ctx, Outcome, case, clear_cases
+from atlas.fieldtest.core import Ctx, Outcome, case, clear_cases, restore_cases, snapshot_cases
 
 RUNNER = CliRunner()
 
@@ -29,6 +29,7 @@ def test_parse_duration() -> None:
 
 
 def test_run_executes_cases_and_writes_results(tmp_path: Path) -> None:
+    before = snapshot_cases()
     clear_cases()
     try:
 
@@ -53,10 +54,11 @@ def test_run_executes_cases_and_writes_results(tmp_path: Path) -> None:
         assert (out / "fingerprint.json").exists()
         assert (out / "junit.xml").exists()
     finally:
-        clear_cases()
+        restore_cases(before)
 
 
 def test_run_fails_when_a_case_fails(tmp_path: Path) -> None:
+    before = snapshot_cases()
     clear_cases()
     try:
 
@@ -69,7 +71,7 @@ def test_run_fails_when_a_case_fails(tmp_path: Path) -> None:
         assert result.exit_code == 1
         assert "FAIL" in result.output
     finally:
-        clear_cases()
+        restore_cases(before)
 
 
 def test_run_rejects_unknown_pack_and_bad_duration(tmp_path: Path) -> None:
@@ -85,6 +87,7 @@ def test_run_rejects_unknown_pack_and_bad_duration(tmp_path: Path) -> None:
 
 
 def test_list_shows_platform_and_tags() -> None:
+    before = snapshot_cases()
     clear_cases()
     try:
 
@@ -98,7 +101,7 @@ def test_list_shows_platform_and_tags() -> None:
         assert "darwin,linux" in result.output
         assert "speed" in result.output
     finally:
-        clear_cases()
+        restore_cases(before)
 
 
 def _write_run(path: Path, rows: list[dict]) -> None:

@@ -88,6 +88,9 @@ def run(
         typer.echo(str(exc), err=True)
         raise typer.Exit(2)
 
+    import os as _os
+
+    _os.environ["ATLAS_FIELDTEST_SEED"] = str(seed)
     _import_packs()
     # "browser" is a modifier for the unit pack, not a pack with cases.
     selected = [p for p in wanted if p != "browser"]
@@ -117,6 +120,28 @@ def run(
         ctx.duration_secs = duration_secs  # type: ignore[attr-defined]
         ctx.include_browser = include_browser  # type: ignore[attr-defined]
         counts: dict[str, int] = {"pass": 0, "fail": 0, "skip": 0, "error": 0}
+        if "unit" in selected:
+            from .packs.unit import run_pytest
+
+            typer.echo("unit/pytest ... running (subprocess)")
+            for row in run_pytest(include_browser=include_browser):
+                counts[row["verdict"]] = counts.get(row["verdict"], 0) + 1
+                result = Result(
+                    run_id=run_id,
+                    machine=machine,
+                    atlas=atlas_commit,
+                    pack="unit",
+                    case=row["case"],
+                    verdict=row["verdict"],
+                    ms=row.get("ms", 0.0),
+                    model=model,
+                    reason=row.get("reason", ""),
+                )
+                results.append(result)
+                writer.write(result)
+                typer.echo(
+                    f"unit/{row['case']} ... {row['verdict'].upper()} ({row.get('ms', 0.0):.1f}ms)"
+                )
         for item in cases:
             outcome, ms = run_one(item, ctx)
             counts[outcome.verdict] = counts.get(outcome.verdict, 0) + 1

@@ -86,6 +86,17 @@ def clear_cases() -> None:
     _REGISTRY.clear()
 
 
+def snapshot_cases() -> list[Case]:
+    """Copy the registry so a test can restore it afterwards."""
+    return list(_REGISTRY)
+
+
+def restore_cases(cases: list[Case]) -> None:
+    """Restore a snapshot taken with snapshot_cases (tests only)."""
+    _REGISTRY.clear()
+    _REGISTRY.extend(cases)
+
+
 class OracleRefused(Exception):
     """The real-shell oracle refused to run (root/admin, or no shell)."""
 
