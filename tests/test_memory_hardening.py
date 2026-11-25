@@ -176,6 +176,24 @@ def test_dry_run_writes_nothing(monkeypatch, tmp_path: Path) -> None:
     assert not (ws / "MEMORY.proposed.md").exists()
 
 
+def test_unattended_dry_run_writes_and_queues_nothing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from atlas.config import load_settings
+
+    ws, _st = _isolate(monkeypatch, tmp_path)
+    ws.mkdir(parents=True, exist_ok=True)
+    _seed_notes(ws)
+    before = f"{HEADER}\n- old\n"
+    (ws / "MEMORY.md").write_text(before, encoding="utf-8")
+    result = _run_maintain(monkeypatch, ["--unattended", "--dry-run"], PROPOSAL)
+    assert result.exit_code == 0, result.output
+    assert "- distilled fact" in result.output  # the diff is printed
+    assert not (ws / "MEMORY.proposed.md").exists()  # nothing written
+    assert list_pending(load_settings()) == []  # nothing queued
+    assert (ws / "MEMORY.md").read_text(encoding="utf-8") == before
+
+
 def test_identical_result_prints_no_changes(monkeypatch, tmp_path: Path) -> None:
     ws, _st = _isolate(monkeypatch, tmp_path)
     ws.mkdir(parents=True, exist_ok=True)

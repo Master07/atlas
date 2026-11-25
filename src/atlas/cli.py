@@ -877,6 +877,10 @@ def maintain_memory(
         return
     diff = proposal_diff(current, proposal)
     shown = diff if diff.strip() else "(identical except the trailing newline)"
+    # --dry-run wins over --unattended: print the diff and write/queue nothing.
+    if dry_run:
+        console.print(shown, markup=False, highlight=False)
+        return
     if unattended:
         try:
             approval_id = propose_unattended(settings, proposal)
@@ -887,9 +891,6 @@ def maintain_memory(
             "Proposal written to MEMORY.proposed.md — "
             f"approval requested: {approval_id}"
         )
-        console.print(shown, markup=False, highlight=False)
-        return
-    if dry_run:
         console.print(shown, markup=False, highlight=False)
         return
     console.print(shown, markup=False, highlight=False)
