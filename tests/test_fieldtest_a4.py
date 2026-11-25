@@ -1,0 +1,74 @@
+"""A4: fieldtest.yml workflow shape (triggers, matrix, collect)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "fieldtest.yml"
+TESTS_YML = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "test.yml"
+
+
+def _load() -> dict:
+    with WORKFLOW.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    assert isinstance(data, dict)
+    return data
+
+
+def test_triggers_schedule_dispatch_and_push_main_only() -> None:
+    data = _load()
+    on = data.get("on", data.get(True))
+    assert "pull_request" not in on
+    assert on["schedule"] == [{"cron": "30 20 * * *"}]
+    inputs = on["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"packs", "machines"}
+    assert inputs["packs"]["default"] == "unit,redteam,realos,skills,perf"
+    assert inputs["machines"]["default"] == "all"
+    assert on["push"] == {"branches": ["main"]}
+
+
+def test_matrix_over_self_hosted_labels() -> None:
+    data = _load()
+    job = data["jobs"]["fieldtest"]
+    assert job["runs-on"] == ["self-hosted", "${{ matrix.label }}"]
+    assert job["strategy"]["matrix"]["label"] == [
+        "atlas-mac-a", "atlas-mac-b", "atlas-win", "atlas-linux",
+    ]
+    assert job["timeout-minutes"] == 90
+    assert job["continue-on-error"] is True
+    assert "github.repository == 'Master07/atlas'" in job["if"]
+    steps = job["steps"]
+    assert any("actions/checkout@v4" in str(s.get("uses", "")) for s in steps)
+    assert any("uv sync" in str(s.get("run", "")) for s in steps)
+    run_step = next(s for s in steps if "fieldtest run" in str(s.get("run", "")))
+    assert "--label ${{ matrix.label }}" in run_step["run"]
+    assert "--out results/" in run_step["run"]
+    upload = next(s for s in steps if "upload-artifact" in str(s.get("uses", "")))
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"] == "results/"
+
+
+def test_collect_downloads_commits_and_summarizes() -> None:
+    data = _load()
+    collect = data["jobs"]["collect"]
+    assert collect["runs-on"] == "ubuntu-latest"
+    assert collect["needs"] == "fieldtest"
+    assert collect["if"] == "always()"
+    assert collect["permissions"] == {"contents": "write"}
+    text = yaml.safe_dump(collect)
+    assert "download-artifact" in text
+    assert "fieldtest-results" in text
+    assert "runs/" in text
+    assert "summary.json" in text and "summary.md" in text
+    assert "fieldtest report" in text
+    assert "GITHUB_TOKEN" in text
+
+
+def test_tests_yml_unchanged() -> None:
+    with TESTS_YML.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    assert data["jobs"]["test"]["strategy"]["matrix"]["os"] == [
+        "macos-latest", "windows-latest", "ubuntu-latest",
+    ]
