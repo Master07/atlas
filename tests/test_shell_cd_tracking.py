@@ -310,6 +310,39 @@ def test_m3_command_after_heredoc_still_scanned(mws: Settings) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "cd notes && echo x > ~+/../MEMORY.md",
+        "cd notes && echo x > $PWD/../MEMORY.md",
+        "cd notes && echo x > ${PWD}/../MEMORY.md",
+        "cd notes && cd .. && echo x > ~-/../MEMORY.md",
+        "cd notes && cd .. && echo x > ${OLDPWD}/../MEMORY.md",
+        "cd notes && echo x > $OLDPWD/MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_m4_pwd_refs_follow_the_running_cwd(
+    mws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _mdecide(mws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason
+
+
+def test_m4_oldpwd_without_a_previous_cd_is_unknown(mws: Settings) -> None:
+    for mode in ("normal", "full-auto"):
+        decision, reason = _mdecide(mws, "echo x > ~-/MEMORY.md", mode)
+        assert decision == "deny", (mode, reason)
+        assert "protected" in reason
+
+
+def test_m4_pwd_glob_expands_against_the_running_cwd(mws: Settings) -> None:
+    decision, reason = _mdecide(mws, "cd notes && echo x > $PWD/../*.md", "full-auto")
+    assert decision == "deny", reason
+    assert "protected" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         # A write inside a later pipeline part resolves against the parent cwd.
         "cd notes | echo x > MEMORY.md",
         # No mover in the pipeline: the parent cwd is restored, not lost.

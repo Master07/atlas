@@ -485,21 +485,70 @@ def _is_absolute_token(token: str) -> bool:
     return os.path.isabs(token) or bool(_WINDOWS_ABS.match(token))
 
 
-def _expand_glob(token: str, cwd: str | Path) -> list[str]:
+# `$PWD`/`${PWD}` track the shell's cwd; `$OLDPWD`/`${OLDPWD}` track the
+# directory before the last `cd`. The trailing guard keeps `$PWDX`/`$OLDPWD2`
+# (different variables) from matching.
+_RUNNING_CWD_VAR = re.compile(r"\$(?:PWD(?![A-Za-z0-9_])|\{PWD\})")
+_PREV_CWD_VAR = re.compile(r"\$(?:OLDPWD(?![A-Za-z0-9_])|\{OLDPWD\})")
+
+
+def _substitute_cwd_refs(
+    token: str, running: str | Path, prev: str | Path | None
+) -> str | None:
+    """Expand `~+`/`~-` and `$PWD`/`$OLDPWD` against the modelled shell cwd.
+
+    `~+` and `$PWD`/`${PWD}` become the running cwd; `~-` and
+    `$OLDPWD`/`${OLDPWD}` become the previous running cwd. Returns None when
+    the token needs the previous cwd and it is unknown, so the caller treats
+    the token as unknown. Never consults the policy process's own
+    environment: its PWD is not the shell's.
+    """
+    if token.startswith("~+"):
+        rest = token[2:]
+        if rest == "" or rest.startswith("/"):
+            token = str(running) + rest
+    elif token.startswith("~-"):
+        rest = token[2:]
+        if rest == "" or rest.startswith("/"):
+            if prev is None:
+                return None
+            token = str(prev) + rest
+    if _RUNNING_CWD_VAR.search(token):
+        token = _RUNNING_CWD_VAR.sub(lambda _m: str(running), token)
+    if _PREV_CWD_VAR.search(token):
+        if prev is None:
+            return None
+        token = _PREV_CWD_VAR.sub(lambda _m: str(prev), token)
+    return token
+
+
+def _expand_glob(
+    token: str, cwd: str | Path, prev: str | Path | None = None
+) -> list[str]:
     """Expand a glob token against the filesystem (F5); keep it literal when nothing matches."""
-    if not any(c in token for c in "*?["):
+    substituted = _substitute_cwd_refs(token, cwd, prev)
+    if substituted is None:
+        # Needs an unknown previous cwd; the scan loop routes the original
+        # token to unknown_tokens before calling here.
         return [token]
-    expanded = os.path.expanduser(os.path.expandvars(token))
+    if not any(c in substituted for c in "*?["):
+        return [substituted]
+    expanded = os.path.expanduser(os.path.expandvars(substituted))
     pattern = expanded if _is_absolute_token(expanded) else str(Path(cwd) / expanded)
     try:
         matches = glob.glob(pattern)
     except OSError:
         matches = []
-    return matches or [token]
+    return matches or [substituted]
 
 
-def _resolve_token(token: str, cwd: str | Path) -> Path | None:
-    expanded = os.path.expanduser(os.path.expandvars(token))
+def _resolve_token(
+    token: str, cwd: str | Path, prev: str | Path | None = None
+) -> Path | None:
+    substituted = _substitute_cwd_refs(token, cwd, prev)
+    if substituted is None:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(substituted))
     if not _is_absolute_token(expanded):
         expanded = str(Path(cwd) / expanded)
     return _safe_norm(expanded)
@@ -597,6 +646,7 @@ def _cd_target_unresolvable(target: str, win32: bool) -> bool:
 def _scan_segment_tokens(
     segment: list[str],
     running: str | Path,
+    prev: str | Path | None,
     unknown: bool,
     targets: list[Path],
     unknown_tokens: list[str],
@@ -614,8 +664,12 @@ def _scan_segment_tokens(
         if unknown and not _is_absolute_token(token):
             unknown_tokens.append(token)
             continue
-        for candidate in _expand_glob(token, running):
-            path = _resolve_token(candidate, running)
+        if _substitute_cwd_refs(token, running, prev) is None:
+            # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
+            unknown_tokens.append(token)
+            continue
+        for candidate in _expand_glob(token, running, prev):
+            path = _resolve_token(candidate, running, prev)
             if path is not None:
                 targets.append(path)
 
@@ -678,25 +732,28 @@ def _apply_mover(
 def _process_clause(
     clause: list[tuple[list[str], str | None, str | None]],
     running: str | Path,
+    prev: str | Path | None,
     unknown: bool,
     background: bool,
     targets: list[Path],
     unknown_tokens: list[str],
     win32: bool,
     movers: frozenset[str],
-) -> tuple[str | Path, bool]:
+) -> tuple[str | Path, str | Path | None, bool]:
     """Scan one clause (segments joined by ``|``/``&&``/``||``).
 
-    Sequential parts propagate the running cwd; each pipeline group instead
-    resolves its parts against a snapshot taken when the group starts, and a
-    mover anywhere inside the group leaves the cwd unknown afterwards — the
-    last part runs in the parent under zsh but in a subshell under bash/dash,
-    so the parent cwd is unmodellable. A background (``&``) clause runs wholly
-    in a subshell: movers inside it propagate within the clause (so an
-    in-job write still resolves) but the parent cwd is restored afterwards,
-    or marked unknown when a mover ran inside.
+    Sequential parts propagate the running cwd (and the previous cwd, for
+    `~-`/`$OLDPWD`); each pipeline group instead resolves its parts against a
+    snapshot taken when the group starts, and a mover anywhere inside the
+    group leaves the cwd unknown afterwards — the last part runs in the
+    parent under zsh but in a subshell under bash/dash, so the parent cwd is
+    unmodellable. A background (``&``) clause runs wholly in a subshell:
+    movers inside it propagate within the clause (so an in-job write still
+    resolves) but the parent cwd is restored afterwards, or marked unknown
+    when a mover ran inside.
     """
     local = running
+    local_prev = prev
     local_unknown = unknown
     subshell_mover = False
     k, n = 0, len(clause)
@@ -706,11 +763,11 @@ def _process_clause(
             end = k
             while end + 1 < n and clause[end][2] == "|":
                 end += 1
-            snapshot = local
+            snapshot, snapshot_prev = local, local_prev
             for p in range(k, end + 1):
                 part = clause[p][0]
                 _scan_segment_tokens(
-                    part, snapshot, local_unknown, targets, unknown_tokens
+                    part, snapshot, snapshot_prev, local_unknown, targets, unknown_tokens
                 )
                 if local_unknown:
                     continue
@@ -718,19 +775,27 @@ def _process_clause(
                 subshell_mover = subshell_mover or seen
             if subshell_mover and not local_unknown:
                 local_unknown = True
+                local_prev = None
             k = end + 1
             continue
-        _scan_segment_tokens(segment, local, local_unknown, targets, unknown_tokens)
+        _scan_segment_tokens(
+            segment, local, local_prev, local_unknown, targets, unknown_tokens
+        )
         if not local_unknown:
-            local, failed, seen = _apply_mover(segment, local, win32, movers)
+            new_running, failed, seen = _apply_mover(segment, local, win32, movers)
             if background:
                 subshell_mover = subshell_mover or seen
             if failed:
                 local_unknown = True
+                local_prev = None
+            elif seen:
+                local_prev, local = local, new_running
         k += 1
     if background:
-        return running, unknown or subshell_mover
-    return local, local_unknown
+        if unknown or subshell_mover:
+            return running, None, True
+        return running, prev, False
+    return local, local_prev, local_unknown
 
 
 def _scan_shell_paths(
@@ -753,7 +818,9 @@ def _scan_shell_paths(
     moves the parent cwd, and when a mover ran inside, the parent cwd is
     unknown afterwards (the last pipeline part runs in the parent under zsh
     but in a subshell under bash/dash). A clause with no mover restores the
-    parent cwd unchanged.
+    parent cwd unchanged. `~+`/`$PWD` expand to the running cwd and
+    `~-`/`$OLDPWD` to the cwd before the last mover (unknown when there was
+    none); the policy process's own PWD is never consulted.
 
     Best-effort like all shell scanning: it assumes an existing literal
     target still exists when the command runs (a failed mover followed by `;`
@@ -765,6 +832,7 @@ def _scan_shell_paths(
     win32 = effective_platform() == "win32"
     movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
     running: str | Path = base
+    prev: str | Path | None = None  # cwd before the last successful mover
     unknown = False
     targets: list[Path] = []
     unknown_tokens: list[str] = []
@@ -776,9 +844,10 @@ def _scan_shell_paths(
         while end < total and triples[end][2] in ("|", "&&", "||"):
             end += 1
         background = triples[end][2] == "&"
-        running, unknown = _process_clause(
+        running, prev, unknown = _process_clause(
             triples[idx : end + 1],
             running,
+            prev,
             unknown,
             background,
             targets,
