@@ -376,7 +376,9 @@ class SkillStore:
     @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(content, encoding="utf-8")
+        # newline="" keeps "\n" on Windows too, so SKILL.md is byte-identical
+        # on every platform (render() output round-trips exactly).
+        tmp.write_text(content, encoding="utf-8", newline="")
         os.replace(tmp, path)
 
     def _check_trigger_conflicts(self, skill: Skill) -> None:

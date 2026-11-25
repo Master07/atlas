@@ -643,13 +643,26 @@ def _expand_glob(
     return matches or [substituted]
 
 
+_HOME_VAR = re.compile(r"\$(?:HOME(?![A-Za-z0-9_])|\{HOME\})")
+_LEFTOVER_VAR = re.compile(r"\$(?:[A-Za-z_{]|env:)", re.IGNORECASE)
+
+
 def _resolve_token(
     token: str, cwd: str | Path, prev: str | Path | None = None
 ) -> Path | None:
     substituted = _substitute_cwd_refs(token, cwd, prev)
     if substituted is None:
         return None
+    # `$HOME`/`${HOME}` is the user's home in every shell (PowerShell too),
+    # even when the HOME env var is unset (normal on Windows): expand it like
+    # `~` instead of leaving it to expandvars.
+    substituted = _HOME_VAR.sub(lambda _m: os.path.expanduser("~"), substituted)
     expanded = os.path.expanduser(os.path.expandvars(substituted))
+    if _LEFTOVER_VAR.search(expanded):
+        # A variable we cannot expand (unset, `$env:X`, …) may point anywhere:
+        # fail closed (unknown → ask at most, deny on a protected name) rather
+        # than resolving the literal text as a relative path.
+        return None
     if not _is_absolute_token(expanded):
         expanded = str(Path(cwd) / expanded)
     return _safe_norm(expanded)

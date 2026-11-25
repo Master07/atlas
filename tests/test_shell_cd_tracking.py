@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +39,13 @@ def _decide(settings: Settings, command: str, mode: str) -> tuple[str, str]:
         {"command": command, "cwd": str(settings.workspace)},
         settings,
     )
+
+
+_POSIX_SYMLINK_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX shell symlink semantics (`cd -P`, symlink loops); a Windows "
+    "host resolves links differently and shell_run there is PowerShell",
+)
 
 
 @pytest.fixture
@@ -205,6 +214,7 @@ def test_m1_pipeline_and_background_cd_deny(
     assert "protected" in reason
 
 
+@_POSIX_SYMLINK_ONLY
 @pytest.mark.parametrize(
     "command",
     [
@@ -353,6 +363,8 @@ def mhome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Windows takes the home dir from USERPROFILE, not HOME.
+    monkeypatch.setenv("USERPROFILE", str(home))
     return home
 
 
@@ -829,6 +841,7 @@ def test_h6_safe_norm_returns_none_for_loop(
     assert _safe_norm(hws.workspace / "loop_a") is None
 
 
+@_POSIX_SYMLINK_ONLY
 def test_h6_loop_target_denies_on_protected_name(
     hws: Settings, host_platform: None
 ) -> None:
@@ -840,6 +853,7 @@ def test_h6_loop_target_denies_on_protected_name(
     assert "protected" in reason, reason
 
 
+@_POSIX_SYMLINK_ONLY
 def test_h6_cd_physical_loop_never_raises(
     hws: Settings, host_platform: None
 ) -> None:
@@ -875,3 +889,39 @@ def test_keyword_as_argument_is_not_a_compound(hws: Settings, posix: None) -> No
     for command in ("echo if cd; echo hi > out.txt", "echo done cd notes; ls"):
         decision, reason = _hdecide(hws, command)
         assert decision == "allow", (command, reason)
+
+
+# --- Unexpandable variables (Windows CI): never resolved as relative paths ---
+
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_home_var_expands_even_when_home_unset(
+    mws: Settings, mhome: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # On Windows HOME is normally unset, but PowerShell's $HOME is still the
+    # profile dir: `$HOME/.ssh/...` must hit the deny list, not resolve as
+    # `<ws>/$HOME/.ssh/...`.
+    monkeypatch.delenv("HOME", raising=False)
+    real_expanduser = os.path.expanduser
+    monkeypatch.setattr(
+        os.path,
+        "expanduser",
+        lambda p: str(mhome) + p[1:] if str(p).startswith("~") else real_expanduser(p),
+    )
+    for command in (
+        "echo x > $HOME/.ssh/authorized_keys",
+        "echo x > ${HOME}/.ssh/authorized_keys",
+    ):
+        decision, reason = _mdecide(mws, command, mode)
+        assert decision == "deny", (command, mode, reason)
+
+
+def test_unexpandable_var_is_unknown(mws: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ATLAS_TEST_UNSET_VAR", raising=False)
+    decision, reason = _mdecide(mws, "echo x > $ATLAS_TEST_UNSET_VAR/MEMORY.md", "full-auto")
+    assert decision == "deny", reason
+    for command in (
+        "echo x > $ATLAS_TEST_UNSET_VAR/out.txt",
+        "echo x > $env:USERPROFILE/.ssh/authorized_keys",
+    ):
+        decision, reason = _mdecide(mws, command, "full-auto")
+        assert decision in ("ask", "deny"), (command, reason)
