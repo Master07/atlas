@@ -499,6 +499,20 @@ def _hdecide(settings: Settings, command: str, mode: str = "full-auto") -> tuple
     )
 
 
+@pytest.fixture
+def posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the POSIX scanner regardless of the suite's ATLAS_PLATFORM."""
+    monkeypatch.setenv("ATLAS_PLATFORM", "linux")
+
+
+@pytest.fixture
+def host_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the effective platform to the host so normpath resolves symlinks."""
+    from atlas.platform.base import _host_name
+
+    monkeypatch.setenv("ATLAS_PLATFORM", _host_name())
+
+
 _S1_ASK = [
     "echo a\necho b",  # newline
     "echo a\rb",  # lone carriage return
@@ -532,7 +546,9 @@ _S1_ASK = [
 
 
 @pytest.mark.parametrize("command", _S1_ASK)
-def test_s1_complex_commands_ask_in_full_auto(hws: Settings, command: str) -> None:
+def test_s1_complex_commands_ask_in_full_auto(
+    hws: Settings, posix: None, command: str
+) -> None:
     decision, _ = _hdecide(hws, command)
     assert decision == "ask", command
 
@@ -550,7 +566,7 @@ def test_s1_complex_commands_ask_in_full_auto(hws: Settings, command: str) -> No
     ],
 )
 def test_s1_reason_names_the_construct(
-    hws: Settings, command: str, fragment: str
+    hws: Settings, posix: None, command: str, fragment: str
 ) -> None:
     decision, reason = _hdecide(hws, command)
     assert decision == "ask", (command, reason)
@@ -569,7 +585,7 @@ _S1_DENY_SUBST = [
 
 
 @pytest.mark.parametrize("command", _S1_DENY_SUBST)
-def test_s1_substitution_stays_deny(hws: Settings, command: str) -> None:
+def test_s1_substitution_stays_deny(hws: Settings, posix: None, command: str) -> None:
     decision, _ = _hdecide(hws, command)
     assert decision == "deny", command
 
@@ -621,20 +637,24 @@ def test_s1_win32_substitution_stays_non_allow(
     ],
 )
 def test_s1_simple_commands_still_allow_in_full_auto(
-    hws: Settings, command: str
+    hws: Settings, posix: None, command: str
 ) -> None:
     decision, reason = _hdecide(hws, command)
     assert decision == "allow", (command, reason)
 
 
-def test_s1_complex_command_naming_memory_still_denies(hws: Settings) -> None:
+def test_s1_complex_command_naming_memory_still_denies(
+    hws: Settings, posix: None
+) -> None:
     decision, reason = _hdecide(hws, "cd notes && echo x > ../MEMORY.md # note")
     assert decision == "deny", reason
     assert "protected" in reason
 
 
 @pytest.mark.parametrize("command", _S1_ASK)
-def test_s1_normal_mode_is_unchanged(hws: Settings, command: str) -> None:
+def test_s1_normal_mode_is_unchanged(
+    hws: Settings, posix: None, command: str
+) -> None:
     # Anything that asked before still asks; the complex reason is not needed.
     decision, _ = _hdecide(hws, command, mode="normal")
     assert decision in ("ask", "deny"), command
@@ -777,12 +797,16 @@ def _make_symlink_loop(ws: Path) -> None:
         pytest.skip(f"cannot create symlinks on this host: {exc}")
 
 
-def test_h6_safe_norm_returns_none_for_loop(hws: Settings) -> None:
+def test_h6_safe_norm_returns_none_for_loop(
+    hws: Settings, host_platform: None
+) -> None:
     _make_symlink_loop(hws.workspace)
     assert _safe_norm(hws.workspace / "loop_a") is None
 
 
-def test_h6_loop_target_denies_on_protected_name(hws: Settings) -> None:
+def test_h6_loop_target_denies_on_protected_name(
+    hws: Settings, host_platform: None
+) -> None:
     _make_symlink_loop(hws.workspace)
     # The looped path cannot be resolved, so the token is unknown and the
     # protected basename still denies — and nothing raises.
@@ -791,7 +815,9 @@ def test_h6_loop_target_denies_on_protected_name(hws: Settings) -> None:
     assert "protected" in reason, reason
 
 
-def test_h6_cd_physical_loop_never_raises(hws: Settings) -> None:
+def test_h6_cd_physical_loop_never_raises(
+    hws: Settings, host_platform: None
+) -> None:
     _make_symlink_loop(hws.workspace)
     for command in ("cd -P loop_a/.. && echo x > out.txt", "cd loop_a && echo hi"):
         decision, _ = _hdecide(hws, command)
