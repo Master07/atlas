@@ -709,3 +709,35 @@ def test_h3_lone_cr_makes_cd_target_unknown_and_denies(hws: Settings) -> None:
     decision, reason = _hdecide(hws, "cd notes\r; echo x > MEMORY.md")
     assert decision == "deny", reason
     assert "protected" in reason, reason
+
+
+# --- H4: unresolvable ${PWD…} / ${OLDPWD…} / ~±N forms are unknown -----------
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd notes && echo x > ${PWD:-x}/../MEMORY.md",
+        'cd notes && echo x > "${PWD%/*}"/MEMORY.md',
+        "cd notes && echo x > ~+0/../MEMORY.md",
+        "cd notes && echo x > ${OLDPWD:-x}/MEMORY.md",
+        "cd notes && echo x > ${PWD#*/}/MEMORY.md",
+        "cd notes && echo x > ~-1/MEMORY.md",
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "full-auto"])
+def test_h4_unresolvable_cwd_forms_deny(
+    hws: Settings, command: str, mode: str
+) -> None:
+    decision, reason = _hdecide(hws, command, mode)
+    assert decision == "deny", (command, mode, reason)
+    assert "protected" in reason, (command, mode, reason)
+
+
+def test_h4_exact_forms_still_resolve(hws: Settings) -> None:
+    for command in (
+        "cd notes && echo x > ${PWD}/../MEMORY.md",
+        "cd notes && cd .. && echo x > ${OLDPWD}/../MEMORY.md",
+    ):
+        decision, reason = _hdecide(hws, command)
+        assert decision == "deny", (command, reason)
+        assert "protected" in reason, (command, reason)

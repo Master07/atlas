@@ -590,6 +590,27 @@ def _substitute_cwd_refs(
     return token
 
 
+_CWD_BRACE_REF = re.compile(r"\$\{([^}]*)\}")
+_CWD_TILDE_INDEX = re.compile(r"~[+-][0-9]")
+
+
+def _cwd_ref_unresolvable(token: str) -> bool:
+    """True for cwd references the scan cannot resolve exactly (H4).
+
+    `${PWD}` and `${OLDPWD}` expand against the modelled cwd, but any other
+    brace form mentioning PWD/OLDPWD (`${PWD:-x}`, `${PWD%/*}`, `${PWD#*/}`,
+    `${OLDPWD:-x}`, …) cannot be resolved, and `~+N`/`~-N` index the directory
+    stack. All of those may point anywhere, so they are treated as unknown
+    rather than resolved as relative paths.
+    """
+    for match in _CWD_BRACE_REF.finditer(token):
+        if match.group(0) in ("${PWD}", "${OLDPWD}"):
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])(?:PWD|OLDPWD)(?![A-Za-z0-9_])", match.group(1)):
+            return True
+    return bool(_CWD_TILDE_INDEX.search(token))
+
+
 def _expand_glob(
     token: str, cwd: str | Path, prev: str | Path | None = None
 ) -> list[str]:
@@ -728,6 +749,12 @@ def _scan_segment_tokens(
             or token.startswith("-")
             or _ENV_ASSIGN.match(token)
         ):
+            continue
+        if _cwd_ref_unresolvable(token):
+            # `${PWD…}`/`${OLDPWD…}` forms the substitution cannot resolve
+            # exactly, and `~±N` directory-stack indices, may point anywhere:
+            # fail closed instead of resolving them as relative paths (H4).
+            unknown_tokens.append(token)
             continue
         if unknown and not _is_cwd_independent(token):
             unknown_tokens.append(token)
