@@ -632,3 +632,43 @@ def test_s1_normal_mode_is_unchanged(hws: Settings, command: str) -> None:
     # Anything that asked before still asks; the complex reason is not needed.
     decision, _ = _hdecide(hws, command, mode="normal")
     assert decision in ("ask", "deny"), command
+
+
+# --- H1: `#` comments must not start a phantom heredoc -----------------------
+
+def test_h1_comment_hides_heredoc_and_rm_still_denies(hws: Settings) -> None:
+    # `<<` lives inside a comment, so it is not a heredoc; the next line runs
+    # and its `rm -rf` must still be seen.
+    decision, reason = _hdecide(
+        hws, "echo hi # <<EOF\nrm -rf skills\nEOF"
+    )
+    assert decision == "deny", reason
+    assert "recursive" in reason or "dangerous" in reason, reason
+
+
+def test_h1_comment_hides_heredoc_and_protected_write_denies(hws: Settings) -> None:
+    decision, reason = _hdecide(
+        hws, "echo hi # <<EOF\necho x > MEMORY.md\nEOF"
+    )
+    assert decision == "deny", reason
+    assert "protected" in reason, reason
+
+
+def test_h1_tokenizer_treats_hash_as_comment() -> None:
+    tokens = _tokenize("echo hi # <<EOF\nrm -rf skills\nEOF")
+    assert "<<" not in tokens
+    # The line after the comment is a real command, not heredoc data.
+    assert "rm" in tokens and "-rf" in tokens
+    assert "EOF" in tokens
+
+
+def test_h1_arith_shift_is_not_a_heredoc() -> None:
+    tokens = _tokenize("echo $((1 << 2))\nrm -rf skills")
+    assert "<<" not in tokens
+    assert "rm" in tokens
+
+
+def test_h1_case_pattern_is_not_a_heredoc() -> None:
+    tokens = _tokenize("case $x in a<<b) echo hi;; esac")
+    assert "<<" not in tokens
+    assert "esac" in tokens

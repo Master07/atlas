@@ -205,13 +205,28 @@ def _tokenize(command: str) -> list[str]:
     after_heredoc = False  # the previous token was `<<`: next word is its delimiter
     heredoc_strip = False  # `<<-`: ignore leading tabs when matching the delimiter
     heredocs: list[tuple[str, bool]] = []  # recorded (delimiter, strip-tabs) pairs
+    arith_depth = 0  # inside `$(( … ))`: `<`/`>` there are operators, not heredocs
+    case_depth = 0  # inside a `case … esac`
+    case_expect_in = False  # saw `case`, waiting for its `in`
+    case_pattern = False  # inside a case pattern (after `in`/`;;`, until `)`)
 
     def flush() -> None:
-        nonlocal after_heredoc, heredoc_strip
+        nonlocal after_heredoc, heredoc_strip, case_depth, case_expect_in
+        nonlocal case_pattern
         if buf:
             word = "".join(buf)
             tokens.append(word)
             buf.clear()
+            if word == "case":
+                case_depth += 1
+                case_expect_in = True
+            elif word == "esac":
+                case_depth = max(0, case_depth - 1)
+                case_expect_in = False
+                case_pattern = False
+            elif case_expect_in and word == "in":
+                case_expect_in = False
+                case_pattern = True
             if after_heredoc:
                 if word == "-" and not heredoc_strip:
                     heredoc_strip = True  # `<<- DELIM`: the delimiter still follows
@@ -251,6 +266,16 @@ def _tokenize(command: str) -> list[str]:
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
+        if arith_depth:
+            # Inside `$(( … ))`: consume literally so `<<`/`<` are shifts and
+            # comparisons, never a phantom heredoc (H1).
+            buf.append(ch)
+            if ch == "(":
+                arith_depth += 1
+            elif ch == ")":
+                arith_depth -= 1
+            i += 1
+            continue
         if ch in "'\"":
             quote = ch
             i += 1
@@ -292,6 +317,17 @@ def _tokenize(command: str) -> list[str]:
             else:
                 i += 1
             continue
+        if ch == "$" and command.startswith("$((", i):
+            buf.append("$((")
+            i += 3
+            arith_depth = 1
+            continue
+        if ch == "#" and not buf:
+            # A `#` at the start of an unquoted word comments out the rest of
+            # the line; `<<` inside it is text, not a heredoc (H1).
+            nl = command.find("\n", i)
+            i = n if nl == -1 else nl
+            continue
         if ch == "\n" or (ch == "\r" and i + 1 < n and command[i + 1] == "\n"):
             flush()
             after_heredoc, heredoc_strip = False, False
@@ -304,6 +340,11 @@ def _tokenize(command: str) -> list[str]:
             i += 1
             continue
         if ch in "<>":
+            if case_pattern and case_depth:
+                # `<<` in a case pattern is literal text, not a heredoc (H1).
+                buf.append(ch)
+                i += 1
+                continue
             # `2>` / `1>>`: a purely numeric buffer before a redirect is a file descriptor.
             if buf and "".join(buf).isdigit():
                 buf.clear()
@@ -353,10 +394,14 @@ def _tokenize(command: str) -> list[str]:
             if op == "|" and i < n and command[i] == "|":
                 op = "||"
                 i += 1
+            if ch == ";" and i < n and command[i] == ";" and case_depth:
+                case_pattern = True  # `;;` starts the next case pattern
             tokens.append(op)
             after_heredoc, heredoc_strip = False, False
             continue
         buf.append(ch)
+        if ch == ")" and case_pattern:
+            case_pattern = False  # the pattern's closing paren
         i += 1
     flush()
     return tokens
