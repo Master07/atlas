@@ -194,9 +194,21 @@ Under 80 words. No preamble.
 - **Activation:** model calls `skill_use(name, inputs)` (safe) → body is loaded into context, tool set is
   narrowed to `allowed_tools ∩ policy`, `steps:` execute through the normal policy gate, remaining text goes to
   the model. Policy is never bypassed; a skill cannot widen anything.
-- **Triggers (optional):** `triggers: ["standup"]` lets the CLI/Telegram/voice route an exact phrase without
-  asking the model to choose.
-- **Scheduling:** a job may reference a skill: `[[jobs]] skill = "standup" cron = "0 9 * * 1-5"`.
+- **Triggers (optional):** `triggers: ["standup"]` lets chat, Telegram and voice route an exact phrase
+  without asking the model to choose. Matching (`SkillStore.match_trigger`) is case-insensitive on
+  trimmed text; only enabled skills available on this platform match, anything else falls through to
+  a normal model turn. Telegram runs the skill through `AgentRunner.run_triggered` (same lock and
+  approval-button wiring as `run`) and prefixes the reply with `skill › <name>`; voice answers
+  through the same `respond()` helper and speaks the reply as usual. (The web cockpit gets triggers
+  in P3.)
+- **Scheduling:** a job runs an instruction or a skill, exactly one
+  (`[[jobs]] skill = "standup" cron = "0 9 * * 1-5"`, optional `inputs = {...}`; anything else is
+  a config validation error). A skill job pre-checks availability and runs
+  `run_triggered_skill(f"[job {name}]", skill, inputs)` with a fresh context. A missing, disabled,
+  malformed, platform-unavailable skill (or invalid inputs) is logged and delivered as
+  `[name] skill <x> unavailable: <reason>` without ever calling the model. Unattended rules are
+  unchanged (`interactive=False`, confirm steps queue/decline, no teaching). `atlas jobs list`,
+  `atlas doctor` and the web `/api/health` JSON all show each job's skill and inputs.
 
 ### 2.4 Teaching flow
 
@@ -212,8 +224,21 @@ Under 80 words. No preamble.
    *after* the last user message, unless the user's last message explicitly says "save/learn/teach". This stops
    a web page from teaching Atlas.
 After any non-skill tool in a turn, saving a skill needs one of save/learn/teach/remember/skill in the user's message; anything else is denied with a reason telling the model to ask the user to confirm first.
-4. Demonstration: `atlas skills record <name>` (or "save that as a skill") takes the successful tool calls of the
-   current session, parametrises literal values the user typed, and calls `skill_propose`.
+4. Demonstration: recording turns a session into a *proposal* via `skills/record.py`
+   `build_from_session(messages, name, description, registry)`. Steps are the session's successful
+   tool calls in order (failed/denied/declined calls, `skill_*` calls and unknown tools are
+   skipped); `allowed_tools` is exactly the step tools; string arg values matching literals the
+   user typed (whitespace tokens of 3+ chars, plus whole quoted strings) become `{{inputs}}`
+   named after the arg key, with the literal as default — tool names, arg keys, short values and
+   result-only text are never parametrised. Only tool *calls* are recorded, never results, so
+   each step runs through `decide()` again every run. The result is validated with the P2a rules.
+   Chat records through `skill_propose` with `record=true` (chosen over a new `skill_record` tool
+   so the always-ask rule, the provenance gate and the unattended denial apply unchanged with no
+   new approval surface): the loop fills steps/inputs/allowed_tools from the current session
+   before building the Confirmation, so the preview shows the real steps. CLI:
+   `atlas skills record <name> [--session ID] [--description TEXT] [--last N]` records the most
+   recent session (or the last N user turns), shows the full SKILL.md and asks y/n/edit like
+   `atlas teach`. Nothing is saved without the human approving that preview.
 
 ### 2.5 Level-3 tools (generated code)
 
@@ -240,8 +265,17 @@ Chat shortcuts: "learn this: …", "save that as a skill called …", "forget th
 
 ### 2.7 Memory hardening (R6)
 
-`maintain-memory` produces a diff; CLI shows it and asks; unattended runs write `MEMORY.proposed.md` and
-raise a job approval instead of overwriting.
+`maintain-memory` never writes model output into MEMORY.md without a human approving the diff.
+The distilled text is validated first (non-empty, starts with the header, at most 64 KB, no NUL
+or Cc/Cf controls except `\n`/`\t`); anything invalid saves nothing and exits 1 with the reason.
+Interactive use shows the unified diff and asks y/n (default no); `--yes` skips the question for
+scripted use, `--dry-run` prints the diff and writes nothing, and an identical result prints
+"no changes". Unattended use (`--unattended`, and any scheduler/heartbeat path via
+`propose_unattended`) writes `MEMORY.proposed.md` next to MEMORY.md and raises a job approval
+whose preview is the full diff, never touching MEMORY.md. Approving (CLI, Telegram) applies the
+proposal only if its SHA-256 still matches and MEMORY.md hasn't changed since, otherwise it
+refuses and says why; denying deletes the proposal. `MEMORY.proposed.md` is a protected path
+(fs_*/shell can never write it), and all writes use `encoding="utf-8"`, `newline=""`.
 
 ---
 
@@ -299,6 +333,8 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
 |---|---|---|
 | **P1 Platform + policy hardening** | §1 + R1, R3, R4, R7, R8 | `platform/` exists; no tool calls OS commands directly; path matrix tests pass; Windows deny pack tests pass (run on mac via `ATLAS_PLATFORM=win32` for pure-logic tests); protected files can't be written by `fs_write`/`shell_run`; CI matrix file added |
 | **P2 Skills** | §2 + R6 | `skill_use`, `skill_propose`, skill manager with git history, provenance gate, `atlas teach`, `atlas skills …`, steps runner; tests for narrowing, provenance denial, rollback |
+| **P2c Proving Ground + P0 fixes** | `atlas fieldtest` rig (sandboxed packs: unit, redteam with real-shell oracle, realos, skills, perf, soak, model, manual), JSONL/JUnit results, self-hosted runners on our Mac/Windows/Linux machines and VMs, `fieldtest-results` branch + summary; P0 shell fixes (nested interpreters, brace/escape, NTFS streams/8.3, shell writes outside allowed roots), `decide()` < 100 ms, skill-store dirfd writes | redteam 100% on all machines for 7 nightlies with zero allow-that-wrote; other packs ≥ 98%; perf budgets pass |
+| **P2d Installers** | macOS signed + notarized `.pkg` (and a Homebrew tap), Windows signed installer (`.msi` via WiX, plus winget manifest), Linux `.deb` + install script; `atlas service install` (launchd / Task Scheduler / systemd user unit) pulled forward from P4; installer tests in fresh VMs | clean install, upgrade and uninstall pass in fresh VMs of each OS; no SmartScreen/Gatekeeper warnings on signed builds |
 | **P3 Cockpit v2** | §3 + R2, R5, R9 | SSE, sessions, skills screens, Host/Origin checks with tests, approval card shows full URL with taint flag |
 | P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
 

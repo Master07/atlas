@@ -14,6 +14,7 @@ from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
 from ..skills.provenance import TRUSTED_OUTPUT_TOOLS, user_message_allows_teaching
+from ..skills.record import build_from_session
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
@@ -188,8 +189,17 @@ class Agent:
 
         # Provenance gate (security-critical): a turn tainted by
         # third-party text cannot teach unless the user explicitly asked.
-        if name == "skill_propose" and self._turn_is_tainted():
-            if not user_message_allows_teaching(self._last_user_text()):
+        # A recording proposal covers the whole session slice that
+        # `build_from_session` replays, not just the tools of this turn: an
+        # untrusted read in an earlier turn still taints the skill it would
+        # record. Anything else keeps the current-turn rule.
+        if name == "skill_propose":
+            tainted = (
+                self._recorded_slice_is_tainted()
+                if args.get("record")
+                else self._turn_is_tainted()
+            )
+            if tainted and not user_message_allows_teaching(self._last_user_text()):
                 return (
                     "DENIED by policy: untrusted content in this turn "
                     "(ask the user to confirm teaching it, then retry)"
@@ -275,16 +285,35 @@ class Agent:
         proposal could not be saved.
         """
         store = SkillStore(self.settings)
-        skill = build_skill(
-            args.get("name"),
-            args.get("description"),
-            args.get("body"),
-            inputs=args.get("inputs"),
-            steps=args.get("steps"),
-            allowed_tools=args.get("allowed_tools"),
-            triggers=args.get("triggers"),
-            platforms=args.get("platforms"),
-        )
+        if args.get("record"):
+            # Teaching by demonstration: steps, inputs and allowed_tools are
+            # filled from the current session's successful tool calls, so the
+            # preview below shows the real steps. The model still writes the
+            # name, description and body; any explicit steps/inputs in the
+            # call are ignored — the recording wins.
+            skill = build_from_session(
+                self.messages,
+                args.get("name"),
+                args.get("description"),
+                self.tools,
+                body=args.get("body"),
+                triggers=args.get("triggers"),
+                platforms=args.get("platforms"),
+                # The current user message is the save request itself; its
+                # words (and the name/description) must not become inputs.
+                skip_last_user=True,
+            )
+        else:
+            skill = build_skill(
+                args.get("name"),
+                args.get("description"),
+                args.get("body"),
+                inputs=args.get("inputs"),
+                steps=args.get("steps"),
+                allowed_tools=args.get("allowed_tools"),
+                triggers=args.get("triggers"),
+                platforms=args.get("platforms"),
+            )
         store.validate_for_save(skill)
         try:
             current = render(store.load(skill.name))
@@ -350,6 +379,28 @@ class Agent:
     def _turn_is_tainted(self) -> bool:
         # Fails closed: any tool not explicitly trusted taints the turn.
         return any(t not in TRUSTED_OUTPUT_TOOLS for t in self._turn_tools)
+
+    def _recorded_slice_is_tainted(self) -> bool:
+        """Whether any tool call in the recorded slice is untrusted.
+
+        A ``record`` proposal replays the tools of the whole session slice
+        (the same messages ``build_from_session`` uses), so taint is computed
+        over every assistant tool call there — not only the tools that ran in
+        the current turn. Fails closed: skill_* calls are trusted, anything
+        else (even a call with no result) taints the slice.
+        """
+        for message in self.messages:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                name = (
+                    call.get("name")
+                    if isinstance(call, dict)
+                    else getattr(call, "name", None)
+                )
+                if isinstance(name, str) and name not in TRUSTED_OUTPUT_TOOLS:
+                    return True
+        return False
 
     def run(self, user_text: str) -> str:
         if self.session_id is None:

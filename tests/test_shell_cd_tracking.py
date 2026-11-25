@@ -270,9 +270,11 @@ def test_m2_win32_keeps_logical_cd(
     mws: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Under win32 rules `-P` is just skipped like any other flag (unchanged).
+    # `out.txt` (not a protected basename) keeps this about cwd tracking: the
+    # write stays inside notes, so it is allowed.
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
     decision, reason = _mdecide(
-        mws, "cd -P notes/link/.. && echo x > MEMORY.md", "full-auto"
+        mws, "cd -P notes/link/.. && echo x > out.txt", "full-auto"
     )
     assert decision == "allow", (decision, reason)
 
@@ -297,7 +299,8 @@ def test_m3_newline_is_a_separator(
 def test_m3_backslash_newline_is_a_continuation(mws: Settings) -> None:
     # `cd not\<newline>es` is one word: the shell lands in notes, so the
     # write stays inside notes. S1 caps the line continuation at ask though.
-    decision, _ = _mdecide(mws, "cd not\\\nes && echo x > MEMORY.md", "full-auto")
+    # `out.txt` (not a protected basename) keeps this about the continuation.
+    decision, _ = _mdecide(mws, "cd not\\\nes && echo x > out.txt", "full-auto")
     assert decision == "ask"
     # ... while a continued protected name still denies.
     decision, reason = _mdecide(mws, "echo x > MEMO\\\nRY.md", "full-auto")

@@ -13,9 +13,10 @@ from ..approvals import (
 )
 from ..config import Settings, default_config_dir
 from ..job_approvals import list_pending as pending_job_approvals
-from ..job_approvals import resolve as resolve_job_approval
+from ..memory_maintenance import resolve_proposal_approval
 from ..providers import build_client
 from ..secrets import get_secret
+from ..skills.store import SkillStore
 from ..tools import all_tools
 
 MAX_TELEGRAM_CHARS = 4000
@@ -168,6 +169,7 @@ def build_application(settings: Settings):
     agent = _build_agent(settings)
     agent.new_session()
     runner = AgentRunner(agent)
+    skill_store = SkillStore(settings)
     broker = ApprovalBroker(
         timeout=settings.approval_timeout,
         log_path=settings.state_dir / "approvals.log",
@@ -214,33 +216,50 @@ def build_application(settings: Settings):
         lines = [f"{r['id']} — {r['tool']} — {r.get('reason', '')}" for r in items]
         await update.message.reply_text("\n".join(lines)[:MAX_TELEGRAM_CHARS])
 
+    async def _resolve_job(update, context_args: list, decision: str) -> None:
+        if not context_args:
+            await update.message.reply_text(
+                f"Usage: /{'approve' if decision == 'allow' else 'deny'} <id>"
+            )
+            return
+        resolved, refusal = await asyncio.to_thread(
+            resolve_proposal_approval, settings, context_args[0], decision
+        )
+        if not resolved:
+            await update.message.reply_text("No such pending approval.")
+        elif refusal is not None:
+            await update.message.reply_text(
+                f"{'Approved' if decision == 'allow' else 'Denied'}, "
+                f"but not applied: {refusal}"
+            )
+        else:
+            await update.message.reply_text(
+                "Approved." if decision == "allow" else "Denied."
+            )
+
     async def on_approve(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        if not context.args:
-            await update.message.reply_text("Usage: /approve <id>")
-            return
-        ok = await asyncio.to_thread(
-            resolve_job_approval, settings, context.args[0], "allow"
-        )
-        await update.message.reply_text("Approved." if ok else "No such pending approval.")
+        await _resolve_job(update, context.args, "allow")
 
     async def on_deny(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        if not context.args:
-            await update.message.reply_text("Usage: /deny <id>")
-            return
-        ok = await asyncio.to_thread(
-            resolve_job_approval, settings, context.args[0], "deny"
-        )
-        await update.message.reply_text("Denied." if ok else "No such pending approval.")
+        await _resolve_job(update, context.args, "deny")
 
     async def on_message(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        # Edits never re-run a turn or a skill: the handler is registered with
+        # filters.UpdateType.MESSAGE, and this guard covers direct delivery.
+        if getattr(update, "edited_message", None) is not None:
+            return
         if not await _authorized(update):
             return
-        text = (update.message.text or "").strip()
+        message = update.effective_message
+        if message is None:
+            return
+        text = (message.text or "").strip()
         if not text:
+            # A caption-only photo (or any non-text message) is not a command.
             return
         loop = asyncio.get_running_loop()
         chat_id = update.effective_chat.id
@@ -257,14 +276,24 @@ def build_application(settings: Settings):
                 "telegram", conf, notify=notify, requester=str(chat_id)
             )
 
+        # An exact trigger phrase runs its skill directly, without asking
+        # the model to choose. Only enabled, available skills match; anything
+        # else falls through to the normal turn below.
+        skill_name = await asyncio.to_thread(skill_store.match_trigger, text)
         try:
-            reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
+            if skill_name is not None:
+                reply = await asyncio.to_thread(
+                    runner.run_triggered, text, skill_name, None, None, confirm, False
+                )
+                reply = f"skill › {skill_name}\n{reply or '(no reply)'}"
+            else:
+                reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
         except AgentBusy:
-            await update.message.reply_text(
+            await message.reply_text(
                 "Atlas is busy with another request — try again shortly."
             )
             return
-        await update.message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
+        await message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -305,7 +334,14 @@ def build_application(settings: Settings):
     app.add_handler(CommandHandler("approve", on_approve))
     app.add_handler(CommandHandler("deny", on_deny))
     app.add_handler(CallbackQueryHandler(on_approval))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    # Edits are ignored outright: re-running a turn or trigger on an edited
+    # message would repeat it. Only genuine new text messages reach the handler.
+    app.add_handler(
+        MessageHandler(
+            filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
+            on_message,
+        )
+    )
     return app
 
 

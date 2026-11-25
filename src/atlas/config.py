@@ -4,10 +4,10 @@ import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import platform
 
@@ -99,8 +99,30 @@ class TelegramConfig(BaseModel):
 class JobConfig(BaseModel):
     name: str
     cron: str  # standard 5-field crontab, e.g. "0 8 * * *"
-    instruction: str
+    instruction: str | None = None
+    skill: str | None = None
+    inputs: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self):
+        """A job runs an instruction or a skill, never both, never neither."""
+        # A blank or whitespace-only value is no value: normalise to None so
+        # `skill=""` can never be treated as a skill job downstream (R6).
+        self.instruction = (self.instruction or "").strip() or None
+        self.skill = (self.skill or "").strip() or None
+        has_instruction = self.instruction is not None
+        has_skill = self.skill is not None
+        if has_instruction and has_skill:
+            raise ValueError(
+                f"job {self.name!r} sets both instruction and skill: "
+                "use exactly one of them"
+            )
+        if not has_instruction and not has_skill:
+            raise ValueError(
+                f"job {self.name!r} needs exactly one of instruction or skill"
+            )
+        return self
 
 
 class HeartbeatConfig(BaseModel):
