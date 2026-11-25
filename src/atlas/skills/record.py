@@ -109,8 +109,9 @@ def _recorded_steps(
             continue
         content = message.get("content")
         if content is None:
-            results[call_id] = ""
-        elif isinstance(content, str):
+            # Missing or None content is not an ok result: skip the call.
+            continue
+        if isinstance(content, str):
             results[call_id] = content
         else:
             results[call_id] = str(content)

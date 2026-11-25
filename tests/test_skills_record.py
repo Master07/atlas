@@ -181,6 +181,29 @@ def test_literal_only_in_a_tool_result_is_not_parametrised(tmp_path: Path) -> No
     assert skill.inputs == {}
 
 
+def test_tool_result_with_none_or_missing_content_is_skipped(
+    tmp_path: Path,
+) -> None:
+    messages = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                _call("1", "fs_read", {"path": "a"}),
+                _call("2", "fs_read", {"path": "b"}),
+                _call("3", "fs_read", {"path": "c"}),
+            ],
+        },
+        # 1: explicit None; 2: no content key; 3: a real result.
+        {"role": "tool", "tool_call_id": "1", "name": "fs_read", "content": None},
+        {"role": "tool", "tool_call_id": "2", "name": "fs_read"},
+        _result("3", "fs_read", "kept"),
+    ]
+    skill = build_from_session(messages, "demo", "Demo.", all_tools())
+    assert [(s.tool, s.args) for s in skill.steps] == [("fs_read", {"path": "c"})]
+
+
 def test_short_values_are_untouched(tmp_path: Path) -> None:
     messages = [
         {"role": "user", "content": "go"},
