@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .providers.errors import redact_secrets
 
 import hashlib
 import json
@@ -52,7 +53,7 @@ def format_confirmation(confirmation: Confirmation) -> str:
     """Render a confirmation as text: tool, then each arg, then the reason."""
     lines = [confirmation.tool]
     for key, value in confirmation.args.items():
-        text = str(value)
+        text = redact_secrets(str(value))
         if len(text) > 300:
             text = text[:300] + "…"
         lines.append(f"  {key}: {text}")
@@ -61,7 +62,7 @@ def format_confirmation(confirmation: Confirmation) -> str:
     if confirmation.preview:
         lines.append("preview:")
         lines.append(confirmation.preview)
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines))
 
 
 def _grantable(confirmation: Confirmation) -> bool:

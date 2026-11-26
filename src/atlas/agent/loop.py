@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..providers.errors import redact_payload, redact_secrets
 
 import difflib
 import sys
@@ -79,7 +80,7 @@ class Agent:
 
     def _emit(self, kind: str, **data) -> None:
         try:
-            self.on_event(kind, data)
+            self.on_event(kind, redact_payload(data))
         except Exception:
             pass
 
@@ -149,7 +150,7 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
-        raw = result.encode("utf-8")
+        raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                    duration_ms=round((time.monotonic() - started) * 1000),
                    output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
@@ -172,7 +173,7 @@ class Agent:
             return self._execute_inner(name, tool_obj, args, call_id)
         except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
-            return f"ERROR {type(exc).__name__}: {exc}"
+            return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _execute_inner(self, name: str, tool_obj: Tool, args: dict, call_id: str | None = None) -> str:
         """Gate, confirm and run one tool call; raises to `_execute`'s guard.
@@ -285,7 +286,7 @@ class Agent:
             return invoke(tool_obj, args)
         except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
-            return f"ERROR {type(exc).__name__}: {exc}"
+            return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _run_skill_use(self, args: dict) -> str:
         name = args.get("name")
@@ -527,7 +528,7 @@ class Agent:
                     self.store.save(self.session_id, self.messages)
                     continue
 
-                final = response.text or ""
+                final = redact_secrets(response.text or "")
                 self.messages.append({"role": "assistant", "content": final})
                 self.store.save(self.session_id, self.messages)
                 self._emit("message", role="assistant", text=final, message_index=len(self.messages) - 1)

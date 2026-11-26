@@ -1,4 +1,5 @@
 from __future__ import annotations
+from atlas.providers.errors import redact_secrets
 
 import difflib
 import os
@@ -28,7 +29,15 @@ from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
-console = Console()
+class SecretSafeConsole(Console):
+    def print(self, *objects, **kwargs):
+        objects = tuple(redact_secrets(o) if isinstance(o, str) else
+                        Markdown(redact_secrets(o.markup)) if isinstance(o, Markdown) else o
+                        for o in objects)
+        return super().print(*objects, **kwargs)
+
+
+console = SecretSafeConsole()
 approvals_app = typer.Typer(help="Review approvals requested by scheduled jobs.")
 app.add_typer(approvals_app, name="approvals")
 secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS keyring.")

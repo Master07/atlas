@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..providers.errors import redact_secrets, redact_payload
 
 import asyncio
 import json
@@ -135,7 +136,7 @@ def build_app(
 
     @app.get("/api/sessions")
     def list_sessions(limit: int = 50, offset: int = 0):
-        return {"sessions": store.list(limit, offset)}
+        return redact_payload({"sessions": store.list(limit, offset)})
 
     @app.get("/api/sessions/{sid}")
     def get_session(sid: str):
@@ -152,7 +153,7 @@ def build_app(
             messages.append(display)
         with manager.lock:
             running = bool(manager.runners.get(sid, {}).get("busy"))
-        return {"id": sid, "messages": messages, "running": running}
+        return redact_payload({"id": sid, "messages": messages, "running": running})
 
     @app.delete("/api/sessions/{sid}", status_code=204)
     def delete_session(sid: str):
@@ -273,8 +274,8 @@ def build_app(
         from ..memory_maintenance import MEMORY_PROPOSAL_KIND
         pending = job_approvals.list_pending(settings)
         live = broker.list_pending()
-        return {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
-                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
+        return redact_payload({"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live})
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
@@ -305,7 +306,7 @@ def build_app(
             reply = execute(selected, default_id, body.instruction)
         finally:
             manager.release(default_id)
-        return {"reply": reply}
+        return {"reply": redact_secrets(reply)}
 
     @app.post("/api/reset")
     def reset() -> dict:

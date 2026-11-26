@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..providers.errors import redact_secrets
 
 import asyncio
 
@@ -92,14 +93,14 @@ def approval_short_card(confirmation: Confirmation) -> str:
 
 async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
     """Deliver one approval: a single message, or ordered chunks + a button card."""
-    text = f"Approval needed:\n\n{format_confirmation(confirmation)}"
+    text = redact_secrets(f"Approval needed:\n\n{format_confirmation(confirmation)}")
     markup = approval_keyboard(confirmation.tool, approval_id)
     if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
         await bot.send_message(chat_id, text, reply_markup=markup)
         return
     for chunk in split_telegram_text(text):
         await bot.send_message(chat_id, chunk)
-    await bot.send_message(chat_id, approval_short_card(confirmation), reply_markup=markup)
+    await bot.send_message(chat_id, redact_secrets(approval_short_card(confirmation)), reply_markup=markup)
 
 
 def approval_keyboard(tool_name: str, approval_id: str = "pending"):
@@ -294,7 +295,7 @@ def build_application(settings: Settings):
                 "Atlas is busy with another request — try again shortly."
             )
             return
-        await message.reply_text((reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
+        await message.reply_text(redact_secrets(reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query

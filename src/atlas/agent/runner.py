@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..providers.errors import redact_secrets
 
 import threading
 
@@ -33,7 +34,7 @@ class AgentRunner:
                 self.agent.confirm_fn = confirm_fn
                 self.agent.confirm_detail_fn = None
             try:
-                return self.agent.run(text)
+                return redact_secrets(self.agent.run(text))
             except ModelError as exc:
                 # Already sanitized by ModelError itself (K2); sanitize()
                 # again here too — defense in depth, every place text leaves.
@@ -64,7 +65,7 @@ class AgentRunner:
                 self.agent.confirm_fn = confirm_fn
                 self.agent.confirm_detail_fn = None
             try:
-                return self.agent.run_triggered_skill(text, skill, inputs or {})
+                return redact_secrets(self.agent.run_triggered_skill(text, skill, inputs or {}))
             except ModelError as exc:
                 return sanitize(exc.message)
             except Exception:  # noqa: BLE001 - surfaced to the caller, not swallowed

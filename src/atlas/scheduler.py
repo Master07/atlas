@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .providers.errors import redact_secrets
 
 import time
 from dataclasses import dataclass, field
@@ -132,7 +133,7 @@ def deliver(settings: Settings, text: str, client: httpx.Client | None = None) -
     token = get_secret(settings.telegram.token_env)
     if not token or not settings.telegram.allow_users:
         return False
-    body = (text or "").strip()
+    body = redact_secrets(text or "").strip()
     if not body:
         return False
     body = body[:4000]
@@ -204,6 +205,7 @@ def run_job(
         reply = _run_skill_job(runner, settings, name, skill, inputs or {})
     else:
         reply = runner.run(instruction or "")
+    reply = redact_secrets(reply)
     _log_line(settings.state_dir / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
@@ -211,7 +213,7 @@ def run_job(
 
 def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     runner.reset()
-    reply = runner.run(heartbeat_prompt(settings))
+    reply = redact_secrets(runner.run(heartbeat_prompt(settings)))
     if should_surface(reply):
         _log_line(settings.state_dir / "heartbeat.log", reply, settings.log_max_bytes)
         deliver(settings, reply)

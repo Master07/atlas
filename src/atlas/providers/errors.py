@@ -216,6 +216,43 @@ def _mask_spans(text: str, spans: list[tuple[int, int]], *, preserve_length: boo
     return "".join(parts)
 
 
+_STRONG_PREFIX = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{16,}}"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Length-preserving, uncapped output redaction; ordinary prose is untouched."""
+    def spans_for(view):
+        spans = [m.span() for pattern in (_STRONG_PREFIX, _JWT) for m in pattern.finditer(view)]
+        for secret in _known_secret_snapshot():
+            pos = 0
+            while (pos := view.find(secret, pos)) >= 0:
+                spans.append((pos, pos + len(secret)))
+                pos += len(secret)
+        return spans
+    spans = spans_for(text)
+    # Decode only when necessary; the output itself retains its exact encoding.
+    if "%" in text or "\\u" in text or "+" in text:
+        decoded, mapping = _decoded_view(text)
+        for start, end in spans_for(decoded):
+            spans.append((mapping[start][0], mapping[end - 1][1]))
+    return _mask_spans(text, spans, preserve_length=True)
+
+
+def redact_payload(value):
+    """Copy a JSON-shaped display payload, redacting string leaves."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: redact_payload(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_payload(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_payload(v) for v in value)
+    return value
+
+
 def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
     """Redact bounded provider diagnostics, then cap their display length."""
     if not text:
