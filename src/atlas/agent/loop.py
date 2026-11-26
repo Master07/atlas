@@ -11,6 +11,7 @@ from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
+from ..providers.errors import ModelError, sanitize
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
@@ -535,8 +536,17 @@ class Agent:
             reply = "Stopped: reached the maximum number of turns without a final answer."
             self._emit("done", reply=reply)
             return reply
+        except ModelError as exc:
+            # Already plain-language and sanitized (F1): safe for the SSE
+            # event, the console and (via AgentRunner) the sync CLI reply.
+            self._emit("error", error=exc.message, category=exc.category)
+            raise
         except Exception as exc:
-            self._emit("error", error=type(exc).__name__)
+            # Anything else unexpected: never a raw traceback or exception
+            # text that might embed request/response content. Categorized as
+            # a provider error so the UI still shows an actionable message.
+            message = f"Something went wrong: {sanitize(f'{type(exc).__name__}: {exc}')}"
+            self._emit("error", error=message, category="provider_error")
             raise
         finally:
             # Narrowing never leaks past the user message that activated it.

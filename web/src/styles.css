@@ -334,6 +334,16 @@ header h1 {
   color: var(--accent);
 }
 
+.message.error {
+  border: 1px solid var(--deny);
+  border-radius: 12px;
+  padding: 16px 20px;
+}
+
+.message.error > b {
+  color: var(--deny);
+}
+
 .markdown {
   overflow-wrap: anywhere;
 }

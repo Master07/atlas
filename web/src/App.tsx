@@ -301,16 +301,24 @@ function Cockpit({
                 {e.kind === 'skill_start' ? 'Started' : 'Finished'} skill · {text(e.data.name)}
               </p>;
             }
+            if (e.kind === 'error') {
+              return <div
+                key={e.id}
+                role="alert"
+                class="message error"
+              >
+                <b>Atlas</b>
+                <p>
+                  {text(e.data.error)}
+                </p>
+              </div>;
+            }
             return null;
           })}
           {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
             e.kind === 'tool_start' ? e.data.call_id === a.call_id :
               (e.data as unknown as Message).tool_calls?.some(t => t.id === a.call_id)
           )).map(approvalCard)}
-          {live.errors[sid] && <p
-            role="alert"
-            class="error"
-          >Run failed: {live.errors[sid]}. Try again.</p>}
         </div> : <SecondaryScreen
           view={view}
           queues={{...queues, live: pending}}

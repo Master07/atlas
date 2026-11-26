@@ -5,6 +5,7 @@ import json
 import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
+from .errors import ModelError, build_message, category_for_status, extract_message, sanitize
 
 
 class OpenAICompatClient:
@@ -22,6 +23,8 @@ class OpenAICompatClient:
         temperature: float = 0.2,
         timeout: float = 120.0,
         client: httpx.Client | None = None,
+        key_hint: str | None = None,
+        unreachable_hint: str | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -30,6 +33,10 @@ class OpenAICompatClient:
         self._headers = {"Content-Type": "application/json"}
         if api_key:
             self._headers["Authorization"] = f"Bearer {api_key}"
+        # Used only to build a plain-language message (F1): which secret to
+        # point at, and what to suggest when the provider can't be reached.
+        self._key_hint = key_hint
+        self._unreachable_hint = unreachable_hint
 
     def _wire_messages(self, messages: list[dict]) -> list[dict]:
         out: list[dict] = []
@@ -84,10 +91,30 @@ class OpenAICompatClient:
                 for t in tools
             ]
 
-        resp = self._client.post(
-            f"{self.base_url}/chat/completions", json=payload, headers=self._headers
-        )
-        resp.raise_for_status()
+        try:
+            resp = self._client.post(
+                f"{self.base_url}/chat/completions", json=payload, headers=self._headers
+            )
+        except httpx.TimeoutException as exc:
+            raise ModelError(
+                "unreachable",
+                build_message("unreachable", "the request timed out", unreachable_hint=self._unreachable_hint),
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ModelError(
+                "unreachable",
+                build_message("unreachable", sanitize(str(exc)), unreachable_hint=self._unreachable_hint),
+            ) from exc
+
+        if resp.status_code >= 400:
+            category = category_for_status(resp.status_code)
+            detail = extract_message(resp)
+            raise ModelError(
+                category,
+                build_message(category, detail, key_hint=self._key_hint, unreachable_hint=self._unreachable_hint),
+                detail=sanitize(detail),
+            )
+
         data = resp.json()
         message = data["choices"][0]["message"]
 

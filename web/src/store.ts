@@ -10,7 +10,6 @@ export interface Live {
   approvals: Approval[];
   decisions: Record<string, string>;
   running: Record<string, boolean>;
-  errors: Record<string, string>;
 }
 export const initial: Live = {
   completed: [],
@@ -22,8 +21,7 @@ export const initial: Live = {
   markers: {},
   approvals: [],
   decisions: {},
-  running: {},
-  errors: {}
+  running: {}
 };
 export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'reconnected') {
@@ -47,7 +45,7 @@ export function reduce(s: Live, e: Envelope): Live {
   };
   const id = e.session_id || '';
   const d = e.data;
-  if (['message', 'tool_start', 'skill_start', 'skill_end'].includes(e.kind)) {
+  if (['message', 'tool_start', 'skill_start', 'skill_end', 'error'].includes(e.kind)) {
     n.timeline = {
       ...s.timeline,
       [id]: [...(s.timeline[id] || []), e]
@@ -63,10 +61,6 @@ export function reduce(s: Live, e: Envelope): Live {
     n.running = {
       ...s.running,
       [id]: true
-    };
-    n.errors = {
-      ...s.errors,
-      [id]: ''
     };
   }
   if (e.kind === 'tool_start') {
@@ -109,12 +103,6 @@ export function reduce(s: Live, e: Envelope): Live {
       [id]: false
     };
     n.reload = s.reload + 1;
-  }
-  if (e.kind === 'error') {
-    n.errors = {
-      ...s.errors,
-      [id]: String(d.error)
-    };
   }
   return n;
 }
@@ -159,7 +147,15 @@ export function connect(
         }
       }
     });
-    source.onerror = () => {
+    // The server has a named SSE event called `error` (an agent/model
+    // failure, carried as data for the `error` listener above). A real
+    // browser's EventSource also fires its own built-in `error` event, as a
+    // plain Event with no `data`, when the connection itself fails — and
+    // both dispatch through this same `onerror` handler. A MessageEvent here
+    // means the named server event already reached `receive()` above; it is
+    // not a connection failure, so skip the reconnect logic below for it.
+    source.onerror = (event?: Event) => {
+      if (event instanceof MessageEvent) return;
       if (stopped) return;
       failures++;
       if (failures >= 3) {

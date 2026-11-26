@@ -21,7 +21,7 @@ import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
-from atlas.providers import PROVIDERS, ProviderError, build_client
+from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
@@ -111,6 +111,11 @@ def chat(
                 reply = agent.run_triggered_skill(user_input, triggered)
             else:
                 reply = agent.run(user_input)
+        except ModelError as exc:
+            # Plain language, not a traceback (F1): the same message the
+            # cockpit shows in the chat for this failure.
+            console.print(f"[red]{exc.message}[/red]")
+            continue
         except httpx.HTTPError as exc:
             console.print(f"[red]request failed: {exc}[/red]")
             continue
@@ -144,6 +149,11 @@ def run(
     agent.new_session()
     try:
         reply = agent.run(instruction)
+    except ModelError as exc:
+        # Plain language, not a traceback (F1): the same message the
+        # cockpit shows in the chat for this failure.
+        console.print(f"[red]{exc.message}[/red]")
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
         console.print(f"[red]request failed: {exc}[/red]\n[dim]Is the backend running? Try: atlas doctor[/dim]")
         raise typer.Exit(1)

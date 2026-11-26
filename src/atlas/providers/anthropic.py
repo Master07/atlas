@@ -3,6 +3,7 @@ from __future__ import annotations
 import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
+from .errors import ModelError, build_message, category_for_status, extract_message, sanitize
 
 
 class AnthropicClient:
@@ -17,6 +18,7 @@ class AnthropicClient:
         max_tokens: int = 4096,
         timeout: float = 120.0,
         client: httpx.Client | None = None,
+        key_hint: str | None = "ANTHROPIC_API_KEY",
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -28,6 +30,7 @@ class AnthropicClient:
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         }
+        self._key_hint = key_hint
 
     def _convert(self, messages: list[dict]) -> tuple[list[str], list[dict]]:
         system_parts: list[str] = []
@@ -93,10 +96,28 @@ class AnthropicClient:
                 for t in tools
             ]
 
-        resp = self._client.post(
-            f"{self.base_url}/messages", json=payload, headers=self._headers
-        )
-        resp.raise_for_status()
+        try:
+            resp = self._client.post(
+                f"{self.base_url}/messages", json=payload, headers=self._headers
+            )
+        except httpx.TimeoutException as exc:
+            raise ModelError(
+                "unreachable", build_message("unreachable", "the request timed out")
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ModelError(
+                "unreachable", build_message("unreachable", sanitize(str(exc)))
+            ) from exc
+
+        if resp.status_code >= 400:
+            category = category_for_status(resp.status_code)
+            detail = extract_message(resp)
+            raise ModelError(
+                category,
+                build_message(category, detail, key_hint=self._key_hint),
+                detail=sanitize(detail),
+            )
+
         data = resp.json()
 
         text = "".join(

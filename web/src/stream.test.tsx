@@ -8,10 +8,39 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 class Stream extends EventTarget {
   static current: Stream;
   onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
+  onerror: ((event?: Event) => void) | null = null;
   close = vi.fn();
   constructor() { super(); Stream.current = this; }
 }
+test('a named "error" SSE event reaches the reducer like any other kind', () => {
+  vi.stubGlobal('EventSource', Stream);
+  const receive = vi.fn();
+  const stop = connect(receive, vi.fn(), vi.fn());
+  const envelope = { id: 9, kind: 'error', session_id: 's', data: { error: 'boom', category: 'auth' } };
+  Stream.current.dispatchEvent(new MessageEvent('error', { data: JSON.stringify(envelope) }));
+  expect(receive).toHaveBeenCalledWith(envelope);
+  stop();
+});
+test('a server "error" event delivered to onerror (as a real browser would) is not treated as a connection failure', () => {
+  // A real EventSource invokes `onerror` for BOTH a genuine connection
+  // failure (a plain Event) and a server-sent named "error" event (a
+  // MessageEvent) — they share the same event type. Only the former should
+  // trigger the reconnect/backoff path.
+  vi.stubGlobal('EventSource', Stream);
+  const reload = vi.fn();
+  const receive = vi.fn();
+  const stop = connect(receive, reload, vi.fn());
+  const envelope = { id: 9, kind: 'error', session_id: 's', data: { error: 'boom', category: 'auth' } };
+  Stream.current.onerror!(new MessageEvent('error', { data: JSON.stringify(envelope) }));
+  expect(Stream.current.close).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+  // A genuine connection failure (no event, as the other tests here already
+  // simulate) still reconnects.
+  Stream.current.onerror!();
+  expect(Stream.current.close).toHaveBeenCalled();
+  expect(reload).toHaveBeenCalledTimes(1);
+  stop();
+});
 function setup() {
   history.replaceState(null, '', '#chat/s');
   vi.stubGlobal('EventSource', Stream);

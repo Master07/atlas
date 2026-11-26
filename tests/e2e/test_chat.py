@@ -186,6 +186,22 @@ def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     assert seen == ['https://www.example.com']
 
 
+def test_model_error_appears_in_chat(page, cockpit, login):
+    from atlas.providers.errors import ModelError
+
+    cockpit.script(ModelError(
+        'auth',
+        "The model provider rejected the request: the API key is missing or invalid. "
+        "Check your API key with `atlas secrets set OPENAI_API_KEY`.",
+    ))
+    login(page)
+    new_session(page, 'Say hi')
+    error = page.get_by_role('alert').filter(has_text='API key')
+    expect(error).to_be_visible()
+    expect(error).to_contain_text('Check your API key with')
+    expect(page.get_by_label('Ask Atlas')).to_be_enabled()
+
+
 def test_decided_approval_stays_before_reply(page, cockpit, login):
     write_script(cockpit, reply='Reply after approval')
     login(page)

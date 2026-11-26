@@ -116,7 +116,7 @@ Disconnecting releases the subscriber. Callback failures never escape into the a
 | `approval` | full live approval payload |
 | `approval_resolved` | `{id,decision}` |
 | `done` | `{reply}` |
-| `error` | `{error}` (exception type) |
+| `error` | `{error,category}`: a plain-language message (what to do next included) and one of `unreachable`, `auth`, `not_found`, `invalid_request`, `rate_limit`, `provider_error` |
 | `lagged` | `{}` |
 
 Approvals queued by unattended jobs/memory also emit `approval` and `approval_resolved` through
@@ -183,7 +183,12 @@ code supplies the summary; absent results give an empty summary.
 | 422 | Invalid request shape or query type (no input values echoed) |
 | 500 | Unexpected server failure (empty body) |
 
-A failed model run reports `error` via SSE. The synchronous compatibility runner retains its
-`ERROR <type>: ...` reply behavior. Consumers must render all text/Markdown/arguments as untrusted.
+A failed model run reports `error` via SSE: a sanitized, plain-language `message` (never the raw
+exception text, a traceback or anything key-shaped — capped at 300 characters) and a categorical
+`category` (never free text, so it stays audit-safe). The cockpit renders it as an Atlas message
+styled as an error, in the conversation, with what to do next; the composer re-enables. `atlas run`
+and `atlas chat` print the identical plain message instead of a traceback for the same failure. The
+`/api/run` synchronous compatibility endpoint retains its `ERROR <type>: ...` reply behavior.
+Consumers must render all text/Markdown/arguments as untrusted.
 
 Session messages and live `message` events include `message_index`: the stable zero-based position in the saved session (including its system message). Clients use it to reconcile live and saved messages without comparing text.

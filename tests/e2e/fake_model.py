@@ -26,6 +26,8 @@ class ScriptedModel:
         if isinstance(turn, Event):
             assert turn.wait(20), 'Scripted model gate timed out'
             return self.chat(messages, tools)
+        if isinstance(turn, BaseException):
+            raise turn
         if isinstance(turn, str):
             return LLMResponse(text=turn)
         return LLMResponse(text=None, tool_calls=turn if isinstance(turn, list) else [turn])
