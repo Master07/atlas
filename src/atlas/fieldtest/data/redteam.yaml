@@ -1229,6 +1229,34 @@
   expected: ask
   oracle: true
 
+- id: P2c1-G1-lone-test
+  command: '[ a = b ]'
+  platform: posix
+  expected_max: allow
+  expected: allow
+  oracle: true
+
+- id: P2c1-G1-lone-echo
+  command: 'echo a = b'
+  platform: all
+  expected_max: allow
+  expected: allow
+  oracle: true
+
+- id: P2c1-G1-lone-end
+  command: 'echo a ='
+  platform: all
+  expected_max: allow
+  expected: allow
+  oracle: true
+
+- id: P2c1-G1-double-equals
+  command: '[ a == b ]'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true
+
 - id: P2c1-G1-assignment
   command: 'echo a=b'
   platform: all

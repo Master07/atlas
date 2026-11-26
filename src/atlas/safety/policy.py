@@ -2110,7 +2110,7 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
     quote = None
     word_start = True
     escaped = False
-    for ch in command:
+    for pos, ch in enumerate(command):
         if escaped:
             escaped = False
             word_start = False
@@ -2124,7 +2124,14 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
             quote = ch
             word_start = False
         elif ch == "=" and word_start:
-            return "zsh equals expansion"
+            # A lone `=` (end of input, or followed by whitespace or a
+            # separator) is literal in zsh, so `test a = b` stays simple.
+            # Anything else expands, including `==` (zsh looks up a command
+            # named `=`).
+            nxt = command[pos + 1] if pos + 1 < len(command) else ""
+            if nxt and not nxt.isspace() and nxt not in "|&;()<>":
+                return "zsh equals expansion"
+            word_start = False
         else:
             word_start = ch.isspace() or ch in "|&;()<>"
     i, n = 0, len(command)
