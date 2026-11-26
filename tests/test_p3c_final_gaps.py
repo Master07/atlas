@@ -142,3 +142,79 @@ def test_log_redaction_keeps_args_for_clean_records():
         "atlas.test.args", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
         ("127.0.0.1:1", "GET", "/api/health", "1.1", 200), None)
     assert record.args == ("127.0.0.1:1", "GET", "/api/health", "1.1", 200)
+
+
+# --- Fifth review: layout, wrapped registered keys, logging robustness ------------------
+
+def test_narrow_panel_cannot_rejoin_a_split_secret():
+    from rich.panel import Panel
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=200).print(
+        Panel(SECRET[:10] + "[bold]" + SECRET[10:] + "[/bold]", width=20))
+    _no_window(out.getvalue().replace("\n", "").replace("│", "").replace(" ", ""))
+
+
+def test_masked_output_keeps_the_layout():
+    from rich.panel import Panel
+    plain, masked = io.StringIO(), io.StringIO()
+    Console = cli.Console
+    Console(file=plain, width=80, color_system=None).print(Panel("x" * 51))
+    cli.SecretSafeConsole(file=masked, width=80, color_system=None).print(Panel(SECRET))
+    assert masked.getvalue().count("\n") == plain.getvalue().count("\n")
+    _no_window(masked.getvalue())
+
+
+def test_typer_error_with_a_long_argument_does_not_echo_a_secret():
+    result = CliRunner().invoke(cli.app, ["skills", "rollback", "demo", "x" * 3960 + SECRET], color=False)
+    assert result.exit_code == 2
+    _no_window(result.output.replace("\n", "").replace("│", "").replace(" ", ""))
+
+
+def test_console_log_is_guarded():
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=200).log(SECRET)
+    _no_window(out.getvalue())
+
+
+def test_registered_key_wrapped_with_an_alphabetic_tail():
+    key = "sk-" + "a" * 16 + "b" * 16
+    register_secret(key)
+    out = sanitize(key[:19] + "\n" + key[19:] + " for this project")
+    assert "bbbbbbbb" not in out
+    assert out.endswith("for this project")
+    from atlas.providers.errors import redact_secrets
+    assert "bbbbbbbb" not in redact_secrets(key[:19] + "\n" + key[19:])
+
+
+def test_unregistered_long_alphabetic_tail_is_redacted():
+    out = sanitize("sk-" + "a" * 16 + "\n" + "b" * 16 + " for this project")
+    assert "bbbbbbbb" not in out and out.endswith("for this project")
+
+
+def test_failed_log_message_still_redacts_the_traceback():
+    cli.install_log_redaction()
+
+    class Bad:
+        def __str__(self):
+            raise ValueError("bad message")
+
+    out = io.StringIO()
+    logger = logging.getLogger("atlas.test.badmsg")
+    logger.handlers = [logging.StreamHandler(out)]
+    logger.propagate = False
+    try:
+        raise RuntimeError(SECRET)
+    except RuntimeError:
+        logger.error(Bad(), exc_info=True)
+    _no_window(out.getvalue())
+
+
+def test_redacted_record_keeps_its_args_shape():
+    cli.install_log_redaction()
+    from uvicorn.logging import AccessFormatter
+    record = logging.getLogger("atlas.test.access").makeRecord(
+        "atlas.test.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("client", "GET", "/?token=" + SECRET, "1.1", 200), None)
+    text = AccessFormatter("%(message)s", use_colors=False).format(record)
+    assert "GET" in text and "200" in text
+    _no_window(text)

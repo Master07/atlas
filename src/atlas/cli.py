@@ -1,5 +1,5 @@
 from __future__ import annotations
-from atlas.providers.errors import install_log_redaction, redact_secrets
+from atlas.providers.errors import _ANSI, install_log_redaction, mask_rendered, redact_secrets
 
 import copy
 import difflib
@@ -93,34 +93,53 @@ class Table(RichTable):
 class SecretSafeConsole(Console):
     """A console that never shows a registered secret.
 
-    Each object is redacted before rendering (``_safe_display``). Then the whole output
-    is rendered once more as plain text and checked again, because Rich markup or
-    Markdown can split a secret into fragments that each pass the first check and are
-    joined back together on screen (``sk-ddd[bold]ddd…[/bold]``). If that final check
-    finds anything, the redacted plain text is printed instead, without styles.
+    Output is rendered for this console exactly as Rich would print it (same width,
+    styles and layout), then masked in place by ``mask_rendered`` before it's written:
+    registered secrets are found even when Rich markup, Markdown, a panel border or a
+    line wrap splits them, and strong-prefixed keys and JWTs are masked too. Masking
+    only replaces the secret's own characters with ``*``, so the layout stays the same.
+
+    In strict mode (Atlas's own console) an object Rich can render but this class has
+    never been checked against still raises, so a new kind of output gets a test.
     """
 
     _strict = True
 
     def print(self, *objects, **kwargs):
-        safe = [_safe_display(o) for o in objects] if self._strict else list(objects)
-        # Check what the *original* objects render to: redacting the source first can hide
-        # only one fragment of a split secret and leave the rest visible.
-        plain = self._render_plain(objects, kwargs)
-        if redact_secrets(plain) != plain:
-            return super().print(RichText(redact_secrets(plain)), end="", markup=False,
-                                 highlight=False, emoji=False)
-        return super().print(*safe, **kwargs)
+        return self._guarded(super().print, objects, kwargs)
 
-    def _render_plain(self, objects, kwargs) -> str:
-        probe = Console(file=io.StringIO(), width=4000, color_system=None, force_terminal=False,
-                        highlight=False, emoji=self._emoji, markup=self._markup)
-        try:
-            probe.print(*objects, **{k: v for k, v in kwargs.items()
-                                    if k in ("sep", "end", "markup", "emoji", "highlight")})
-        except Exception:  # noqa: BLE001 - bad markup etc.: the real print raises as before
-            return ""
-        return probe.file.getvalue()
+    def log(self, *objects, **kwargs):
+        return self._guarded(super().log, objects, kwargs)
+
+    def _render(self, method, objects, kwargs) -> str:
+        with self.capture() as captured:
+            method(*objects, **kwargs)
+        return captured.get()
+
+    def _guarded(self, method, objects, kwargs):
+        # Two renders, because each catches what the other can't:
+        # - the original objects: markup or Markdown may split a secret that only
+        #   reassembles on screen (masked here, across layout);
+        # - the source-redacted objects: Rich may truncate a secret ("sk-ddd…"), and a
+        #   truncated secret no longer matches after rendering.
+        safe = [_safe_display(o) for o in objects] if self._strict else list(objects)
+        raw = self._render(method, objects, kwargs)
+        from_original = mask_rendered(raw)
+        masked = mask_rendered(self._render(method, safe, kwargs))
+        if from_original != raw:
+            if len(from_original) == len(masked):
+                # Source redaction keeps lengths, so both renders share one layout:
+                # combine the masks character by character.
+                masked = "".join("*" if o == "*" and r != "*" else m
+                                 for o, r, m in zip(from_original, raw, masked))
+            else:
+                masked = from_original
+        if self.legacy_windows:
+            # Old Windows consoles can't take raw ANSI codes: print the plain text.
+            return super().print(RichText(_ANSI.sub("", masked)), end="", markup=False,
+                                 highlight=False, emoji=False)
+        self.file.write(masked)
+        self.file.flush()
 
 
 class _LenientSecretSafeConsole(SecretSafeConsole):

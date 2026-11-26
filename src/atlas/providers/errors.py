@@ -170,6 +170,48 @@ def _decoded_view(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(chars), spans
 
 
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def _is_layout(c: str) -> bool:
+    return c.isspace() or "\u2500" <= c <= "\u257f"
+
+
+def registered_spans_across_layout(text: str) -> list[tuple[int, int]]:
+    """Where a registered secret appears once whitespace, box borders and ANSI codes are ignored.
+
+    A secret wrapped over lines, inside a panel, or split by terminal styling no longer
+    matches as one string. Search a view without those characters, and map each match
+    back to the original characters (never the layout between them), so masking keeps
+    the layout intact.
+    """
+    secrets_ = [x for x in _known_secret_snapshot() if not any(_is_layout(c) for c in x)]
+    if not secrets_:
+        return []
+    keep, pos = [], 0
+    for m in _ANSI.finditer(text):
+        keep.extend(i for i in range(pos, m.start()) if not _is_layout(text[i]))
+        pos = m.end()
+    keep.extend(i for i in range(pos, len(text)) if not _is_layout(text[i]))
+    if len(keep) == len(text):
+        return []  # nothing to skip: the direct search already covers it
+    view = "".join(text[i] for i in keep)
+    spans = []
+    for secret in secrets_:
+        at = 0
+        while (at := view.find(secret, at)) >= 0:
+            run = keep[at:at + len(secret)]
+            start = prev = run[0]
+            for i in run[1:]:
+                if i != prev + 1:
+                    spans.append((start, prev + 1))
+                    start = i
+                prev = i
+            spans.append((start, prev + 1))
+            at += len(secret)
+    return spans
+
+
 def _continues_key(text: str, chunk: re.Match) -> bool:
     """A chunk after a newline continues a wrapped key only if it fills its line or is key-like.
 
@@ -182,11 +224,12 @@ def _continues_key(text: str, chunk: re.Match) -> bool:
     value = chunk[1]
     # 8+ characters with a digit: ordinary words don't look like that; key chunks do
     # (including all-digit ones, "…\n90123456 for this project").
-    return len(value) >= 8 and any(c.isdigit() for c in value)
+    # Or 16+ characters: ordinary words are rarely that long.
+    return (len(value) >= 8 and any(c.isdigit() for c in value)) or len(value) >= 16
 
 
 def _secret_spans(text: str) -> list[tuple[int, int]]:
-    spans = []
+    spans = registered_spans_across_layout(text)
     for secret in _known_secret_snapshot():
         pos = 0
         while (pos := text.find(secret, pos)) >= 0:
@@ -283,13 +326,44 @@ def redact_secrets(text: str) -> str:
                 spans.append((pos, pos + len(secret)))
                 pos += len(secret)
         return spans
-    spans = spans_for(text)
+    spans = spans_for(text) + registered_spans_across_layout(text)
     # Decode only when necessary; the output itself retains its exact encoding.
     if "%" in text or "\\u" in text or "+" in text:
         decoded, mapping = _decoded_view(text)
         for start, end in spans_for(decoded):
             spans.append((mapping[start][0], mapping[end - 1][1]))
     return _mask_spans(text, spans, preserve_length=True)
+
+
+def mask_rendered(raw: str) -> str:
+    """Mask secrets in rendered terminal output: ANSI codes, borders and line breaks kept.
+
+    Matches registered secrets across layout, and strong-prefixed keys and JWTs within
+    the ANSI-free text.
+    """
+    spans = registered_spans_across_layout(raw)
+    keep, pos = [], 0
+    for m in _ANSI.finditer(raw):
+        keep.extend(range(pos, m.start()))
+        pos = m.end()
+    keep.extend(range(pos, len(raw)))
+    view = "".join(raw[i] for i in keep)
+    found = [m.span() for pattern in (_STRONG_PREFIX, _JWT) for m in pattern.finditer(view)]
+    for secret in _known_secret_snapshot():
+        at = 0
+        while (at := view.find(secret, at)) >= 0:
+            found.append((at, at + len(secret)))
+            at += len(secret)
+    for start, end in found:
+        spans.extend((i, i + 1) for i in keep[start:end])
+    if not spans:
+        return raw
+    chars = list(raw)
+    for start, end in spans:
+        for i in range(start, end):
+            if not _is_layout(chars[i]):
+                chars[i] = "*"
+    return "".join(chars)
 
 
 def redact_payload(value):
@@ -537,18 +611,40 @@ def install_log_redaction() -> None:
 
     def factory(*args, **kwargs):
         record = base(*args, **kwargs)
+        # Message, traceback and stack are each handled on their own: a failure in one
+        # must not leave another unredacted.
         try:
             message = record.getMessage()
             redacted = redact_secrets(message)
             if redacted != message:
-                # Only then: some formatters (uvicorn's access log) read record.args directly.
-                record.msg, record.args = redacted, ()
-            if record.exc_info and record.exc_info[0] is not None:
-                record.exc_text = redact_secrets(formatter.formatException(record.exc_info))
-            if record.stack_info:
-                record.stack_info = redact_secrets(record.stack_info)
+                # Redact inside the args first, so formatters that read record.args (uvicorn's
+                # access log) still get the shape they expect.
+                args = record.args
+                if isinstance(args, tuple):
+                    args = tuple(redact_secrets(a) if isinstance(a, str) else a for a in args)
+                elif isinstance(args, dict):
+                    args = {k: redact_secrets(v) if isinstance(v, str) else v for k, v in args.items()}
+                try:
+                    clean = redact_secrets(str(record.msg)) % args if args else redact_secrets(str(record.msg))
+                except Exception:  # noqa: BLE001
+                    clean = None
+                if clean is not None and redact_secrets(clean) == clean:
+                    record.msg, record.args = redact_secrets(str(record.msg)), args
+                else:
+                    record.msg, record.args = redacted, ()
         except Exception:  # noqa: BLE001 - logging must never break the caller
             record.msg, record.args = "(log message withheld: it could not be checked for secrets)", ()
+        if record.exc_info and record.exc_info[0] is not None:
+            try:
+                record.exc_text = redact_secrets(formatter.formatException(record.exc_info))
+            except Exception:  # noqa: BLE001
+                record.exc_text = "(traceback withheld: it could not be checked for secrets)"
+            record.exc_info = None
+        if record.stack_info:
+            try:
+                record.stack_info = redact_secrets(record.stack_info)
+            except Exception:  # noqa: BLE001
+                record.stack_info = None
         return record
 
     logging.setLogRecordFactory(factory)
