@@ -1,7 +1,4 @@
-import { writeFileSync } from 'node:fs';
-import { afterAll } from 'vitest';
 const timings: Record<string, number> = {};
-afterAll(() => writeFileSync('/tmp/p3b-markdown-timings.json', JSON.stringify(timings, null, 2)));
 import { cleanup, render } from '@testing-library/preact';
 import { afterEach, expect, test } from 'vitest';
 import { Markdown } from './Markdown';

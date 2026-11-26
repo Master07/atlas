@@ -25,14 +25,14 @@ test('a partial live timeline cannot hide later saved messages', async () => {
   const session = vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: []});
   const r = render(<App />);
   await waitFor(() => expect(session).toHaveBeenCalled());
-  act(() => Stream.current.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
+  act(() => void Stream.current.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
     id: 1, kind: 'message', session_id: 's', data: {role: 'user', text: 'first', message_index: 1}
   })})));
   session.mockResolvedValue({id: 's', messages: [
     {role: 'user', text: 'first', message_index: 1},
     {role: 'assistant', text: 'Recovered reply', message_index: 2}
   ]});
-  act(() => Stream.current.dispatchEvent(new MessageEvent('lagged', {data: JSON.stringify({
+  act(() => void Stream.current.dispatchEvent(new MessageEvent('lagged', {data: JSON.stringify({
     id: 2, kind: 'lagged', session_id: 's', data: {}
   })})));
   await waitFor(() => expect(r.getByText('Recovered reply')).toBeTruthy());
