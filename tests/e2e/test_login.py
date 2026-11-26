@@ -73,9 +73,9 @@ def test_logout_clears_data_during_relogin(page, cockpit, login):
         page.get_by_role('button', name='Log in', exact=True).click()
     expect(page.get_by_role('navigation', name='Main')).to_be_visible()
     assert 'private prior' not in page.content()
-    page.unroute(session_routes)
     for route in held:
         route.fulfill(json={'sessions': [], 'messages': [], 'running': False})
+    page.unroute(session_routes)
 
 
 def test_rotated_token_clears_session(page, cockpit, login, expected_http_errors):
