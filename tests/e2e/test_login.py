@@ -51,7 +51,9 @@ def test_wrong_token(page, cockpit, method, expected_http_errors):
     if method == 'form':
         page.get_by_label('Login token').fill('wrong-e2e')
         page.get_by_role('button', name='Log in', exact=True).click()
-    expect(page.get_by_role('alert')).to_be_visible()
+    expect(page.get_by_role('alert')).to_have_text(
+        "That login link didn't work. Paste the token from your latest login URL.")
+    assert 'token=' not in page.url
     expect(page.get_by_role('navigation', name='Main')).to_have_count(0)
 
 

@@ -10,11 +10,16 @@ import { timeline } from './timeline';
 import type { Approval, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
-export function App() {
-  const [auth, setAuth] = useState(true);
+export const loginFailure = "That login link didn't work. Paste the token from your latest login URL.";
+export function App({ loginError = false }: { loginError?: boolean }) {
+  const [auth, setAuth] = useState(!loginError);
+  const [fragmentError, setFragmentError] = useState(loginError);
   const credentialVersion = useRef(0);
   useEffect(() => {
-    const unauthorized = () => { credentialVersion.current++; setAuth(false); };
+    const unauthorized = (event: Event) => {
+      if ((event as CustomEvent).detail?.path !== 'login') credentialVersion.current++;
+      setAuth(false);
+    };
     const credential = () => {
       if (!new URLSearchParams(location.hash.slice(1)).has('token')) {
         return;
@@ -22,10 +27,14 @@ export function App() {
       const login = consumeFragment();
       const version = ++credentialVersion.current;
       setAuth(false);
+      setFragmentError(false);
       void login.then(() => {
         if (version === credentialVersion.current) setAuth(true);
       }).catch(() => {
-        if (version === credentialVersion.current) setAuth(false);
+        if (version === credentialVersion.current) {
+          setFragmentError(true);
+          setAuth(false);
+        }
       });
     };
     window.addEventListener('atlas:unauthorized', unauthorized);
@@ -37,7 +46,10 @@ export function App() {
       window.removeEventListener('popstate', credential);
     };
   }, []);
-  return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login onLogin={() => setAuth(true)} />;
+  return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login
+    initialError={fragmentError ? loginFailure : ''}
+    onLogin={() => setAuth(true)}
+  />;
 }
 function Cockpit({
   onUnauthorized
@@ -377,12 +389,14 @@ function Cockpit({
   </div>;
 }
 export function Login({
-  onLogin
+  onLogin, initialError = ''
 }: {
+  initialError?: string;
   onLogin: () => void;
 }) {
   const [token, setToken] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
+  useEffect(() => setError(initialError), [initialError]);
   return <main class="login">
     <h1>Atlas</h1>
     <p>Paste the token from your Atlas login URL.</p>
@@ -394,7 +408,7 @@ export function Login({
         await api.login(value);
         onLogin();
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'Login failed');
+        setError(loginFailure);
       }
     }}>
       <label for="token">Login token</label>

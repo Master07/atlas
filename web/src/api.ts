@@ -26,7 +26,7 @@ export async function request<T>(path: string, method = 'GET', body?: unknown): 
   if (!response.ok) {
     if (response.status === 401) {
       credentialEpoch++;
-      window.dispatchEvent(new Event('atlas:unauthorized'));
+      window.dispatchEvent(new CustomEvent('atlas:unauthorized', {detail: {path}}));
     }
     const message = response.status === 422
       ? 'The request was invalid. Check the inputs and try again.'
