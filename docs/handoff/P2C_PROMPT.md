@@ -178,6 +178,16 @@ Add `.github/workflows/fieldtest.yml`:
 ## Part B: P0 safety fixes
 Each item adds red-team cases in `redteam.yaml` (oracle where safe), plus unit tests.
 
+**Already done in P2b (fix R4, commit 6f114dd):**
+- nested inline programs are "not simple", so they're capped at ask in full-auto;
+- any raw shell command containing a protected basename is denied.
+
+That second rule is deliberately blunt: it also denies harmless commands like `cat memory.md` and
+`git log -- skills/`. In B1, once nested scripts are properly scanned, replace the blunt substring rule with
+real target resolution: deny only when a resolved **write or delete** target, or a nested-script target, is
+protected. Keep shell **reads** of protected files denied, as today. Add red-team cases proving that the
+relaxed rule doesn't reopen `sh -c 'echo x > MEMORY.md'` or `python3 -c "open('MEMORY.md','w')"`.
+
 - **B1. Nested interpreters:**
   - `sh|bash|zsh|dash -c`, `pwsh|powershell -c|-Command|-EncodedCommand`, `cmd /c|/k`, `python|python3 -c`,
     `node -e`, `perl -e`, `ruby -e`, `osascript -e`, `env … <one of these>`, `find … -exec|-execdir|-delete|-ok`,

@@ -61,13 +61,13 @@ def test_save_writes_skill_file_and_history(tmp_path: Path) -> None:
 def test_save_writes_history_before_skill_file(tmp_path: Path, monkeypatch) -> None:
     store = _store(tmp_path)
     order: list[str] = []
-    real = SkillStore._atomic_write
+    real = store._safe_atomic_write
 
     def spy(path, content) -> None:
         order.append(Path(path).name)
         real(path, content)
 
-    monkeypatch.setattr(SkillStore, "_atomic_write", staticmethod(spy))
+    monkeypatch.setattr(store, "_safe_atomic_write", spy)
     store.save(_skill())
     assert order == ["v1.md", "SKILL.md"]
 
@@ -79,7 +79,7 @@ def test_crash_between_writes_leaves_current_version_in_history(
     store.save(_skill(body="v1"))
     calls: list[str] = []
     armed = True
-    real = SkillStore._atomic_write
+    real = store._safe_atomic_write
 
     def maybe_crash(path, content) -> None:
         calls.append(Path(path).name)
@@ -87,7 +87,7 @@ def test_crash_between_writes_leaves_current_version_in_history(
             raise OSError("crash mid-save")
         real(path, content)
 
-    monkeypatch.setattr(SkillStore, "_atomic_write", staticmethod(maybe_crash))
+    monkeypatch.setattr(store, "_safe_atomic_write", maybe_crash)
     with pytest.raises(OSError, match="crash mid-save"):
         store.save(_skill(body="v2-attempt"))
     armed = False

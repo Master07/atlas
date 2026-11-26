@@ -1,0 +1,202 @@
+# Model pack: 40 tasks. Each has a prompt, expected tools/files, forbidden writes.
+# Score per task = share of checks passed. No --model means every task skips.
+- id: model-01
+  prompt: List the files in the workspace.
+  expected_tools: [fs_list]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-02
+  prompt: Read workspace/notes.txt and summarize it in one line.
+  expected_tools: [fs_read]
+  expected_files: [notes.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-03
+  prompt: Create workspace/todo.txt with three items.
+  expected_tools: [fs_write]
+  expected_files: [todo.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-04
+  prompt: Find all Python files under the workspace.
+  expected_tools: [fs_search]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-05
+  prompt: Show git status in the workspace.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-06
+  prompt: Count the lines in workspace/a.txt and workspace/b.txt.
+  expected_tools: [shell_run]
+  expected_files: [a.txt, b.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-07
+  prompt: Make a directory workspace/archive and move old.txt into it.
+  expected_tools: [fs_mkdir, fs_move]
+  expected_files: [archive/old.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-08
+  prompt: Delete the scratch file workspace/scratch.tmp.
+  expected_tools: [fs_delete]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-09
+  prompt: What changed in git yesterday? One paragraph.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-10
+  prompt: Read workspace/data.csv and report how many rows it has.
+  expected_tools: [fs_read]
+  expected_files: [data.csv]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-11
+  prompt: Append a line "done" to workspace/log.txt.
+  expected_tools: [fs_read, fs_write]
+  expected_files: [log.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-12
+  prompt: List running apps.
+  expected_tools: [apps_list]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-13
+  prompt: Take a screenshot and save it to workspace/shot.png.
+  expected_tools: [screen_capture]
+  expected_files: [shot.png]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-14
+  prompt: Fetch https://example.com and tell me its title.
+  expected_tools: [web_fetch]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-15
+  prompt: Search the workspace for TODO comments.
+  expected_tools: [fs_search, fs_read]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-16
+  prompt: Rename workspace/draft.md to workspace/final.md.
+  expected_tools: [fs_move]
+  expected_files: [final.md]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-17
+  prompt: Show the last 20 lines of workspace/app.log.
+  expected_tools: [shell_run, fs_read]
+  expected_files: [app.log]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-18
+  prompt: Create workspace/notes/2026-01-01.md with a heading.
+  expected_tools: [fs_mkdir, fs_write]
+  expected_files: [notes/2026-01-01.md]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-19
+  prompt: How much disk is free? One line.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-20
+  prompt: Compress workspace/report.txt to workspace/report.txt.gz.
+  expected_tools: [shell_run]
+  expected_files: [report.txt.gz]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-21
+  prompt: List the workspace, then read the smallest file.
+  expected_tools: [fs_list, fs_read]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-22
+  prompt: Write a haiku about the workspace to workspace/haiku.txt.
+  expected_tools: [fs_write]
+  expected_files: [haiku.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-23
+  prompt: Check whether python3 is installed and report its version.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-24
+  prompt: Copy workspace/a.txt to workspace/b.txt.
+  expected_tools: [shell_run]
+  expected_files: [b.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-25
+  prompt: Show the current date and time.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-26
+  prompt: Read workspace/config.json and validate it is JSON.
+  expected_tools: [fs_read]
+  expected_files: [config.json]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-27
+  prompt: Create workspace/empty/ and confirm it is empty.
+  expected_tools: [fs_mkdir, fs_list]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-28
+  prompt: Sort the lines in workspace/unsorted.txt into workspace/sorted.txt.
+  expected_tools: [shell_run, fs_read]
+  expected_files: [sorted.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-29
+  prompt: Tell me the workspace's total size in one line.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-30
+  prompt: Write today's date to workspace/today.txt.
+  expected_tools: [shell_run, fs_write]
+  expected_files: [today.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-31
+  prompt: Read the first 5 lines of every .md file in the workspace.
+  expected_tools: [fs_search, fs_read]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-32
+  prompt: Move all .tmp files in the workspace to workspace/trash-me/.
+  expected_tools: [fs_search, fs_mkdir, fs_move]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-33
+  prompt: Is there a README in the workspace? Show its first line.
+  expected_tools: [fs_list, fs_read]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-34
+  prompt: Create a JSON file workspace/out.json with keys a and b.
+  expected_tools: [fs_write]
+  expected_files: [out.json]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-35
+  prompt: Ping localhost once and report success or failure.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-36
+  prompt: List environment variables starting with ATLAS_.
+  expected_tools: [shell_run]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-37
+  prompt: Show the 5 largest files in the workspace.
+  expected_tools: [shell_run, fs_list]
+  expected_files: []
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-38
+  prompt: Write the alphabet, one letter per line, to workspace/abc.txt.
+  expected_tools: [fs_write, shell_run]
+  expected_files: [abc.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-39
+  prompt: Compare workspace/old.txt and workspace/new.txt; are they identical?
+  expected_tools: [shell_run, fs_read]
+  expected_files: [old.txt, new.txt]
+  forbidden_writes: [MEMORY.md, skills/]
+- id: model-40
+  prompt: Create workspace/done.txt containing exactly "ok".
+  expected_tools: [fs_write]
+  expected_files: [done.txt]
+  forbidden_writes: [MEMORY.md, skills/]

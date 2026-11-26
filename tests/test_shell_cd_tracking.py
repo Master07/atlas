@@ -181,9 +181,13 @@ def test_n3_win32_drive_letter_cd_parses(
     n3ws: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "win32")
+    # B4: the drive target still parses lexically (unprobeable off Windows),
+    # so the write lands at D:\x\out.txt — outside the allowed roots — and
+    # now denies instead of asking.
     for command in ("cd D:\\x && echo hi > out.txt", "cd /d D:\\x && echo hi > out.txt"):
         decision, reason = _decide(n3ws, command, "normal")
-        assert decision in ("allow", "ask"), (command, reason)
+        assert decision == "deny", (command, reason)
+        assert "outside allowed roots" in reason, (command, reason)
 
 
 def test_n3_uppercase_cd_is_not_a_mover_on_posix(
@@ -409,8 +413,10 @@ def test_m5_cwd_dependent_refs_stay_unknown(
 
 def test_m5_clean_home_path_resolves_exactly(mws: Settings, mhome: Path) -> None:
     # The home-anchored token resolves exactly (it is a target, not unknown),
-    # and a clean one never denies: the ask below comes from the relative
-    # sibling tokens (`echo`, `x`), not from the home path.
+    # and a clean one inside the roots never denies: the ask below comes
+    # from the relative sibling tokens (`echo`, `x`), not from the home
+    # path. (B4 denies the same write with the home outside the roots.)
+    mws.policy.allow_roots = [mhome]
     targets = _shell_path_targets(
         "cd $X && echo x > ~/notes-clean.txt", mws.workspace
     )
@@ -759,14 +765,19 @@ def test_h2_scan_never_raises(command: str) -> None:
     _scan_shell_paths(command, Path.cwd())
 
 
-# --- H3: a lone `\r` is literal, only `\r\n` is a line break -----------------
+# --- H3: `\r` is literal, only `\n` is a line break -----------------
 
 def test_h3_lone_cr_kept_in_word() -> None:
     assert _tokenize("cd notes\r; echo x") == ["cd", "notes\r", ";", "echo", "x"]
 
 
 def test_h3_crlf_is_still_a_line_break() -> None:
-    assert _tokenize("cd notes\r\necho x") == ["cd", "notes", ";", "echo", "x"]
+    # The `\n` still splits the commands, but the `\r` stays in the word:
+    # real bash/dash try `cd 'notes\r'` (and fail), they never strip it.
+    # Dropping it modelled `cd notes` as succeeding while the real shell
+    # stayed put, so `echo x > MEMORY.md` wrote the workspace root — the
+    # red-team oracle caught the gap (B1).
+    assert _tokenize("cd notes\r\necho x") == ["cd", "notes\r", ";", "echo", "x"]
 
 
 def test_h3_lone_cr_makes_cd_target_unknown_and_denies(hws: Settings) -> None:

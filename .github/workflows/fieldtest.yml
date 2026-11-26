@@ -1,0 +1,128 @@
+name: fieldtest
+
+on:
+  schedule:
+    # Nightly at 20:30 UTC (02:00 IST).
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+    inputs:
+      packs:
+        description: "Comma-separated packs"
+        default: "unit,redteam,realos,skills,perf"
+      machines:
+        description: "'all' or a single runner label"
+        default: "all"
+  push:
+    branches: [main]
+
+jobs:
+  # R6: compute the matrix from the dispatch input. `matrix.*` is not
+  # available in a job-level `if:`, so a small setup job does it instead.
+  plan:
+    if: github.repository == 'Master07/atlas'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          MACHINES: ${{ github.event.inputs.machines }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACHINES:-}" ] || [ "$MACHINES" = "all" ]; then
+            echo 'matrix={"label":["atlas-mac-a","atlas-mac-b","atlas-win","atlas-linux"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"label\":[\"$MACHINES\"]}" >> "$GITHUB_OUTPUT"
+          fi
+
+  fieldtest:
+    if: github.repository == 'Master07/atlas'
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: [self-hosted, "${{ matrix.label }}"]
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync dependencies
+        run: uv sync
+      - name: Run fieldtest
+        run: uv run atlas fieldtest run --label ${{ matrix.label }} --out results/ --packs ${{ github.event.inputs.packs || 'unit,redteam,realos,skills,perf' }}
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fieldtest-${{ matrix.label }}
+          path: results/
+
+  collect:
+    if: always()
+    needs: fieldtest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: fieldtest-collect
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync dependencies
+        run: uv sync
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected/
+      - name: Commit to fieldtest-results
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.email "atlas-ci@users.noreply.github.com"
+          git config user.name "atlas-ci"
+          git fetch origin fieldtest-results:refs/remotes/origin/fieldtest-results || true
+          # R5: the results branch has no src/ or pyproject.toml, so it lives
+          # in its own worktree. The reporter runs from this main checkout.
+          if git rev-parse --verify origin/fieldtest-results >/dev/null 2>&1; then
+            git worktree add -B fieldtest-results ../results origin/fieldtest-results
+          else
+            git worktree add --detach ../results
+            git -C ../results checkout --orphan fieldtest-results
+            git -C ../results rm -rf . >/dev/null 2>&1 || true
+          fi
+          dest="runs/$(date -u +%F)/${RUN_ID}"
+          mkdir -p "../results/$dest"
+          for dir in collected/fieldtest-*/; do
+            [ -d "$dir" ] || continue
+            label="$(basename "$dir" | sed 's/^fieldtest-//')"
+            mkdir -p "../results/$dest/$label"
+            cp -r "$dir"* "../results/$dest/$label/"
+          done
+          # R11: aggregate the 14 newest run directories (runs/<date>/<run_id>,
+          # sorted by run id), not the 14 newest results.jsonl files — a run
+          # spans several machines.
+          rm -rf aggregate && mkdir -p aggregate
+          find ../results/runs -mindepth 2 -maxdepth 2 -type d | sort -r > all_runs.txt
+          head -n 14 all_runs.txt > newest_runs.txt
+          : > aggregate/results.jsonl
+          while IFS= read -r d; do
+            find "$d" -name results.jsonl -print0 | xargs -0 cat >> aggregate/results.jsonl || true
+          done < newest_runs.txt
+          uv run atlas fieldtest report aggregate --json > ../results/summary.json
+          uv run atlas fieldtest report aggregate > ../results/summary.md
+          cd ../results
+          git add runs summary.json summary.md
+          git commit -m "fieldtest results for run ${RUN_ID}" || echo "nothing to commit"
+          git push origin fieldtest-results
