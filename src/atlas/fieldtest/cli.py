@@ -380,8 +380,11 @@ def manual(
     except SandboxRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(2)
+    real_home = Path.home()
     with box:
-        writer = ResultsWriter(out / "results.jsonl", sandbox_root=box.root)
+        writer = ResultsWriter(
+            out / "results.jsonl", sandbox_root=box.root, real_home=real_home
+        )
         ctx = Ctx(box, run_id=run_id, label=machine["label"])
         void = ctx  # the context exists so manual steps run sandboxed too
         del void
