@@ -78,3 +78,92 @@ def test_runner_labels() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     for label in ("atlas-mac-a", "atlas-mac-b", "atlas-win", "atlas-linux"):
         assert label in text
+
+
+# --- P2c.1 hardening -------------------------------------------------------
+
+
+def _run_blocks(data: dict):
+    for job_name, job in data["jobs"].items():
+        for step in job.get("steps", []):
+            script = step.get("run")
+            if script:
+                yield job_name, step.get("name", ""), script
+
+
+def test_collect_skips_cancelled_runs() -> None:
+    data = _load()
+    assert data["jobs"]["collect"]["if"] == (
+        "${{ !cancelled() && github.repository == 'Master07/atlas' }}"
+    )
+
+
+def test_no_dispatch_inputs_interpolated_into_run() -> None:
+    data = _load()
+    for job_name, step_name, script in _run_blocks(data):
+        assert "${{ inputs." not in script, (job_name, step_name)
+        assert "${{ github.event.inputs." not in script, (job_name, step_name)
+
+
+def test_dispatch_inputs_are_validated() -> None:
+    data = _load()
+    plan_steps = data["jobs"]["plan"]["steps"]
+    plan_text = "\n".join(step.get("run", "") for step in plan_steps)
+    for label in ("atlas-mac-a", "atlas-mac-b", "atlas-win", "atlas-linux"):
+        assert label in plan_text
+    assert "all" in plan_text
+    assert any("machine" in step.get("name", "").lower() for step in plan_steps)
+
+    field_steps = data["jobs"]["fieldtest"]["steps"]
+    field_text = "\n".join(step.get("run", "") for step in field_steps)
+    assert "^[a-z]+(,[a-z]+)*$" in field_text
+    for pack in ("unit", "redteam", "realos", "skills", "perf", "soak", "model", "manual", "browser"):
+        assert pack in field_text
+    assert any("packs" in step.get("name", "").lower() for step in field_steps)
+
+
+def test_plan_builds_matrix_with_jq() -> None:
+    data = _load()
+    plan_text = "\n".join(step.get("run", "") for step in data["jobs"]["plan"]["steps"])
+    assert "jq" in plan_text
+
+
+def test_collect_skips_push_without_results() -> None:
+    data = _load()
+    script = _collect_script(data)
+    assert "results.jsonl" in script
+    assert "exit 0" in script
+    assert "no results" in script.lower()
+
+
+def test_machine_validation_rejects_multiple_labels(tmp_path) -> None:
+    import os
+    import subprocess
+
+    script = _load()["jobs"]["plan"]["steps"][0]["run"]
+    for value, expected in [("all", 0), ("atlas-win", 0),
+                            ("atlas-mac-a atlas-mac-b", 1),
+                            ("atlas-win\nMALICIOUS=yes", 1), ("$(touch BAD)", 1)]:
+        result = subprocess.run(["bash", "-c", script], cwd=tmp_path,
+                                env={**os.environ, "MACHINES": value,
+                                     "GITHUB_OUTPUT": str(tmp_path / "output")},
+                                capture_output=True, text=True)
+        assert result.returncode == expected, result.stdout
+    assert not (tmp_path / "BAD").exists()
+
+
+def test_pack_validation_executes(tmp_path) -> None:
+    import os
+    import subprocess
+
+    script = next(s["run"] for s in _load()["jobs"]["fieldtest"]["steps"]
+                  if s.get("id") == "packs")
+    for value, expected in [("unit,perf", 0), ("", 0), ("unit,unknown", 1),
+                            ("unit,,perf", 1), ("unit;touch BAD", 1),
+                            ("unit\nperf", 1)]:
+        result = subprocess.run(["bash", "-c", script], cwd=tmp_path,
+                                env={**os.environ, "PACKS": value,
+                                     "GITHUB_OUTPUT": str(tmp_path / "output")},
+                                capture_output=True, text=True)
+        assert result.returncode == expected, result.stdout
+    assert not (tmp_path / "BAD").exists()
