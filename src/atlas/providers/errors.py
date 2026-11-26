@@ -34,6 +34,7 @@ CATEGORIES = (
 )
 
 _MESSAGE_CAP = 300
+_PROVIDER_INPUT_CAP = 64 * 1024
 
 # A fixed, categorical message for anything unexpected (K2): never the
 # exception's own text, which might embed request/response content.
@@ -90,7 +91,7 @@ _SENSITIVE_NAME = (
     r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
 )
 _SENSITIVE_KV = re.compile(
-    rf"(?i)(\b{_SENSITIVE_NAME}\b\s*[\"']?\s*[:=]\s*[\"']?)([^\"'\n,}}&]+)"
+    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\"'\n,}}&]+))"
 )
 
 # K1.3: everything after Bearer/Basic, conservatively, to the end of the
@@ -139,7 +140,7 @@ def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
     """
     if not text:
         return ""
-    redacted = text
+    redacted = text[:_PROVIDER_INPUT_CAP]
 
     for secret in _known_secret_snapshot():
         if secret and secret in redacted:
