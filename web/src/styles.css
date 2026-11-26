@@ -6,3 +6,5 @@
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 
 .approval.resolved { opacity: .65; }
+
+.audit-table th, .audit-table td { white-space: nowrap; }

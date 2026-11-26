@@ -34,3 +34,15 @@ test('stale approval reason is shown inline',async()=>{
  const {ApiError}=await import('./api');const r=render(<Approvals queues={{live:[],jobs:[{id:'stale',preview:payload}],memory:[]}} decide={async()=>{throw new ApiError(409,'The proposal changed. Review it again.')}}/>);
  fireEvent.click(r.getByRole('tab',{name:/Jobs/}));fireEvent.click(r.getByRole('button',{name:'Allow'}));await waitFor(()=>expect(r.getByRole('alert').textContent).toContain('The proposal changed. Review it again.'));
 });
+
+test('settings renders roots and allowlists as readable lists',()=>{
+ const r=render(<SettingsBody policy={{allowed_roots:['/workspace','/extra'],shell_allowlist:['echo','cat']}} summary={undefined}/>);
+ expect([...r.container.querySelectorAll('li')].map(n=>n.textContent)).toEqual(['/workspace','/extra','echo','cat']);
+ expect(r.container.textContent).not.toContain('[\n');
+});
+test('audit time is compact and carries the full date in its tooltip',()=>{
+ const r=render(<AuditTable records={[{ts:1700000000}]}/>);
+ const time=r.container.querySelector('time')!;
+ expect(time.textContent).toMatch(/^\d{2}:\d{2}:\d{2}$/);expect(time.title).toBe(new Date(1700000000000).toLocaleString());
+ expect(r.container.querySelector('table')!.classList.contains('audit-table')).toBe(true);
+});
