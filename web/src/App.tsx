@@ -42,6 +42,7 @@ function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
  const [epoch,setEpoch]=useState(0),[settled,setSettled]=useState<Approval[]>([]);
  const [snapshot,setSnapshot]=useState<{sid:string;messages:Message[]}>({sid:'',messages:[]});
  const [sending,setSending]=useState(false),[draft,setDraft]=useState('');
+ const [unavailable,setUnavailable]=useState(false);
  const [menu,setMenu]=useState(false),[panel,setPanel]=useState(false);
  const reload=()=>setEpoch(n=>n+1);
  const [view,part='']=route.split('/');
@@ -80,7 +81,7 @@ function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
  },[sid,auth,epoch,live.reload]);
  useEffect(()=>{
   if(!auth)return;
-  return connect(dispatch,()=>{dispatch({id:0,kind:'reconnected',session_id:null,data:{}})},()=>setAuth(false));
+  return connect(dispatch,()=>{dispatch({id:0,kind:'reconnected',session_id:null,data:{}})},()=>setAuth(false),setUnavailable);
  },[auth]);
  async function newSession(teach=false){
   try{const s=await api.create();setDraft(teach?'Teach me a skill: ':'');navigate('chat/'+s.id);reload()}catch(e){fail(e)}
@@ -120,6 +121,7 @@ function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
     <button class="panel-toggle" onClick={()=>setPanel(!panel)} aria-expanded={panel}>Inspector</button>
    </header>
    {error&&<p role="alert" class="error">{error} <button onClick={()=>setError('')}>Dismiss</button></p>}
+   {unavailable&&<p role="status" class="warning" title="Live updates unavailable">Reconnecting…</p>}
    <section class="content">
     {view==='chat'?<div aria-live="polite">
      {!sid&&<div class="empty"><h2>What shall we work on?</h2><p>Start a session to talk with Atlas.</p><button onClick={()=>newSession()}>Start a conversation</button></div>}

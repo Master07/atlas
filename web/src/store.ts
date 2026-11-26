@@ -18,14 +18,14 @@ export function reduce(s:Live,e:Envelope):Live {
  if(e.kind==='error')n.errors={...s.errors,[id]:String(d.error)};
  return n;
 }
-export function connect(receive:(e:Envelope)=>void,reload:()=>void,unauthorized:()=>void) {
- let source:EventSource|undefined,timer:ReturnType<typeof setTimeout>,stopped=false,delay=1000,opened=false;
+export function connect(receive:(e:Envelope)=>void,reload:()=>void,unauthorized:()=>void,connection:(unavailable:boolean)=>void=()=>{}) {
+ let source:EventSource|undefined,timer:ReturnType<typeof setTimeout>,stopped=false,delay=1000,opened=false,failures=0;
  const start=()=>{
   if(stopped)return;
   source=new EventSource('/api/events');
-  source.onopen=()=>{if(opened)reload();opened=true;delay=1000};
+  source.onopen=()=>{failures=0;connection(false);if(opened)reload();opened=true;delay=1000};
   for(const kind of ['run_started','message','tool_start','tool_end','skill_start','skill_end','approval','approval_resolved','done','error','lagged']) source.addEventListener(kind,(event)=>{if(event instanceof MessageEvent){try{receive(JSON.parse(event.data))}catch{reload()}}});
-  source.onerror=()=>{source?.close();fetch('/api/health',{credentials:'same-origin'}).then(r=>{if(r.status===401)unauthorized()}).catch(()=>{});reload();timer=setTimeout(start,delay);delay=Math.min(delay*2,30000)};
+  source.onerror=()=>{failures++;if(failures>=3)connection(true);source?.close();fetch('/api/health',{credentials:'same-origin'}).then(r=>{if(r.status===401)unauthorized()}).catch(()=>{});reload();timer=setTimeout(start,delay);delay=Math.min(delay*2,30000)};
  };
  start();return ()=>{stopped=true;source?.close();clearTimeout(timer)};
 }

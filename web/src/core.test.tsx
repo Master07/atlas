@@ -140,3 +140,17 @@ test('three identical exchanges retain their distinct saved sequence positions',
  });
  expect(r.getAllByText('ok')).toHaveLength(3);expect(r.getAllByText('thanks')).toHaveLength(3);
 });
+
+test('three failed stream attempts show Reconnecting and success clears it',async()=>{
+ history.replaceState(null,'','#chat');Stream.instances=[];vi.stubGlobal('EventSource',Stream);
+ vi.stubGlobal('fetch',vi.fn(async()=>new Response('{}')));
+ vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({});
+ vi.spyOn(api,'policy').mockResolvedValue({});vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});
+ vi.useFakeTimers();const r=render(<App/>);
+ for(let n=0;n<3;n++){
+  await act(async()=>{Stream.instances[n].onerror!();await vi.advanceTimersByTimeAsync(1000*2**n)});
+  expect(Boolean(r.queryByText('Reconnecting…'))).toBe(n===2);
+ }
+ await act(async()=>Stream.instances.at(-1)!.onopen!());
+ expect(r.queryByText('Reconnecting…')).toBeNull();
+});
