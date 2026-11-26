@@ -55,20 +55,22 @@ def _current_username() -> str:
 
 
 def _path_forms(value: str | Path) -> list[str]:
-    """A path as given plus its resolved form, longest first.
+    """Every form a path may take in reasons, longest first.
 
     Temp roots may be given unresolved (``/var/…``) while reasons carry the
-    resolved form (``/private/var/…``); redact both, longest first so the
-    shorter one cannot match inside the longer.
+    resolved form (``/private/var/…``), and darwin/win32 case-fold the paths
+    ``decide()`` reports (``/T/`` vs ``/t/``); redact all forms, longest
+    first so a shorter one cannot match inside a longer one.
     """
     raw = str(value)
-    forms = [raw]
+    forms = {raw, raw.lower()}
     try:
         resolved = str(Path(raw).resolve(strict=False))
     except OSError:
         resolved = ""
-    if resolved and resolved != raw:
-        forms.append(resolved)
+    if resolved:
+        forms.add(resolved)
+        forms.add(resolved.lower())
     return sorted(forms, key=len, reverse=True)
 
 
@@ -97,6 +99,8 @@ def redact_text(
     user = username if username is not None else _current_username()
     if user:
         out = out.replace(user, "<user>")
+        if user.lower() != user:
+            out = out.replace(user.lower(), "<user>")
     return out
 
 

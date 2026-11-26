@@ -141,6 +141,10 @@ def test_redaction_covers_resolved_path_forms(tmp_path: Path) -> None:
     assert str(real) not in out
     assert str(link) not in redact_text(f"saw {link}/x", link)
     assert "<sandbox>" in out
+    # darwin/win32 case-fold reported paths (/T/ vs /t/): folded forms redact.
+    folded = redact_text(f"protected file: {str(real).lower()}/memory.md", link)
+    assert str(real).lower() not in folded
+    assert "<sandbox>" in folded
 
 
 def test_results_writer_emits_schema_v1_jsonl(tmp_path: Path) -> None:
