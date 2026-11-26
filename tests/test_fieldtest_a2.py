@@ -227,3 +227,28 @@ def test_report_skips_malformed_lines(tmp_path, strict, as_json):
         assert json.loads(result.stdout)["summary"]["local/perf"]["total"] == 2
     else:
         assert "| local/perf | 2 | 2 |" in result.stdout
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("at_end", [False, True])
+def test_report_skips_invalid_utf8_lines(tmp_path, strict, as_json, at_end):
+    run = tmp_path / "invalid-utf8"
+    _write_run(run, [_row("local", "perf", "good1", "pass")])
+    results = run / "results.jsonl"
+    good = (json.dumps(_row("local", "perf", "good2", "pass")) + "\n").encode()
+    with results.open("ab") as handle:
+        handle.write((good + b"\xff\xfe") if at_end else (b"\xff\xfe\n" + good))
+    args = ["fieldtest", "report", str(run)]
+    if strict:
+        args.append("--strict")
+    if as_json:
+        args.append("--json")
+    result = RUNNER.invoke(atlas_app, args)
+    assert result.exit_code == (1 if strict else 0), result.output
+    assert f"malformed line {3 if at_end else 2} in {results}" in result.stderr
+    assert "Traceback" not in result.output
+    if as_json:
+        assert json.loads(result.stdout)["summary"]["local/perf"]["total"] == 2
+    else:
+        assert "| local/perf | 2 | 2 |" in result.stdout

@@ -224,12 +224,12 @@ def write_junit(
 def load_jsonl(path: str | Path, *, on_malformed: Callable[[str], None] | None = None) -> list[dict]:
     """Read JSONL; optionally report and skip malformed lines for aggregation."""
     rows: list[dict] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
+    with Path(path).open("rb") as handle:
         for number, line in enumerate(handle, 1):
-            line = line.strip()
-            if not line:
-                continue
             try:
+                line = line.decode("utf-8").strip()
+                if not line:
+                    continue
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("result must be an object")
