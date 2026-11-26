@@ -6,6 +6,7 @@ import datetime
 import json
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import typer
@@ -200,13 +201,13 @@ def list_cmd(
     typer.echo(f"{len(cases)} case(s)")
 
 
-def _load_run(dir_path: Path) -> list[dict]:
+def _load_run(dir_path: Path, *, on_malformed: Callable[[str], None] | None = None) -> list[dict]:
     from .results import load_jsonl
 
     target = dir_path / "results.jsonl"
     if not target.exists():
         raise FileNotFoundError(f"no results.jsonl in {dir_path}")
-    return load_jsonl(target)
+    return load_jsonl(target, on_malformed=on_malformed)
 
 
 def _summarize(rows: list[dict]) -> dict:
@@ -239,10 +240,22 @@ def report(
     dir_path: Path = typer.Argument(..., help="Run output directory."),
     compare: Path = typer.Option(None, "--compare", help="Older run to compare against."),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON instead of Markdown."),
+    strict: bool = typer.Option(False, "--strict", help="Exit 1 if any results line is malformed."),
 ) -> None:
     """Summarize a run, optionally comparing it with an older one."""
+    malformed = False
+
+    def warn(message: str) -> None:
+        nonlocal malformed
+        malformed = True
+        typer.echo(message, err=True)
+
+    def finish() -> None:
+        if strict and malformed:
+            raise typer.Exit(1)
+
     try:
-        rows = _load_run(dir_path)
+        rows = _load_run(dir_path, on_malformed=warn)
     except FileNotFoundError:
         rows = []
     if not rows:
@@ -252,12 +265,13 @@ def report(
                                   indent=2, sort_keys=True))
         else:
             typer.echo("no results")
+        finish()
         return
     summary = _summarize(rows)
     comparison: dict | None = None
     if compare is not None:
         try:
-            old_rows = _load_run(compare)
+            old_rows = _load_run(compare, on_malformed=warn)
         except FileNotFoundError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(2)
@@ -268,6 +282,7 @@ def report(
         if comparison is not None:
             payload["compare"] = {"against": str(compare), **comparison}
         typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        finish()
         return
 
     typer.echo(f"# fieldtest report: {dir_path}")
@@ -292,6 +307,8 @@ def report(
                 typer.echo(f"- {entry}")
             if not items:
                 typer.echo("- (none)")
+
+    finish()
 
 
 def _case_key(row: dict) -> str:

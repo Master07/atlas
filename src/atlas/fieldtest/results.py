@@ -7,6 +7,7 @@ import json
 import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -220,12 +221,22 @@ def write_junit(
     tree.write(str(out), encoding="utf-8", xml_declaration=True)
 
 
-def load_jsonl(path: str | Path) -> list[dict]:
-    """Read a results JSONL file, skipping blank lines."""
+def load_jsonl(path: str | Path, *, on_malformed: Callable[[str], None] | None = None) -> list[dict]:
+    """Read JSONL; optionally report and skip malformed lines for aggregation."""
     rows: list[dict] = []
     with Path(path).open("r", encoding="utf-8") as handle:
-        for line in handle:
+        for number, line in enumerate(handle, 1):
             line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("result must be an object")
+            except ValueError:
+                if on_malformed is None:
+                    raise
+                on_malformed(f"malformed line {number} in {path}")
+                continue
+            rows.append(row)
     return rows

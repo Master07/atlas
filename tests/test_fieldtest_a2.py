@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from atlas.cli import app as atlas_app
@@ -202,3 +203,27 @@ def test_report_empty_results_file_prints_no_results(tmp_path: Path) -> None:
     result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty), "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["no_results"] is True
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_report_skips_malformed_lines(tmp_path, strict, as_json):
+    run = tmp_path / "mixed"
+    _write_run(run, [_row("local", "perf", "good1", "pass")])
+    results = run / "results.jsonl"
+    with results.open("a") as handle:
+        handle.write("\n{broken json\n\n")
+        handle.write(json.dumps(_row("local", "perf", "good2", "pass")) + "\n")
+    args = ["fieldtest", "report", str(run)]
+    if strict:
+        args.append("--strict")
+    if as_json:
+        args.append("--json")
+    result = RUNNER.invoke(atlas_app, args)
+    assert result.exit_code == (1 if strict else 0), result.output
+    assert f"malformed line 3 in {results}" in result.stderr
+    assert "Traceback" not in result.output
+    if as_json:
+        assert json.loads(result.stdout)["summary"]["local/perf"]["total"] == 2
+    else:
+        assert "| local/perf | 2 | 2 |" in result.stdout
