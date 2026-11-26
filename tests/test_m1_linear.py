@@ -24,3 +24,7 @@ for text in inputs:
 """
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=2)
     assert result.returncode == 0, result.stdout + result.stderr
+
+def test_provider_input_budget_is_bytes():
+    from atlas.providers.errors import sanitize
+    assert len(sanitize('界' * 40000, limit=100000).encode('utf-8')) <= 64 * 1024

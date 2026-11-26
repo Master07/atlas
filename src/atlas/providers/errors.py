@@ -287,7 +287,7 @@ def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
     """Redact bounded provider diagnostics, then cap their display length."""
     if not text:
         return ""
-    text = text[:_PROVIDER_INPUT_CAP]
+    text = text[:_PROVIDER_INPUT_CAP].encode("utf-8", errors="replace")[:_PROVIDER_INPUT_CAP].decode("utf-8", errors="ignore")
     spans = _secret_spans(text)
     decoded, mapping = _decoded_view(text)
     if decoded != text:
