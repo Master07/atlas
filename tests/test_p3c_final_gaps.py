@@ -373,3 +373,65 @@ def test_web_redaction_never_masks_json_keys():
     register_secret("secret")
     assert redact_values({"secrets": {"OPENAI_API_KEY": "env"}, "note": "a secret here"}) == {
         "secrets": {"OPENAI_API_KEY": "env"}, "note": "a ****** here"}
+
+
+# --- Eighth review: ASCII borders, encoded keys, fewer false positives ---------------
+
+class _AsciiStream(io.StringIO):
+    @property
+    def encoding(self):
+        return "ascii"
+
+
+@pytest.mark.parametrize("registered_key", [True, False])
+def test_ascii_panel_cannot_split_a_key(registered_key):
+    from rich.panel import Panel
+    reset_known_secrets()
+    if registered_key:
+        register_secret(SECRET)
+    out = _AsciiStream()
+    cli.SecretSafeConsole(file=out, width=12, color_system=None).print(Panel(SECRET))
+    assert "+--" in out.getvalue()  # still ASCII borders
+    flat = "".join(out.getvalue().split()).replace("|", "")
+    assert "dddddddd" not in flat
+
+
+def test_ascii_table_cell_cannot_split_a_key():
+    from rich.table import Table
+    table = Table()
+    table.add_column("a")
+    table.add_column("b")
+    table.add_row(SECRET, "x")
+    out = _AsciiStream()
+    cli.SecretSafeConsole(file=out, width=20, color_system=None).print(table)
+    assert "dddddddd" not in "".join(out.getvalue().split()).replace("|", "")
+
+
+def test_percent_encoded_registered_key_is_masked_on_the_console():
+    encoded = SECRET.replace("dddd", "%64ddd")
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=200).print(encoded, markup=False, highlight=False)
+    assert encoded not in out.getvalue()
+    import urllib.parse
+    _no_window(urllib.parse.unquote(out.getvalue()))
+
+
+def test_fragment_rule_leaves_ordinary_words():
+    register_secret("token-instructions-abc123")
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=200).print("Follow instructions carefully.")
+    assert out.getvalue() == "Follow instructions carefully.\n"
+
+
+def test_console_keeps_the_sentence_after_a_wrapped_key():
+    reset_known_secrets()
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=200).print("sk-" + "a" * 16 + "\nThe request failed.")
+    assert "The request failed." in out.getvalue() and "aaaaaaaa" not in out.getvalue()
+
+
+def test_truncated_title_still_masked_by_the_fragment_rule():
+    from rich.panel import Panel
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=80).print(Panel("x", title=SECRET, width=20))
+    assert "dddddddd" not in out.getvalue()

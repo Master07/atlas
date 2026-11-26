@@ -338,8 +338,32 @@ def redact_secrets(text: str) -> str:
 _WINDOW = 12
 
 
+_ASCII_BORDER_LINE = re.compile(r"(?m)^[ \t]*[+|][-=+|: \t]*[+|][ \t]*$")
+
+
+def _border_drop(text: str) -> list[bool]:
+    """Characters that are table or panel structure, Unicode or ASCII (``+--+`` / ``| a |``).
+
+    A ``|`` counts only with a space or a line edge on both sides, so a pipe inside a
+    value (``a|b``) is still data.
+    """
+    drop = [c in "\r\n" or "\u2500" <= c <= "\u257f" for c in text]
+    for m in _ASCII_BORDER_LINE.finditer(text):
+        for i in range(m.start(), m.end()):
+            drop[i] = True
+    n = len(text)
+    for i, c in enumerate(text):
+        if c == "|":
+            left = i == 0 or text[i - 1] in " \t\r\n"
+            right = i == n - 1 or text[i + 1] in " \t\r\n"
+            if left and right:
+                drop[i] = True
+    return drop
+
+
 def _layout_view(text: str) -> tuple[str, list[int]]:
-    keep = [i for i, c in enumerate(text) if not _is_layout(c)]
+    drop = _border_drop(text)
+    keep = [i for i, c in enumerate(text) if not (drop[i] or c.isspace())]
     return "".join(text[i] for i in keep), keep
 
 
@@ -347,17 +371,46 @@ def _is_break(c: str) -> bool:
     return c in "\r\n" or "\u2500" <= c <= "\u257f"
 
 
+_SENTENCE_START = re.compile(r"[A-Z][a-z]+[ .,;:!?]")
+
+
 def _line_view(text: str) -> tuple[str, list[int]]:
-    """Drop line breaks, box borders, and the padding or indent next to them (linear)."""
-    drop = [_is_break(c) for c in text]
+    """Drop line breaks, borders, and the padding or indent next to them (linear).
+
+    A line break stays (so nothing is joined across it) when the next line starts like a
+    sentence ("The request failed."), not like the rest of a wrapped key.
+    """
+    drop = _border_drop(text)
+    for m in re.finditer(r"\n[ \t|]*", text):
+        if _SENTENCE_START.match(text, m.end()):
+            drop[m.start()] = False
     for m in re.finditer(r"[ \t]+", text):
-        before = m.start() == 0 or drop[m.start() - 1]
-        after = m.end() == len(text) or _is_break(text[m.end()])
+        before = m.start() == 0 or (drop[m.start() - 1] and text[m.start() - 1] != "\n") \
+            or (text[m.start() - 1] == "\n" and drop[m.start() - 1])
+        after = m.end() == len(text) or drop[m.end()]
         if before or after:
             for i in range(m.start(), m.end()):
                 drop[i] = True
     keep = [i for i, d in enumerate(drop) if not d]
     return "".join(text[i] for i in keep), keep
+
+
+def _fragment_is_evidence(view: str, start: int, end: int, secret: str) -> bool:
+    """A partial match of a registered secret counts only with real evidence.
+
+    Ordinary words can be 12-character pieces of a registered value ("instructions" in
+    "token-instructions-abc123"). Count a fragment when it has both letters and digits,
+    when it's next to an ellipsis (Rich truncated it), when it's the secret's own start or
+    end, or when it's long (20+ characters).
+    """
+    piece = view[start:end]
+    if any(c.isdigit() for c in piece) and any(c.isalpha() for c in piece):
+        return True
+    if end - start >= 20:
+        return True
+    if view[end:end + 1] == "\u2026" or view[start - 1:start] == "\u2026" or view[end:end + 3] == "...":
+        return True
+    return secret.startswith(piece) and len(piece) >= 16 or secret.endswith(piece) and len(piece) >= 16
 
 
 def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
@@ -375,30 +428,58 @@ def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
     found: list[int] = []
     secrets_ = _known_secret_snapshot()
     squashed, keep = _layout_view(text)
-    for secret in secrets_:
-        target = "".join(c for c in secret if not _is_layout(c))
-        if len(target) < 4:
-            continue
+    targets = [t for t in ("".join(c for c in x if not _is_layout(c)) for x in secrets_) if len(t) >= 4]
+    for target in targets:
         at = 0
         while (at := squashed.find(target, at)) >= 0:
             found.extend(keep[at:at + len(target)])
             at += len(target)
-        if len(target) > _WINDOW:
-            windows = {target[i:i + _WINDOW] for i in range(len(target) - _WINDOW + 1)}
-            i = 0
-            while i <= len(squashed) - _WINDOW:
-                if squashed[i:i + _WINDOW] in windows:
-                    end = i + _WINDOW
-                    while end < len(squashed) and squashed[end - _WINDOW + 1:end + 1] in windows:
-                        end += 1
-                    found.extend(keep[i:end])
-                    i = end
-                else:
-                    i += 1
+    windows: dict[str, str] = {}
+    for target in targets:
+        for i in range(len(target) - _WINDOW + 1):
+            windows.setdefault(target[i:i + _WINDOW], target)
+    if windows:
+        i = 0
+        while i <= len(squashed) - _WINDOW:
+            owner = windows.get(squashed[i:i + _WINDOW])
+            if owner is None:
+                i += 1
+                continue
+            end = i + _WINDOW
+            while end < len(squashed) and squashed[end - _WINDOW + 1:end + 1] in windows:
+                end += 1
+            if _fragment_is_evidence(squashed, i, end, owner):
+                found.extend(keep[i:end])
+            i = end
+    # Truncated by Rich ("sk-dddddddd…"): shorter pieces (6+) count right next to an ellipsis.
+    pieces = {t[i:j] for t in targets for i in range(len(t)) for j in range(i + 6, min(len(t), i + _WINDOW) + 1)}
+    if pieces and "\u2026" in squashed:
+        for e in (i for i, c in enumerate(squashed) if c == "\u2026"):
+            if squashed[max(0, e - 6):e] in pieces:
+                n = 6
+                while n < _WINDOW and e - n - 1 >= 0 and squashed[e - n - 1:e] in pieces:
+                    n += 1
+                found.extend(keep[e - n:e])
+            if squashed[e + 1:e + 7] in pieces:
+                n = 6
+                while n < _WINDOW and squashed[e + 1:e + n + 2] in pieces:
+                    n += 1
+                found.extend(keep[e + 1:e + 1 + n])
     lined, keep2 = _line_view(text)
     for pattern in (_STRONG_PREFIX, _JWT):
         for m in pattern.finditer(lined):
             found.extend(keep2[m.start():m.end()])
+    # Encoded forms (%64, \u0064, '+' for a space): decode, match, map back.
+    if "%" in text or "\\u" in text or "+" in text:
+        decoded, mapping = _decoded_view(text)
+        hits = [m.span() for pattern in (_STRONG_PREFIX, _JWT) for m in pattern.finditer(decoded)]
+        for secret in secrets_:
+            at = 0
+            while (at := decoded.find(secret, at)) >= 0:
+                hits.append((at, at + len(secret)))
+                at += len(secret)
+        for a, b in hits:
+            found.extend(range(mapping[a][0], mapping[b - 1][1]))
     if not found:
         return []
     spans = []
