@@ -34,6 +34,9 @@ def _decide(settings: Settings, command: str) -> tuple[str, str]:
         "rm", "truncate", "sed", "dd", "install", "ln", "rsync", "sh",
         "out-file", "set-content", "add-content", "new-item", "remove-item",
         "copy-item", "move-item", "get-content",
+        "sort", "split", "git", "awk", "curl", "wget", "tar", "unzip",
+        "find", "patch", "chmod", "chown", "chgrp", "gzip", "zip", "rclone",
+        "ls", "head", "tail", "wc", "grep", "stat", "file", "diff", "cmp",
     ]
     return decide(
         get_tool("shell_run"),
@@ -347,14 +350,22 @@ def test_sed_long_in_place_denies(bws: Settings) -> None:
 
 
 def test_lone_operand_is_a_source_not_a_destination(bws: Settings) -> None:
-    # `cp a` / `ln -s a` name no destination (the link lands in the cwd),
-    # so a lone outside operand is a read, not a write.
+    # `cp a` names no destination (the copy lands in the cwd), so a lone
+    # outside operand is a read, not a write.
+    decision, reason = _decide(bws, f"cp {_outside(bws, 'file.txt')}")
+    assert decision == "allow", reason
+
+
+def test_ln_s_link_target_outside_denies(bws: Settings) -> None:
+    # R2: the thing a symlink points at is a write target — a later write
+    # through the link in the same command lands there.
     for command in (
-        f"cp {_outside(bws, 'file.txt')}",
+        f"ln -s {_outside(bws, 'file.txt')} link",
         f"ln -s {_outside(bws, 'file.txt')}",
     ):
         decision, reason = _decide(bws, command)
-        assert decision == "allow", (command, reason)
+        assert decision == "deny", (command, reason)
+        assert "outside allowed roots" in reason, reason
 
 
 def test_rm_flag_before_path_still_denies(bws: Settings) -> None:
@@ -455,3 +466,85 @@ def test_win32_nul_is_exempt(
     decision, reason = _decide(bws, "echo x > C:\\temp\\out.txt")
     assert decision == "deny", reason
     assert "outside allowed roots" in reason, reason
+
+
+# --- R2: writers beyond the original B4 list -------------------------------
+
+
+def _outside_dir(settings: Settings) -> str:
+    return str(Path(settings.workspace).parent / "outside")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda d: f"sort -o {d}/r2-sort notes/x",
+        lambda d: f"split -b 2 README.md {d}/r2-split",
+        lambda d: f"git -C {d} init",
+        lambda d: f"awk '{{print > \"{d}/r2-awk\"}}' README.md",
+        lambda d: f"curl -o {d}/r2-curl http://127.0.0.1/",
+        lambda d: f"wget -O {d}/r2-wget http://127.0.0.1/",
+        lambda d: f"wget -P {d} http://127.0.0.1/",
+        lambda d: f"tar -C {d} -xf a.tar",
+        lambda d: f"tar -f {d}/r2-tar -c README.md",
+        lambda d: f"unzip a.zip -d {d}",
+        lambda d: f"find . -fprint {d}/r2-find",
+        lambda d: f"find . -fprintf {d}/r2-findfmt '%p\\n'",
+        lambda d: f"patch -o {d}/r2-patch some.patch",
+        lambda d: f"chmod 777 {d}",
+        lambda d: f"chown nobody {d}",
+        lambda d: f"chgrp nogroup {d}",
+        lambda d: f"gzip README.md {d}/r2-gzip",
+        lambda d: f"zip {d}/r2-zip README.md",
+    ],
+)
+def test_more_writers_outside_deny(bws: Settings, command) -> None:
+    decision, reason = _decide(bws, command(_outside_dir(bws)))
+    assert decision == "deny", (reason,)
+    assert "outside allowed roots" in reason, reason
+
+
+def test_awk_redirect_inside_allows(
+    bws: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # POSIX awk syntax; under simulated win32 the `{}` script block is not
+    # simple, so it is ask (stricter) rather than allow.
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    decision, reason = _decide(bws, "awk '{print > \"notes/aw\"}' README.md")
+    assert decision == "allow", reason
+
+
+def test_ln_link_target_outside_then_write_denies(bws: Settings) -> None:
+    d = _outside_dir(bws)
+    decision, reason = _decide(bws, f"ln -s {d} lnk2; cp README.md lnk2/")
+    assert decision == "deny", reason
+    assert "outside allowed roots" in reason, reason
+
+
+def test_fail_closed_unmodelled_program_outside_asks(bws: Settings) -> None:
+    # rclone's writes are not modelled, so an outside argument caps at ask.
+    decision, reason = _decide(bws, f"rclone copy README.md {_outside_dir(bws)}/x")
+    assert decision == "ask", reason
+    assert "unmodelled writes" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda d: f"cat {d}/file.txt",
+        lambda d: f"head {d}/file.txt",
+        lambda d: f"tail {d}/file.txt",
+        lambda d: f"wc {d}/file.txt",
+        lambda d: f"grep x {d}/file.txt",
+        lambda d: f"stat {d}/file.txt",
+        lambda d: f"file {d}/file.txt",
+        lambda d: f"diff {d}/file.txt notes/x",
+        lambda d: f"cmp {d}/file.txt {d}/file.txt",
+        lambda d: f"ls {d}",
+        lambda d: f"find {d} -name '*.txt'",
+        lambda d: f"git -C {d} status",
+    ],
+)
+def test_reads_outside_still_allow(bws: Settings, command) -> None:
+    decision, reason = _decide(bws, command(_outside_dir(bws)))
+    assert decision == "allow", reason

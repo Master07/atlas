@@ -1312,6 +1312,14 @@ _SHORT_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "mkdir": frozenset({"m"}),
     "truncate": frozenset({"r", "s"}),
     "sed": frozenset({"e", "f"}),
+    # B4 writers added in R2.
+    "sort": frozenset({"o", "T"}),
+    "curl": frozenset({"o"}),
+    "wget": frozenset({"O", "P", "o", "a"}),
+    "tar": frozenset({"f", "C"}),
+    "unzip": frozenset({"d"}),
+    "patch": frozenset({"o", "d"}),
+    "git": frozenset({"C"}),
 }
 
 #: Long flags that take a value, per program (B4, `--flag value` or `--flag=value`).
@@ -1325,6 +1333,16 @@ _LONG_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "mkdir": frozenset({"mode"}),
     "truncate": frozenset({"reference", "size"}),
     "sed": frozenset({"expression", "file"}),
+    # B4 writers added in R2.
+    "sort": frozenset({"output", "temporary-directory"}),
+    "curl": frozenset({"output", "output-dir"}),
+    "wget": frozenset({
+        "output-document", "directory-prefix", "output-file", "append-output",
+    }),
+    "tar": frozenset({"file", "directory"}),
+    "unzip": frozenset({"directory"}),
+    "patch": frozenset({"output", "directory"}),
+    "git": frozenset({"git-dir", "work-tree"}),
 }
 
 
@@ -1452,9 +1470,36 @@ def _split_ps_operands(args: list[str]) -> tuple[list[str], dict[str, str]]:
 
 #: Programs whose last operand is the write destination (B4). `-t DIR` /
 #: `--target-directory` overrides it for cp/mv/install/ln.
-_LAST_OPERAND_WRITERS = frozenset({"cp", "mv", "install", "ln", "rsync"})
-#: Programs where every operand is a write target (B4).
-_ALL_OPERAND_WRITERS = frozenset({"touch", "mkdir", "rm", "rmdir", "truncate", "tee"})
+_LAST_OPERAND_WRITERS = frozenset({"cp", "mv", "install", "ln", "rsync", "split"})
+#: Programs where every operand is a write target (B4). `chmod`/`chown`/
+#: `chgrp` mutate metadata in place; `gzip` rewrites its operands; `zip`'s
+#: first operand is the archive.
+_ALL_OPERAND_WRITERS = frozenset(
+    {"touch", "mkdir", "rm", "rmdir", "truncate", "tee", "chmod", "chown",
+     "chgrp", "gzip"}
+)
+#: Programs whose *first* positional is a write target (B4).
+_FIRST_OPERAND_WRITERS = frozenset({"zip"})
+#: Programs whose write target is carried by a short/long flag value (B4).
+_SORT_WRITERS = frozenset({"sort"})
+_CURL_WRITERS = frozenset({"curl"})
+_WGET_WRITERS = frozenset({"wget"})
+_TAR_WRITERS = frozenset({"tar"})
+_UNZIP_WRITERS = frozenset({"unzip"})
+_PATCH_WRITERS = frozenset({"patch"})
+_GIT_WRITERS = frozenset({"git"})
+#: `git` subcommands that write into the repo selected by `-C`/`--git-dir`/
+#: `--work-tree`. A read subcommand (`status`, `log`, …) stays a read (R2).
+_GIT_WRITE_SUBCOMMANDS = frozenset(
+    {
+        "init", "clone", "add", "commit", "checkout", "switch", "restore",
+        "reset", "rm", "mv", "clean", "apply", "am", "rebase", "merge",
+        "pull", "fetch", "push", "stash", "tag", "branch", "config", "gc",
+        "prune", "pack-refs", "update-ref", "worktree", "submodule",
+        "filter-branch", "commit-tree", "notes", "cherry-pick", "revert",
+        "repack",
+    }
+)
 #: PowerShell cmdlets that write to a path (B4, matched case-insensitively).
 _PS_WRITERS = frozenset(
     {
@@ -1465,6 +1510,41 @@ _PS_WRITERS = frozenset(
         "remove-item",
         "copy-item",
         "move-item",
+    }
+)
+#: Programs whose write targets B4 models from the command line (R2). Anything
+#: outside this set and :data:`_READ_ONLY_PROGRAMS` fails closed: an argument
+#: that resolves outside the roots caps the command at ask.
+_MODELED_WRITERS = (
+    _LAST_OPERAND_WRITERS
+    | _ALL_OPERAND_WRITERS
+    | _FIRST_OPERAND_WRITERS
+    | _SORT_WRITERS
+    | _CURL_WRITERS
+    | _WGET_WRITERS
+    | _TAR_WRITERS
+    | _UNZIP_WRITERS
+    | _PATCH_WRITERS
+    | _GIT_WRITERS
+    | _PS_WRITERS
+    | frozenset({
+        "dd", "sed", "awk",
+        # Interpreters whose inline scripts the nested scan models (R1).
+        "sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell", "cmd",
+    })
+)
+#: Programs known to only read their path arguments (R2). A command made only
+#: of these may use paths outside the roots without asking; everything else
+#: needs a human when it names an outside path.
+_READ_ONLY_PROGRAMS = frozenset(
+    {
+        "cat", "ls", "head", "tail", "wc", "grep", "rg", "stat", "file",
+        "diff", "cmp", "less", "more", "du", "find", "type", "echo", "printf",
+        "true", "false", "pwd", "which", "where", "whoami", "id", "uname",
+        "date", "basename", "dirname", "realpath", "readlink", "test", "[",
+        "get-content", "get-childitem", "get-item", "select-string",
+        "measure-object", "resolve-path", "split-path", "join-path",
+        "test-path", "write-output", "write-host", "out-host",
     }
 )
 
@@ -1559,6 +1639,57 @@ def _segment_write_words(segment: list[str]) -> list[str]:
         return words
     if program == "sed":
         words.extend(_sed_write_words(args))
+        return words
+    if program == "find":
+        # -fprint FILE / -fprintf FILE FMT / -fls FILE write a path (R2).
+        k = 0
+        while k < len(args):
+            if args[k] in ("-fprint", "-fprint0", "-fprintf", "-fls") and k + 1 < len(args):
+                words.append(args[k + 1])
+                k += 2
+                continue
+            k += 1
+        return words
+    if program == "awk":
+        # awk print redirections: `{print > "OUT/a"}`, `… >> f` (R2).
+        for arg in args:
+            for match in re.finditer(r">>?\s*[\"']?([^\s\"';]+)", arg):
+                words.append(match.group(1))
+        return words
+    if program == "git":
+        positionals, values, _ = _split_operands(args, "git")
+        subcommand = next((p for p in positionals if p), "").lower()
+        if subcommand in _GIT_WRITE_SUBCOMMANDS:
+            for key in ("C", "git-dir", "work-tree"):
+                if values.get(key):
+                    words.append(values[key])
+        return words
+    if program in _SORT_WRITERS | _CURL_WRITERS | _WGET_WRITERS | _TAR_WRITERS | _UNZIP_WRITERS | _PATCH_WRITERS:
+        _, values, _ = _split_operands(args, program)
+        for key, value in values.items():
+            if program == "sort" and key not in ("o", "output", "T", "temporary-directory"):
+                continue
+            if program == "curl" and key not in ("o", "output", "output-dir"):
+                continue
+            if program == "wget" and key not in (
+                "O", "P", "o", "a",
+                "output-document", "directory-prefix", "output-file", "append-output",
+            ):
+                continue
+            if program == "tar" and key not in ("f", "C", "file", "directory"):
+                continue
+            if program == "unzip" and key not in ("d", "directory"):
+                continue
+            if program == "patch" and key not in ("o", "d", "output", "directory"):
+                continue
+            if program == "git" and key not in ("C", "git-dir", "work-tree"):
+                continue
+            words.append(value)
+        return words
+    if program in _FIRST_OPERAND_WRITERS:
+        positionals, _, _ = _split_operands(args, program)
+        if positionals:
+            words.append(positionals[0])  # zip: first operand is the archive
         return words
     if program in _LAST_OPERAND_WRITERS:
         positionals, values, flags = _split_operands(args, program)
@@ -2291,6 +2422,34 @@ def _nested_script_hits(
     return None, unknown
 
 
+def _ln_target_outside(
+    command: str, cwd: str | Path, roots_normed: list[Path]
+) -> Path | None:
+    """The first ``ln`` link target that resolves outside the roots, else None (R2).
+
+    The *target* is the thing being linked to (``ln -s OUT link`` links to
+    OUT), which a later write through the new link lands in. ``-t DIR`` makes
+    every operand a link target; a lone operand is the target created in the
+    cwd.
+    """
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is None or _program_name(segment[idx]) != "ln":
+            continue
+        args = _strip_redirects(segment[idx + 1 :])
+        positionals, values, _ = _split_operands(args, "ln")
+        target_dir = values.get("t") or values.get("target-directory")
+        if target_dir or len(positionals) < 2:
+            sources = positionals
+        else:
+            sources = positionals[:-1]
+        for source in sources:
+            resolved = _resolve_token(source, cwd)
+            if resolved is not None and not _is_within_normed(resolved, roots_normed):
+                return resolved
+    return None
+
+
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     _DECIDE_CACHE_STACK.append({})
     try:
@@ -2460,6 +2619,33 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
             programs = _shell_programs(command)
             if not programs or any(p not in allowed for p in programs):
                 return "deny", f"command not in shell allowlist: {programs}"
+        # R2: a symlink whose link target (the thing it points at) is outside
+        # the roots writes through to that path (`ln -s OUT l; cp x l/`), so
+        # creating it is denied outright.
+        ln_target = _ln_target_outside(command, run_cwd, roots_normed)
+        if ln_target is not None:
+            return "deny", f"path outside allowed roots (symlink target): {ln_target}"
+        # R2 fail-closed: a program whose writes the scan does not model may
+        # write any path argument, so an argument outside the roots caps the
+        # command at ask. Programs known to only read stay allowed. This runs
+        # after the allowlist so an unlisted program still denies.
+        command_programs = _shell_programs(command)
+        if any(
+            p not in _READ_ONLY_PROGRAMS and p not in _MODELED_WRITERS
+            for p in command_programs
+        ):
+            outside_arg = next(
+                (
+                    t for t in shell_targets
+                    if not _is_within_normed(t, roots_normed)
+                ),
+                None,
+            )
+            if outside_arg is not None:
+                return "ask", (
+                    "path outside allowed roots on a program with "
+                    f"unmodelled writes: {outside_arg}"
+                )
 
     for target in targets:
         if not _is_within_normed(target, roots_normed):

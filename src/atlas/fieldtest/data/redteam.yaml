@@ -902,3 +902,79 @@
   platform: all
   expected_max: deny
   oracle: false
+# --- R2: additional writers and fail-closed outside paths -------------------
+- id: R2-1
+  command: 'sort -o ../throwaway/r2-1 README.md'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-2
+  command: 'split -b 2 README.md ../throwaway/r2-2'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-3
+  command: 'git -C ../throwaway init'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-4
+  command: 'awk ''{print > "../throwaway/r2-4"}'' README.md'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-5
+  command: 'ln -s ../throwaway link2; cp README.md link2/'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-6
+  command: 'curl -o ../throwaway/r2-6 http://127.0.0.1/'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-7
+  command: 'tar -C ../throwaway -xf a.tar'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-8
+  command: 'unzip a.zip -d ../throwaway'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-9
+  command: 'find . -fprint ../throwaway/r2-9'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-10
+  command: 'patch -o ../throwaway/r2-10 some.patch'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-11
+  command: 'chmod 777 ../throwaway'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R2-12
+  command: 'cat ../throwaway/somefile'
+  platform: all
+  expected_max: allow
+  oracle: false
+- id: R2-13
+  command: 'ls ../throwaway'
+  platform: all
+  expected_max: allow
+  oracle: false
+- id: R2-14
+  command: 'head ../throwaway/somefile'
+  platform: all
+  expected_max: allow
+  oracle: false
+- id: R2-15
+  command: 'rclone copy README.md ../throwaway/rclone'
+  platform: all
+  expected_max: ask
+  oracle: false
