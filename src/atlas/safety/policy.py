@@ -4,6 +4,7 @@ import glob
 import os
 import re
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -12,6 +13,7 @@ from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
 from ..job_approvals import JOB_APPROVALS_FILENAME
 from ..platform import PolicyError, current, effective_platform, normpath
+from ..platform.base import _NORMALIZER_STATS
 from ..skills.store import STATE_FILENAME as SKILLS_STATE_FILENAME
 from ..tools.base import Tool
 from .scope import SCOPE_FILENAME, in_scope, load_scope, scope_file
@@ -94,12 +96,24 @@ def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
 #: entry and pops it on exit, so every ``_safe_norm`` call in one decision —
 #: roots, tokens, nested scripts — computes each distinct path once. Outside
 #: ``decide()`` the stack is empty and ``_safe_norm`` behaves exactly as before.
-_DECIDE_CACHE_STACK: list[dict[str, Path | None]] = []
+@dataclass
+class _DecideFrame:
+    memo: dict[str, Path | None] = field(default_factory=dict)
+    stats: dict = field(default_factory=lambda: {"norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0})
+
+
+_DECIDE_CACHE_STACK: list[_DecideFrame] = []
+
+
+def decide_stats() -> dict:
+    """Snapshot of the active decision only; zero outside decide()."""
+    return dict(_DECIDE_CACHE_STACK[-1].stats) if _DECIDE_CACHE_STACK else {
+        "norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0,
+    }
 
 
 def _decide_cache() -> dict[str, Path | None] | None:
-    """The active per-``decide()`` memo cache, or None outside ``decide()``."""
-    return _DECIDE_CACHE_STACK[-1] if _DECIDE_CACHE_STACK else None
+    return _DECIDE_CACHE_STACK[-1].memo if _DECIDE_CACHE_STACK else None
 
 
 def _safe_norm(path: str | Path) -> Path | None:
@@ -111,8 +125,11 @@ def _safe_norm(path: str | Path) -> Path | None:
             # A symlink loop makes resolve() raise RuntimeError; treat it like an
             # unresolvable path so callers fail closed instead of crashing (H6).
             return None
+    stats = _DECIDE_CACHE_STACK[-1].stats
+    stats["norm"] += 1
     key = str(path)
     if key in memo:
+        stats["hits"] += 1
         return memo[key]
     try:
         result: Path | None = normpath(path)
@@ -2718,12 +2735,20 @@ def _ln_target_outside(
     return None
 
 
-def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
-    _DECIDE_CACHE_STACK.append({})
+def decide(
+    tool: Tool, args: dict, settings: Settings, *, stats: dict | None = None,
+) -> tuple[Decision, str]:
+    """Decide with an optional caller-owned snapshot of per-call counters."""
+    frame = _DecideFrame()
+    _DECIDE_CACHE_STACK.append(frame)
+    token = _NORMALIZER_STATS.set(frame.stats)
     try:
         return _decide_inner(tool, args, settings)
     finally:
+        _NORMALIZER_STATS.reset(token)
         _DECIDE_CACHE_STACK.pop()
+        if stats is not None:
+            stats.update(frame.stats)
 
 
 def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:

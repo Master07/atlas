@@ -1,0 +1,126 @@
+"""P2c.1: per-decide normaliser counters, so the Windows timing is explainable."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import atlas.tools  # noqa: F401  (registers tools)
+from atlas.config import Settings
+from atlas.safety.policy import (
+    _decide_inner,
+    _safe_norm,
+    decide,
+    decide_stats,
+)
+from atlas.tools import get_tool
+
+ZERO = {"norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0}
+
+
+@pytest.fixture
+def dws(tmp_path: Path) -> Settings:
+    ws = (tmp_path / "ws").resolve()
+    (ws / "notes0").mkdir(parents=True)
+    (ws / "MEMORY.md").write_text("m", encoding="utf-8")
+    return Settings(workspace=ws, state_dir=tmp_path / "st")
+
+
+def _configure(settings: Settings) -> Settings:
+    settings.policy.mode = "full-auto"
+    settings.policy.shell_allowlist = ["echo", "cd", "cat", "git", "ls"]
+    return settings
+
+
+def _args(settings: Settings, command: str) -> dict:
+    return {"command": command, "cwd": str(settings.workspace)}
+
+
+def test_counters_are_zero_outside_decide() -> None:
+    assert decide_stats() == ZERO
+    # A normaliser call outside decide() must not be counted anywhere.
+    _safe_norm("anything")
+    assert decide_stats() == ZERO
+
+
+def test_decide_populates_counters(dws: Settings) -> None:
+    settings = _configure(dws)
+    stats = {}
+    decide(get_tool("shell_run"), _args(dws, "echo hi"), settings, stats=stats)
+    assert stats is not None
+    assert stats["norm"] >= 1
+    assert 0 <= stats["hits"] <= stats["norm"]
+    assert stats["fs"] >= 0
+    assert stats["fs_ms"] >= 0.0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo hi",
+        "cd notes0 && echo x > out.txt",
+        "echo x > MEMORY.md",
+        "git diff HEAD~1",
+    ],
+)
+def test_verdicts_identical_with_and_without_the_cache(dws: Settings, command: str) -> None:
+    settings = _configure(dws)
+    cached = decide(get_tool("shell_run"), _args(dws, command), settings)
+    # `_decide_inner` runs without a decide() frame: same verdict expected.
+    uncached = _decide_inner(get_tool("shell_run"), _args(dws, command), settings)
+    assert cached == uncached
+
+
+def test_decide_5k_reports_normaliser_counters() -> None:
+    from atlas.fieldtest.core import Ctx
+    from atlas.fieldtest.packs import perf as perf_pack
+    from atlas.fieldtest.sandbox import Sandbox
+
+    box = Sandbox()
+    try:
+        with box:
+            outcome = perf_pack._decide_5k(Ctx(box))
+    finally:
+        box.cleanup()
+    text = outcome.actual + " " + outcome.reason
+    assert "norm=" in text, text
+    assert "hits=" in text, text
+    assert "fs=" in text, text
+    assert "fs_ms=" in text, text
+
+
+def test_fs_counter_counts_failures_and_resets() -> None:
+    from atlas.platform.base import _NORMALIZER_STATS, _normalizer_fs
+
+    stats = dict(ZERO)
+    token = _NORMALIZER_STATS.set(stats)
+    try:
+        def fail():
+            raise OSError("missing")
+        with pytest.raises(OSError):
+            _normalizer_fs(fail)
+        assert stats["fs"] == 1
+        assert stats["fs_ms"] >= 0
+    finally:
+        _NORMALIZER_STATS.reset(token)
+    assert _NORMALIZER_STATS.get() is None
+    assert decide_stats() == ZERO
+
+
+def test_active_counters_and_memo_hits(dws: Settings, monkeypatch) -> None:
+    import atlas.safety.policy as policy
+
+    def inner(*args):
+        assert decide_stats() == ZERO
+        _safe_norm("repeated")
+        _safe_norm("repeated")
+        assert decide_stats()["norm"] == 2
+        assert decide_stats()["hits"] == 1
+        return "allow", "test"
+
+    monkeypatch.setattr(policy, "_decide_inner", inner)
+    stats = {}
+    decide(get_tool("shell_run"), {}, dws, stats=stats)
+    assert stats["norm"] == 2 and stats["hits"] == 1
+    assert decide_stats() == ZERO
