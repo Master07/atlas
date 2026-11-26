@@ -2,6 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from .web_auth import WebAuth, WebGuard
+
 from pydantic import BaseModel
 
 from ..agent import Agent, AgentBusy, AgentRunner
@@ -194,13 +198,36 @@ def build_app(
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,
     )
-    token = _token(settings)
-    app = FastAPI(title="Atlas")
+    auth = WebAuth(settings)
+    app = FastAPI(title="Atlas", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.auth = auth
+    app.add_middleware(WebGuard, auth=auth)
     app.state.broker = broker
 
-    def require_auth(authorization: str | None) -> None:
-        if token and authorization != f"Bearer {token}":
-            raise HTTPException(status_code=401, detail="unauthorized")
+    def require_auth(authorization):
+        # Authentication is enforced centrally, including unknown API routes.
+        pass
+
+    @app.post("/api/login")
+    async def login(request: Request):
+        try:
+            data = await request.json()
+        except Exception:
+            return Response(status_code=401)
+        if not isinstance(data, dict) or not auth.matches(data.get("token")):
+            return Response(status_code=401)
+        response = JSONResponse({"ok": True})
+        response.set_cookie("atlas_session", auth.login(), httponly=True,
+                            samesite="strict", secure=request.url.scheme == "https", path="/")
+        return response
+
+    @app.post("/api/logout")
+    def logout(request: Request):
+        with auth.lock:
+            auth.sessions.pop(request.cookies.get("atlas_session"), None)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie("atlas_session", path="/")
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -265,10 +292,14 @@ def build_app(
     return app
 
 
-def run_web(settings: Settings) -> None:
+def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = False) -> None:
     problem = check_web(settings)
     if problem:
         raise RuntimeError(problem)
     import uvicorn
 
-    uvicorn.run(build_app(settings), host=settings.web.host, port=settings.web.port)
+    app = build_app(settings)
+    if rotate_token:
+        app.state.auth.rotate()
+    print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+    uvicorn.run(app, host=settings.web.host, port=settings.web.port)

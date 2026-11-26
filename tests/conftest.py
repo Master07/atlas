@@ -26,3 +26,11 @@ def _fake_keyring(monkeypatch):
     fake = FakeKeyring()
     monkeypatch.setattr(secrets, "_keyring", lambda: fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(monkeypatch, tmp_path):
+    for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA"):
+        path = tmp_path / name
+        path.mkdir()
+        monkeypatch.setenv(name, str(path))

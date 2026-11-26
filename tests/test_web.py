@@ -7,7 +7,12 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as BaseTestClient
+
+class TestClient(BaseTestClient):
+    __test__ = False
+    def __init__(self, app):
+        super().__init__(app, base_url="http://127.0.0.1:8765", headers={"Authorization": "Bearer " + app.state.auth.token})
 
 from atlas.approvals import ApprovalBroker, Confirmation
 from atlas.config import Settings
@@ -83,7 +88,7 @@ def test_reset_calls_runner(monkeypatch) -> None:
 
 def test_token_required_when_set(monkeypatch) -> None:
     client = _client(monkeypatch, token="secret")
-    assert client.get("/api/health").status_code == 401
+    assert client.get("/api/health", headers={"Authorization":""}).status_code == 401
     ok = client.get("/api/health", headers={"Authorization": "Bearer secret"})
     assert ok.status_code == 200
 

@@ -1,0 +1,54 @@
+from fastapi.testclient import TestClient
+import pytest
+from atlas.config import Settings
+from atlas.interfaces.web import build_app
+
+class Runner:
+    def run(self, text, **kwargs): return "ok"
+    def reset(self): pass
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    return TestClient(build_app(Settings(), runner=Runner()), base_url="http://127.0.0.1:8765")
+
+def test_auth_and_headers(client):
+    assert client.get("/api/health").status_code == 401
+    assert client.get("/api/health", headers={"Authorization":"Bearer wrong"}).status_code == 401
+    r = client.get("/api/health", headers={"Authorization":"Bearer test-secret"})
+    assert r.status_code == 200
+    assert "test-secret" not in r.text
+    for path in ("/", "/api/health"):
+        r = client.get(path)
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+        assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["cache-control"] == "no-store"
+
+def test_host_and_cors(client):
+    assert client.get("/", headers={"Host":"evil.example:8765"}).status_code == 421
+    for method in (client.get, client.options):
+        r = method("/api/health", headers={"Origin":"https://evil.example"})
+        assert not any(k.startswith("access-control-allow-") for k in r.headers)
+
+def test_cookie_csrf_and_rotate(client):
+    r = client.post("/api/login", json={"token":"test-secret"})
+    assert r.status_code == 200
+    assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=strict" in r.headers["set-cookie"]
+    assert "test-secret" not in r.headers["set-cookie"]
+    assert client.get("/api/health").status_code == 200
+    for headers in ({}, {"Origin":"null"}, {"Origin":"https://evil.example"}):
+        assert client.post("/api/reset", headers=headers).status_code == 403
+    assert client.post("/api/reset", data={"instruction":"x"}, headers={"Origin":"https://evil.example"}).status_code == 403
+    assert client.get("/api/events", headers={"Origin":"https://evil.example"}).status_code == 403
+    assert client.post("/api/reset", headers={"Origin":"http://127.0.0.1:8765"}).status_code == 200
+    client.app.state.auth.rotate()
+    assert client.get("/api/health").status_code == 401
+
+def test_ephemeral(monkeypatch, capsys):
+    import atlas.secrets
+    monkeypatch.setattr(atlas.secrets, "_keyring", lambda: None)
+    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
+    app = build_app(Settings(), runner=Runner())
+    assert app.state.auth.token
+    assert "ephemeral" in capsys.readouterr().out.lower()

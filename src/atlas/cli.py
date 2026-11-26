@@ -803,6 +803,8 @@ def voice() -> None:
 def web(
     host: str = typer.Option(None, help="Bind host (default 127.0.0.1)."),
     port: int = typer.Option(None, help="Bind port (default 8765)."),
+    print_login: bool = typer.Option(False, help="Print the login URL."),
+    rotate_token: bool = typer.Option(False, help="Replace the web token."),
 ) -> None:
     """Serve the local web cockpit (loopback by default)."""
     settings = load_settings()
@@ -821,7 +823,7 @@ def web(
         "[dim](Ctrl-C to stop)[/dim]"
     )
     try:
-        run_web(settings)
+        run_web(settings, print_login=print_login, rotate_token=rotate_token)
     except KeyboardInterrupt:
         console.print("\n[dim]stopped[/dim]")
     except (ProviderError, RuntimeError) as exc:
