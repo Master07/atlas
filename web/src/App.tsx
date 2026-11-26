@@ -1,3 +1,4 @@
+import './styles.css';
 import {Memory,Schedules,Audit,Settings} from './ReadScreens';
 import {Skills} from './Skills';
 import {Approvals,History} from './Queues';
