@@ -14,3 +14,9 @@ test('skill body and dry run fields are escaped',()=>{
  const {container}=render(<SkillBody body={payload} steps={[{tool:payload,args:{x:payload},verdict:'ask',reason:payload}]}/>);
  expect(container.querySelector('img,script')).toBeNull();expect(container.textContent).toContain(payload);expect(container.textContent).toContain('Dry run: nothing was executed');
 });
+
+import {MemoryBody,AuditTable,SettingsBody} from './ReadScreens';
+test('memory, audit fields, settings and argument shapes stay text',()=>{
+ const {container}=render(<><MemoryBody memory={{text:payload,size:123,proposal_pending:true}}/><AuditTable records={[{ts:1,session_id:payload,surface:payload,tool:payload,verdict:payload,approval:payload,error:payload,args:{x:payload}}]}/><SettingsBody policy={{mode:payload,secrets:{web_token:payload}}} summary={{summary:{x:payload},no_results:false}}/></>);
+ expect(container.querySelector('img,script')).toBeNull();expect(container.textContent).toContain(payload);
+});
