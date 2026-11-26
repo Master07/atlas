@@ -194,6 +194,7 @@ def build_app(
     from fastapi import FastAPI, Header, HTTPException
     from fastapi.responses import HTMLResponse
 
+    supplied_runner = runner
     runner = runner if runner is not None else _default_runner(settings)
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
@@ -212,6 +213,75 @@ def build_app(
     if hasattr(runner, "agent"):
         runner.agent.on_event = lambda kind, data: bus.publish(kind, data, runner.agent.session_id)
         runner.agent.surface = "web"
+
+    from ..agent.sessions import SessionManager
+    store = SessionStore(settings.db_path)
+    default_id = getattr(getattr(runner, "agent", None), "session_id", None) or store.new()
+    def factory(sid):
+        result = _default_runner(settings)
+        result.agent.session_id = sid
+        history = store.load(sid)
+        if history:
+            result.agent.messages = history
+        result.agent.on_event = lambda kind, data: bus.publish(kind, data, sid)
+        result.agent.surface = "web"
+        return result
+    manager = SessionManager(store, factory, settings.web.max_runners)
+    manager.runners[default_id] = {"runner": runner, "busy": False, "used": 0}
+    app.state.sessions = manager
+
+    def execute(selected, sid, text):
+        confirm = lambda conf: broker.decide("web", conf)
+        trigger = None
+        if hasattr(selected, "agent"):
+            from ..skills.store import SkillStore
+            trigger = SkillStore(settings).match_trigger(text)
+        if trigger:
+            return selected.run_triggered(text, trigger, confirm_detail_fn=confirm, block=False)
+        return selected.run(text, confirm_detail_fn=confirm, block=False)
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        return JSONResponse({"detail": "not found"}, status_code=404)
+
+    @app.exception_handler(AgentBusy)
+    async def busy(request, exc):
+        return JSONResponse({"detail": "session busy"}, status_code=409)
+
+    @app.post("/api/sessions")
+    def create_session():
+        return {"id": store.new()}
+
+    @app.get("/api/sessions")
+    def list_sessions(limit: int = 50, offset: int = 0):
+        return {"sessions": store.list(limit, offset)}
+
+    @app.get("/api/sessions/{sid}")
+    def get_session(sid: str):
+        manager.validate(sid)
+        messages = []
+        for m in store.load(sid):
+            if m["role"] == "system":
+                continue
+            display = {"role": m["role"], "text": m.get("content") or ""}
+            if m.get("tool_calls"):
+                display["tool_calls"] = [{"id": c.id, "tool": c.name, "args": c.arguments} for c in m["tool_calls"]]
+            if m.get("tool_call_id"):
+                display["call_id"] = m["tool_call_id"]
+            messages.append(display)
+        return {"id": sid, "messages": messages}
+
+    @app.delete("/api/sessions/{sid}", status_code=204)
+    def delete_session(sid: str):
+        manager.delete(sid)
+        return Response(status_code=204)
+
+    @app.post("/api/sessions/{sid}/run", status_code=202)
+    def start_run(sid: str, body: dict):
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, "text required")
+        return {"run_id": manager.start(sid, text, execute)}
 
     def require_auth(authorization):
         # Authentication is enforced centrally, including unknown API routes.
@@ -313,11 +383,11 @@ def build_app(
     @app.post("/api/run")
     def run(body: RunBody, authorization: str | None = Header(default=None)) -> dict:
         require_auth(authorization)
-        confirm = lambda conf: broker.decide("web", conf)  # noqa: E731
+        selected = manager.reserve(default_id)
         try:
-            reply = runner.run(body.instruction, confirm_detail_fn=confirm, block=False)
-        except AgentBusy:
-            raise HTTPException(status_code=409, detail="another run is in progress")
+            reply = execute(selected, default_id, body.instruction)
+        finally:
+            manager.release(default_id)
         return {"reply": reply}
 
     @app.post("/api/reset")
