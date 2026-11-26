@@ -317,7 +317,12 @@ def build_app(
     return app
 
 
+class WebPortInUse(RuntimeError):
+    """`atlas web` could not bind its port: something else is already listening there (F3)."""
+
+
 def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = False) -> None:
+    import errno
     import socket
     import uvicorn
 
@@ -328,8 +333,18 @@ def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = 
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
         return
     family = socket.AF_INET6 if ':' in settings.web.host else socket.AF_INET
-    with socket.socket(family) as sock:
+    sock = socket.socket(family)
+    try:
         sock.bind((settings.web.host, settings.web.port))
+    except OSError as exc:
+        sock.close()
+        if exc.errno == errno.EADDRINUSE:
+            raise WebPortInUse(
+                f"Port {settings.web.port} is already in use. Is another `atlas web` running? "
+                f"Stop it, or start this one with `--port {settings.web.port + 1}`."
+            ) from exc
+        raise
+    with sock:
         settings.web.port = sock.getsockname()[1]
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
         server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))

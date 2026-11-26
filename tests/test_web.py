@@ -206,6 +206,51 @@ main()
     assert 'Uvicorn running' not in result.stderr
 
 
+def test_run_web_raises_plain_error_on_real_port_conflict(tmp_path):
+    """F3: a real "address already in use" is a plain message, not a traceback."""
+    import socket
+
+    from atlas.interfaces import web
+
+    occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupied.bind(('127.0.0.1', 0))
+    occupied.listen(1)
+    port = occupied.getsockname()[1]
+    try:
+        settings = Settings(workspace=tmp_path, state_dir=tmp_path / 'state')
+        settings.web.host = '127.0.0.1'
+        settings.web.port = port
+        with pytest.raises(web.WebPortInUse) as info:
+            web.run_web(settings)
+        message = str(info.value)
+        assert f'Port {port} is already in use' in message
+        assert 'Is another `atlas web` running?' in message
+        assert f'--port {port + 1}' in message
+    finally:
+        occupied.close()
+
+
+def test_cli_web_reports_port_conflict_without_traceback(monkeypatch):
+    """F3: `atlas web` prints the one plain line and exits 1 — no traceback."""
+    from typer.testing import CliRunner
+
+    from atlas.cli import app
+    from atlas.interfaces import web
+
+    def fail(settings, **kwargs):
+        raise web.WebPortInUse(
+            'Port 8765 is already in use. Is another `atlas web` running? '
+            'Stop it, or start this one with `--port 8766`.'
+        )
+
+    monkeypatch.setattr(web, 'run_web', fail)
+    result = CliRunner().invoke(app, ['web'])
+    assert result.exit_code == 1
+    assert 'Traceback' not in result.output
+    assert 'Port 8765 is already in use' in result.output
+    assert '--port 8766' in result.output
+
+
 def test_cli_output_survives_a_legacy_console_encoding(tmp_path):
     """Piped output on Windows uses cp1252; a non-ASCII character must not crash the CLI."""
     import io
