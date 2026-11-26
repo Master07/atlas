@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 import sys
+import logging
 import tempfile
 from pathlib import Path
 
@@ -333,6 +334,10 @@ def teach() -> None:
     except httpx.HTTPError as exc:
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
+        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
 
@@ -521,6 +526,10 @@ def skills_test(
     except httpx.HTTPError as exc:
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
+        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
 
@@ -890,6 +899,10 @@ def maintain_memory(
     except httpx.HTTPError as exc:
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
+        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
         raise typer.Exit(0)
@@ -1047,6 +1060,10 @@ def triage(
     except httpx.HTTPError as exc:
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
+        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     console.print(Markdown(result or "(no output)"))
 
 
