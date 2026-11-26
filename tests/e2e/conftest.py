@@ -15,8 +15,10 @@ from atlas.interfaces import web
 from .fake_model import ScriptedModel
 
 # Resolve before tests/conftest.py replaces HOME. Never write to this cache.
-_BROWSER_CACHE = Path.home() / ('Library/Caches/ms-playwright' if os.sys.platform == 'darwin'
-                              else '.cache/ms-playwright')
+_BROWSER_CACHE = (Path(os.environ['PLAYWRIGHT_BROWSERS_PATH'])
+                  if os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+                  else Path.home() / ('Library/Caches/ms-playwright' if os.sys.platform == 'darwin'
+                                      else '.cache/ms-playwright'))
 
 
 @pytest.hookimpl(hookwrapper=True)
