@@ -33,3 +33,15 @@ test('approval expiry disables decisions and reports resolved choice',async()=>{
  expect(container.textContent).toContain('Expired');expect(container.querySelector('button')).toBeNull();
  rerender(<ApprovalCard approval={{id:'expiry'}} decision="deny" decide={decide}/>);expect(container.textContent).toContain('Decision: Denied');
 });
+
+test('decided approval stops its timer, dims the card and preserves the choice',async()=>{
+ vi.useFakeTimers();vi.setSystemTime(100000);
+ const interval=vi.spyOn(globalThis,'setInterval');const clear=vi.spyOn(globalThis,'clearInterval');
+ const r=render(<ApprovalCard approval={{id:'stopped',created_at:100,expires_at:110}} decide={async()=>{}}/>);
+ r.rerender(<ApprovalCard approval={{id:'stopped',created_at:100,expires_at:110}} decision="allow" decide={async()=>{}}/>);
+ expect(r.container.querySelector('.approval')?.classList.contains('resolved')).toBe(true);
+ expect(clear).toHaveBeenCalledWith(interval.mock.results.at(-1)!.value);
+ const before=r.container.textContent;
+ const {act}=await import('@testing-library/preact');await act(async()=>{await vi.advanceTimersByTimeAsync(20000)});
+ expect(r.container.textContent).toBe(before);expect(r.getByText('Decision: Allowed once')).toBeTruthy();
+});
