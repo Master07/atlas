@@ -97,32 +97,29 @@ _SENSITIVE_NAME = (
     r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
 )
 _SENSITIVE_KV = re.compile(
-    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\"'\n,}}&]+))"
+    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\"'\s&,;}}<]+))"
 )
 
-# K1.3: everything after Bearer/Basic, conservatively, to the end of the
-# line or a quote.
-_AUTH_SCHEME = re.compile(r"(?i)\b(Bearer|Basic)\s+[^\"'\n]*")
+# Authentication values are one token; Basic must look base64 encoded.
 
-# K1.4: known key prefixes. Tolerant of a single interior space (a key
-# sometimes arrives "wrapped" by logging/formatting, splitting it into
-# whitespace-separated chunks); each chunk must still look key-like.
+_AUTH_SCHEME = re.compile(
+    r"(?i)\b(?:(Bearer)[ \t]{1,8}([^\s\"'&,;}<]+)|(Basic)[ \t]{1,8}([A-Za-z0-9+/=]{12,}))"
+)
 _PREFIXES = ("sk-proj-", "sk-ant-", "sk-", "xai-", "gsk_", "hf_", "ghp_", "gho_", "AIza")
 _PREFIX_ALTERNATION = "|".join(re.escape(p) for p in sorted(_PREFIXES, key=len, reverse=True))
 _PREFIXED_KEY = re.compile(
-    rf"(?:{_PREFIX_ALTERNATION})[A-Za-z0-9_-]*(?:[ \t]+[A-Za-z0-9_-]{{2,}})*",
-    re.IGNORECASE,
+    rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{16,}}"
 )
+_PREFIX_START = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{3,}}"
+)
+_NEXT_CHUNK = re.compile(r"[ \t\r\n]{1,8}([A-Za-z0-9+/_=-]{3,})(?![A-Za-z0-9+/_=-])")
 
 # A JWT: three dot-separated base64url parts, header always "eyJ..." (the
 # base64 of '{"').
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 
-# K1.4 catch-all: a long URL-safe run (letters, digits, '-', '_') with both
-# letters and digits. Real secrets are usually one *unbroken* alnum blob;
-# human-readable, hyphen-separated things (model names, dates) are not, so
-# only a run whose longest '-'/'_'-free segment is itself long counts.
-
+# Unlabelled key-like runs, with explicit exceptions for model identifiers.
 _CANDIDATE_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}=*")
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _MODEL_ID = re.compile(r"[a-z]{1,12}(?:-[a-z]{1,12})*-\d{1,8}(?:-(?:[a-z]{1,12}|\d{1,8}))*")
@@ -143,8 +140,8 @@ def _looks_key_like(token: str) -> bool:
 
 
 _HTML_VALUE = re.compile(
-    rf"""(?i)\bname\s{{0,8}}=\s{{0,8}}["']{_SENSITIVE_NAME}["'][^>]{{0,256}}?\bvalue\s{{0,8}}=\s{{0,8}}(?:"
-    ([^"]*)"|'([^']*)')""".replace("\n    ", "")
+    rf"""(?i)\bname\s{{0,8}}=\s{{0,8}}["']{_SENSITIVE_NAME}["'][^>]{{0,256}}?"""
+    r"""\bvalue\s{0,8}=\s{0,8}(?:"([^"]*)"|'([^']*)')"""
 )
 _USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://[^\s/:@]{1,256}:([^\s@]+)@")
 _DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])")
@@ -183,18 +180,50 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         for m in pattern.finditer(text):
             # Last participating capture is the value (the KV first group is its label).
             groups = range(2, 5) if pattern is _SENSITIVE_KV else range(1, 3)
-            spans.extend(m.span(i) for i in groups if m[i])
+            for i in groups:
+                if not m[i]:
+                    continue
+                # Bare "key" also names ordinary request fields and paths.
+                if pattern is _SENSITIVE_KV and re.match(r"(?i)key\b", m[1]):
+                    value = m[i].rstrip(".:")
+                    if not (_looks_key_like(value) and len(value) >= 8):
+                        continue
+                spans.append(m.span(i))
     for m in _AUTH_SCHEME.finditer(text):
-        spans.append((m.end(1), m.end()))
+        spans.append(m.span(2) if m[1] else m.span(4))
+        if m[1] and len(m[2]) == 8:
+            # Compatibility with old diagnostics split into eight-byte chunks.
+            pos = m.end()
+            while (chunk := _NEXT_CHUNK.match(text, pos)) and len(chunk[1]) >= 8:
+                spans.append(chunk.span(1))
+                pos = chunk.end()
+    consumed = 0
+    for m in _PREFIX_START.finditer(text):
+        if m.start() < consumed:
+            continue
+        if _PREFIXED_KEY.fullmatch(m[0]):
+            continue
+        pos = m.end()
+        while chunk := _NEXT_CHUNK.match(text, pos):
+            pos = chunk.end()
+        consumed = pos
+        combined = text[m.start():pos]
+        if pos > m.end() and len(combined) >= 19 and (
+            any(c.isdigit() for c in combined) or "\n" in combined
+        ):
+            spans.append((m.start(), pos))
     spans.extend(m.span(1) for m in _USERINFO.finditer(text))
     # Continuation lines are consumed only immediately after a credential.
-    offset, continuing = 0, False
+    offset, continuing, index = 0, False, 0
+    seeds = sorted(spans)
     for line in text.splitlines(keepends=True):
+        while index < len(seeds) and seeds[index][1] <= offset:
+            index += 1
         chunk = line.strip()
         if continuing and _WRAPPED_CHUNK.fullmatch(chunk):
             spans.append((offset, offset + len(line.rstrip("\r\n"))))
         else:
-            continuing = any(a < offset + len(line) and b > offset for a, b in spans)
+            continuing = index < len(seeds) and seeds[index][0] < offset + len(line)
         offset += len(line)
     return spans
 
@@ -245,7 +274,8 @@ def redact_payload(value):
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {k: redact_payload(v) for k, v in value.items()}
+        return {redact_secrets(k) if isinstance(k, str) else k: redact_payload(v)
+                for k, v in value.items()}
     if isinstance(value, list):
         return [redact_payload(v) for v in value]
     if isinstance(value, tuple):
