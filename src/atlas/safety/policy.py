@@ -4,6 +4,7 @@ import glob
 import os
 import re
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -102,18 +103,22 @@ class _DecideFrame:
     stats: dict = field(default_factory=lambda: {"norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0})
 
 
-_DECIDE_CACHE_STACK: list[_DecideFrame] = []
+_DECIDE_CACHE_STACK: ContextVar[tuple[_DecideFrame, ...]] = ContextVar(
+    "atlas_decide_cache_stack", default=(),
+)
 
 
 def decide_stats() -> dict:
     """Snapshot of the active decision only; zero outside decide()."""
-    return dict(_DECIDE_CACHE_STACK[-1].stats) if _DECIDE_CACHE_STACK else {
+    stack = _DECIDE_CACHE_STACK.get()
+    return dict(stack[-1].stats) if stack else {
         "norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0,
     }
 
 
 def _decide_cache() -> dict[str, Path | None] | None:
-    return _DECIDE_CACHE_STACK[-1].memo if _DECIDE_CACHE_STACK else None
+    stack = _DECIDE_CACHE_STACK.get()
+    return stack[-1].memo if stack else None
 
 
 def _safe_norm(path: str | Path) -> Path | None:
@@ -125,7 +130,7 @@ def _safe_norm(path: str | Path) -> Path | None:
             # A symlink loop makes resolve() raise RuntimeError; treat it like an
             # unresolvable path so callers fail closed instead of crashing (H6).
             return None
-    stats = _DECIDE_CACHE_STACK[-1].stats
+    stats = _DECIDE_CACHE_STACK.get()[-1].stats
     stats["norm"] += 1
     key = str(path)
     if key in memo:
@@ -2745,13 +2750,13 @@ def decide(
 ) -> tuple[Decision, str]:
     """Decide with an optional caller-owned snapshot of per-call counters."""
     frame = _DecideFrame()
-    _DECIDE_CACHE_STACK.append(frame)
+    cache_token = _DECIDE_CACHE_STACK.set((*_DECIDE_CACHE_STACK.get(), frame))
     token = _NORMALIZER_STATS.set(frame.stats)
     try:
         return _decide_inner(tool, args, settings)
     finally:
         _NORMALIZER_STATS.reset(token)
-        _DECIDE_CACHE_STACK.pop()
+        _DECIDE_CACHE_STACK.reset(cache_token)
         if stats is not None:
             stats.update(frame.stats)
 

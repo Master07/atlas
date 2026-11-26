@@ -124,3 +124,31 @@ def test_active_counters_and_memo_hits(dws: Settings, monkeypatch) -> None:
     decide(get_tool("shell_run"), {}, dws, stats=stats)
     assert stats["norm"] == 2 and stats["hits"] == 1
     assert decide_stats() == ZERO
+
+
+def test_decide_frames_are_thread_local(dws, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import atlas.safety.policy as policy
+
+    barrier = Barrier(2)
+    count = 200
+
+    def inner(*args):
+        for i in range(count):
+            barrier.wait(timeout=10)
+            _safe_norm(f"thread-path-{i}")
+            barrier.wait(timeout=10)
+        return "allow", "test"
+
+    def run():
+        stats = {}
+        decide(get_tool("shell_run"), {}, _configure(dws), stats=stats)
+        return stats
+
+    monkeypatch.setattr(policy, "_decide_inner", inner)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: run(), range(2)))
+    assert [s["norm"] for s in results] == [count, count]
+    assert [s["hits"] for s in results] == [0, 0]
+    assert decide_stats() == ZERO
