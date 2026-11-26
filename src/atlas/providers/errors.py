@@ -10,7 +10,12 @@ reach the audit log (which stays categorical, as P3a designed); the plain
 
 The provider's own text is never trusted as-is: :func:`sanitize` redacts
 anything key-shaped and caps the result, before it becomes part of a message,
-an event, a log line or a console print.
+an event, a log line or a console print. :class:`ModelError` sanitizes its
+own ``message``/``detail`` in its constructor (K2), so even a caller that
+builds one from an untrusted string directly (bypassing ``build_message``)
+cannot leak a secret through it; every place the text subsequently leaves
+Atlas (the SSE event, the CLI print, the HTTP response) runs it through
+:func:`sanitize` again, defense in depth.
 """
 from __future__ import annotations
 
@@ -29,6 +34,10 @@ CATEGORIES = (
 )
 
 _MESSAGE_CAP = 300
+
+# A fixed, categorical message for anything unexpected (K2): never the
+# exception's own text, which might embed request/response content.
+GENERIC_ERROR_MESSAGE = "Something failed in Atlas. The details are in the log."
 
 # ---------------------------------------------------------------------------
 # K1.1: the actually-configured credentials. Every secret Atlas resolves
@@ -151,14 +160,16 @@ def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
 class ModelError(Exception):
     """A model call failed in a way the user can act on.
 
-    ``message`` is already plain-language, sanitized and includes what to do
-    next; it is safe to show in the SSE ``error`` event, the console, or the
-    chat. ``detail`` is the sanitized provider text alone (may be empty),
-    kept separately so callers (the F2 temperature retry) can inspect it
-    without re-parsing the composed message.
+    ``message`` is already plain-language and includes what to do next.
+    ``detail`` is the provider text alone (may be empty). Both are sanitized
+    right here in the constructor (K2) — safe to show in the SSE ``error``
+    event, the console, the chat, or an HTTP response, even if a caller built
+    this directly from an untrusted string instead of via ``build_message``.
     """
 
     def __init__(self, category: str, message: str, detail: str = "") -> None:
+        message = sanitize(message)
+        detail = sanitize(detail) if detail else ""
         super().__init__(message)
         self.category = category
         self.message = message

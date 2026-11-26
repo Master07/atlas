@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 
+from ..providers.errors import GENERIC_ERROR_MESSAGE, ModelError, sanitize
 from .loop import Agent
 
 
@@ -33,8 +34,14 @@ class AgentRunner:
                 self.agent.confirm_detail_fn = None
             try:
                 return self.agent.run(text)
-            except Exception as exc:  # noqa: BLE001 - surfaced to the caller, not swallowed
-                return f"ERROR {type(exc).__name__}: {exc}"
+            except ModelError as exc:
+                # Already sanitized by ModelError itself (K2); sanitize()
+                # again here too — defense in depth, every place text leaves.
+                return sanitize(exc.message)
+            except Exception:  # noqa: BLE001 - surfaced to the caller, not swallowed
+                # K2: never the exception's own text (it might embed
+                # request/response content) — a fixed categorical message.
+                return GENERIC_ERROR_MESSAGE
         finally:
             self._lock.release()
 
@@ -58,8 +65,10 @@ class AgentRunner:
                 self.agent.confirm_detail_fn = None
             try:
                 return self.agent.run_triggered_skill(text, skill, inputs or {})
-            except Exception as exc:  # noqa: BLE001 - surfaced to the caller, not swallowed
-                return f"ERROR {type(exc).__name__}: {exc}"
+            except ModelError as exc:
+                return sanitize(exc.message)
+            except Exception:  # noqa: BLE001 - surfaced to the caller, not swallowed
+                return GENERIC_ERROR_MESSAGE
         finally:
             self._lock.release()
 

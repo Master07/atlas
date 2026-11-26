@@ -130,16 +130,18 @@ class OpenAICompatClient:
             resp = self._client.post(
                 f"{self.base_url}/chat/completions", json=payload, headers=self._headers
             )
-        except httpx.TimeoutException as exc:
+        except httpx.TimeoutException:
+            # K2: never chain the raw transport exception into anything
+            # that might be displayed or logged (`from None`).
             raise ModelError(
                 "unreachable",
                 build_message("unreachable", "the request timed out", unreachable_hint=self._unreachable_hint),
-            ) from exc
+            ) from None
         except httpx.HTTPError as exc:
             raise ModelError(
                 "unreachable",
                 build_message("unreachable", sanitize(str(exc)), unreachable_hint=self._unreachable_hint),
-            ) from exc
+            ) from None
 
         if resp.status_code >= 400:
             category = category_for_status(resp.status_code)

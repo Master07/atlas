@@ -211,8 +211,14 @@ class _ScriptedModelError:
 
 
 def test_loop_emits_plain_message_and_category_never_the_exception_type(tmp_path: Path) -> None:
+    # K2 repro: a scripted client raising ModelError directly with a raw,
+    # unsanitized key embedded in the message — as a provider library might
+    # — must still never let the key reach the SSE event. ModelError itself
+    # sanitizes in its constructor, so this is safe even though the caller
+    # here never called build_message()/sanitize() at all.
     planted = "sk-" + "b" * 48
     exc = ModelError("auth", f"The model provider rejected the request. [redacted] not {planted}")
+    assert planted not in exc.message  # ModelError sanitized it on construction (K2)
     client = _ScriptedModelError(exc)
     settings = Settings(workspace=tmp_path, state_dir=tmp_path / "state")
     store = SessionStore(tmp_path / "s.db")
@@ -228,6 +234,8 @@ def test_loop_emits_plain_message_and_category_never_the_exception_type(tmp_path
     assert error_events[0]["category"] == "auth"
     assert error_events[0]["error"] == exc.message
     assert "ModelError" not in error_events[0]["error"]
+    assert planted not in error_events[0]["error"]
+    assert "[redacted]" in error_events[0]["error"]
 
 
 def test_fake_key_never_reaches_audit_log_or_console(tmp_path: Path, capsys) -> None:

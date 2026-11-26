@@ -22,6 +22,7 @@ from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
+from atlas.providers.errors import GENERIC_ERROR_MESSAGE
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
@@ -119,6 +120,9 @@ def chat(
         except httpx.HTTPError as exc:
             console.print(f"[red]request failed: {exc}[/red]")
             continue
+        except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+            console.print(f"[red]{GENERIC_ERROR_MESSAGE}[/red]")
+            continue
         console.print("\n[bold green]atlas ›[/bold green]")
         console.print(Markdown(reply or "(no reply)"))
 
@@ -156,6 +160,9 @@ def run(
         raise typer.Exit(1)
     except httpx.HTTPError as exc:
         console.print(f"[red]request failed: {exc}[/red]\n[dim]Is the backend running? Try: atlas doctor[/dim]")
+        raise typer.Exit(1)
+    except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+        console.print(f"[red]{GENERIC_ERROR_MESSAGE}[/red]")
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))

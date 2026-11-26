@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -11,7 +12,7 @@ from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
-from ..providers.errors import ModelError, sanitize
+from ..providers.errors import GENERIC_ERROR_MESSAGE, ModelError, sanitize
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
@@ -537,16 +538,23 @@ class Agent:
             self._emit("done", reply=reply)
             return reply
         except ModelError as exc:
-            # Already plain-language and sanitized (F1): safe for the SSE
-            # event, the console and (via AgentRunner) the sync CLI reply.
-            self._emit("error", error=exc.message, category=exc.category)
+            # Already plain-language and sanitized by ModelError itself
+            # (K2): safe for the SSE event, the console and (via
+            # AgentRunner) the sync CLI reply. sanitize() runs again here
+            # anyway — defense in depth, every place text leaves (K2).
+            self._emit("error", error=sanitize(exc.message), category=exc.category)
             raise
         except Exception as exc:
-            # Anything else unexpected: never a raw traceback or exception
-            # text that might embed request/response content. Categorized as
-            # a provider error so the UI still shows an actionable message.
-            message = f"Something went wrong: {sanitize(f'{type(exc).__name__}: {exc}')}"
-            self._emit("error", error=message, category="provider_error")
+            # Anything else unexpected (K2): the user never sees the
+            # exception's own text — it might embed request/response
+            # content — only a fixed, categorical message. Only the
+            # exception's *type* (never its text) goes to stderr, for the
+            # log: simplest way to guarantee nothing from it can leak.
+            print(
+                f"atlas: unexpected error in the agent loop: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            self._emit("error", error=GENERIC_ERROR_MESSAGE, category="provider_error")
             raise
         finally:
             # Narrowing never leaks past the user message that activated it.

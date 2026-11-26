@@ -72,8 +72,11 @@ def test_runner_returns_agent_reply() -> None:
 
 
 def test_runner_catches_agent_errors() -> None:
+    # K2: an unexpected exception never surfaces its own text (it might
+    # embed request/response content) — only a fixed, categorical message.
     out = AgentRunner(_BoomAgent()).run("x")
-    assert "ERROR" in out and "ValueError" in out
+    assert out == "Something failed in Atlas. The details are in the log."
+    assert "ValueError" not in out and "nope" not in out
 
 
 def test_runner_reset_delegates() -> None:

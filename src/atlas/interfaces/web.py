@@ -18,6 +18,7 @@ from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
 from ..config import Settings
 from ..providers import build_client
+from ..providers.errors import GENERIC_ERROR_MESSAGE
 from ..tools import all_tools
 
 
@@ -117,6 +118,16 @@ def build_app(
     @app.exception_handler(AgentBusy)
     async def busy(request, exc):
         return JSONResponse({"detail": "session busy"}, status_code=409)
+
+    @app.exception_handler(Exception)
+    async def unhandled(request, exc):
+        # K2: every place text leaves Atlas is sanitized/categorical — an
+        # unexpected exception reaching a route handler must never return
+        # its own text (it might embed request/response content).
+        import sys
+
+        print(f"atlas: unhandled error in {request.url.path}: {type(exc).__name__}", file=sys.stderr)
+        return JSONResponse({"detail": GENERIC_ERROR_MESSAGE}, status_code=500)
 
     @app.post("/api/sessions")
     def create_session():
