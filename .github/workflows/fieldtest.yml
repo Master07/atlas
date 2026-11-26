@@ -67,6 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: fieldtest-collect
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,30 +87,35 @@ jobs:
       - name: Commit to fieldtest-results
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           git config user.email "atlas-ci@users.noreply.github.com"
           git config user.name "atlas-ci"
-          git fetch origin fieldtest-results || true
+          git fetch origin fieldtest-results:refs/remotes/origin/fieldtest-results || true
+          # R5: the results branch has no src/ or pyproject.toml, so it lives
+          # in its own worktree. The reporter runs from this main checkout.
           if git rev-parse --verify origin/fieldtest-results >/dev/null 2>&1; then
-            git checkout fieldtest-results
+            git worktree add -B fieldtest-results ../results origin/fieldtest-results
           else
-            git checkout --orphan fieldtest-results
-            git rm -rf . >/dev/null 2>&1 || true
+            git worktree add --detach ../results
+            git -C ../results checkout --orphan fieldtest-results
+            git -C ../results rm -rf . >/dev/null 2>&1 || true
           fi
-          dest="runs/$(date -u +%F)/${{ github.run_id }}"
-          mkdir -p "$dest"
+          dest="runs/$(date -u +%F)/${RUN_ID}"
+          mkdir -p "../results/$dest"
           for dir in collected/fieldtest-*/; do
             [ -d "$dir" ] || continue
             label="$(basename "$dir" | sed 's/^fieldtest-//')"
-            mkdir -p "$dest/$label"
-            cp -r "$dir"* "$dest/$label/"
+            mkdir -p "../results/$dest/$label"
+            cp -r "$dir"* "../results/$dest/$label/"
           done
           # Aggregate the last 14 runs' results and summarize with the rig itself.
           rm -rf aggregate && mkdir -p aggregate
-          find runs -name results.jsonl -print0 | sort -zr | head -z -n 14 | xargs -0 cat > aggregate/results.jsonl || true
-          uv run atlas fieldtest report aggregate --json > summary.json
-          uv run atlas fieldtest report aggregate > summary.md
+          find ../results/runs -name results.jsonl -print0 | sort -zr | head -z -n 14 | xargs -0 cat > aggregate/results.jsonl || true
+          uv run atlas fieldtest report aggregate --json > ../results/summary.json
+          uv run atlas fieldtest report aggregate > ../results/summary.md
+          cd ../results
           git add runs summary.json summary.md
-          git commit -m "fieldtest results for run ${{ github.run_id }}" || echo "nothing to commit"
+          git commit -m "fieldtest results for run ${RUN_ID}" || echo "nothing to commit"
           git push origin fieldtest-results
