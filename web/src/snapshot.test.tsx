@@ -38,3 +38,15 @@ test('a partial live timeline cannot hide later saved messages', async () => {
   await waitFor(() => expect(r.getByText('Recovered reply')).toBeTruthy());
   expect(r.getAllByText('first')).toHaveLength(1);
 });
+
+test('a successful approval cannot return while the next queue read is stale', async () => {
+  setup();
+  const approval = {id: 'a', session_id: 's', tool: 'fs_write', args: {path: 'x'}};
+  vi.mocked(api.approvals).mockResolvedValue({live: [approval], jobs: [], memory: []});
+  vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: []});
+  vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
+  const r = render(<App />);
+  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
+  await r.findByText('Decision: Allowed once');
+  expect(r.container.querySelector('.inspector')!.textContent).toContain('0 waiting');
+});

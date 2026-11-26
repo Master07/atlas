@@ -167,7 +167,7 @@ function Cockpit({
   const pending = [
     ...queues.live,
     ...live.approvals.filter(a => !queues.live.some(q => q.id === a.id))
-  ].filter(a => !live.decisions[a.id]);
+  ].filter(a => !live.decisions[a.id] && !settled.some(s => s.id === a.id));
   const chatApprovals = [
     ...pending,
     ...settled.filter(a => !pending.some(p => p.id === a.id)),
@@ -280,7 +280,7 @@ function Cockpit({
           >Run failed: {live.errors[sid]}. Try again.</p>}
         </div> : <SecondaryScreen
           view={view}
-          queues={queues}
+          queues={{...queues, live: pending}}
           sessions={sessions}
           policy={policy}
           refreshKey={epoch + live.reload}
