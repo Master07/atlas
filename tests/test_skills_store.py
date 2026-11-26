@@ -245,3 +245,12 @@ def test_history_paths_reject_traversal_names(tmp_path: Path) -> None:
             store.history(bad)
         with pytest.raises(SkillNotFound):
             store.load_version(bad, 1)
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_missing_skill_toggle_does_not_create_state(tmp_path, enabled):
+    store = _store(tmp_path)
+    with pytest.raises(SkillNotFound):
+        store.set_enabled('well-formed-missing', enabled)
+    assert not store.state_path.exists()
+    assert not store.state_path.with_suffix('.lock').exists()

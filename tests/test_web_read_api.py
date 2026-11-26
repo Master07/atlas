@@ -48,3 +48,25 @@ def test_fieldtest_summary_symlink_boundary(client, tmp_path):
     outside.write_text('{}\n',encoding='utf-8')
     target.unlink();target.symlink_to(outside)
     assert client.get('/api/fieldtest/summary',params={'dir':str(result)}).status_code==400
+
+
+import pytest
+
+
+@pytest.mark.parametrize('action', ['enable', 'disable'])
+@pytest.mark.parametrize('existing_state', [False, True])
+def test_missing_skill_toggle_writes_nothing(client, tmp_path, action, existing_state):
+    from atlas.skills.store import SkillStore
+    settings = client.app.state.auth.settings
+    settings.workspace = tmp_path / 'workspace'
+    store = SkillStore(settings)
+    if existing_state:
+        store.state_path.parent.mkdir(parents=True, exist_ok=True)
+        store.state_path.write_text('{"disabled":{"other":true}}', encoding='utf-8')
+    before = {p.relative_to(settings.state_dir): p.read_bytes()
+              for p in settings.state_dir.rglob('*') if p.is_file()}
+    response = client.post('/api/skills/well-formed-missing/' + action,
+                           headers={'Authorization': 'Bearer test-secret'})
+    assert response.status_code == 404
+    assert {p.relative_to(settings.state_dir): p.read_bytes()
+            for p in settings.state_dir.rglob('*') if p.is_file()} == before
