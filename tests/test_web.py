@@ -16,7 +16,7 @@ class TestClient(BaseTestClient):
 
 from atlas.approvals import ApprovalBroker, Confirmation
 from atlas.config import Settings
-from atlas.interfaces.web import INDEX_HTML, build_app, check_web
+from atlas.interfaces.web import INDEX_HTML, build_app
 
 
 class _FakeRunner:
@@ -91,20 +91,6 @@ def test_token_required_when_set(monkeypatch) -> None:
     assert client.get("/api/health", headers={"Authorization":""}).status_code == 401
     ok = client.get("/api/health", headers={"Authorization": "Bearer secret"})
     assert ok.status_code == 200
-
-
-def test_non_loopback_without_token_is_generated(monkeypatch) -> None:
-    monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
-    settings = Settings()
-    settings.web.host = "0.0.0.0"
-    assert check_web(settings) is None
-
-
-def test_non_loopback_with_token_allowed(monkeypatch) -> None:
-    monkeypatch.setenv("ATLAS_WEB_TOKEN", "x")
-    settings = Settings()
-    settings.web.host = "0.0.0.0"
-    assert check_web(settings) is None
 
 
 def test_approvals_empty_and_unknown(monkeypatch) -> None:
@@ -185,3 +171,16 @@ def test_index_script_is_valid_javascript() -> None:
     finally:
         path.unlink(missing_ok=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_web_cli_dispatches_without_preflight(monkeypatch):
+    from typer.testing import CliRunner
+    from atlas.cli import app
+    from atlas.interfaces import web
+
+    calls = []
+    monkeypatch.delattr(web, 'check_web', raising=False)
+    monkeypatch.setattr(web, 'run_web', lambda settings, **flags: calls.append(flags))
+    result = CliRunner().invoke(app, ['web', '--print-login'])
+    assert result.exit_code == 0, result.output
+    assert calls == [{'print_login': True, 'rotate_token': False}]

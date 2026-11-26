@@ -812,12 +812,8 @@ def web(
         settings.web.host = host
     if port:
         settings.web.port = port
-    from atlas.interfaces.web import check_web, run_web
+    from atlas.interfaces.web import run_web
 
-    problem = check_web(settings)
-    if problem:
-        console.print(f"[red]{escape(problem)}[/red]")
-        raise typer.Exit(1)
     console.print(
         f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
         "[dim](Ctrl-C to stop)[/dim]"

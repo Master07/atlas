@@ -198,10 +198,6 @@ def _default_runner(settings: Settings, session_id: str | None = None) -> AgentR
     return AgentRunner(agent)
 
 
-def check_web(settings: Settings) -> str | None:
-    return None
-
-
 def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
