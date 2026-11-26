@@ -810,13 +810,21 @@ def web(
         settings.web.port = port
     from atlas.interfaces.web import run_web
 
-    if not print_login:
+    def announce_listening(bound_port: int) -> None:
+        # Only printed once the socket is actually bound (F4): a failed bind
+        # (F3) never shows a banner implying the server is up.
         console.print(
-            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
+            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{bound_port}  "
             "[dim](Ctrl-C to stop)[/dim]"
         )
+
     try:
-        run_web(settings, print_login=print_login, rotate_token=rotate_token)
+        run_web(
+            settings,
+            print_login=print_login,
+            rotate_token=rotate_token,
+            on_listening=None if print_login else announce_listening,
+        )
     except KeyboardInterrupt:
         console.print("\n[dim]stopped[/dim]")
     except (ProviderError, RuntimeError) as exc:

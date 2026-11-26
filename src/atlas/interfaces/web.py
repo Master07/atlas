@@ -4,7 +4,7 @@ import asyncio
 import json
 import queue
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from .events import EventBus
 
 from starlette.requests import Request
@@ -321,7 +321,13 @@ class WebPortInUse(RuntimeError):
     """`atlas web` could not bind its port: something else is already listening there (F3)."""
 
 
-def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = False) -> None:
+def run_web(
+    settings: Settings,
+    print_login: bool = False,
+    rotate_token: bool = False,
+    on_listening: Callable[[int], None] | None = None,
+) -> None:
+    """Serve the cockpit. ``on_listening(port)`` fires only after the bind succeeds (F4)."""
     import errno
     import socket
     import uvicorn
@@ -347,5 +353,10 @@ def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = 
     with sock:
         settings.web.port = sock.getsockname()[1]
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+        # The CLI's "ready" banner (and anything else that should only
+        # happen once the socket is actually accepting connections) fires
+        # here — after the bind, before the server starts serving.
+        if on_listening is not None:
+            on_listening(settings.web.port)
         server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))
         server.run(sockets=[sock])

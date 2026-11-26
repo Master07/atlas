@@ -146,7 +146,7 @@ def test_web_cli_dispatches_without_preflight(monkeypatch):
     monkeypatch.setattr(web, 'run_web', lambda settings, **flags: calls.append(flags))
     result = CliRunner().invoke(app, ['web', '--print-login'])
     assert result.exit_code == 0, result.output
-    assert calls == [{'print_login': True, 'rotate_token': False}]
+    assert calls == [{'print_login': True, 'rotate_token': False, 'on_listening': None}]
 
 
 @pytest.mark.parametrize('rotate', [False, True])
@@ -249,6 +249,79 @@ def test_cli_web_reports_port_conflict_without_traceback(monkeypatch):
     assert 'Traceback' not in result.output
     assert 'Port 8765 is already in use' in result.output
     assert '--port 8766' in result.output
+
+
+def test_run_web_calls_on_listening_only_after_bind_before_serving(monkeypatch):
+    """F4: the "ready" callback (the CLI's Ctrl-C banner) fires after bind, before serve."""
+    import socket
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    from atlas.interfaces import web
+
+    calls: list[str] = []
+    ports: list[int] = []
+
+    class Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def bind(self, _address):
+            calls.append('bind')
+
+        def getsockname(self):
+            return ('127.0.0.1', 12345)
+
+    class Server:
+        def __init__(self, _config):
+            pass
+
+        def run(self, sockets):
+            calls.append('serve')
+
+    monkeypatch.setattr(web, 'build_app', lambda settings: SimpleNamespace(
+        state=SimpleNamespace(auth=SimpleNamespace(token='t'))))
+    monkeypatch.setattr(socket, 'socket', lambda *_a: Socket())
+    monkeypatch.setattr(uvicorn, 'Server', Server)
+    settings = Settings()
+    settings.web.port = 0
+
+    web.run_web(settings, on_listening=lambda p: (calls.append('listening'), ports.append(p)))
+
+    assert calls == ['bind', 'listening', 'serve']
+    assert ports == [12345]
+
+
+def test_run_web_never_calls_on_listening_when_bind_fails(monkeypatch):
+    """F3/F4: a failed bind never fires the "ready" callback (no banner)."""
+    import errno
+    import socket
+    from types import SimpleNamespace
+
+    from atlas.interfaces import web
+
+    class Socket:
+        def bind(self, _address):
+            raise OSError(errno.EADDRINUSE, 'Address already in use')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(web, 'build_app', lambda settings: SimpleNamespace(
+        state=SimpleNamespace(auth=SimpleNamespace(token='t'))))
+    monkeypatch.setattr(socket, 'socket', lambda *_a: Socket())
+    settings = Settings()
+    settings.web.port = 8765
+    calls: list[int] = []
+
+    with pytest.raises(web.WebPortInUse):
+        web.run_web(settings, on_listening=lambda p: calls.append(p))
+
+    assert calls == []
 
 
 def test_cli_output_survives_a_legacy_console_encoding(tmp_path):
