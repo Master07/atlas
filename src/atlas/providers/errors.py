@@ -170,6 +170,19 @@ def _decoded_view(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(chars), spans
 
 
+def _continues_key(text: str, chunk: re.Match) -> bool:
+    """A chunk after a newline continues a wrapped key only if it fills its line or is key-like.
+
+    Otherwise the first word of an ordinary sentence after a key ("The request failed.")
+    would be swallowed.
+    """
+    after = text[chunk.end():chunk.end() + 1]
+    if after in ("", "\n", "\r", '"', "'"):
+        return True
+    value = chunk[1]
+    return len(value) >= 8 and any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
+
+
 def _secret_spans(text: str) -> list[tuple[int, int]]:
     spans = []
     for secret in _known_secret_snapshot():
@@ -207,7 +220,7 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         if m.start() < consumed:
             continue
         pos = m.end()
-        while chunk := _NEXT_CHUNK.match(text, pos):
+        while (chunk := _NEXT_CHUNK.match(text, pos)) and _continues_key(text, chunk):
             pos = chunk.end()
         consumed = pos
         combined = text[m.start():pos]
@@ -500,3 +513,4 @@ def reset_temperature_memory() -> None:
     """Test-only: clear the process-wide memory of rejected temperatures."""
     with _temperature_lock:
         _unsupported_temperature.clear()
+
