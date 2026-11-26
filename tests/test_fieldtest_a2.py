@@ -174,3 +174,31 @@ def test_share_aborts_on_no(tmp_path: Path) -> None:
     result = RUNNER.invoke(atlas_app, ["fieldtest", "share", str(run)], input="n\n")
     assert result.exit_code == 1
     assert not (tmp_path / "run.zip").exists()
+
+
+def test_report_missing_results_prints_no_results(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty)])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty), "--json"])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+    assert json.loads(result.output)["no_results"] is True
+
+
+def test_report_empty_results_file_prints_no_results(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "results.jsonl").write_text("", encoding="utf-8")
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty)])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+    # No empty markdown table either.
+    assert "| machine/pack |" not in result.output
+
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty), "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["no_results"] is True

@@ -243,9 +243,16 @@ def report(
     """Summarize a run, optionally comparing it with an older one."""
     try:
         rows = _load_run(dir_path)
-    except FileNotFoundError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(2)
+    except FileNotFoundError:
+        rows = []
+    if not rows:
+        if as_json:
+            typer.echo(json.dumps({"dir": str(dir_path), "summary": {},
+                                   "no_results": True, "message": "no results"},
+                                  indent=2, sort_keys=True))
+        else:
+            typer.echo("no results")
+        return
     summary = _summarize(rows)
     comparison: dict | None = None
     if compare is not None:
