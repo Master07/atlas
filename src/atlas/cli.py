@@ -22,7 +22,7 @@ from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
-from atlas.providers.errors import GENERIC_ERROR_MESSAGE
+from atlas.providers.errors import GENERIC_ERROR_MESSAGE, sanitize
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
@@ -114,11 +114,13 @@ def chat(
                 reply = agent.run(user_input)
         except ModelError as exc:
             # Plain language, not a traceback (F1): the same message the
-            # cockpit shows in the chat for this failure.
-            console.print(f"[red]{exc.message}[/red]")
+            # cockpit shows in the chat for this failure. markup=False (K5):
+            # the provider's own text might contain '[...]', which Rich
+            # would otherwise try to parse as markup and crash on.
+            console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
             continue
         except httpx.HTTPError as exc:
-            console.print(f"[red]request failed: {exc}[/red]")
+            console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
             continue
         except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
             console.print(f"[red]{GENERIC_ERROR_MESSAGE}[/red]")
@@ -155,14 +157,17 @@ def run(
         reply = agent.run(instruction)
     except ModelError as exc:
         # Plain language, not a traceback (F1): the same message the
-        # cockpit shows in the chat for this failure.
-        console.print(f"[red]{exc.message}[/red]")
+        # cockpit shows in the chat for this failure. markup=False (K5):
+        # the provider's own text might contain '[...]', which Rich would
+        # otherwise try to parse as markup and crash on.
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]\n[dim]Is the backend running? Try: atlas doctor[/dim]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        console.print("Is the backend running? Try: atlas doctor", style="dim", markup=False, highlight=False)
         raise typer.Exit(1)
     except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
-        console.print(f"[red]{GENERIC_ERROR_MESSAGE}[/red]")
+        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
