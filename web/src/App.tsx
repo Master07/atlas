@@ -64,9 +64,13 @@ function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
  },[]);
  useEffect(()=>{
   if(!auth)return;let active=true;
-  Promise.all([api.sessions(),api.approvals(),api.health(),api.policy()]).then(([s,a,h,p])=>{
-   if(active){setSessions(s.sessions);setQueues(a);setHealth(h);setPolicy(p)}
-  }).catch(fail);
+  const read=<T,>(promise:Promise<T>,save:(value:T)=>void)=>{
+   void promise.then(value=>{if(active)save(value)}).catch(e=>{if(active)fail(e)});
+  };
+  read(api.sessions(),s=>setSessions(s.sessions));
+  read(api.approvals(),setQueues);
+  read(api.health(),setHealth);
+  read(api.policy(),setPolicy);
   return()=>{active=false};
  },[auth,epoch,live.reload]);
  useEffect(()=>{

@@ -114,3 +114,14 @@ for(const boundary of ['logout','401']) test(`${boundary} discards A data before
  await waitFor(()=>expect(r.queryByLabelText('Login token')).toBeNull());
  expect(r.container.textContent).not.toContain('A secret');
 });
+
+test('sidebar reads independently and retains the last successful sessions on error',async()=>{
+ history.replaceState(null,'','#chat');Stream.instances=[];vi.stubGlobal('EventSource',Stream);
+ const sessions=vi.spyOn(api,'sessions').mockResolvedValue({sessions:[{id:'s',title:'Keep recent session',updated:1,message_count:1}]});
+ vi.spyOn(api,'health').mockRejectedValue(new Error('health unavailable'));
+ vi.spyOn(api,'policy').mockResolvedValue({});vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});
+ const r=render(<App/>);await waitFor(()=>expect(r.getByText('Keep recent session')).toBeTruthy());
+ sessions.mockRejectedValue(new Error('sessions unavailable'));
+ act(()=>Stream.instances[0].dispatchEvent(new MessageEvent('lagged',{data:JSON.stringify({id:0,kind:'lagged',data:{}})})));
+ await waitFor(()=>expect(sessions).toHaveBeenCalledTimes(2));expect(r.getByText('Keep recent session')).toBeTruthy();
+});
