@@ -91,16 +91,29 @@ def approval_short_card(confirmation: Confirmation) -> str:
     )
 
 
+async def _send(target, text: str, *, chat_id=None, limit=MAX_TELEGRAM_CHARS,
+                edit=False, **kwargs):
+    """The sole Telegram send boundary: redact before slicing or delivery."""
+    text = redact_secrets(text)
+    if limit is not None and _utf16_units(text) > limit:
+        text = _hard_slice_units(text, limit)[0]
+    if edit:
+        return await target.edit_message_text(text, **kwargs)
+    if chat_id is not None:
+        return await target.send_message(chat_id, text, **kwargs)
+    return await target.reply_text(text, **kwargs)
+
+
 async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
     """Deliver one approval: a single message, or ordered chunks + a button card."""
     text = redact_secrets(f"Approval needed:\n\n{format_confirmation(confirmation)}")
     markup = approval_keyboard(confirmation.tool, approval_id)
     if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
-        await bot.send_message(chat_id, text, reply_markup=markup)
+        await _send(bot, text, chat_id=chat_id, limit=None, reply_markup=markup)
         return
     for chunk in split_telegram_text(text):
-        await bot.send_message(chat_id, chunk)
-    await bot.send_message(chat_id, redact_secrets(approval_short_card(confirmation)), reply_markup=markup)
+        await _send(bot, chunk, chat_id=chat_id, limit=None)
+    await _send(bot, approval_short_card(confirmation), chat_id=chat_id, reply_markup=markup)
 
 
 def approval_keyboard(tool_name: str, approval_id: str = "pending"):
@@ -184,14 +197,14 @@ def build_application(settings: Settings):
         user = update.effective_user
         if not is_authorized(user.id if user else None, settings):
             if update.effective_message is not None:
-                await update.effective_message.reply_text("Not authorized.")
+                await _send(update.effective_message, "Not authorized.")
             return False
         return True
 
     async def on_start(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        await update.message.reply_text(
+        await _send(update.message,
             "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session\n"
             "/pending — scheduled-job approvals\n/approve <id> · /deny <id>"
         )
@@ -200,27 +213,27 @@ def build_application(settings: Settings):
         if not await _authorized(update):
             return
         await asyncio.to_thread(runner.reset)
-        await update.message.reply_text("Started a new session.")
+        await _send(update.message, "Started a new session.")
 
     async def on_tools(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
         names = ", ".join(t.name for t in all_tools())
-        await update.message.reply_text(names[:MAX_TELEGRAM_CHARS])
+        await _send(update.message, names)
 
     async def on_pending(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
         items = await asyncio.to_thread(pending_job_approvals, settings)
         if not items:
-            await update.message.reply_text("No pending job approvals.")
+            await _send(update.message, "No pending job approvals.")
             return
         lines = [f"{r['id']} — {r['tool']} — {r.get('reason', '')}" for r in items]
-        await update.message.reply_text("\n".join(lines)[:MAX_TELEGRAM_CHARS])
+        await _send(update.message, "\n".join(lines))
 
     async def _resolve_job(update, context_args: list, decision: str) -> None:
         if not context_args:
-            await update.message.reply_text(
+            await _send(update.message,
                 f"Usage: /{'approve' if decision == 'allow' else 'deny'} <id>"
             )
             return
@@ -228,14 +241,14 @@ def build_application(settings: Settings):
             resolve_proposal_approval, settings, context_args[0], decision
         )
         if not resolved:
-            await update.message.reply_text("No such pending approval.")
+            await _send(update.message, "No such pending approval.")
         elif refusal is not None:
-            await update.message.reply_text(
+            await _send(update.message,
                 f"{'Approved' if decision == 'allow' else 'Denied'}, "
                 f"but not applied: {refusal}"
             )
         else:
-            await update.message.reply_text(
+            await _send(update.message,
                 "Approved." if decision == "allow" else "Denied."
             )
 
@@ -291,11 +304,11 @@ def build_application(settings: Settings):
             else:
                 reply = await asyncio.to_thread(runner.run, text, None, confirm, False)
         except AgentBusy:
-            await message.reply_text(
+            await _send(message,
                 "Atlas is busy with another request — try again shortly."
             )
             return
-        await message.reply_text(redact_secrets(reply or "(no reply)")[:MAX_TELEGRAM_CHARS])
+        await _send(message, reply or "(no reply)")
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -324,7 +337,7 @@ def build_application(settings: Settings):
             }[decision]
             original = query.message.text or ""
             try:
-                await query.edit_message_text(f"{label}\n\n{original}")
+                await _send(query, f"{label}\n\n{original}", edit=True)
             except Exception:  # noqa: BLE001 - editing may fail if unchanged
                 pass
 
