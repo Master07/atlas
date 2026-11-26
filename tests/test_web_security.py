@@ -77,7 +77,13 @@ def test_every_api_route_has_guard(client):
             assert r.status_code == 421
 
 
-def test_login_never_echoes_token(client, caplog):
+@pytest.mark.parametrize('surface', ['response', 'console'])
+def test_login_never_echoes_token(client, caplog, request, surface):
+    if surface == 'console':
+        probe = request.getfixturevalue('real_web_probe')
+        token_lines = [line for line in probe['console'].splitlines() if probe['token'] in line]
+        assert len(token_lines) == 1 and token_lines[0].startswith('Login: '), probe['console']
+        return
     for payload in ({'token':'test-secret','extra':'x'}, {'token':{'value':'test-secret'}}):
         r=client.post('/api/login',json=payload)
         assert 'test-secret' not in r.text
