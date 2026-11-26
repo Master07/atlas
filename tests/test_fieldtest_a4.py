@@ -33,12 +33,15 @@ def test_matrix_over_self_hosted_labels() -> None:
     data = _load()
     job = data["jobs"]["fieldtest"]
     assert job["runs-on"] == ["self-hosted", "${{ matrix.label }}"]
-    assert job["strategy"]["matrix"]["label"] == [
-        "atlas-mac-a", "atlas-mac-b", "atlas-win", "atlas-linux",
-    ]
+    # R6: a setup job computes the matrix from the dispatch input (job-level
+    # `if:` cannot read matrix.*).
+    assert "needs.plan.outputs.matrix" in str(job["strategy"]["matrix"])
+    plan_text = yaml.safe_dump(data["jobs"]["plan"])
+    for label in ("atlas-mac-a", "atlas-mac-b", "atlas-win", "atlas-linux"):
+        assert label in plan_text
     assert job["timeout-minutes"] == 90
     assert job["continue-on-error"] is True
-    assert "github.repository == 'Master07/atlas'" in job["if"]
+    assert job["if"] == "github.repository == 'Master07/atlas'"
     steps = job["steps"]
     assert any("actions/checkout@v4" in str(s.get("uses", "")) for s in steps)
     assert any("uv sync" in str(s.get("run", "")) for s in steps)

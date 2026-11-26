@@ -16,12 +16,31 @@ on:
     branches: [main]
 
 jobs:
+  # R6: compute the matrix from the dispatch input. `matrix.*` is not
+  # available in a job-level `if:`, so a small setup job does it instead.
+  plan:
+    if: github.repository == 'Master07/atlas'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          MACHINES: ${{ github.event.inputs.machines }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACHINES:-}" ] || [ "$MACHINES" = "all" ]; then
+            echo 'matrix={"label":["atlas-mac-a","atlas-mac-b","atlas-win","atlas-linux"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"label\":[\"$MACHINES\"]}" >> "$GITHUB_OUTPUT"
+          fi
+
   fieldtest:
-    if: github.repository == 'Master07/atlas' && (!github.event.inputs.machines || github.event.inputs.machines == 'all' || github.event.inputs.machines == matrix.label)
+    if: github.repository == 'Master07/atlas'
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        label: [atlas-mac-a, atlas-mac-b, atlas-win, atlas-linux]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: [self-hosted, "${{ matrix.label }}"]
     timeout-minutes: 90
     continue-on-error: true
