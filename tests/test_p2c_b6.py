@@ -62,6 +62,47 @@ def test_b6_fresh_workspace(tmp_path: Path) -> None:
     assert store.load("demo").body == "body"
 
 
+def _force_windows_writer(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Route every save through the Windows writer, on any host, so its
+    # behaviour is checked here and not only on a real Windows runner.
+    monkeypatch.setattr(
+        SkillStore,
+        "_safe_atomic_write",
+        lambda self, path, content: self._safe_atomic_write_windows(
+            path, content, path.parent.name
+        ),
+    )
+
+
+def test_b6_windows_writer_new_skill_creates_history_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: the Windows writer never created .history/<name>/, so the
+    # first save of every skill failed with FileNotFoundError on Windows.
+    _force_windows_writer(monkeypatch)
+    store = _store(tmp_path)
+    assert not (tmp_path / "ws").exists()
+    assert store.save(build_skill("demo", "Demo.", "v1 body")) == 1
+    assert store.save(build_skill("demo", "Demo.", "v2 body")) == 2
+    assert store.load("demo").body == "v2 body"
+    assert store.history("demo") == [1, 2]
+    assert list((tmp_path / "ws" / "skills").rglob("*.tmp")) == []
+
+
+def test_b6_windows_writer_keeps_lf_newlines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_windows_writer(monkeypatch)
+    store = _store(tmp_path)
+    store.save(build_skill("demo", "Demo.", "line1\nline2\n"))
+    for path in (
+        tmp_path / "ws" / "skills" / "demo" / "SKILL.md",
+        tmp_path / "ws" / "skills" / ".history" / "demo" / "v1.md",
+    ):
+        raw = path.read_bytes()
+        assert b"\n" in raw and b"\r\n" not in raw, path
+
+
 # --- spec compliance: the mandated dirfd calls ------------------------------
 
 

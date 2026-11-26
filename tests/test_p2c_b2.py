@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -142,6 +143,11 @@ def test_backslash_escapes_deny_on_posix(
 )
 def test_braces_and_escapes_ask(bws: Settings, command: str) -> None:
     decision, reason = _decide(bws, command)
+    if os.name == "nt" and command == "echo x > \\out.txt":
+        # On a real Windows host `\out.txt` is the drive root, outside the
+        # allowed roots, so B4 denies it: stricter than ask, never allow.
+        assert decision == "deny", (command, reason)
+        return
     assert decision == "ask", (command, reason)
 
 

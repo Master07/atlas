@@ -499,6 +499,13 @@ class SkillStore:
         through, which the POSIX dirfd writer does not allow.
         """
         data = content.encode("utf-8")
+        # Binary mode: a text-mode fd on Windows would turn "\n" into "\r\n".
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        # The POSIX writer creates missing components with mkdirat; here the
+        # parents (e.g. a new skill's .history/<name>/) are created first and
+        # the locations re-checked before any byte is written.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._guard(name)
         tmp = path.with_name(path.name + ".tmp")
         backup: bytes | None = None
         try:
@@ -511,7 +518,7 @@ class SkillStore:
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            fd = os.open(tmp, wflags)
             try:
                 _write_all(fd, data)
             finally:
@@ -538,7 +545,7 @@ class SkillStore:
                         os.unlink(restore_tmp)
                     except FileNotFoundError:
                         pass
-                    rfd = os.open(restore_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                    rfd = os.open(restore_tmp, wflags)
                     try:
                         _write_all(rfd, backup)
                     finally:

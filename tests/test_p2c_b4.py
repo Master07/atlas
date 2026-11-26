@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -504,6 +505,10 @@ def test_more_writers_outside_deny(bws: Settings, command) -> None:
     assert "outside allowed roots" in reason, reason
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="simulates darwin; on a Windows host that mixes POSIX rules with Windows paths",
+)
 def test_awk_redirect_inside_allows(
     bws: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

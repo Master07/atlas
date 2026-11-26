@@ -95,6 +95,8 @@ def test_oracle_ignores_caller_environment(
     # Poison everything the oracle must not inherit, then run the exact
     # escape shapes. Deliberately without `with box:` so the test also
     # proves HOME is pinned for direct callers.
+    if is_admin():
+        pytest.skip("the oracle refuses to run as root/Administrator")
     if not shutil.which("dash"):
         pytest.skip("needs dash")
     trap = tmp_path / "trap"
