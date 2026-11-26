@@ -1,0 +1,214 @@
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { api } from './api';
+import type { Data, Skill } from './types';
+import { Markdown } from './Markdown';
+const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+export function SkillBody({
+  body,
+  steps
+}: {
+  body: string;
+  steps: Data[] | null;
+}) {
+  return <>
+    <Markdown text={body} />
+    {steps && <section>
+      <h3>Dry run: nothing was executed</h3>
+      {steps.length === 0 && <p>No steps.</p>}
+      {steps.map((s, i) => <article class="card">
+        <h4>Step {i + 1} · {text(s.tool)}
+        </h4>
+        <pre class="wrapped">
+          {text(s.args)}
+        </pre>
+        <span class={'badge ' + (['allow', 'ask', 'deny'].includes(String(s.verdict)) ? String(s.verdict) : '')}>
+          {text(s.verdict)}
+        </span>
+        <p>
+          {text(s.reason)}
+        </p>
+      </article>)}
+    </section>}
+  </>;
+}
+export function Skills({
+  teach
+}: {
+  teach: () => void;
+}) {
+  const requestId = useRef(0);
+  useEffect(() => () => { requestId.current++; }, []);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [selected, setSelected] = useState('');
+  const [body, setBody] = useState('');
+  const [versions, setVersions] = useState<number[]>([]);
+  const [version, setVersion] = useState('current');
+  const [inputs, setInputs] = useState('{}');
+  const [steps, setSteps] = useState<Data[] | null>(null);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const refresh = () => api.skills().then(s => setSkills(s.skills)).catch(fail);
+  useEffect(() => {
+    refresh();
+  }, []);
+  async function open(name: string) {
+    const id = ++requestId.current;
+    setSelected(name);
+    setBody('');
+    setSteps(null);
+    setError('');
+    setVersion('current');
+    setInputs('{}');
+    try {
+      const d = await api.skill(name);
+      if (id !== requestId.current) return;
+      setBody(d.rendered);
+      setVersions(d.versions);
+    } catch (e) {
+      if (id === requestId.current) fail(e);
+    }
+  }
+  async function toggle(s: Skill) {
+    setPending(true);
+    try {
+      await api.toggle(s.name, !s.enabled);
+      await refresh();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setPending(false);
+    }
+  }
+  const active = skills.find(s => s.name === selected);
+  return <>
+    <div class="row">
+      <p class="muted">Reusable skills, reviewed by you.</p>
+      <button
+        class="primary"
+        onClick={teach}
+      >Teach a skill</button>
+    </div>
+    {error && <p
+      role="alert"
+      class="error"
+    >
+      {error}
+    </p>}
+    {!selected ? <div class="cards">
+      {skills.length === 0 && <p>No skills yet. Teach Atlas a repeated task in chat.</p>}
+      {skills.map(s => <article class="card">
+        <div class="row">
+          <button onClick={() => open(s.name)}>
+            {s.name}
+          </button>
+          <span class="badge">v{s.version ?? 'invalid'}
+          </span>
+          <label>
+            <input
+              type="checkbox"
+              checked={s.enabled}
+              disabled={pending || !!s.error}
+              onChange={() => toggle(s)}
+            />Enabled</label>
+        </div>
+        <p>
+          {s.description}
+        </p>
+        <p class={s.available ? '' : 'warning'}>
+          {s.available ? 'Available' : 'Unavailable'}
+          {s.reason && ': ' + s.reason}
+        </p>
+        {s.error && <p
+          role="alert"
+          class="error"
+        >
+          {s.error}
+        </p>}
+        <dl>
+          <dt>Triggers</dt>
+          <dd>
+            {text(s.triggers)}
+          </dd>
+          <dt>Allowed tools</dt>
+          <dd>
+            {text(s.allowed_tools)}
+          </dd>
+        </dl>
+      </article>)}
+    </div> : <section>
+      <div class="row">
+        <button onClick={() => { requestId.current++; setSelected(''); setPending(false); }}>Back to skills</button>
+        <h2>
+          {selected}
+        </h2>
+        <label>Version <select
+            value={version}
+            onChange={async e => {
+              const id = ++requestId.current;
+              const v = e.currentTarget.value;
+              setVersion(v);
+              setPending(false);
+              setSteps(null);
+              try {
+                const d = v === 'current' ? await api.skill(selected) : await api.version(selected, v);
+                if (id === requestId.current) setBody(d.rendered);
+              } catch (e) {
+                if (id === requestId.current) fail(e);
+              }
+            }}
+          >
+            <option value="current">Current</option>
+            {versions.map(v => <option value={String(v)}>v{v}
+            </option>)}
+          </select>
+        </label>
+        {active && <button
+          disabled={pending}
+          onClick={() => toggle(active)}
+        >
+          {active.enabled ? 'Disable' : 'Enable'}
+        </button>}
+      </div>
+      <SkillBody
+        body={body}
+        steps={steps}
+      />
+      <form
+        class="card"
+        onSubmit={async e => {
+          e.preventDefault();
+          const id = requestId.current;
+          setError('');
+          setPending(true);
+          try {
+            const parsed: unknown = JSON.parse(inputs);
+            if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+              throw new Error('Inputs must be a JSON object.');
+            }
+            const d = await api.test(selected, parsed as Data);
+            if (id === requestId.current) setSteps(d.steps);
+          } catch (e) {
+            if (id === requestId.current) fail(e);
+          } finally {
+            if (id === requestId.current) setPending(false);
+          }
+        }}
+      >
+        <h3>Test current skill</h3>
+        <p>Enter the inputs declared in SKILL.md as a JSON object. Testing uses the current saved version.</p>
+        <label for="skill-inputs">Skill inputs (JSON)</label>
+        <textarea
+          id="skill-inputs"
+          rows={5}
+          value={inputs}
+          onInput={e => setInputs(e.currentTarget.value)}
+        />
+        <button
+          class="primary"
+          disabled={pending}
+        >Dry run</button>
+      </form>
+    </section>}
+  </>;
+}

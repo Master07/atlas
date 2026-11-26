@@ -81,14 +81,25 @@ class WebGuard:
             bearer = authorization.startswith('Bearer ') and self.auth.matches(authorization[7:])
             if not bearer and not self.auth.cookie_valid(request.cookies.get('atlas_session')):
                 status = 401
-            elif not bearer and (scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'} or scope['path'] == '/api/events'):
+            elif not bearer and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}:
                 if request.headers.get('origin') != f"{scope['scheme']}://{authority}":
+                    status = 403
+            elif not bearer and scope['path'] == '/api/events':
+                # Browsers omit Origin on a same-origin GET, which is what EventSource
+                # sends, so require either our exact Origin or the browser's own
+                # `Sec-Fetch-Site: same-origin`. A cross-site page sends a foreign
+                # Origin and `Sec-Fetch-Site: cross-site`, and both are refused.
+                origin = request.headers.get('origin')
+                if origin is not None:
+                    if origin != f"{scope['scheme']}://{authority}":
+                        status = 403
+                elif request.headers.get('sec-fetch-site') != 'same-origin':
                     status = 403
 
         async def secure_send(message):
             if message['type'] == 'http.response.start':
                 headers = list(message.get('headers', []))
-                headers.extend([(b'content-security-policy', b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+                headers.extend([(b'content-security-policy', b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
                                 (b'x-content-type-options', b'nosniff'), (b'referrer-policy', b'no-referrer')])
                 if api:
                     headers.append((b'cache-control', b'no-store'))

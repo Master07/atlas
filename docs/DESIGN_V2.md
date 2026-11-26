@@ -313,9 +313,9 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
   for the timeout.
 - Light theme derived from the same tokens.
 
-### 3.3 Backend changes
+### 3.3 Cockpit implementation
 
-P3a is implemented; the complete contract and route/guard table are in [web/API.md](web/API.md).
+P3a and P3b are implemented; the complete contract and route/guard table are in [web/API.md](web/API.md).
 
 - SSE uses `StreamingResponse`: run/message/tool/skill/approval/done/error events, a 500-event
   replay ring, bounded subscribers, lag notifications, session filters and 15-second heartbeats.
@@ -333,8 +333,26 @@ P3a is implemented; the complete contract and route/guard table are in [web/API.
   reasons are safe fixed categories because raw policy reasons can contain argument values.
 - Read APIs provide skills/history, a non-executing policy dry run, memory, schedules/results,
   effective policy and a directory-constrained fieldtest summary. No direct tool/skill-write API.
-- P3a retains `INDEX_HTML`: only fragment/cookie login, full approval text and EventSource updates
-  change. Moving to Preact/build assets is P3b; browser tests are P3c.
+- P3b replaces the inline page with Preact + TypeScript in `web/`. Vite builds into the committed
+  `src/atlas/interfaces/web_ui/` package directory; Python serves HTML without caching and hashed
+  assets with immutable caching. All responses use a self-only CSP without inline allowances.
+- Hash routes cover Chat (`#chat/<session>`), Approvals (Live / Jobs / Memory), History, Skills,
+  Schedules, Memory, Audit log and Settings. The sidebar contains navigation and recent sessions;
+  the chat inspector shows session approvals, recent tool activity and policy/model/platform.
+- One app-wide EventSource and an ordered reducer maintain live messages, paired tool outcomes,
+  skill markers and approval decisions. Lag or reconnect triggers read-API resynchronization;
+  reconnect uses capped exponential backoff and handles a restarted server's event IDs.
+- Fragment credentials are removed before login and application loading; only the HttpOnly cookie
+  remains. Every API 401 opens the password-token login screen. No token enters browser storage.
+- Markdown is parsed into a small set of Preact elements, with literal HTML and http(s)-only links.
+  Tool/approval arguments and previews are text. Approval cards show full wrapped args, URL query
+  taint warnings, expiry rings and keyboard decisions. Taint is advisory, never a safety guarantee.
+- Skill detail includes saved versions and JSON inputs for a non-executing dry run; teaching starts
+  a fresh chat with a prefilled composer. Policy and secret sources are read-only. Audit filters
+  and older-page reads expose argument shapes only. No new execution or direct skill-save route.
+- Shared dark/light tokens, system fonts, keyboard focus and reduced-motion support cover all
+  screens. Below 1000px the inspector becomes a toggle; below 700px the sidebar becomes a menu.
+  Browser integration tests remain P3c.
 
 ---
 
