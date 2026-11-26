@@ -42,8 +42,9 @@ function inline(s: string, depth = 0): ComponentChildren[] {
             </a> : s.slice(i, end + 1), end + 1);
             continue;
           }
-          // A malformed candidate cannot begin a nested valid link before its ].
-          i = close + 1;
+          // Consume malformed URLs too: retrying their nested '[' characters
+          // would scan the same suffix for whitespace at every position.
+          i = end + 1;
           continue;
         }
       }
