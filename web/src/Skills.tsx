@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from './api';
 import type { Data, Skill } from './types';
 import { Markdown } from './Markdown';
@@ -36,6 +36,8 @@ export function Skills({
 }: {
   teach: () => void;
 }) {
+  const requestId = useRef(0);
+  useEffect(() => () => { requestId.current++; }, []);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [selected, setSelected] = useState('');
   const [body, setBody] = useState('');
@@ -51,6 +53,7 @@ export function Skills({
     refresh();
   }, []);
   async function open(name: string) {
+    const id = ++requestId.current;
     setSelected(name);
     setBody('');
     setSteps(null);
@@ -59,10 +62,11 @@ export function Skills({
     setInputs('{}');
     try {
       const d = await api.skill(name);
+      if (id !== requestId.current) return;
       setBody(d.rendered);
       setVersions(d.versions);
     } catch (e) {
-      fail(e);
+      if (id === requestId.current) fail(e);
     }
   }
   async function toggle(s: Skill) {
@@ -134,21 +138,23 @@ export function Skills({
       </article>)}
     </div> : <section>
       <div class="row">
-        <button onClick={() => setSelected('')}>Back to skills</button>
+        <button onClick={() => { requestId.current++; setSelected(''); setPending(false); }}>Back to skills</button>
         <h2>
           {selected}
         </h2>
         <label>Version <select
             value={version}
             onChange={async e => {
+              const id = ++requestId.current;
               const v = e.currentTarget.value;
               setVersion(v);
+              setPending(false);
               setSteps(null);
               try {
                 const d = v === 'current' ? await api.skill(selected) : await api.version(selected, v);
-                setBody(d.rendered);
+                if (id === requestId.current) setBody(d.rendered);
               } catch (e) {
-                fail(e);
+                if (id === requestId.current) fail(e);
               }
             }}
           >
@@ -172,6 +178,7 @@ export function Skills({
         class="card"
         onSubmit={async e => {
           e.preventDefault();
+          const id = requestId.current;
           setError('');
           setPending(true);
           try {
@@ -180,11 +187,11 @@ export function Skills({
               throw new Error('Inputs must be a JSON object.');
             }
             const d = await api.test(selected, parsed as Data);
-            setSteps(d.steps);
+            if (id === requestId.current) setSteps(d.steps);
           } catch (e) {
-            fail(e);
+            if (id === requestId.current) fail(e);
           } finally {
-            setPending(false);
+            if (id === requestId.current) setPending(false);
           }
         }}
       >
