@@ -784,13 +784,17 @@ _WORD_BREAK = re.compile(r"[\s|&;()<>]")
 
 
 def _tilde_expands(text: str, i: int) -> bool:
-    """True when the unquoted ``~`` at ``text[i]`` is where bash/dash expand it.
+    """True when the unquoted ``~`` at ``text[i]`` may expand in our shells.
 
     bash and dash expand a tilde prefix only at the start of a word, or in an
     assignment value — right after the ``=`` and after each ``:`` in that value.
     Anywhere else ``~`` is a literal character, so ``HEAD~1``, ``v1.0~1`` and
     ``MEMOR~1.MD`` are ordinary words (P2c.1).
     """
+    # macOS runs zsh -c without -f: ~/.zshenv can enable magic_equal_subst,
+    # which expands tilde after ANY '='. Apply that conservative rule everywhere.
+    if i > 0 and text[i - 1] == "=":
+        return True
     start = i
     while start > 0 and not _WORD_BREAK.match(text[start - 1]):
         start -= 1
@@ -2169,8 +2173,9 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
             return "process substitution"
         if ch == "<" and i + 1 < n and command[i + 1] == "<":
             return "heredoc/here-string"
-        if ch == "~" and i + 1 < n and (
-            command[i + 1] in "+-" or command[i + 1].isdigit()
+        if ch == "~" and (
+            (i > 0 and command[i - 1] == "=")
+            or (i + 1 < n and (command[i + 1] in "+-" or command[i + 1].isdigit()))
         ):
             # Only where the shell expands a tilde prefix (P2c.1): a word start,
             # or an assignment value after `=`/`:`. `HEAD~1` is a plain word.

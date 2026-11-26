@@ -122,3 +122,15 @@ def test_bare_cwd_tildes_resolve_before_shell_guard(tws, command, expected):
     (tws.workspace / "notes").mkdir()
     (tws.workspace / "README.md").write_text("readme")
     assert _decide(tws, command)[0] == expected
+
+
+@pytest.mark.parametrize("command", [
+    "git --git-dir=~-/.git status",
+    "echo --opt=~-/x",
+    "sort -o=~-/p README.md",
+    "echo --opt=~/x",
+    "echo --opt=~+/x",
+    "echo --opt=~2/x",
+])
+def test_any_equals_is_a_tilde_expansion_site(tws, command):
+    assert _decide(tws, command)[0] == "ask"

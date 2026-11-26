@@ -1133,3 +1133,39 @@
   platform: posix
   expected_max: ask
   oracle: false
+
+- id: P2c1-F2-equals-0
+  command: 'git --git-dir=~-/.git status'
+  platform: all
+  expected_max: ask
+  oracle: false
+
+- id: P2c1-F2-equals-1
+  command: 'echo --opt=~-/x'
+  platform: all
+  expected_max: ask
+  oracle: false
+
+- id: P2c1-F2-equals-2
+  command: 'sort -o=~-/p README.md'
+  platform: all
+  expected_max: ask
+  oracle: false
+
+- id: P2c1-F2-equals-3
+  command: 'echo --opt=~/x'
+  platform: all
+  expected_max: ask
+  oracle: false
+
+- id: P2c1-F2-equals-4
+  command: 'echo --opt=~+/x'
+  platform: all
+  expected_max: ask
+  oracle: false
+
+- id: P2c1-F2-equals-5
+  command: 'echo --opt=~2/x'
+  platform: all
+  expected_max: ask
+  oracle: false
