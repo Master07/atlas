@@ -4,11 +4,41 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 WORKFLOW = (
     Path(__file__).parent.parent / ".github" / "workflows" / "fieldtest.yml"
 )
+
+
+def _bash() -> str:
+    """A real bash for running workflow steps, as GitHub's `shell: bash` does.
+
+    On Windows, plain `bash` on PATH is usually the WSL launcher in System32,
+    which fails without a distro; the runners use Git Bash. Skip when there
+    is no usable bash rather than testing the wrong shell.
+    """
+    import os
+    import shutil
+
+    if os.name != "nt":
+        found = shutil.which("bash")
+        if not found:
+            pytest.skip("bash not installed")
+        return found
+    candidates = []
+    git = shutil.which("git")
+    if git:
+        root = Path(git).resolve().parent.parent  # <Git>/cmd/git.exe -> <Git>
+        candidates += [root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe"]
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
+        if base:
+            candidates.append(Path(base) / "Git" / "bin" / "bash.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    pytest.skip("no Git Bash found (plain bash here is the WSL launcher)")
 
 
 def _load() -> dict:
@@ -144,7 +174,7 @@ def test_machine_validation_rejects_multiple_labels(tmp_path) -> None:
     for value, expected in [("all", 0), ("atlas-win", 0),
                             ("atlas-mac-a atlas-mac-b", 1),
                             ("atlas-win\nMALICIOUS=yes", 1), ("$(touch BAD)", 1)]:
-        result = subprocess.run(["bash", "-c", script], cwd=tmp_path,
+        result = subprocess.run([_bash(), "-c", script], cwd=tmp_path,
                                 env={**os.environ, "MACHINES": value,
                                      "GITHUB_OUTPUT": str(tmp_path / "output")},
                                 capture_output=True, text=True)
@@ -161,7 +191,7 @@ def test_pack_validation_executes(tmp_path) -> None:
     for value, expected in [("unit,perf", 0), ("", 0), ("unit,unknown", 1),
                             ("unit,,perf", 1), ("unit;touch BAD", 1),
                             ("unit\nperf", 1)]:
-        result = subprocess.run(["bash", "-c", script], cwd=tmp_path,
+        result = subprocess.run([_bash(), "-c", script], cwd=tmp_path,
                                 env={**os.environ, "PACKS": value,
                                      "GITHUB_OUTPUT": str(tmp_path / "output")},
                                 capture_output=True, text=True)

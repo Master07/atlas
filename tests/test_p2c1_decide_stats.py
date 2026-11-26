@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,10 +55,17 @@ def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
     settings.policy.include_cwd = False
     stats = {}
     decide(get_tool("shell_run"), _args(dws, "echo hi"), settings, stats=stats)
-    assert stats["norm"] == 43
-    assert stats["hits"] == 3
-    assert stats["fs"] == 56
+    # The default deny pack is built from paths that exist on the host, so
+    # the exact counts are host-specific: pin them on a macOS host (where
+    # they were measured) and check the relationships everywhere.
+    assert stats["norm"] > 0
+    assert 0 <= stats["hits"] < stats["norm"]
+    assert stats["fs"] > 0
     assert stats["fs_ms"] >= 0.0
+    if sys.platform == "darwin":
+        assert stats["norm"] == 43
+        assert stats["hits"] == 3
+        assert stats["fs"] == 56
 
 
 @pytest.mark.parametrize(
