@@ -55,3 +55,17 @@ def test_unpadded_registered_base64url():
         assert value not in sanitize(value)
     finally:
         reset_known_secrets()
+
+
+def test_wrapped_value_last_line_followed_by_prose():
+    from atlas.providers.errors import sanitize
+    out = sanitize("Invalid credential api_key=abcd1234\nefgh5678\nijkl9012 for this project")
+    for chunk in ("abcd1234", "efgh5678", "ijkl9012"):
+        assert chunk not in out
+    assert out.endswith("for this project")
+
+
+def test_ordinary_line_after_credential_survives():
+    from atlas.providers.errors import sanitize
+    out = sanitize("api_key=abcd1234efgh5678\nPlease check your settings and retry")
+    assert "Please check your settings and retry" in out

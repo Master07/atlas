@@ -146,6 +146,7 @@ _HTML_VALUE = re.compile(
 _USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://[^\s/:@]{1,256}:([^\s@]+)@")
 _DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])")
 _WRAPPED_CHUNK = re.compile(r"[A-Za-z0-9+/_=-]{8,}")
+_LEADING_CHUNK = re.compile(r"[ \t]{0,8}([A-Za-z0-9+/_=-]{8,})(?=[ \t]|$)")
 
 
 def _decoded_view(text: str) -> tuple[str, list[tuple[int, int]]]:
@@ -223,6 +224,11 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         if continuing and _WRAPPED_CHUNK.fullmatch(chunk):
             spans.append((offset, offset + len(line.rstrip("\r\n"))))
         else:
+            # The wrapped value's last line may carry prose after it ("…ijkl9012 for this
+            # project"): redact its leading chunk when that chunk is key-like.
+            lead = _LEADING_CHUNK.match(line) if continuing else None
+            if lead and any(c.isalpha() for c in lead[1]) and any(c.isdigit() for c in lead[1]):
+                spans.append((offset + lead.start(1), offset + lead.end(1)))
             continuing = index < len(seeds) and seeds[index][0] < offset + len(line)
         offset += len(line)
     return spans
