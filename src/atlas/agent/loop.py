@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..approvals import Confirmation
+from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
@@ -68,6 +69,7 @@ class Agent:
         # Tools that ran since the last user message (provenance gate input).
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
+        self._tool_result_record = ""
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
@@ -131,6 +133,7 @@ class Agent:
         started = time.monotonic()
         self._emit("tool_start", call_id=call_id, tool=name, args=args)
         result = self._execute_guarded(name, args)
+        self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
         raw = result.encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                    duration_ms=round((time.monotonic() - started) * 1000),
@@ -242,6 +245,9 @@ class Agent:
                         args=args,
                         reason=reason,
                         preview=preview,
+                        session_id=self.session_id,
+                        risk=tool_obj.risk,
+                        **flags(args, self._tool_result_record),
                     )
                 )
             else:
@@ -432,6 +438,7 @@ class Agent:
         self._emit("run_started")
         self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -452,6 +459,7 @@ class Agent:
         self._emit("run_started")
         self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None

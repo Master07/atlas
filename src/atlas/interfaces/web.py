@@ -210,6 +210,7 @@ def build_app(
     app.state.broker = broker
     bus = EventBus()
     app.state.bus = bus
+    broker.on_event = bus.publish
     if hasattr(runner, "agent"):
         runner.agent.on_event = lambda kind, data: bus.publish(kind, data, runner.agent.session_id)
         runner.agent.surface = "web"
@@ -367,7 +368,12 @@ def build_app(
     @app.get("/api/approvals")
     def approvals(authorization: str | None = Header(default=None)) -> dict:
         require_auth(authorization)
-        return {"approvals": broker.list_pending()}
+        from .. import job_approvals
+        from ..memory_maintenance import MEMORY_PROPOSAL_KIND
+        pending = job_approvals.list_pending(settings)
+        live = broker.list_pending()
+        return {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
@@ -376,8 +382,22 @@ def build_app(
         authorization: str | None = Header(default=None),
     ) -> dict:
         require_auth(authorization)
+        if body.decision not in {"allow", "session", "deny"}:
+            raise HTTPException(400, "invalid decision")
         if not broker.resolve(approval_id, body.decision):
-            raise HTTPException(status_code=404, detail="no such pending approval")
+            from .. import job_approvals, memory_maintenance
+            record = job_approvals.get(settings, approval_id)
+            if record is None:
+                raise HTTPException(404, "no such pending approval")
+            if body.decision == "session":
+                raise HTTPException(400, "job approvals cannot be session granted")
+            if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
+                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, body.decision)
+                if refusal or not resolved:
+                    raise HTTPException(409, refusal or "approval stale")
+            elif not job_approvals.resolve(settings, approval_id, body.decision):
+                raise HTTPException(409, "approval stale")
+            bus.publish("approval_resolved", {"id": approval_id, "decision": body.decision})
         return {"ok": True}
 
     @app.post("/api/run")
