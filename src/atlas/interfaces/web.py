@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+from pathlib import Path
 from typing import Any
 from .events import EventBus
 
@@ -28,153 +29,7 @@ class ApprovalBody(BaseModel):
     decision: str = "deny"  # allow | session | deny
 
 
-INDEX_HTML = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Atlas</title>
-<style>
-:root{--bg:#0b0d12;--panel:#12151d;--line:#232838;--text:#e7ebf3;--muted:#8b93a7;--accent:#5b8cff}
-*{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
-background:radial-gradient(1200px 600px at 15% -10%,#151b2b 0%,var(--bg) 55%) fixed;color:var(--text)}
-.wrap{max-width:900px;margin:0 auto;padding:32px 20px 80px}
-h1{font-size:22px;margin:0 0 4px;letter-spacing:-.01em}
-.sub{color:var(--muted);font-size:13px;margin-bottom:20px}
-.bar{display:flex;gap:10px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
-input,textarea,button{font:inherit;border-radius:10px;border:1px solid var(--line);
-background:var(--panel);color:var(--text);padding:10px 12px}
-input{flex:1;min-width:160px}
-button{background:var(--accent);border-color:var(--accent);color:#fff;cursor:pointer;font-weight:600}
-button:hover{filter:brightness(1.08)}
-#log{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;
-height:44vh;overflow:auto;white-space:pre-wrap;line-height:1.5;font-size:14px}
-.you{color:#8fb7ff;margin:10px 0 2px;font-weight:600}
-.atlas{color:#39d3a6;margin:10px 0 2px;font-weight:600}
-.err{color:#ff6b6b}
-#log code{background:#0a0d13;border:1px solid var(--line);border-radius:6px;padding:1px 5px;
-font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
-#log strong{color:#fff}
-.box{display:flex;gap:10px;margin-top:14px}
-.box textarea{flex:1;resize:vertical;min-height:52px}
-small{color:var(--muted)}
-.approval{border:1px solid #3a4a72;border-radius:14px;background:#0f1219;padding:14px;margin-bottom:12px}
-.approval .ahead{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#ffb454;font-weight:800;margin-bottom:8px}
-.approval .q{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;color:#b9c2d6;background:#0a0d13;
-border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pre-wrap;word-break:break-word}
-.approval .actions{display:flex;gap:8px;margin-top:10px}
-.approval .allow{background:#133a2e;border-color:#1f5c48;color:#bdf3e1}
-.approval .deny{background:#331717;border-color:#5c2626;color:#f7c9c9}
-</style></head>
-<body><div class="wrap">
-  <h1>Atlas <span style="color:var(--muted);font-weight:400">cockpit</span></h1>
-  <div class="sub" id="health">connecting…</div>
-  <div class="bar">
-    <input type="password" id="token" placeholder="Login token" autocomplete="off"/>
-    <button onclick="loadHealth()">Connect</button>
-    <button onclick="reset()">New session</button>
-  </div>
-  <div id="approvals"></div>
-  <div id="log"></div>
-  <div class="box">
-    <textarea id="instr" placeholder="Type an instruction, then Enter (Shift+Enter for newline)"></textarea>
-    <button onclick="send()">Send</button>
-  </div>
-  <small>Runs locally. Confirm-risk tools ask for approval; security scans are blocked here by default.</small>
-</div>
-<script>
-const log=document.getElementById('log'), instr=document.getElementById('instr'), token=document.getElementById('token');
-const apbox=document.getElementById('approvals');
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function fmt(s){
-  return esc(s)
-    .replace(/`([^`]+)`/g,'<code>$1</code>')
-    .replace(/\\*\\*([^*]+)\\*\\*/g,'<strong>$1</strong>')
-    .replace(/^#{1,4} (.*)$/gm,'<strong>$1</strong>')
-    .replace(/\\n/g,'<br>');
-}
-function add(cls,label,text,html){const d=document.createElement('div');d.className=cls;
-  const b=document.createElement('span');b.textContent=label+' ';d.appendChild(b);
-  const c=document.createElement('span');if(html)c.innerHTML=fmt(text);else c.textContent=text;
-  d.appendChild(c);log.appendChild(d);log.scrollTop=log.scrollHeight;}
-async function api(path,opts={}){
-  const headers={'Content-Type':'application/json'};
-  const r=await fetch(path,{...opts,headers});
-  if(!r.ok) throw new Error(r.status+' '+(await r.text()));
-  return r.json();
-}
-let eventStream;
-async function connectEvents(){
-  if(eventStream) eventStream.close();
-  eventStream=new EventSource('/api/events');
-  eventStream.addEventListener('approval',pollApprovals);
-  eventStream.addEventListener('approval_resolved',pollApprovals);
-  eventStream.addEventListener('lagged',pollApprovals);
-  await pollApprovals();
-}
-async function loadHealth(){
-  try{
-    if(token.value.trim()){
-      await api('/api/login',{method:'POST',body:JSON.stringify({token:token.value.trim()})});
-      token.value='';
-    }
-    const h=await api('/api/health');
-    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`; await connectEvents();}
-  catch(e){document.getElementById('health').textContent='error: '+e.message;}
-}
-function renderApprovals(list){
-  apbox.innerHTML='';
-  for(const a of list){
-    const card=document.createElement('div'); card.className='approval';
-    const head=document.createElement('div'); head.className='ahead'; head.textContent='Approval needed · '+a.surface;
-    const q=document.createElement('div'); q.className='q';
-    let body=a.tool;
-    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]);
-    if(a.reason) body+='\\n('+a.reason+')';
-    if(a.preview) body+='\\npreview:\\n'+a.preview;
-    q.textContent=body;
-    const actions=document.createElement('div'); actions.className='actions';
-    const allow=document.createElement('button'); allow.className='allow'; allow.textContent='Allow';
-    allow.onclick=()=>decide(a.id,'allow');
-    actions.append(allow);
-    if(a.grantable){
-      const sess=document.createElement('button'); sess.className='session'; sess.textContent='♾ Allow session';
-      sess.style.background='#14202f'; sess.style.borderColor='#2a4a6b'; sess.style.color='#cfe2ff';
-      sess.onclick=()=>decide(a.id,'session');
-      actions.append(sess);
-    }
-    const deny=document.createElement('button'); deny.className='deny'; deny.textContent='Deny';
-    deny.onclick=()=>decide(a.id,'deny');
-    actions.append(deny);
-    card.append(head,q,actions); apbox.appendChild(card);
-  }
-}
-async function pollApprovals(){
-  try{const d=await api('/api/approvals'); renderApprovals([...(d.live||[]),...(d.jobs||[]),...(d.memory||[])]);}catch(e){}
-}
-async function decide(id,decision){
-  try{await api('/api/approvals/'+id,{method:'POST',body:JSON.stringify({decision})});}catch(e){}
-  pollApprovals();
-}
-async function send(){
-  const text=instr.value.trim(); if(!text) return;
-  instr.value=''; add('you','you ›',text);
-  try{const r=await api('/api/run',{method:'POST',body:JSON.stringify({instruction:text})});
-      add('atlas','atlas ›',r.reply||'(no reply)',true);}
-  catch(e){add('err','error ›',e.message);}
-  finally{pollApprovals();}
-}
-async function reset(){ try{await api('/api/reset',{method:'POST'}); add('atlas','atlas ›','started a new session');}catch(e){add('err','error ›',e.message);} }
-instr.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-(async function(){
-  const fragment=new URLSearchParams(location.hash.slice(1));
-  if(fragment.has('token')){
-    token.value=fragment.get('token');
-    try{await loadHealth();}
-    finally{history.replaceState(null,'',location.pathname+location.search);}
-  }else await loadHealth();
-})();
-</script>
-</body></html>"""
+WEB_UI = Path(__file__).with_name("web_ui")
 
 
 def _default_runner(settings: Settings, session_id: str | None = None) -> AgentRunner:
@@ -202,7 +57,7 @@ def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
     from fastapi import FastAPI, HTTPException
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import FileResponse, PlainTextResponse
 
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
@@ -319,9 +174,25 @@ def build_app(
         response.delete_cookie("atlas_session", path="/")
         return response
 
-    @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return INDEX_HTML
+    @app.get("/")
+    def index():
+        path = WEB_UI / "index.html"
+        if not path.is_file():
+            return PlainTextResponse("Cockpit build missing. Run cd web && npm run build.", status_code=503,
+                                     headers={"Cache-Control": "no-store"})
+        return FileResponse(path, media_type="text/html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/{file:path}")
+    def asset(file: str):
+        import mimetypes
+        root = (WEB_UI / "assets").resolve()
+        if any(c in file for c in ("..", "%", "\\")):
+            raise HTTPException(404, "not found")
+        path = (root / file).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     @app.get("/api/events")
     async def events(request: Request, session: str | None = None):

@@ -88,7 +88,7 @@ class WebGuard:
         async def secure_send(message):
             if message['type'] == 'http.response.start':
                 headers = list(message.get('headers', []))
-                headers.extend([(b'content-security-policy', b"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+                headers.extend([(b'content-security-policy', b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
                                 (b'x-content-type-options', b'nosniff'), (b'referrer-policy', b'no-referrer')])
                 if api:
                     headers.append((b'cache-control', b'no-store'))
