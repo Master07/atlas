@@ -357,11 +357,34 @@ def build_application(settings: Settings):
             on_message,
         )
     )
+    app.add_error_handler(on_error)
     return app
+
+
+async def on_error(update, context) -> None:
+    """A crashed handler: log the exception type only, and tell the user plainly.
+
+    Without a registered handler, python-telegram-bot logs the full traceback, and the
+    exception text may hold provider output or a secret.
+    """
+    import logging
+
+    from ..providers.errors import GENERIC_ERROR_MESSAGE
+
+    logging.getLogger(__name__).error("Telegram handler failed: %s", type(context.error).__name__)
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        try:
+            await _send(message, GENERIC_ERROR_MESSAGE)
+        except Exception:  # noqa: BLE001 - the error path must not raise again
+            pass
 
 
 def run_telegram(settings: Settings) -> None:
     problem = validate_telegram(settings)
     if problem:
         raise RuntimeError(problem)
+    from ..providers.errors import install_log_redaction
+
+    install_log_redaction()
     build_application(settings).run_polling()

@@ -514,3 +514,40 @@ def reset_temperature_memory() -> None:
     with _temperature_lock:
         _unsupported_temperature.clear()
 
+
+_log_redaction_installed = False
+
+
+def install_log_redaction() -> None:
+    """Redact every log record, including its traceback, before any handler formats it.
+
+    Libraries log on their own (python-telegram-bot logs a crashed handler's traceback,
+    and httpx logs request URLs, which for Telegram contain the bot token). A record
+    factory sees each record once, whatever logger or handler it goes to.
+    """
+    global _log_redaction_installed
+    if _log_redaction_installed:
+        return
+    import logging
+
+    base = logging.getLogRecordFactory()
+    formatter = logging.Formatter()
+
+    def factory(*args, **kwargs):
+        record = base(*args, **kwargs)
+        try:
+            message = record.getMessage()
+            redacted = redact_secrets(message)
+            if redacted != message:
+                # Only then: some formatters (uvicorn's access log) read record.args directly.
+                record.msg, record.args = redacted, ()
+            if record.exc_info and record.exc_info[0] is not None:
+                record.exc_text = redact_secrets(formatter.formatException(record.exc_info))
+            if record.stack_info:
+                record.stack_info = redact_secrets(record.stack_info)
+        except Exception:  # noqa: BLE001 - logging must never break the caller
+            record.msg, record.args = "(log message withheld: it could not be checked for secrets)", ()
+        return record
+
+    logging.setLogRecordFactory(factory)
+    _log_redaction_installed = True
