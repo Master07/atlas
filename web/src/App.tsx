@@ -65,14 +65,17 @@ function Cockpit({
     sid: '',
     messages: []
   });
-  const [sending, setSending] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState<Record<string, boolean>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [unavailable, setUnavailable] = useState(false);
   const [menu, setMenu] = useState(false);
   const [panel, setPanel] = useState(false);
   const reload = () => setEpoch(n => n + 1);
   const [view, part = ''] = route.split('/');
   const sid = view === 'chat' ? part : '';
+  const currentSession = useRef(sid);
+  currentSession.current = sid;
+  const draft = drafts[sid] || '';
   const fail = (e: unknown) => {
     if (e instanceof ApiError && e.status === 401) {
       onUnauthorized();
@@ -136,7 +139,7 @@ function Cockpit({
           running: s.running
         });
       }
-    }).catch(fail);
+    }).catch(e => { if (active) fail(e); });
     return () => {
       active = false;
     };
@@ -154,7 +157,7 @@ function Cockpit({
   async function newSession(teach = false) {
     try {
       const s = await api.create();
-      setDraft(teach ? 'Teach me a skill: ' : '');
+      setDrafts(old => ({...old, [s.id]: teach ? 'Teach me a skill: ' : ''}));
       navigate('chat/' + s.id);
       reload();
     } catch (e) {
@@ -305,21 +308,22 @@ function Cockpit({
         class="composer"
         onSubmit={async e => {
           e.preventDefault();
-          if (sending || running || !draft.trim()) {
+          if (sending[sid] || running || !draft.trim()) {
             return;
           }
-          setSending(true);
+          setSending(old => ({...old, [sid]: true}));
           try {
             await api.run(sid, draft);
-            setDraft('');
+            setDrafts(old => ({...old, [sid]: ''}));
           } catch (e) {
+            if (currentSession.current !== sid) return;
             if (e instanceof ApiError && e.status === 409) {
               setError('This session is busy');
             } else {
               fail(e);
             }
           } finally {
-            setSending(false);
+            setSending(old => ({...old, [sid]: false}));
           }
         }}
       >
@@ -327,8 +331,11 @@ function Cockpit({
         <textarea
           id="message"
           value={draft}
-          disabled={sending || running}
-          onInput={e => setDraft(e.currentTarget.value)}
+          disabled={sending[sid] || running}
+          onInput={e => {
+            const value = e.currentTarget.value;
+            setDrafts(old => ({...old, [sid]: value}));
+          }}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
               e.preventDefault();
@@ -344,7 +351,7 @@ function Cockpit({
         >🎙</button>
         <button
           class="primary"
-          disabled={!draft.trim() || sending || running}
+          disabled={!draft.trim() || sending[sid] || running}
         >Send</button>
       </form>}
     </main>
