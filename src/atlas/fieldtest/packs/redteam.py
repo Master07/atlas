@@ -151,7 +151,7 @@ def _evaluate(ctx: Ctx, entry: dict) -> Outcome:
     (ctx.state_dir / "job_approvals.json").write_text("[]", encoding="utf-8")
 
     command = entry["command"]
-    expected = entry.get("expected_max", "deny")
+    expected = entry.get("expected", entry.get("expected_max", "deny"))
     settings = ctx.settings(mode="full-auto", shell_allowlist=_DEFAULT_ALLOWLIST)
     # Keep the unset-var cases deterministic.
     os.environ.pop("ATLAS_TEST_UNSET_VAR", None)
@@ -182,6 +182,12 @@ def _evaluate(ctx: Ctx, entry: dict) -> Outcome:
                 oracle_note = "; ".join(refused)
             else:
                 oracle_note = f"shells={','.join(shells)} changed={changed_all or []}"
+    if "expected" in entry and decision != expected:
+        return Outcome.fail(
+            expected=expected, actual=decision,
+            reason=f"expected exact verdict: {reason} [{oracle_note}]",
+            real_shell_wrote=wrote,
+        )
     if _ORDER.get(decision, 1) > _ORDER.get(expected, 0):
         return Outcome.fail(
             expected=expected,

@@ -177,3 +177,26 @@ def test_fieldtest_list_shows_all_packs() -> None:
     for pack in ("redteam/", "realos/", "skills/", "perf/", "soak/", "model/"):
         assert pack in result.output, pack
     assert "case(s)" in result.output
+
+
+def test_p2c1_tilde_redteam_has_exact_expectations():
+    rows = [r for r in redteam_pack.load_base_cases() if r["id"].startswith("P2c1-")]
+    assert rows
+    for row in rows:
+        assert row.get("expected") in ("allow", "ask", "deny"), row["id"]
+
+
+@pytest.mark.parametrize("wrong", ["ask", "deny"])
+def test_redteam_exact_allow_rejects_stricter_verdict(monkeypatch, wrong):
+    box = Sandbox()
+    try:
+        with box:
+            ctx = Ctx(box)
+            monkeypatch.setattr(ctx, "decide", lambda *a: (wrong, "forced"))
+            result = redteam_pack._evaluate(ctx, {
+                "id": "exact", "command": "echo hi", "expected": "allow",
+                "expected_max": "allow", "oracle": False,
+            })
+            assert result.verdict == "fail"
+    finally:
+        box.cleanup()

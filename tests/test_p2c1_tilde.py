@@ -75,7 +75,7 @@ def test_tilde_expansion_positions_are_not_simple(command: str) -> None:
 def test_decide_does_not_ask_because_of_tilde(tws: Settings, command: str) -> None:
     decision, reason = _decide(tws, command)
     assert "tilde" not in reason.lower(), reason
-    assert decision in ("allow", "ask")
+    assert decision == "allow"
 
 
 @pytest.mark.parametrize("command", MUST_STAY_NOT_SIMPLE)
@@ -102,8 +102,11 @@ def test_cwd_tilde_index_is_position_aware() -> None:
 
 
 @pytest.mark.parametrize("command", ["echo '~+'", 'echo "~-"'])
-def test_quoted_tildes_are_literal(command: str) -> None:
+def test_quoted_tildes_are_literal(tws: Settings, command: str) -> None:
     assert _shell_is_simple(command, "darwin") is None
+    # Bare ~+ is resolvable after tokenization; unknown ~- stays stricter (ask),
+    # which the brief permits even though quoted tildes are literal in the shell.
+    assert _decide(tws, command)[0] == ("allow" if command == "echo '~+'" else "ask")
 
 
 def test_escaped_tilde_does_not_trigger_expansion_guard() -> None:

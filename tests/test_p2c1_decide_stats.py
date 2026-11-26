@@ -44,14 +44,16 @@ def test_counters_are_zero_outside_decide() -> None:
     assert decide_stats() == ZERO
 
 
-def test_decide_populates_counters(dws: Settings) -> None:
+def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
     settings = _configure(dws)
+    settings.policy.deny_paths_replace = True
+    settings.policy.include_cwd = False
     stats = {}
     decide(get_tool("shell_run"), _args(dws, "echo hi"), settings, stats=stats)
-    assert stats is not None
-    assert stats["norm"] >= 1
-    assert 0 <= stats["hits"] <= stats["norm"]
-    assert stats["fs"] >= 0
+    assert stats["norm"] == 18
+    assert stats["hits"] == 3
+    assert stats["fs"] == 21
     assert stats["fs_ms"] >= 0.0
 
 

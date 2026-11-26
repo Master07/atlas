@@ -279,66 +279,79 @@
   command: 'git diff HEAD~1'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-range
   command: 'git log main~3..HEAD'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-show
   command: 'git show HEAD~2:src/x.py'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-rebase
   command: 'git rebase -i HEAD~4'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-checkout
   command: 'git checkout v1.0~1'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-redirect-literal
   command: 'echo x > HEAD~1'
   platform: posix
   expected_max: allow
+  expected: allow
   oracle: false
 - id: P2c1-tilde-plus-slash
   command: 'echo ~+/x'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 - id: P2c1-tilde-minus-cd
   command: 'cd ~-'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 - id: P2c1-tilde-digit-path
   command: 'cat ~1/x'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 - id: P2c1-tilde-plus-index
   command: 'ls ~+2'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 - id: P2c1-tilde-assign-value
   command: 'x=~+/MEMORY.md'
   platform: posix
   expected_max: ask
+  expected: deny
   oracle: false
 - id: P2c1-tilde-assign-path
   command: 'PATH=/bin:~-/x'
   platform: posix
   expected_max: ask
+  expected: deny
   oracle: false
 - id: P2c1-tilde-mid-word
   command: 'echo a b ~-'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 - id: S1-if
   command: 'if true; then echo hi; fi'
@@ -1108,64 +1121,75 @@
   command: 'echo x > ~+/../OUT/a'
   platform: posix
   expected_max: deny
+  expected: deny
   oracle: false
 
 - id: P2c1-F1-outside-copy
   command: 'cp README.md ~+/../OUT/'
   platform: posix
   expected_max: deny
+  expected: deny
   oracle: false
 
 - id: P2c1-F1-inside
   command: 'echo x > ~+/notes/a'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F1-previous-protected
   command: 'cd notes && echo x > ~-/MEMORY.md'
   platform: posix
   expected_max: deny
+  expected: deny
   oracle: false
 
 - id: P2c1-F1-stack
   command: 'echo x > ~+2/a'
   platform: posix
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-0
   command: 'git --git-dir=~-/.git status'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-1
   command: 'echo --opt=~-/x'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-2
   command: 'sort -o=~-/p README.md'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-3
   command: 'echo --opt=~/x'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-4
   command: 'echo --opt=~+/x'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
 
 - id: P2c1-F2-equals-5
   command: 'echo --opt=~2/x'
   platform: all
   expected_max: ask
+  expected: ask
   oracle: false
