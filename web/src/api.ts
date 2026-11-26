@@ -19,7 +19,7 @@ export const api={
  legacyRun:(instruction:string)=>request<{reply:string}>('run','POST',{instruction}), reset:()=>request('reset','POST'),
  approvals:()=>request<Queues>('approvals'), decide:(id:string,decision:string)=>request('approvals/'+name(id),'POST',{decision}),
  audit:(filters:Record<string,string>)=>request<{records:Data[]}>('audit?'+new URLSearchParams(filters)),
- skills:()=>request<{skills:Skill[]}>('skills'), skill:(s:string)=>request<{rendered:string;versions:Data[]}>('skills/'+name(s)),
+ skills:()=>request<{skills:Skill[]}>('skills'), skill:(s:string)=>request<{rendered:string;versions:number[]}>('skills/'+name(s)),
  version:(s:string,v:string)=>request<{rendered:string}>('skills/'+name(s)+'/versions/'+name(v)),
  toggle:(s:string,enabled:boolean)=>request('skills/'+name(s)+'/'+(enabled?'enable':'disable'),'POST'),
  test:(s:string,inputs:Data)=>request<{dry_run:boolean;steps:Data[]}>('skills/'+name(s)+'/test','POST',{inputs}),
