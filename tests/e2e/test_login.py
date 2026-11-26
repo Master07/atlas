@@ -1,7 +1,7 @@
 import re
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect
 
 from .conftest import new_session
 
@@ -79,12 +79,21 @@ def test_logout_clears_data_during_relogin(page, cockpit, login):
 
 
 def test_rotated_token_clears_session(page, cockpit, login, expected_http_errors):
-    expected_http_errors.add((cockpit.base + '/api/sessions', 401))
+    # After the rotation every API call the page makes (the new session, and the background
+    # refreshes of approvals, health and the stream) answers 401, in whatever order they run.
+    expected_http_errors.add((cockpit.base + '/api/*', 401))
     cockpit.script('private revoked reply')
     login(page)
     new_session(page, 'private revoked title')
     expect(page.locator('.message.assistant')).to_contain_text('private revoked reply')
     cockpit.app.state.auth.rotate()
-    page.get_by_role('button', name='+ New session', exact=True).click()
+    # Any request after the rotation gets 401, and the first one sends the page to the login
+    # screen. A background refresh may win that race before the click, so the button can
+    # already be gone: both orders are correct, and both must end on the login screen.
+    new_session_button = page.get_by_role('button', name='+ New session', exact=True)
+    try:
+        new_session_button.click(timeout=2000)
+    except PlaywrightTimeoutError:
+        pass  # already on the login screen
     expect(page.get_by_label('Login token')).to_be_visible()
     assert 'private revoked' not in page.content()

@@ -132,8 +132,14 @@ def page(cockpit, request, monkeypatch, expected_http_errors):
             # console errors. Exempt only their exact URL/status diagnostics.
             status = re.fullmatch(
                 r'Failed to load resource: the server responded with a status of (\d+) \(.*\)', msg.text)
-            if status and (msg.location.get('url'), int(status[1])) in expected_http_errors:
-                return
+            if status:
+                url, code = msg.location.get('url') or '', int(status[1])
+                # An entry ending in '*' exempts every URL with that prefix (e.g. every
+                # /api/ call answering 401 after a deliberate token rotation).
+                if (url, code) in expected_http_errors or any(
+                        u.endswith('*') and url.startswith(u[:-1]) and c == code
+                        for u, c in expected_http_errors):
+                    return
             if msg.type == 'error' or 'content security policy' in msg.text.lower():
                 errors.append(msg.text)
         page.on('console', console)

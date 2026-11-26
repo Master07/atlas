@@ -122,23 +122,24 @@ def test_memory_markdown_render_under_two_seconds(page, cockpit, login, text):
     cockpit.settings.memory_file.write_text(text)
     login(page)
     # Time from navigation through the real API fetch to the rendered punctuation.
-    page.evaluate("""() => {
+    # One evaluate that resolves when the render is done. Not wait_for_function with a string:
+    # that evaluates the string with eval inside the page, which the cockpit's CSP rightly blocks.
+    elapsed = page.evaluate("""() => new Promise((resolve, reject) => {
       const start = performance.now();
-      delete window.__memory_render_elapsed;
       const done = () => {
         const content = document.querySelector('.content');
         if (content?.textContent.includes('MEMORY.md · 200000 bytes') &&
             content.querySelector('.markdown')?.textContent.includes('[')) {
           observer.disconnect();
-          window.__memory_render_elapsed = performance.now() - start;
+          clearTimeout(timer);
+          resolve(performance.now() - start);
         }
       };
       const observer = new MutationObserver(done);
+      const timer = setTimeout(() => { observer.disconnect(); reject(new Error('not rendered within 2000 ms')); }, 2000);
       observer.observe(document.body, {subtree: true, childList: true, characterData: true});
       location.hash = 'memory';
-    }""")
-    page.wait_for_function('window.__memory_render_elapsed !== undefined', timeout=2000)
-    elapsed = page.evaluate('window.__memory_render_elapsed')
+    })""")
     assert elapsed < 2000, f'Markdown render took {elapsed:.0f} ms'
     rendered = page.locator('.content .markdown').inner_text()
     if text == '[' * 200_000:

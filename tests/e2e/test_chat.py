@@ -142,13 +142,32 @@ def test_busy_conflict_and_disabled_composer(page, cockpit, login, expected_http
     login(page)
     sid = new_session(page)
     expected_http_errors.add((cockpit.base + f'/api/sessions/{sid}/run', 409))
-    # Reserve a real run outside the UI so its next send encounters a real 409.
+    # Keep the page's view of this session "idle" so the composer stays enabled no matter when
+    # the page re-reads the session; otherwise it may correctly disable the composer before the
+    # click and the 409 path is never exercised.
+    page.route(f'**/api/sessions/{sid}', lambda r: r.fulfill(
+        json={'id': sid, 'messages': [], 'running': False}) if r.request.method == 'GET' else r.continue_())
+    # Reserve a real run outside the UI so the page's send meets a real 409 from the server.
     response = page.request.post(cockpit.base + f'/api/sessions/{sid}/run',
                                  data={'text': 'Held run'}, headers={'Origin': cockpit.base})
     assert response.status == 202
     page.get_by_label('Ask Atlas').fill('Second send')
     page.get_by_role('button', name='Send', exact=True).click()
     expect(page.get_by_role('alert')).to_contain_text('This session is busy')
+    gate.set()
+
+
+def test_running_session_disables_composer(page, cockpit, login):
+    gate = Event()
+    cockpit.script(gate, 'Unblocked')
+    login(page)
+    sid = new_session(page)
+    response = page.request.post(cockpit.base + f'/api/sessions/{sid}/run',
+                                 data={'text': 'Held run'}, headers={'Origin': cockpit.base})
+    assert response.status == 202
+    page.goto(cockpit.base + f'/#chat/{sid}')
+    page.reload()
+    expect(page.get_by_role('button', name='Send', exact=True)).to_be_disabled()
     gate.set()
 
 
