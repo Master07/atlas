@@ -78,3 +78,20 @@ test('memory approval route never treats the tab name as a session id',async()=>
  vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({});vi.spyOn(api,'policy').mockResolvedValue({});vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});const session=vi.spyOn(api,'session');
  const r=render(<App/>);await waitFor(()=>expect(r.getByText('No pending memory approvals.')).toBeTruthy());expect(session).not.toHaveBeenCalled();
 });
+
+test('hash and history token navigation consumes credentials without rendering or storage', async()=>{
+ history.replaceState(null,'','#chat');vi.stubGlobal('EventSource',Stream);
+ vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({});
+ vi.spyOn(api,'policy').mockResolvedValue({});vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});
+ const login=vi.spyOn(api,'login').mockImplementation(async()=>{expect(location.hash).toBe('');return {}});
+ const storage=vi.spyOn(Storage.prototype,'setItem');const r=render(<App/>);
+ for(const event of ['hashchange','popstate']){
+  await act(async()=>{history.replaceState(null,'','#token=abc');window.dispatchEvent(new Event(event))});
+  expect(location.hash).toBe('');expect(r.container.textContent).not.toContain('abc');
+ }
+ expect(login).toHaveBeenCalledTimes(2);expect(storage).not.toHaveBeenCalled();
+ for(const hash of ['<script>bad()</script>','something-unknown']){
+  await act(async()=>{history.replaceState(null,'','#'+hash);window.dispatchEvent(new Event('hashchange'))});
+  expect(r.container.textContent).not.toContain(hash);expect(r.getByRole('heading',{level:1}).textContent).toBe('Screen not found');
+ }
+});

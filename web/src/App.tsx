@@ -4,14 +4,14 @@ import {Memory,Schedules,Audit,Settings} from './ReadScreens';
 import {Skills} from './Skills';
 import {Approvals,History} from './Queues';
 import {MessageView,ToolChip,ApprovalCard} from './Chat';
-import {api,ApiError} from './api';
+import {api,ApiError,consumeFragment} from './api';
 import {connect,initial,reduce} from './store';
 import type {Approval,Data,Session,Queues,Message} from './types';
 export const text=(v:unknown):string=>typeof v==='string'?v:JSON.stringify(v,null,2)??'—';
 export const views=['chat','approvals','history','skills','schedules','memory','audit','settings'];
 export function App(){
  const [auth,setAuth]=useState(true),[error,setError]=useState('');
- const [route,setRoute]=useState(location.hash.slice(1)||'chat');
+ const [route,setRoute]=useState(location.hash.includes('token=')?'chat':location.hash.slice(1)||'chat');
  const [sessions,setSessions]=useState<Session[]>([]);
  const [queues,setQueues]=useState<Queues>({live:[],jobs:[],memory:[]});
  const [health,setHealth]=useState<Data>({}),[policy,setPolicy]=useState<Data>({});
@@ -29,10 +29,16 @@ export function App(){
  };
  const navigate=(r:string)=>{location.hash=r;setMenu(false);setError('')};
  useEffect(()=>{
-  const route=()=>{setRoute(location.hash.slice(1)||'chat');setError('')};
+  const route=()=>{
+   if(new URLSearchParams(location.hash.slice(1)).has('token')){
+    const login=consumeFragment();setRoute('chat');setError('');
+    void login.then(()=>{setAuth(true);reload()}).catch(fail);return;
+   }
+   setRoute(location.hash.slice(1)||'chat');setError('');
+  };
   const unauth=()=>setAuth(false);
-  window.addEventListener('hashchange',route);window.addEventListener('atlas:unauthorized',unauth);
-  return()=>{window.removeEventListener('hashchange',route);window.removeEventListener('atlas:unauthorized',unauth)};
+  window.addEventListener('popstate',route);window.addEventListener('hashchange',route);window.addEventListener('atlas:unauthorized',unauth);
+  return()=>{window.removeEventListener('popstate',route);window.removeEventListener('hashchange',route);window.removeEventListener('atlas:unauthorized',unauth)};
  },[]);
  useEffect(()=>{
   if(!auth)return;let active=true;
@@ -88,7 +94,7 @@ export function App(){
   </aside>
   <main>
    <header><button class="menu-toggle" onClick={()=>setMenu(!menu)} aria-expanded={menu}>Menu</button>
-    <h1>{view==='audit'?'Audit log':view[0]?.toUpperCase()+view.slice(1)}</h1>
+    <h1>{view==='audit'?'Audit log':views.includes(view)?view[0]?.toUpperCase()+view.slice(1):'Screen not found'}</h1>
     <button class="panel-toggle" onClick={()=>setPanel(!panel)} aria-expanded={panel}>Inspector</button>
    </header>
    {error&&<p role="alert" class="error">{error} <button onClick={()=>setError('')}>Dismiss</button></p>}
