@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
+from contextvars import ContextVar
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, Protocol, runtime_checkable
 
@@ -117,7 +119,7 @@ def _windows_legacy_dirs() -> list[Path]:
 def _dir_has_config(path: Path) -> bool:
     """True when ``path`` holds Atlas config (``config.toml`` or ``.env``)."""
     try:
-        return (path / "config.toml").is_file() or (path / ".env").is_file()
+        return _normalizer_fs((path / "config.toml").is_file) or _normalizer_fs((path / ".env").is_file)
     except OSError:
         return False
 
@@ -125,7 +127,10 @@ def _dir_has_config(path: Path) -> bool:
 def _dir_has_state(path: Path) -> bool:
     """True when ``path`` holds any state file."""
     try:
-        return path.is_dir() and any(child.is_file() for child in path.iterdir())
+        return _normalizer_fs(path.is_dir) and any(
+            _normalizer_fs(child.is_file)
+            for child in _normalizer_fs(lambda: list(path.iterdir()))
+        )
     except OSError:
         return False
 
@@ -158,10 +163,10 @@ def _prefer_with_content(primary: Path, legacy: Path | list[Path], kind: str) ->
         if has(candidate):
             _note_legacy_dir(kind, candidate)
             return candidate
-    if primary.exists():
+    if _normalizer_fs(primary.exists):
         return primary
     for candidate in legacies:
-        if candidate.exists():
+        if _normalizer_fs(candidate.exists):
             _note_legacy_dir(kind, candidate)
             return candidate
     return primary
@@ -169,6 +174,25 @@ def _prefer_with_content(primary: Path, legacy: Path | list[Path], kind: str) ->
 
 class PolicyError(ValueError):
     """A path (or argument) that is rejected outright by the policy layer."""
+
+
+# Active only during decide(); the policy frame owns this dictionary.
+_NORMALIZER_STATS: ContextVar[dict | None] = ContextVar("normalizer_stats", default=None)
+
+
+def _normalizer_fs(fn, *args, **kwargs):
+    """Count explicit filesystem operations, including failures, without double
+    counting syscalls internal to Path.resolve (realpath/stat on POSIX).
+    """
+    stats = _NORMALIZER_STATS.get()
+    if stats is None:
+        return fn(*args, **kwargs)
+    stats["fs"] += 1
+    started = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        stats["fs_ms"] += (time.perf_counter() - started) * 1000.0
 
 
 def _expand_short_name(s: str) -> str:
@@ -183,7 +207,7 @@ def _expand_short_name(s: str) -> str:
         get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
         get_long.restype = wintypes.DWORD
         buf = ctypes.create_unicode_buffer(32768)
-        if get_long(s, buf, len(buf)):
+        if _normalizer_fs(get_long, s, buf, len(buf)):
             return buf.value
     except Exception:  # noqa: BLE001 - best effort
         pass
@@ -228,7 +252,7 @@ def _normpath_windows(s: str) -> PurePath:
 
     if host_is_windows:
         try:
-            s = str(Path(s).resolve(strict=False))  # resolves symlinks/junctions on a real host
+            s = str(_normalizer_fs(Path(s).resolve, strict=False))  # resolves symlinks/junctions on a real host
         except OSError:
             pass
     return PureWindowsPath(ntpath.normcase(ntpath.normpath(s)))
@@ -251,7 +275,7 @@ def normpath(p: str | Path) -> PurePath:
         return _normpath_windows(s)
 
     if name == _host_name():
-        path = Path(s).resolve(strict=False)
+        path = _normalizer_fs(Path(s).resolve, strict=False)
     else:
         path = Path(os.path.normpath(s))
     if name == "darwin":

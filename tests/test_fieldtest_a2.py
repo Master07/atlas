@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from atlas.cli import app as atlas_app
@@ -174,3 +175,80 @@ def test_share_aborts_on_no(tmp_path: Path) -> None:
     result = RUNNER.invoke(atlas_app, ["fieldtest", "share", str(run)], input="n\n")
     assert result.exit_code == 1
     assert not (tmp_path / "run.zip").exists()
+
+
+def test_report_missing_results_prints_no_results(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty)])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty), "--json"])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+    assert json.loads(result.output)["no_results"] is True
+
+
+def test_report_empty_results_file_prints_no_results(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "results.jsonl").write_text("", encoding="utf-8")
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty)])
+    assert result.exit_code == 0, result.output
+    assert "no results" in result.output.lower()
+    # No empty markdown table either.
+    assert "| machine/pack |" not in result.output
+
+    result = RUNNER.invoke(atlas_app, ["fieldtest", "report", str(empty), "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["no_results"] is True
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_report_skips_malformed_lines(tmp_path, strict, as_json):
+    run = tmp_path / "mixed"
+    _write_run(run, [_row("local", "perf", "good1", "pass")])
+    results = run / "results.jsonl"
+    with results.open("a") as handle:
+        handle.write("\n{broken json\n\n")
+        handle.write(json.dumps(_row("local", "perf", "good2", "pass")) + "\n")
+    args = ["fieldtest", "report", str(run)]
+    if strict:
+        args.append("--strict")
+    if as_json:
+        args.append("--json")
+    result = RUNNER.invoke(atlas_app, args)
+    assert result.exit_code == (1 if strict else 0), result.output
+    assert f"malformed line 3 in {results}" in result.stderr
+    assert "Traceback" not in result.output
+    if as_json:
+        assert json.loads(result.stdout)["summary"]["local/perf"]["total"] == 2
+    else:
+        assert "| local/perf | 2 | 2 |" in result.stdout
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("at_end", [False, True])
+def test_report_skips_invalid_utf8_lines(tmp_path, strict, as_json, at_end):
+    run = tmp_path / "invalid-utf8"
+    _write_run(run, [_row("local", "perf", "good1", "pass")])
+    results = run / "results.jsonl"
+    good = (json.dumps(_row("local", "perf", "good2", "pass")) + "\n").encode()
+    with results.open("ab") as handle:
+        handle.write((good + b"\xff\xfe") if at_end else (b"\xff\xfe\n" + good))
+    args = ["fieldtest", "report", str(run)]
+    if strict:
+        args.append("--strict")
+    if as_json:
+        args.append("--json")
+    result = RUNNER.invoke(atlas_app, args)
+    assert result.exit_code == (1 if strict else 0), result.output
+    assert f"malformed line {3 if at_end else 2} in {results}" in result.stderr
+    assert "Traceback" not in result.output
+    if as_json:
+        assert json.loads(result.stdout)["summary"]["local/perf"]["total"] == 2
+    else:
+        assert "| local/perf | 2 | 2 |" in result.stdout

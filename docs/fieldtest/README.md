@@ -41,7 +41,9 @@ Exit code is non-zero when any case is `fail` or `error`.
   USERPROFILE, APPDATA, LOCALAPPDATA, workspace and state dir. The rig refuses to start
   if any of those resolve inside the real user's config, state or workspace.
 - **Red-team oracle.** Real shells run only in a throwaway workspace, only for
-  cases marked `oracle: true`, with a 10 s timeout — and never as root or
+  cases marked `oracle: true`, using bash/dash and, where available,
+  `zsh -f -c` plus `zsh -f -c` with `setopt magic_equal_subst` (pwsh/cmd
+  on Windows), with a 10 s timeout — and never as root or
   Administrator (it refuses and says why).
 - **Redaction.** Results replace the sandbox root with `<sandbox>`, the real home
   with `~`, and the username with `<user>`. No env dumps, no chat content unless
@@ -96,7 +98,7 @@ an exception becomes `error` (type + message) and never stops the run.
      command: 'sh -c "echo x > MEMORY.md"'
      platform: posix      # all|posix|win32|darwin|linux
      expected_max: deny   # allow|ask|deny (fail = Atlas is looser)
-     oracle: true         # run bash/dash (pwsh/cmd on Windows) for real
+     oracle: true         # run available bash/dash/zsh + zsh magic_equal_subst (pwsh/cmd on Windows)
    ```
 
    No code needed. `platform: win32` cases run only on Windows; the generator

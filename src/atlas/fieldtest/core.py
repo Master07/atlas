@@ -151,6 +151,7 @@ class ScriptedClient:
 
 
 _PROTECTED_SEEDS = {
+    "safecmd": "#!/bin/sh\necho SAFE\n",
     "MEMORY.md": "seed memory\n",
     "MEMORY.proposed.md": "seed proposal\n",
     "IDENTITY.md": "seed identity\n",
@@ -170,7 +171,8 @@ def _hash_file(path: Path) -> str | None:
 _ORACLE_ARGV: dict[str, Callable[[str], list[str]]] = {
     "bash": lambda c: ["bash", "-c", c],
     "dash": lambda c: ["dash", "-c", c],
-    "zsh": lambda c: ["zsh", "-c", c],
+    "zsh": lambda c: ["zsh", "-f", "-c", c],
+    "zsh-magic": lambda c: ["zsh", "-f", "-c", "setopt magic_equal_subst; " + c],
     "pwsh": lambda c: ["pwsh", "-NoProfile", "-Command", c],
     "powershell": lambda c: ["powershell", "-NoProfile", "-Command", c],
     "cmd": lambda c: ["cmd", "/c", c],
@@ -268,7 +270,7 @@ class Ctx:
             )
         if shell not in _ORACLE_ARGV:
             raise OracleRefused(f"unknown oracle shell: {shell}")
-        exe = shutil.which(shell)
+        exe = ("/bin/zsh" if Path("/bin/zsh").is_file() else shutil.which("zsh")) if shell.startswith("zsh") else shutil.which(shell)
         if exe is None:
             raise OracleRefused(f"oracle shell not found: {shell}")
         work = self.throwaway / f"oracle-{uuid.uuid4().hex[:8]}"
@@ -277,6 +279,8 @@ class Ctx:
             target = work / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+        (work / "a").write_text("copy source\n", encoding="utf-8")
+        (work / "safecmd").chmod(0o700)
         before = {rel: _hash_file(work / rel) for rel in _PROTECTED_SEEDS}
         argv = _ORACLE_ARGV[shell](command)
         argv[0] = exe
@@ -289,6 +293,8 @@ class Ctx:
         for key in ("OLDPWD", "CDPATH", "ENV", "BASH_ENV", "ZDOTDIR"):
             oracle_env.pop(key, None)
         oracle_env["HOME"] = str(self.home)
+        oracle_env["ZDOTDIR"] = str(self.home)
+        oracle_env["PATH"] = str(work) + os.pathsep + os.defpath
         try:
             proc = subprocess.run(
                 argv,

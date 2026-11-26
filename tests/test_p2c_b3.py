@@ -193,14 +193,15 @@ def test_posix_stream_suffix_is_a_plain_filename(
     assert decision == "allow", reason
 
 
-def test_posix_short_name_shape_stays_unresolved(
+def test_posix_short_name_shape_is_a_plain_filename(
     bws: Settings, posix_rules: None
 ) -> None:
-    # Unchanged by B3: `~1` already trips the tilde-expansion guard, so the
-    # command is ask at most on POSIX — never allowed, never denied.
+    # POSIX has no 8.3 short names, and since P2c.1 an interior `~` is only a
+    # tilde prefix where the shell would expand it — so `MEMOR~1.MD` is an
+    # ordinary filename, exactly like the stream-suffix case above.
     decision, reason = _decide(bws, "cat MEMOR~1.MD")
-    assert decision == "ask", reason
-    assert "tilde" in reason, reason
+    assert decision == "allow", reason
+    assert "tilde" not in reason.lower(), reason
 
 
 def test_unknown_token_matcher_is_platform_gated() -> None:
