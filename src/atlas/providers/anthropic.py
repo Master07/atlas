@@ -9,10 +9,11 @@ from .errors import (
     ModelError,
     build_message,
     category_for_status,
+    extract_error_fields,
     extract_message,
-    looks_like_temperature_rejection,
     mark_temperature_unsupported,
     sanitize,
+    temperature_rejected,
     temperature_unsupported,
 )
 
@@ -117,12 +118,7 @@ class AnthropicClient:
         try:
             return self._send(payload)
         except ModelError as exc:
-            if (
-                include_temperature
-                and self.temperature is not None
-                and exc.category == "invalid_request"
-                and looks_like_temperature_rejection(exc.detail)
-            ):
+            if include_temperature and self.temperature is not None and exc.retry_without_temperature:
                 mark_temperature_unsupported(self.base_url, self.model)
                 print(
                     f"atlas: {self.model} rejected the temperature setting; retrying without it",
@@ -150,11 +146,15 @@ class AnthropicClient:
         if resp.status_code >= 400:
             category = category_for_status(resp.status_code)
             detail = extract_message(resp)
+            fields = extract_error_fields(resp)
             raise ModelError(
                 category,
                 build_message(category, detail, status=resp.status_code, key_hint=self._key_hint),
                 detail=sanitize(detail),
                 status=resp.status_code,
+                retry_without_temperature=temperature_rejected(
+                    resp.status_code, detail, fields.get("param"), fields.get("code")
+                ),
             )
 
         data = resp.json()

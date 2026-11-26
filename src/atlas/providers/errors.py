@@ -168,10 +168,20 @@ class ModelError(Exception):
     ``status`` is the real HTTP status (0 when there wasn't one, e.g.
     unreachable) — kept even though ``category`` buckets several statuses
     together, so K3's "never the provider's text outside an actual 400" can
-    still be checked precisely.
+    still be checked precisely. ``retry_without_temperature`` is computed by
+    the client from the raw, untruncated response (K4) — never from this
+    sanitized text — so the F2 retry can be decided precisely.
     """
 
-    def __init__(self, category: str, message: str, detail: str = "", *, status: int = 0) -> None:
+    def __init__(
+        self,
+        category: str,
+        message: str,
+        detail: str = "",
+        *,
+        status: int = 0,
+        retry_without_temperature: bool = False,
+    ) -> None:
         message = sanitize(message)
         detail = sanitize(detail) if detail else ""
         super().__init__(message)
@@ -179,6 +189,7 @@ class ModelError(Exception):
         self.message = message
         self.detail = detail
         self.status = status
+        self.retry_without_temperature = retry_without_temperature
 
 
 def category_for_status(status: int) -> str:
@@ -260,15 +271,69 @@ def build_message(
     return "The model provider had an internal error. Try again in a moment."
 
 
+def extract_error_fields(response) -> dict:
+    """``param``/``code`` from an OpenAI-shaped error body, when present (K4).
+
+    Used only to decide the temperature retry precisely from structured
+    fields instead of display text; never shown to the user.
+    """
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    if isinstance(data, dict):
+        err = data.get("error", data)
+        if isinstance(err, dict):
+            return {"param": err.get("param"), "code": err.get("code")}
+    return {}
+
+
+_TEMP_REJECT_MARKERS = (
+    "unsupported",
+    "not support",
+    "doesn't support",
+    "does not support",
+    "isn't supported",
+    "is not supported",
+    "only the default",
+)
+
+
 def looks_like_temperature_rejection(detail: str) -> bool:
-    """Whether a 400's own message says ``temperature`` specifically isn't supported (F2)."""
-    lowered = detail.lower()
-    if "temperature" not in lowered:
+    """Whether the diagnostic specifically says temperature is unsupported (K4).
+
+    Deliberately narrow: a 400 that merely *mentions* temperature in passing
+    (e.g. "Invalid top_p; temperature is 0.7") must not match — only text
+    that says, near the word, that it specifically isn't supported. Checked
+    as a window around "temperature" rather than a fixed word order, so it
+    catches both "unsupported value: 'temperature' ..." (OpenAI) and
+    "temperature: unsupported value, ..." (an OpenAI-compatible server that
+    puts the field name first).
+    """
+    lowered = (detail or "").lower()
+    idx = lowered.find("temperature")
+    if idx == -1:
         return False
-    return any(
-        phrase in lowered
-        for phrase in ("unsupported", "not support", "does not support", "only the default", "invalid")
-    )
+    window = lowered[max(0, idx - 40) : idx + 60]
+    return any(marker in window for marker in _TEMP_REJECT_MARKERS)
+
+
+def temperature_rejected(status: int, detail: str, param: str | None, code: str | None) -> bool:
+    """Whether to retry once without temperature (K4).
+
+    Retries only on an actual HTTP 400, preferring the provider's structured
+    fields (OpenAI's ``error.param``/``error.code``) over its display text,
+    and never the truncated/sanitized text shown to the user. A 422, or a
+    400 that merely mentions temperature for an unrelated reason (e.g. a
+    top_p error that happens to echo the temperature value), never retries.
+    """
+    if status != 400:
+        return False
+    if param == "temperature":
+        return True
+    if code and "temperature" in str(code).lower():
+        return True
+    return looks_like_temperature_rejection(detail or "")
 
 
 # F2: "remember that for the rest of the process". Module-level, keyed by the

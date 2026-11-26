@@ -165,6 +165,72 @@ def test_rejected_for_another_reason_gets_f1_error_with_no_retry_loop(
         server.stop()
 
 
+# ---------------------------------------------------------------------------
+# K4: the retry is precise — HTTP 400 whose diagnostic *specifically* says
+# temperature is unsupported, using structured fields over display text.
+# ---------------------------------------------------------------------------
+
+TEMP_422_OPENAI = {
+    "error": {"message": "Unsupported value: 'temperature' is not supported with this model."}
+}
+TOP_P_MENTIONS_TEMPERATURE_OPENAI = {
+    "error": {"message": "Invalid top_p; temperature is 0.7", "param": "top_p"}
+}
+TEMP_REJECTED_WITH_PARAM_OPENAI = {
+    "error": {"message": "Unsupported value: 'temperature' is not supported.", "param": "temperature"}
+}
+
+
+@pytest.mark.parametrize("factory,ok_body,temp_rejected,other_400", CASES)
+def test_k4_422_never_retries_even_with_the_same_wording(
+    factory, ok_body, temp_rejected, other_400
+) -> None:
+    # The exact 400 wording that *does* retry, but returned as a 422: must
+    # not retry — the status, not just the text, decides.
+    server = _SequencedServer([(422, TEMP_422_OPENAI)])
+    try:
+        client = factory(server.base_url, temperature=0.7)
+        with pytest.raises(ModelError) as info:
+            client.chat([{"role": "user", "content": "hi"}], [])
+        assert info.value.status == 422
+        assert len(server.requests) == 1
+        assert server.requests[0]["temperature"] == 0.7
+    finally:
+        server.stop()
+
+
+def test_k4_400_mentioning_temperature_for_an_unrelated_reason_never_retries(capsys) -> None:
+    # "Invalid top_p; temperature is 0.7": temperature is merely mentioned,
+    # not the thing rejected — and OpenAI's own structured param says top_p.
+    server = _SequencedServer([(400, TOP_P_MENTIONS_TEMPERATURE_OPENAI)])
+    try:
+        client = openai_client(server.base_url, temperature=0.7)
+        with pytest.raises(ModelError) as info:
+            client.chat([{"role": "user", "content": "hi"}], [])
+        assert info.value.status == 400
+        assert not info.value.retry_without_temperature
+        assert len(server.requests) == 1
+        assert server.requests[0]["temperature"] == 0.7
+        assert "rejected the temperature setting" not in capsys.readouterr().err
+    finally:
+        server.stop()
+
+
+def test_k4_real_400_with_structured_param_retries_exactly_once() -> None:
+    # OpenAI's own structured error.param == "temperature" — decided from
+    # that field, never from the (possibly truncated) display text.
+    server = _SequencedServer([(400, TEMP_REJECTED_WITH_PARAM_OPENAI), (200, OK_OPENAI)])
+    try:
+        client = openai_client(server.base_url, temperature=0.7)
+        response = client.chat([{"role": "user", "content": "hi"}], [])
+        assert response.text == "ok"
+        assert len(server.requests) == 2
+        assert server.requests[0]["temperature"] == 0.7
+        assert "temperature" not in server.requests[1]
+    finally:
+        server.stop()
+
+
 def test_config_default_temperature_is_none(tmp_path) -> None:
     settings = Settings(workspace=tmp_path, state_dir=tmp_path / "state")
     assert settings.temperature is None
