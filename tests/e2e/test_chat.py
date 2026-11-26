@@ -148,3 +148,18 @@ def test_busy_conflict_and_disabled_composer(page, cockpit, login, expected_http
     page.get_by_role('button', name='Send', exact=True).click()
     expect(page.get_by_role('alert')).to_contain_text('This session is busy')
     gate.set()
+
+
+def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
+    from atlas.tools import get_tool
+    seen = []
+    monkeypatch.setattr(get_tool('browser_open'), 'func',
+                        lambda url: (seen.append(url) or 'Stubbed page'))
+    cockpit.script(call('browser_open', url='www.example.com'), 'Opened the stubbed page')
+    login(page)
+    new_session(page, 'Open www.example.com')
+    approval = card(page, 'browser_open')
+    expect(approval.locator('pre').first).to_contain_text('https://www.example.com')
+    approval.get_by_role('button', name='Allow once', exact=True).click()
+    expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')
+    assert seen == ['https://www.example.com']
