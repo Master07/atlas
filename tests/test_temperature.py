@@ -251,6 +251,9 @@ class _TemperatureGatedServer:
         self.requests: list[dict] = []
         lock = threading.Lock()
         requests = self.requests
+        self.first_arrived = [threading.Event(), threading.Event()]
+        self.release_first = [threading.Event(), threading.Event()]
+        arrived, release = self.first_arrived, self.release_first
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802
@@ -259,7 +262,11 @@ class _TemperatureGatedServer:
                 body = json.loads(raw) if raw else {}
                 with lock:
                     requests.append(body)
+                    index = sum("temperature" in r for r in requests) - 1
                 if "temperature" in body:
+                    arrived[index].set()
+                    if not release[index].wait(5):
+                        raise AssertionError("first requests were not released")
                     status, payload = 400, TEMP_REJECTED_OPENAI
                 else:
                     status, payload = 200, OK_OPENAI
@@ -273,7 +280,7 @@ class _TemperatureGatedServer:
             def log_message(self, *_a) -> None:
                 pass
 
-        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -283,6 +290,8 @@ class _TemperatureGatedServer:
         return f"http://{host}:{port}/v1"
 
     def stop(self) -> None:
+        for event in self.release_first:
+            event.set()
         self.server.shutdown()
         self.thread.join(5)
 
@@ -290,13 +299,11 @@ class _TemperatureGatedServer:
 def test_k7_two_concurrent_sessions_warn_exactly_once(capsys) -> None:
     server = _TemperatureGatedServer()
     try:
-        barrier = threading.Barrier(2)
         results: list[str] = []
         errors: list[BaseException] = []
 
         def worker() -> None:
             client = openai_client(server.base_url, temperature=0.7)
-            barrier.wait(timeout=5)  # maximize the chance both race together
             try:
                 response = client.chat([{"role": "user", "content": "hi"}], [])
                 results.append(response.text or "")
@@ -306,6 +313,11 @@ def test_k7_two_concurrent_sessions_warn_exactly_once(capsys) -> None:
         threads = [threading.Thread(target=worker) for _ in range(2)]
         for t in threads:
             t.start()
+        assert all(event.wait(5) for event in server.first_arrived)
+        # Neither rejection can reach a client (and flip the cache) yet.
+        assert len(server.requests) == 2
+        for event in server.release_first:
+            event.set()
         for t in threads:
             t.join(10)
 
