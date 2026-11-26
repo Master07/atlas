@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 import typer
 from rich.console import Console
+from rich.segment import Segment
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel as RichPanel
@@ -106,15 +107,36 @@ class SecretSafeConsole(Console):
     _strict = True
 
     def print(self, *objects, **kwargs):
-        return self._guarded(super().print, objects, kwargs)
+        return self._guarded("print", objects, kwargs)
 
     def log(self, *objects, **kwargs):
-        return self._guarded(super().log, objects, kwargs)
+        # The caller is three frames further away: log -> _guarded -> _render.
+        kwargs["_stack_offset"] = kwargs.get("_stack_offset", 1) + 3
+        return self._guarded("log", objects, kwargs)
+
+    def _renderer(self) -> Console:
+        """A private plain console with this one's settings, writing to a string.
+
+        Rendering there (not via self.capture()) leaves this console's buffer, capture,
+        recording, live display and log-time state untouched.
+        """
+        sub = Console(
+            file=io.StringIO(), width=self.width, height=self.height,
+            color_system=self.color_system, force_terminal=self.is_terminal, force_jupyter=False,
+            soft_wrap=self.soft_wrap, tab_size=self.tab_size, markup=self._markup,
+            emoji=self._emoji, emoji_variant=self._emoji_variant, highlight=self._highlight,
+            highlighter=self.highlighter, safe_box=self.safe_box, legacy_windows=False,
+            log_time=self._log_render.show_time, log_path=self._log_render.show_path,
+            log_time_format=self._log_render.time_format,
+            get_datetime=self.get_datetime, get_time=self.get_time,
+        )
+        sub._thread_locals.theme_stack = self._thread_locals.theme_stack
+        return sub
 
     def _render(self, method, objects, kwargs) -> str:
-        with self.capture() as captured:
-            method(*objects, **kwargs)
-        return captured.get()
+        sub = self._renderer()
+        getattr(sub, method)(*objects, **kwargs)
+        return sub.file.getvalue()
 
     def _guarded(self, method, objects, kwargs):
         # Two renders, because each catches what the other can't:
@@ -137,9 +159,11 @@ class SecretSafeConsole(Console):
         if self.legacy_windows:
             # Old Windows consoles can't take raw ANSI codes: print the plain text.
             return super().print(RichText(_ANSI.sub("", masked)), end="", markup=False,
-                                 highlight=False, emoji=False)
-        self.file.write(masked)
-        self.file.flush()
+                                 highlight=False, emoji=False, soft_wrap=True)
+        # Hand the finished text to Rich's own output path, so capture, recording,
+        # locking and broken-pipe handling behave as for any print.
+        with self:
+            self._buffer.append(Segment(masked))
 
 
 class _LenientSecretSafeConsole(SecretSafeConsole):

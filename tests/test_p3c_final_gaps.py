@@ -218,3 +218,59 @@ def test_redacted_record_keeps_its_args_shape():
     text = AccessFormatter("%(message)s", use_colors=False).format(record)
     assert "GET" in text and "200" in text
     _no_window(text)
+
+
+# --- Sixth review: hyperlinks, Rich's output machinery, log metadata -------------------
+
+def test_hyperlink_destination_is_masked():
+    out = io.StringIO()
+    console = cli.SecretSafeConsole(file=out, force_terminal=True, color_system="standard")
+    console.print(Markdown("[click](https://example.invalid/?token=sk-" + "&#100;" * 48 + ")"))
+    _no_window(out.getvalue())
+    assert "click" in out.getvalue() and "\x1b]8;" in out.getvalue()
+
+
+def test_capture_and_recording_still_work():
+    out = io.StringIO()
+    console = cli.SecretSafeConsole(file=out, record=True, width=80)
+    with console.capture() as captured:
+        console.print("hello")
+    assert captured.get() == "hello\n"
+    assert out.getvalue() == ""
+    console.print("world " + SECRET)
+    assert "world" in console.export_text()
+    _no_window(console.export_text() + out.getvalue())
+
+
+def test_capture_keeps_earlier_output_in_the_same_capture():
+    console = cli.SecretSafeConsole(file=io.StringIO(), width=80)
+    with console.capture() as captured:
+        console.print("first")
+        console.print("second " + SECRET)
+    text = captured.get()
+    assert text.startswith("first\nsecond ")
+    _no_window(text)
+
+
+def test_broken_pipe_is_handled_like_rich():
+    class ClosedPipe:
+        def write(self, text):
+            if text:
+                raise BrokenPipeError("closed pipe")
+
+        def flush(self):
+            pass
+
+    with pytest.raises(SystemExit):  # Rich's on_broken_pipe() exits quietly
+        cli.SecretSafeConsole(file=ClosedPipe()).print("hello")
+
+
+def test_log_keeps_timestamp_and_caller():
+    import datetime
+    out = io.StringIO()
+    console = cli.SecretSafeConsole(file=out, width=120,
+                                    get_datetime=lambda: datetime.datetime(2026, 1, 2, 3, 4, 5))
+    console.log("hello")
+    text = out.getvalue()
+    assert "[03:04:05]" in text
+    assert "test_p3c_final_gaps.py" in text

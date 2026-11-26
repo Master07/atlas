@@ -356,6 +356,14 @@ def mask_rendered(raw: str) -> str:
             at += len(secret)
     for start, end in found:
         spans.extend((i, i + 1) for i in keep[start:end])
+    # OSC payloads (terminal hyperlinks, "\x1b]8;;<url>\x1b\\") are excluded from the views
+    # above, but a URL can carry a secret (Rich decodes "&#100;" entities in Markdown links).
+    for m in _ANSI.finditer(raw):
+        if raw.startswith("\x1b]", m.start()):
+            segment = m.group(0)
+            masked_segment = redact_secrets(segment)
+            spans.extend((m.start() + i, m.start() + i + 1)
+                         for i, (a, b) in enumerate(zip(segment, masked_segment)) if a != b)
     if not spans:
         return raw
     chars = list(raw)
