@@ -117,7 +117,7 @@ _NEXT_CHUNK = re.compile(r"[ \t\r\n]{1,8}([A-Za-z0-9+/_=-]{3,})(?![A-Za-z0-9+/_=
 
 # A JWT: three dot-separated base64url parts, header always "eyJ..." (the
 # base64 of '{"').
-_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 
 # Unlabelled key-like runs, with explicit exceptions for model identifiers.
 _CANDIDATE_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}=*")
@@ -143,7 +143,7 @@ _HTML_VALUE = re.compile(
     rf"""(?i)\bname\s{{0,8}}=\s{{0,8}}["']{_SENSITIVE_NAME}["'][^>]{{0,256}}?"""
     r"""\bvalue\s{0,8}=\s{0,8}(?:"([^"]*)"|'([^']*)')"""
 )
-_USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://[^\s/:@]{1,256}:([^\s@]+)@")
+_USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://([^/\s@]{1,256})@")
 _DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])")
 _WRAPPED_CHUNK = re.compile(r"[A-Za-z0-9+/_=-]{8,}")
 _LEADING_CHUNK = re.compile(r"[ \t]{0,8}([A-Za-z0-9+/_=-]{8,})(?=[ \t]|$)")
