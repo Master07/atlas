@@ -548,3 +548,28 @@ def test_fail_closed_unmodelled_program_outside_asks(bws: Settings) -> None:
 def test_reads_outside_still_allow(bws: Settings, command) -> None:
     decision, reason = _decide(bws, command(_outside_dir(bws)))
     assert decision == "allow", reason
+
+
+def test_fail_closed_glued_flag_value_outside_asks(bws: Settings) -> None:
+    # A glued --flag=/outside value never reaches the path scan; the
+    # fail-closed check still caps an unmodelled program at ask.
+    decision, reason = _decide(
+        bws, f"rclone --log-file={_outside_dir(bws)}/log sync ."
+    )
+    assert decision == "ask", reason
+    assert "unmodelled writes" in reason, reason
+
+
+def test_git_config_value_does_not_hide_repo_dir(bws: Settings) -> None:
+    # `git -c name=value -C OUT init`: -c takes a value, so OUT is still the
+    # repo dir and `init` the subcommand.
+    decision, reason = _decide(
+        bws, f"git -c core.pager=cat -C {_outside_dir(bws)} init"
+    )
+    assert decision == "deny", reason
+    assert "outside allowed roots" in reason, reason
+
+
+def test_git_read_with_config_value_stays_allow(bws: Settings) -> None:
+    decision, reason = _decide(bws, f"git -c x=y -C {_outside_dir(bws)} status")
+    assert decision == "allow", reason

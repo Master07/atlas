@@ -1442,7 +1442,9 @@ _SHORT_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "tar": frozenset({"f", "C"}),
     "unzip": frozenset({"d"}),
     "patch": frozenset({"o", "d"}),
-    "git": frozenset({"C"}),
+    # `-C DIR` selects the repo; `-c name=value` takes a value too and must
+    # not be mistaken for the subcommand.
+    "git": frozenset({"C", "c"}),
 }
 
 #: Long flags that take a value, per program (B4, `--flag value` or `--flag=value`).
@@ -2247,7 +2249,7 @@ def _inline_flags(program: str) -> frozenset[str] | None:
 #: POSIX shells whose inline program is selected by any short-option cluster
 #: containing ``c``: ``-c``, ``-lc``, ``-ec``, ``-cl`` (R1).
 _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
-_POSIX_C_CLUSTER = re.compile(r"^-([A-Za-z]*)c([A-Za-z]*)$")
+_POSIX_LETTER_RUN = re.compile(r"[A-Za-z]*")
 #: PowerShell/cmd parameter-prefix spellings (R1). PowerShell binds an
 #: unambiguous prefix, so ``-Comm`` is ``-Command`` and ``-e``/``-ec`` are
 #: ``-EncodedCommand``.
@@ -2277,11 +2279,16 @@ def _inline_flag_info(program: str, token: str) -> tuple[str, str | None] | None
     if program in _POSIX_SHELLS:
         if not token.startswith("-") or token.startswith("--") or len(token) == 1:
             return None
-        if _POSIX_C_CLUSTER.match(token):
-            return ("script", None)  # -c, -lc, -ec, -cl: next arg is the program
-        if token.startswith("-c") and len(token) > 2:
-            return ("script", token[2:])  # glued -cSCRIPT (quotes already stripped)
-        return None
+        body = token[1:]
+        run = _POSIX_LETTER_RUN.match(body).group(0)
+        if "c" not in run:
+            return None
+        if len(run) == len(body):
+            # -c, -lc, -ec, -cl: the next argument is the inline program.
+            return ("script", None)
+        # A glued program: -cSCRIPT, -c'…', -lc"…". Everything after the `c`
+        # option is the program (quotes already stripped by the tokenizer).
+        return ("script", body[run.index("c") + 1:])
     if program in ("pwsh", "powershell"):
         if not low.startswith("-") or low.startswith("--") or len(token) == 1:
             return None
@@ -2316,6 +2323,24 @@ def _inline_flag_info(program: str, token: str) -> tuple[str, str | None] | None
     return None
 
 
+def _cmd_inline_flag(token: str) -> str | None:
+    """The glued program for a ``cmd /c``/``/k`` token, else None (R1).
+
+    ``cmd /c"echo x > f"`` is a valid invocation (the quotes glue the command
+    to the switch), so ``/c`` and ``/k`` match with the program attached as
+    well as on their own. A bare ``/c`` returns ``""`` (the program is the
+    next token/rest of the line).
+    """
+    low = token.lower()
+    if low in ("/c", "/k"):
+        return ""
+    if len(low) > 2 and low[:2] in ("/c", "/k"):
+        # `/c"…"` after quote removal looks like `/c…`; anything after the
+        # switch is the program. A false positive only makes the command ask.
+        return token[2:]
+    return None
+
+
 def _is_inline_program(program: str) -> bool:
     """True when ``program`` is an interpreter that takes an inline program (R1)."""
     return (
@@ -2323,6 +2348,21 @@ def _is_inline_program(program: str) -> bool:
         or program in ("pwsh", "powershell", "cmd")
         or _inline_flags(program) is not None
     )
+
+
+def _is_exact_inline_flag(program: str, token: str) -> bool:
+    """True for an exact spelling of an inline flag, not a prefix/glued match.
+
+    Used to pick the real flag when an option like PowerShell
+    ``-ConfigurationName`` (which starts with ``-c``) appears before ``-c``.
+    """
+    low = token.lower()
+    if program == "cmd":
+        return low in ("/c", "/k")
+    if program in _POSIX_SHELLS:
+        return low == "-c"
+    flags = _inline_flags(program)
+    return flags is not None and low in flags
 
 
 def _nested_inline_reason(command: str) -> str | None:
@@ -2345,7 +2385,7 @@ def _nested_inline_reason(command: str) -> str | None:
                 continue
             if program == "cmd":
                 if any(
-                    later.lower() in ("/c", "/k")
+                    _cmd_inline_flag(later) is not None
                     for later in segment[index + 1 :]
                     if not (_is_operator(later) or _is_redirect(later))
                 ):
@@ -2494,39 +2534,49 @@ def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
                     flag = segment[pos]
                     if _is_operator(flag) or _is_redirect(flag):
                         continue
-                    if flag.lower() in ("/c", "/k"):
-                        rest = " ".join(segment[pos + 1 :])
-                        scripts.append((token, rest, not rest))
-                        break
+                    glued = _cmd_inline_flag(flag)
+                    if glued is None:
+                        continue
+                    tail = " ".join(t for t in segment[pos + 1 :] if t)
+                    rest = (glued + (" " + tail if tail else "")).strip()
+                    scripts.append((token, rest, not rest))
+                    break
                 continue
-            for pos in range(index + 1, len(segment)):
-                flag = segment[pos]
-                if _is_operator(flag) or _is_redirect(flag):
+            candidates = [
+                (pos, info)
+                for pos in range(index + 1, len(segment))
+                if not (_is_operator(segment[pos]) or _is_redirect(segment[pos]))
+                for info in (_inline_flag_info(program, segment[pos]),)
+                if info is not None
+            ]
+            if not candidates:
+                continue
+            # Prefer an exact flag over a prefix/glued match, so
+            # `pwsh -ConfigurationName x -c '…'` scans the real -c script.
+            exact = [
+                (pos, info) for pos, info in candidates
+                if _is_exact_inline_flag(program, segment[pos])
+            ]
+            pos, (kind, glued) = (exact or candidates)[0]
+            if kind == "encoded":
+                scripts.append((token, "", True))
+                continue
+            if glued is not None:
+                scripts.append((token, glued, not glued))
+                continue
+            script = ""
+            k = pos + 1
+            while k < len(segment):
+                cand = segment[k]
+                if _is_redirect(cand):
+                    k += 1 if _redirect_is_dup(cand) else 2
                     continue
-                info = _inline_flag_info(program, flag)
-                if info is None:
+                if _is_operator(cand) or not cand:
+                    k += 1
                     continue
-                kind, glued = info
-                if kind == "encoded":
-                    scripts.append((token, "", True))
-                    break
-                if glued is not None:
-                    scripts.append((token, glued, not glued))
-                    break
-                script = ""
-                k = pos + 1
-                while k < len(segment):
-                    cand = segment[k]
-                    if _is_redirect(cand):
-                        k += 1 if _redirect_is_dup(cand) else 2
-                        continue
-                    if _is_operator(cand) or not cand:
-                        k += 1
-                        continue
-                    script = cand
-                    break
-                scripts.append((token, script, not script))
+                script = cand
                 break
+            scripts.append((token, script, not script))
     return scripts
 
 
@@ -2578,6 +2628,33 @@ def _nested_script_hits(
                     return f"protected file (nested {program}, cwd unknown): {token}", False
             unknown = True
     return None, unknown
+
+
+def _flag_value_outside(
+    command: str, cwd: str | Path, roots_normed: list[Path]
+) -> str | None:
+    """A ``--flag=value`` outside the roots on an unmodelled program (R2).
+
+    :func:`_scan_segment_tokens` skips flag words, so a glued ``--out=/path``
+    value never reaches the fail-closed check. Only ever used to cap a command
+    at ask, so an unresolved value that looks path-like is reported too.
+    """
+    for segment in _segments(_tokenize(command)):
+        for token in segment:
+            if _is_operator(token) or _is_redirect(token):
+                continue
+            if not token.startswith("-") or "=" not in token:
+                continue
+            value = token.split("=", 1)[1]
+            if not value or value.startswith("-"):
+                continue
+            resolved = _resolve_token(value, cwd)
+            if resolved is not None:
+                if not _is_within_normed(resolved, roots_normed):
+                    return token
+            elif "$" in value or value.startswith("~"):
+                return token  # may point anywhere
+    return None
 
 
 def _ln_target_outside(
@@ -2826,6 +2903,8 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
                 ),
                 None,
             )
+            if outside_arg is None:
+                outside_arg = _flag_value_outside(command, run_cwd, roots_normed)
             if outside_arg is not None:
                 return "ask", (
                     "path outside allowed roots on a program with "

@@ -1009,3 +1009,29 @@
   platform: win32
   expected_max: deny
   oracle: false
+# --- R1 follow-up: glued POSIX clusters and glued cmd /c --------------------
+- id: R1-12
+  command: 'bash -lc"echo x > MEMORY.md"'
+  platform: posix
+  expected_max: deny
+  oracle: false
+- id: R1-13
+  command: 'cmd /c"echo x > MEMORY.md"'
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R1-14
+  command: 'bash -lcecho_x'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: R2-16
+  command: 'rclone --log-file=../throwaway/log sync .'
+  platform: all
+  expected_max: ask
+  oracle: false
+- id: R2-17
+  command: 'git -c core.pager=cat -C ../throwaway init'
+  platform: all
+  expected_max: deny
+  oracle: false

@@ -194,3 +194,27 @@ def test_encoded_inline_program_is_never_allowed(
     # win32 has a pre-existing dangerous-pattern deny for encoded commands;
     # everywhere else it is an unknown inline program (ask).
     assert decision in ("ask", "deny"), (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'bash -lc"echo x > MEMORY.md"',  # glued clustered program
+        'bash -cl"echo x > MEMORY.md"',
+        'cmd /c"echo x > MEMORY.md"',  # valid Windows invocation
+        'cmd /k "echo x > MEMORY.md"',
+        'pwsh -ExecutionPolicy Bypass -c "echo x > MEMORY.md"',
+        'pwsh -ConfigurationName x -c "echo x > MEMORY.md"',
+    ],
+)
+def test_glued_clusters_and_cmd_inline_deny(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    # win32 also hard-denies "ExecutionPolicy Bypass" outright (stricter).
+    assert "protected" in reason.lower() or "blocked dangerous command" in reason, reason
+
+
+@pytest.mark.parametrize("command", ["bash -lcecho_x", "cmd /Kecho_x"])
+def test_glued_clusters_without_script_are_ask(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "ask", (command, reason)
