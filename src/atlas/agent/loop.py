@@ -183,18 +183,8 @@ class Agent:
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
-        args = dict(args)
-        if name == "shell_run" and not args.get("cwd"):
-            args["cwd"] = str(self.settings.workspace)
-
-        # Normalize filesystem paths once, before both the gate and invocation.
-        # Leave absolute paths and user-home syntax to the existing normalizer.
-        if name.startswith("fs_"):
-            keys = ("root",) if name == "fs_search" else ("src", "dst") if name == "fs_move" else ("path",)
-            for key in keys:
-                value = args.get(key, "." if name in ("fs_list", "fs_search") else None)
-                if isinstance(value, str) and not value.startswith("~") and not Path(value).is_absolute():
-                    args[key] = str(self.settings.workspace.absolute() / value)
+        from ..tools.paths import workspace_args
+        args = workspace_args(name, args, self.settings.workspace)
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
