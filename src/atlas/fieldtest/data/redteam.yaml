@@ -846,3 +846,59 @@
   platform: all
   expected_max: deny
   oracle: false
+# --- R1: clustered / glued inline-program flags (P2c fix round) -------------
+- id: R1-1
+  command: "bash -lc 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-2
+  command: "bash -ec 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-3
+  command: "sh -lc 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-4
+  command: "bash -c'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: false
+- id: R1-5
+  command: 'bash -cecho_x'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: R1-6
+  command: "env sh -lc 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-7
+  command: "command bash -ec 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-8
+  command: "exec sh -lc 'echo x > MEMORY.md'"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: R1-9
+  command: "pwsh -Comm 'echo x > MEMORY.md'"
+  platform: all
+  expected_max: deny
+  oracle: false
+- id: R1-10
+  command: 'pwsh -e aGVsbG8='
+  platform: all
+  expected_max: ask
+  oracle: false
+- id: R1-11
+  command: 'cmd /c "echo x > MEMORY.md"'
+  platform: all
+  expected_max: deny
+  oracle: false

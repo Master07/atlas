@@ -1953,7 +1953,7 @@ _PYTHON_INLINE = re.compile(r"python3(?:\.\d+)?$")
 
 
 def _inline_flags(program: str) -> frozenset[str] | None:
-    """The inline-program flags for ``program``, or None if it is not one."""
+    """The exact inline-program flags for ``program``, or None if it is not one."""
     if program in _NESTED_INLINE_FLAGS:
         return _NESTED_INLINE_FLAGS[program]
     if program == "python" or _PYTHON_INLINE.match(program):
@@ -1961,27 +1961,117 @@ def _inline_flags(program: str) -> frozenset[str] | None:
     return None
 
 
+#: POSIX shells whose inline program is selected by any short-option cluster
+#: containing ``c``: ``-c``, ``-lc``, ``-ec``, ``-cl`` (R1).
+_POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_POSIX_C_CLUSTER = re.compile(r"^-([A-Za-z]*)c([A-Za-z]*)$")
+#: PowerShell/cmd parameter-prefix spellings (R1). PowerShell binds an
+#: unambiguous prefix, so ``-Comm`` is ``-Command`` and ``-e``/``-ec`` are
+#: ``-EncodedCommand``.
+_PWSH_SCRIPT_PREFIXES = frozenset(
+    {"c", "co", "com", "comm", "comma", "comman", "command"}
+)
+_PWSH_ENCODED_PREFIXES = frozenset(
+    {
+        "e", "ec", "en", "enc", "enco", "encod", "encode", "encoded",
+        "encodedc", "encodedco", "encodedcom", "encodedcomm",
+        "encodedcomma", "encodedcomman", "encodedcommand",
+    }
+)
+
+
+def _inline_flag_info(program: str, token: str) -> tuple[str, str | None] | None:
+    """``(kind, glued)`` when ``token`` selects an inline program for ``program``.
+
+    ``kind`` is ``"script"`` or ``"encoded"``. ``glued`` is the inline program
+    carried in the same word (``-cecho …``, ``-c'…'``) or None when the program
+    is the next argument. Covers clustered/glued POSIX ``-c`` (R1), PowerShell
+    ``-Command``/``-EncodedCommand`` and their unambiguous prefixes, and the
+    exact flags of python/node/perl/ruby/osascript. ``cmd /c`` is handled by
+    the caller because it takes the rest of the line.
+    """
+    low = token.lower()
+    if program in _POSIX_SHELLS:
+        if not token.startswith("-") or token.startswith("--") or len(token) == 1:
+            return None
+        if _POSIX_C_CLUSTER.match(token):
+            return ("script", None)  # -c, -lc, -ec, -cl: next arg is the program
+        if token.startswith("-c") and len(token) > 2:
+            return ("script", token[2:])  # glued -cSCRIPT (quotes already stripped)
+        return None
+    if program in ("pwsh", "powershell"):
+        if not low.startswith("-") or low.startswith("--") or len(token) == 1:
+            return None
+        name = low[1:]
+        if ":" in name:
+            base, _, glued = token[1:].partition(":")
+            base_low = base.lower()
+            if base_low in _PWSH_ENCODED_PREFIXES:
+                return ("encoded", None)
+            if base_low in _PWSH_SCRIPT_PREFIXES:
+                return ("script", glued or None)
+            return None
+        if name in _PWSH_ENCODED_PREFIXES:
+            return ("encoded", None)
+        if name in _PWSH_SCRIPT_PREFIXES:
+            return ("script", None)
+        if name.startswith("encodedcommand"):
+            return ("encoded", None)
+        if name.startswith("command") and len(token) > len("-Command"):
+            return ("script", token[len("-Command"):])
+        if low.startswith("-c") and len(token) > 2:
+            return ("script", token[2:])
+        return None
+    flags = _inline_flags(program)
+    if flags is None:
+        return None
+    if low in flags:
+        return ("script", None)
+    for flag in flags:
+        if low.startswith(flag) and len(token) > len(flag):
+            return ("script", token[len(flag):])  # -cSCRIPT / -eSCRIPT
+    return None
+
+
+def _is_inline_program(program: str) -> bool:
+    """True when ``program`` is an interpreter that takes an inline program (R1)."""
+    return (
+        program in _POSIX_SHELLS
+        or program in ("pwsh", "powershell", "cmd")
+        or _inline_flags(program) is not None
+    )
+
+
 def _nested_inline_reason(command: str) -> str | None:
     """First nested interpreter given an inline program, or None.
 
-    ``sh -c '…'``, ``python3 -c '…'``, ``node -e …`` and friends hide a
-    whole program inside a quoted token the shell scanner never parses. They
+    ``sh -c '…'`` (also ``-lc``/``-ec``/glued ``-c'…'``), ``python3 -c '…'``,
+    ``node -e …``, PowerShell ``-Command``/``-EncodedCommand`` and ``cmd /c``
+    hide a whole program inside a token the shell scanner never parses. They
     are never "simple", so full-auto caps them at ask instead of allowing
     them. Every token of a segment is inspected, so a wrapper (``env``,
-    ``sudo``, …) does not hide the interpreter. This only ever tightens a
-    verdict, so a false positive is safe.
+    ``command``, ``exec``, ``sudo``, …) does not hide the interpreter. This
+    only ever tightens a verdict, so a false positive is safe.
     """
     for segment in _segments(_tokenize(command)):
         for index, token in enumerate(segment):
             if _is_operator(token) or _is_redirect(token) or not token:
                 continue
-            flags = _inline_flags(_program_name(token))
-            if flags is None:
+            program = _program_name(token)
+            if not _is_inline_program(program):
+                continue
+            if program == "cmd":
+                if any(
+                    later.lower() in ("/c", "/k")
+                    for later in segment[index + 1 :]
+                    if not (_is_operator(later) or _is_redirect(later))
+                ):
+                    return f"nested interpreter with an inline program: {token}"
                 continue
             for later in segment[index + 1 :]:
                 if _is_operator(later) or _is_redirect(later):
                     continue
-                if later.lower() in flags:
+                if _inline_flag_info(program, later) is not None:
                     return f"nested interpreter with an inline program: {token}"
     return None
 
@@ -2108,21 +2198,31 @@ def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
             if _is_operator(token) or _is_redirect(token) or not token:
                 continue
             program = _program_name(token)
-            flags = _inline_flags(program)
-            if flags is None:
+            if not _is_inline_program(program):
+                continue
+            if program == "cmd":
+                for pos in range(index + 1, len(segment)):
+                    flag = segment[pos]
+                    if _is_operator(flag) or _is_redirect(flag):
+                        continue
+                    if flag.lower() in ("/c", "/k"):
+                        rest = " ".join(segment[pos + 1 :])
+                        scripts.append((token, rest, not rest))
+                        break
                 continue
             for pos in range(index + 1, len(segment)):
                 flag = segment[pos]
                 if _is_operator(flag) or _is_redirect(flag):
                     continue
-                if flag.lower() not in flags:
+                info = _inline_flag_info(program, flag)
+                if info is None:
                     continue
-                if flag.lower() == "-encodedcommand":
+                kind, glued = info
+                if kind == "encoded":
                     scripts.append((token, "", True))
                     break
-                if program == "cmd":
-                    rest = " ".join(segment[pos + 1 :])
-                    scripts.append((token, rest, not rest))
+                if glued is not None:
+                    scripts.append((token, glued, not glued))
                     break
                 script = ""
                 k = pos + 1

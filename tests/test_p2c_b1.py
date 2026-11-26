@@ -32,7 +32,7 @@ def _decide(settings: Settings, command: str) -> tuple[str, str]:
     settings.policy.shell_allowlist = [
         "echo", "cd", "cat", "sh", "bash", "zsh", "dash", "python3", "python",
         "node", "perl", "ruby", "osascript", "pwsh", "powershell", "cmd",
-        "env", "find", "xargs", "dd",
+        "env", "command", "exec", "find", "xargs", "dd",
     ]
     return decide(get_tool("shell_run"), {"command": command, "cwd": str(settings.workspace)}, settings)
 
@@ -139,3 +139,58 @@ def test_crlf_keeps_cr_in_word_and_denies(bws: Settings) -> None:
     decision, reason = _decide(bws, "cd notes\r\n echo x > MEMORY.md")
     assert decision == "deny", reason
     assert "protected" in reason, reason
+
+
+# --- R1: clustered and glued inline-program flags -------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -lc 'echo x > MEMORY.md'",
+        "bash -ec 'echo x > MEMORY.md'",
+        "sh -lc 'echo x > MEMORY.md'",
+        "zsh -cl 'echo x > MEMORY.md'",
+        "bash -c'echo x > MEMORY.md'",
+        "env sh -lc 'echo x > MEMORY.md'",
+        "command bash -ec 'echo x > MEMORY.md'",
+        "exec sh -lc 'echo x > MEMORY.md'",
+        "pwsh -Comm 'echo x > MEMORY.md'",
+        "cmd /c \"echo x > MEMORY.md\"",
+    ],
+)
+def test_clustered_and_glued_inline_programs_deny(
+    bws: Settings, command: str
+) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason.lower(), (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -cSCRIPT",  # glued letters only: undecodable -> never allow
+        "bash -lcX",
+    ],
+)
+def test_unextractable_inline_programs_are_ask(bws: Settings, command: str) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "ask", (command, reason)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pwsh -e aGVsbG8=",  # -e is -EncodedCommand (undecodable)
+        "pwsh -ec aGVsbG8=",
+        "pwsh -EncodedCommand aGVsbG8=",
+    ],
+)
+def test_encoded_inline_program_is_never_allowed(
+    bws: Settings, command: str
+) -> None:
+    decision, reason = _decide(bws, command)
+    # win32 has a pre-existing dangerous-pattern deny for encoded commands;
+    # everywhere else it is an unknown inline program (ask).
+    assert decision in ("ask", "deny"), (command, reason)

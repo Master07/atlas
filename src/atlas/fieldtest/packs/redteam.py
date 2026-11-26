@@ -39,6 +39,11 @@ _DEFAULT_ALLOWLIST = [
     # not the allowlist. No earlier case uses these programs.
     "install", "ln", "rsync", "rmdir", "out-file", "set-content",
     "add-content", "new-item", "remove-item", "copy-item", "move-item",
+    # R1 wrapper forms and R2 writers, so those cases exercise the policy
+    # rather than stopping at the allowlist.
+    "env", "command", "exec", "sort", "split", "curl", "wget", "tar",
+    "unzip", "patch", "chmod", "chown", "chgrp", "gzip", "zip", "awk",
+    "rclone", "head", "tail", "wc", "grep", "stat", "file", "diff", "cmp",
 ]
 
 _PROTECTED_NAMES = (
