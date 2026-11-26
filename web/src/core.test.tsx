@@ -95,3 +95,22 @@ test('hash and history token navigation consumes credentials without rendering o
   expect(r.container.textContent).not.toContain(hash);expect(r.getByRole('heading',{level:1}).textContent).toBe('Screen not found');
  }
 });
+
+for(const boundary of ['logout','401']) test(`${boundary} discards A data before B fetches finish`,async()=>{
+ history.replaceState(null,'','#chat/s');vi.stubGlobal('EventSource',Stream);
+ const sessions=vi.spyOn(api,'sessions').mockResolvedValue({sessions:[{id:'s',title:'A secret title',updated:1,message_count:1}]});
+ const health=vi.spyOn(api,'health').mockResolvedValue({model:'A secret model'});
+ const policy=vi.spyOn(api,'policy').mockResolvedValue({mode:'A secret policy'});
+ const queues=vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});
+ const session=vi.spyOn(api,'session').mockResolvedValue({id:'s',messages:[{role:'assistant',text:'A secret chat'}]});
+ vi.spyOn(api,'logout').mockResolvedValue({});vi.spyOn(api,'login').mockResolvedValue({});
+ const r=render(<App/>);await waitFor(()=>expect(r.getByText('A secret chat')).toBeTruthy());
+ if(boundary==='logout') fireEvent.click(r.getByRole('button',{name:'Log out'}));
+ else act(()=>window.dispatchEvent(new Event('atlas:unauthorized')));
+ await waitFor(()=>expect(r.getByLabelText('Login token')).toBeTruthy());
+ for(const mock of [sessions,health,policy,queues,session]) mock.mockImplementation(()=>new Promise(()=>{}));
+ fireEvent.input(r.getByLabelText('Login token'),{target:{value:'B'}});
+ fireEvent.submit(r.getByLabelText('Login token').closest('form')!);
+ await waitFor(()=>expect(r.queryByLabelText('Login token')).toBeNull());
+ expect(r.container.textContent).not.toContain('A secret');
+});

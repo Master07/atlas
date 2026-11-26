@@ -10,7 +10,30 @@ import type {Approval,Data,Session,Queues,Message} from './types';
 export const text=(v:unknown):string=>typeof v==='string'?v:JSON.stringify(v,null,2)??'—';
 export const views=['chat','approvals','history','skills','schedules','memory','audit','settings'];
 export function App(){
- const [auth,setAuth]=useState(true),[error,setError]=useState('');
+ const [auth,setAuth]=useState(true);
+ useEffect(()=>{
+  const unauthorized=()=>setAuth(false);
+  const credential=()=>{
+   if(!new URLSearchParams(location.hash.slice(1)).has('token'))return;
+   const login=consumeFragment();setAuth(false);
+   void login.then(()=>setAuth(true)).catch(()=>setAuth(false));
+  };
+  window.addEventListener('atlas:unauthorized',unauthorized);
+  window.addEventListener('hashchange',credential);
+  window.addEventListener('popstate',credential);
+  return()=>{
+   window.removeEventListener('atlas:unauthorized',unauthorized);
+   window.removeEventListener('hashchange',credential);
+   window.removeEventListener('popstate',credential);
+  };
+ },[]);
+ return auth?<Cockpit onUnauthorized={()=>setAuth(false)}/>:<Login onLogin={()=>setAuth(true)}/>;
+}
+
+function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
+ const auth=true;
+ const setAuth=(value:boolean)=>{if(!value)onUnauthorized()};
+ const [error,setError]=useState('');
  const [route,setRoute]=useState(location.hash.includes('token=')?'chat':location.hash.slice(1)||'chat');
  const [sessions,setSessions]=useState<Session[]>([]);
  const [queues,setQueues]=useState<Queues>({live:[],jobs:[],memory:[]});
@@ -31,8 +54,7 @@ export function App(){
  useEffect(()=>{
   const route=()=>{
    if(new URLSearchParams(location.hash.slice(1)).has('token')){
-    const login=consumeFragment();setRoute('chat');setError('');
-    void login.then(()=>{setAuth(true);reload()}).catch(fail);return;
+    setRoute('chat');setError('');return;
    }
    setRoute(location.hash.slice(1)||'chat');setError('');
   };
