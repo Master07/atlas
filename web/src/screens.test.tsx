@@ -20,3 +20,17 @@ test('memory, audit fields, settings and argument shapes stay text',()=>{
  const {container}=render(<><MemoryBody memory={{text:payload,size:123,proposal_pending:true}}/><AuditTable records={[{ts:1,session_id:payload,surface:payload,tool:payload,verdict:payload,approval:payload,error:payload,args:{x:payload}}]}/><SettingsBody policy={{mode:payload,secrets:{web_token:payload}}} summary={{summary:{x:payload},no_results:false}}/></>);
  expect(container.querySelector('img,script')).toBeNull();expect(container.textContent).toContain(payload);
 });
+
+import {vi} from 'vitest';
+import {waitFor} from '@testing-library/preact';
+import {Skills} from './Skills';
+import {api} from './api';
+afterEach(()=>vi.restoreAllMocks());
+test('skill metadata including validation errors stays literal',async()=>{
+ vi.spyOn(api,'skills').mockResolvedValue({skills:[{name:payload,description:payload,version:1,enabled:false,available:false,reason:payload,triggers:[payload],allowed_tools:[payload],error:payload}]});
+ const r=render(<Skills teach={()=>{}}/>);await waitFor(()=>expect(r.getAllByText(payload).length).toBeGreaterThan(2));expect(r.container.querySelector('img,script')).toBeNull();
+});
+test('stale approval reason is shown inline',async()=>{
+ const {ApiError}=await import('./api');const r=render(<Approvals queues={{live:[],jobs:[{id:'stale',preview:payload}],memory:[]}} decide={async()=>{throw new ApiError(409,'The proposal changed. Review it again.')}}/>);
+ fireEvent.click(r.getByRole('tab',{name:/Jobs/}));fireEvent.click(r.getByRole('button',{name:'Allow'}));await waitFor(()=>expect(r.getByRole('alert').textContent).toContain('The proposal changed. Review it again.'));
+});

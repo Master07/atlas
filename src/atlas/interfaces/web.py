@@ -185,11 +185,15 @@ def build_app(
     @app.get("/assets/{file:path}")
     def asset(file: str):
         import mimetypes
-        root = (WEB_UI / "assets").resolve()
-        if any(c in file for c in ("..", "%", "\\")):
+        if any(c in file for c in ("..", "%", "\\", "\x00")):
             raise HTTPException(404, "not found")
-        path = (root / file).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        try:
+            root = WEB_UI.resolve() / "assets"
+            path = (root / file).resolve()
+            exists = path.is_relative_to(root) and path.is_file()
+        except (OSError, ValueError, RuntimeError):
+            exists = False
+        if not exists:
             raise HTTPException(404, "not found")
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                             headers={"Cache-Control": "public, max-age=31536000, immutable"})

@@ -1,9 +1,10 @@
 import {useState} from 'preact/hooks';
-import type {Queues,Session} from './types';
+import type {Approval,Queues,Session} from './types';
 import {ApprovalCard} from './Chat';
 export function Approvals({queues,decide}:{queues:Queues;decide:(id:string,d:string)=>Promise<unknown>}){
+ const [settled,setSettled]=useState<Record<string,Approval[]>>({});
  const [tab,setTab]=useState<keyof Queues>(location.hash.endsWith('/memory')?'memory':'live');
- return <><div role="tablist" aria-label="Approval queues" class="tabs">{(['live','jobs','memory'] as const).map(t=><button role="tab" aria-selected={tab===t} onClick={()=>{setTab(t);history.replaceState(null,'','#approvals/'+t)}}>{t[0].toUpperCase()+t.slice(1)} <span class="badge">{queues[t].length}</span></button>)}</div><div role="tabpanel" aria-live="polite">{queues[tab].length===0?<p class="empty">No pending {tab} approvals.</p>:queues[tab].map(a=><ApprovalCard key={a.id} approval={a} queue={tab!=='live'} decide={decide}/>)}</div></>;
+ return <><div role="tablist" aria-label="Approval queues" class="tabs">{(['live','jobs','memory'] as const).map(t=><button role="tab" aria-selected={tab===t} onClick={()=>{setTab(t);history.replaceState(null,'','#approvals/'+t)}}>{t[0].toUpperCase()+t.slice(1)} <span class="badge">{queues[t].length}</span></button>)}</div><div role="tabpanel" aria-live="polite">{queues[tab].length===0&&!settled[tab]?.length?<p class="empty">No pending {tab} approvals.</p>:[...queues[tab],...(settled[tab]||[]).filter(a=>!queues[tab].some(q=>q.id===a.id))].map(a=><ApprovalCard key={a.id} approval={a} decision={a.decision as string|undefined} queue={tab!=='live'} decide={async(id,d)=>{await decide(id,d);setSettled(old=>({...old,[tab]:[...(old[tab]||[]),{...a,decision:d}]}))}}/>)}</div></>;
 }
 export function History({sessions,remove}:{sessions:Session[];remove:(id:string)=>Promise<unknown>}){
  const [confirm,setConfirm]=useState(''),[error,setError]=useState('');

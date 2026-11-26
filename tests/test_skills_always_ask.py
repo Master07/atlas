@@ -16,7 +16,6 @@ from atlas.approvals import (
 )
 from atlas.config import Settings
 from atlas.interfaces.telegram import approval_keyboard
-from atlas.interfaces.web import INDEX_HTML
 from atlas.safety.policy import decide
 from atlas.tools import get_tool
 
@@ -129,5 +128,4 @@ def test_web_pending_marks_skill_tools_not_grantable() -> None:
     thread.join(timeout=5)
 
 
-def test_web_ui_only_shows_session_button_when_grantable() -> None:
-    assert "if(a.grantable)" in INDEX_HTML.replace(" ", "")
+# UI grant visibility is exercised behaviorally in web/src/security.test.tsx.

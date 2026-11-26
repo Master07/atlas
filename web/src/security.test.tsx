@@ -25,3 +25,11 @@ test('countdown, initial focus and keyboard choices',async()=>{
  fireEvent.keyDown(container.firstElementChild!,{key:'Enter',ctrlKey:true});expect(decide).toHaveBeenCalledWith('a','allow');
  cleanup();const deny=vi.fn(async()=>{});const r=render(<ApprovalCard approval={{id:'b'}} decide={deny}/>);fireEvent.keyDown(r.container.firstElementChild!,{key:'Escape'});expect(deny).toHaveBeenCalledWith('b','deny');
 });
+
+test('approval expiry disables decisions and reports resolved choice',async()=>{
+ vi.useFakeTimers();vi.setSystemTime(100000);const decide=vi.fn(async()=>{});
+ const {container,rerender}=render(<ApprovalCard approval={{id:'expiry',created_at:100,expires_at:102}} decide={decide}/>);
+ const {act}=await import('@testing-library/preact');await act(async()=>{await vi.advanceTimersByTimeAsync(2000)});
+ expect(container.textContent).toContain('Expired');expect(container.querySelector('button')).toBeNull();
+ rerender(<ApprovalCard approval={{id:'expiry'}} decision="deny" decide={decide}/>);expect(container.textContent).toContain('Decision: Denied');
+});

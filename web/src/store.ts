@@ -1,17 +1,19 @@
 import type {Envelope, Message, ToolEvent, Approval} from './types';
-export interface Live {last:number;reload:number;messages:Record<string,Message[]>;tools:Record<string,ToolEvent[]>;markers:Record<string,string[]>;approvals:Approval[];decisions:Record<string,string>;running:Record<string,boolean>;errors:Record<string,string>}
-export const initial:Live={last:0,reload:0,messages:{},tools:{},markers:{},approvals:[],decisions:{},running:{},errors:{}};
+export interface Live {completed:Approval[];timeline:Record<string,Envelope[]>;last:number;reload:number;messages:Record<string,Message[]>;tools:Record<string,ToolEvent[]>;markers:Record<string,string[]>;approvals:Approval[];decisions:Record<string,string>;running:Record<string,boolean>;errors:Record<string,string>}
+export const initial:Live={completed:[],timeline:{},last:0,reload:0,messages:{},tools:{},markers:{},approvals:[],decisions:{},running:{},errors:{}};
 export function reduce(s:Live,e:Envelope):Live {
+ if(e.kind==='reconnected') return {...initial,reload:s.reload+1};
  if(e.kind==='lagged') return {...s,reload:s.reload+1};
  if(e.id<=s.last)return s;
  const n={...s,last:e.id}, id=e.session_id||'',d=e.data;
+ if(['message','tool_start','skill_start','skill_end'].includes(e.kind))n.timeline={...s.timeline,[id]:[...(s.timeline[id]||[]),e]};
  if(e.kind==='message')n.messages={...s.messages,[id]:[...(s.messages[id]||[]),d as unknown as Message]};
- if(e.kind==='run_started')n.running={...s.running,[id]:true};
+ if(e.kind==='run_started'){n.running={...s.running,[id]:true};n.errors={...s.errors,[id]:''}}
  if(e.kind==='tool_start')n.tools={...s.tools,[id]:[...(s.tools[id]||[]),d as unknown as ToolEvent]};
  if(e.kind==='tool_end')n.tools={...s.tools,[id]:(s.tools[id]||[]).map(t=>t.call_id===d.call_id?{...t,...d}:t)};
  if(e.kind==='skill_start'||e.kind==='skill_end')n.markers={...s.markers,[id]:[...(s.markers[id]||[]),`${e.kind==='skill_start'?'Started':'Finished'} skill · ${d.name}`]};
- if(e.kind==='approval')n.approvals=[...s.approvals.filter(a=>a.id!==d.id),d as unknown as Approval];
- if(e.kind==='approval_resolved'){n.approvals=s.approvals.filter(a=>a.id!==d.id);n.decisions={...s.decisions,[String(d.id)]:String(d.decision)};n.reload=s.reload+1}
+ if(e.kind==='approval'){n.approvals=[...s.approvals.filter(a=>a.id!==d.id),d as unknown as Approval];n.reload=s.reload+1}
+ if(e.kind==='approval_resolved'){n.completed=[...s.completed,...s.approvals.filter(a=>a.id===d.id)];n.approvals=s.approvals.filter(a=>a.id!==d.id);n.decisions={...s.decisions,[String(d.id)]:String(d.decision)};n.reload=s.reload+1}
  if(e.kind==='done'||e.kind==='error'){n.running={...s.running,[id]:false};n.reload=s.reload+1}
  if(e.kind==='error')n.errors={...s.errors,[id]:String(d.error)};
  return n;

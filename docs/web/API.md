@@ -1,6 +1,6 @@
-# Cockpit backend API (P3a)
+# Cockpit API (P3a backend, P3b screens)
 
-The current single-page cockpit remains at `/`. Preact screens and browser tests are P3b/P3c.
+The Preact cockpit is served at `/` from committed Vite build files. Browser tests follow in P3c.
 No endpoint invokes a tool directly or saves a skill. Runs, triggers and skill steps use the
 agent loop and `decide()`. Shell output arrives once, in `tool_end`; incremental output is P4.
 
@@ -14,7 +14,9 @@ The console prints `http://127.0.0.1:<port>/#token=...`. The fragment never reac
 serving. Restart/rotation invalidates all in-memory cookie sessions. With an unavailable keyring,
 a printed ephemeral token is useful only for its running process.
 
-The page POSTs `{token}` to `/api/login`, clears the input and removes the fragment. A successful
+The entry module reads `#token=` once and removes the fragment with `history.replaceState` before
+loading the app or POSTing `{token}` to `/api/login`. Pasted-token inputs are cleared on submit.
+Tokens are never stored in browser storage. A 401 from any API returns to the login screen. A successful
 login returns `{ok:true}` and a random server-side `atlas_session` cookie: HttpOnly,
 SameSite=Strict, Path=/, Secure for HTTPS. Maximum eight sessions; oldest idle sessions are
 evicted. Idle expiry is 12 hours. The cookie never holds the token.
@@ -29,11 +31,17 @@ Cookie-authenticated POST/PUT/PATCH/DELETE and GET `/api/events` require exact O
 Origin. Login requires JSON with the secret token; a form cannot log in. There is no CORS middleware
 and no `Access-Control-Allow-*` header, including on OPTIONS.
 
-Every response has CSP `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'
-'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+Every response has CSP `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'
+data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
 `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. API responses use
-`Cache-Control: no-store`. Inline allowances support the legacy page and its event handlers.
-The unauthenticated page contains no conversation/configuration data.
+`Cache-Control: no-store`. The unauthenticated static build contains no conversation/configuration data.
+There are no inline scripts, styles, event handlers, fonts or remote dependencies in the build.
+
+`/` serves `web_ui/index.html` with `Cache-Control: no-store`. A missing build returns plain-text
+503 with `cd web && npm run build` instructions. `/assets/{file}` serves existing packaged assets
+with their content type and `Cache-Control: public, max-age=31536000, immutable`.
+Traversal (including encoded paths), missing files, directories and symlinks escaping the asset
+folder return 404. Both static routes pass the exact Host boundary and require no authentication.
 
 ## Routes and guards
 
@@ -42,7 +50,8 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 
 | Route | Method | Authentication | Cookie Origin | Result |
 |---|---|---|---|---|
-| `/` | GET | none | no | HTML |
+| `/` | GET | none | no | Built HTML; no-store; 503 if absent |
+| `/assets/{file}` | GET | none | no | Packaged static asset; immutable cache |
 | `/api/login` | POST | token in JSON | no | `{ok}` and cookie |
 | `/api/logout` | POST | Auth | yes | `{ok}`, deletes cookie/server session |
 | `/api/health` | GET | Auth | no | `{ok,provider,model,policy,tools,jobs}` |
