@@ -22,7 +22,7 @@ from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ProviderError, build_client
-from atlas.secrets import get_secret, set_secret, source_of
+from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
@@ -666,20 +666,6 @@ def skills_rollback(
         return
     saved = store.rollback(name, version)
     console.print(f"[green]rolled back[/green] {name} to v{version} (now v{saved})")
-
-
-def _known_secret_names(settings) -> list[str]:
-    names: list[str] = []
-    for spec in PROVIDERS.values():
-        env = spec.get("api_key_env")
-        if env:
-            names.append(env)
-    names.extend([settings.telegram.token_env, settings.web.token_env])
-    ordered: list[str] = []
-    for name in names:
-        if name and name not in ordered:
-            ordered.append(name)
-    return ordered
 
 
 @secrets_app.command("set")

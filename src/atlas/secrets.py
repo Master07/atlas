@@ -70,3 +70,19 @@ def source_of(name: str | None) -> str | None:
     if os.environ.get(name):
         return "env"
     return None
+
+
+def _known_secret_names(settings) -> list[str]:
+    from .providers import PROVIDERS
+
+    names: list[str] = []
+    for spec in PROVIDERS.values():
+        env = spec.get("api_key_env")
+        if env:
+            names.append(env)
+    names.extend([settings.telegram.token_env, settings.web.token_env])
+    ordered: list[str] = []
+    for name in names:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
