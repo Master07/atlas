@@ -72,6 +72,10 @@ class WebGuard:
         api = scope['path'].startswith('/api/')
         if authority not in allowed or len(request.headers.getlist('host')) != 1:
             status = 421
+        elif (api and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}
+              and request.headers.get('origin') is not None
+              and request.headers['origin'] != f"{scope['scheme']}://{authority}"):
+            status = 403
         elif api and scope['path'] != '/api/login':
             authorization = request.headers.get('authorization', '')
             bearer = authorization.startswith('Bearer ') and self.auth.matches(authorization[7:])

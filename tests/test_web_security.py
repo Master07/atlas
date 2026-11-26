@@ -82,3 +82,23 @@ def test_login_never_echoes_token(client, caplog):
         r=client.post('/api/login',json=payload)
         assert 'test-secret' not in r.text
     assert 'test-secret' not in caplog.text
+
+
+@pytest.mark.parametrize("origin,status", [
+    ("https://evil.example", 403), ("null", 403),
+    ("http://127.0.0.1:8765", 200), (None, 200),
+])
+def test_login_origin(client, origin, status):
+    headers = {} if origin is None else {"Origin": origin}
+    response = client.post('/api/login', json={'token': 'test-secret'}, headers=headers)
+    assert response.status_code == status
+    if status == 403:
+        assert 'set-cookie' not in response.headers
+        assert not client.app.state.auth.sessions
+
+
+def test_login_plain_text_foreign_origin(client):
+    response = client.post('/api/login', content='{"token":"test-secret"}',
+                          headers={'Origin': 'https://evil.example', 'Content-Type': 'text/plain'})
+    assert response.status_code == 403
+    assert 'set-cookie' not in response.headers
