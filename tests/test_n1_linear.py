@@ -9,6 +9,7 @@ INPUTS = {
     'userinfo': lambda n: ('a://b:' * (n // 6 + 1))[:n],
     'jwt': lambda n: ('eyJ' + 'a-eyJ' * (n // 5 + 1))[:n],
     'sensitive_kv': lambda n: ('api_key="' + 'a' * n)[:n],
+    'auth_header': lambda n: ('Authorization: ' + 'a' * n)[:n],
     'auth_scheme': lambda n: ('Bearer ' * (n // 7 + 1))[:n],
     'prefixed_key': lambda n: ('sk-' + 'a' * n)[:n],
     'prefix_start_next_chunk': lambda n: ('sk-abc\n' + 'abc\n' * n)[:n],

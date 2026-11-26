@@ -56,8 +56,14 @@ def test_url_query_api_key() -> None:
     assert "https://example.invalid/?api_key=" in out
 
 
-def test_key_split_by_whitespace() -> None:
-    out = sanitize("sk-abc def ghi jkl mno pqr stu vwx yz012345")
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_key_split_by_whitespace(separator) -> None:
+    # N5: only newline wrapping is inferred. An actual registered credential
+    # remains protected verbatim even when its literal value contains spaces.
+    secret = separator.join("sk-abc def ghi jkl mno pqr stu vwx yz012345".split())
+    if separator == " ":
+        register_secret(secret)
+    out = sanitize(secret)
     for chunk in ("abc", "def", "ghi", "jkl", "mno", "pqr", "stu", "vwx", "yz012345"):
         assert chunk not in out
     assert "[redacted]" in out

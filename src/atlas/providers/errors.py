@@ -100,6 +100,9 @@ _SENSITIVE_KV = re.compile(
     rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )
 
+# A plain Authorization header owns its entire line, including legacy chunks.
+_AUTH_HEADER = re.compile(r"(?im)(\bauthorization[ \t]{0,8}:[ \t]{0,8})([^\r\n]+)")
+
 # Authentication values are one token; Basic must look base64 encoded.
 
 _AUTH_SCHEME = re.compile(
@@ -111,9 +114,9 @@ _PREFIXED_KEY = re.compile(
     rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{16,}}"
 )
 _PREFIX_START = re.compile(
-    rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{3,}}"
+    rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})(?:[A-Za-z0-9+/_-]{{16,}}|[A-Za-z0-9+/_-]{{3,15}}(?=[\r\n]))"
 )
-_NEXT_CHUNK = re.compile(r"[ \t\r\n]{1,8}([A-Za-z0-9+/_=-]{3,})(?![A-Za-z0-9+/_=-])")
+_NEXT_CHUNK = re.compile(r"\r?\n[ \t]{0,8}([A-Za-z0-9+/_=-]{3,})(?![A-Za-z0-9+/_=-])")
 
 # A JWT: three dot-separated base64url parts, header always "eyJ..." (the
 # base64 of '{"').
@@ -190,6 +193,7 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
                     if not (_looks_key_like(value) and len(value) >= 8):
                         continue
                 spans.append(m.span(i))
+    spans.extend(m.span(2) for m in _AUTH_HEADER.finditer(text))
     for m in _AUTH_SCHEME.finditer(text):
         spans.append(m.span(2) if m[1] else m.span(4))
         if m[1] and len(m[2]) == 8:
@@ -201,8 +205,6 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
     consumed = 0
     for m in _PREFIX_START.finditer(text):
         if m.start() < consumed:
-            continue
-        if _PREFIXED_KEY.fullmatch(m[0]):
             continue
         pos = m.end()
         while chunk := _NEXT_CHUNK.match(text, pos):
