@@ -127,6 +127,8 @@ def test_newline_after_key_keeps_the_next_word(prose):
     ("sk-abc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx\nyz012345", ["def", "ghi", "yz012345"]),
     ("sk-abcdefgh\n12345678\nijklmnop\n90123456", ["12345678", "ijklmnop", "90123456"]),
     ("Invalid credential api_key=abcd1234\nefgh5678\nijkl9012 for this project", ["efgh5678", "ijkl9012"]),
+    ("Invalid credential sk-abcdefgh\n12345678\nijklmnop\n90123456 for this project",
+     ["12345678", "ijklmnop", "90123456"]),
 ])
 def test_newline_wrapped_keys_are_still_redacted(text, chunks):
     out = sanitize(text)

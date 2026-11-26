@@ -180,7 +180,9 @@ def _continues_key(text: str, chunk: re.Match) -> bool:
     if after in ("", "\n", "\r", '"', "'"):
         return True
     value = chunk[1]
-    return len(value) >= 8 and any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
+    # 8+ characters with a digit: ordinary words don't look like that; key chunks do
+    # (including all-digit ones, "…\n90123456 for this project").
+    return len(value) >= 8 and any(c.isdigit() for c in value)
 
 
 def _secret_spans(text: str) -> list[tuple[int, int]]:
