@@ -6,6 +6,7 @@ import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
+import { timeline } from './timeline';
 import type { Approval, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
@@ -173,12 +174,7 @@ function Cockpit({
     ...live.completed.filter(a => !pending.some(p => p.id === a.id) && !settled.some(p => p.id === a.id))
   ];
   const messages = snapshot.sid === sid ? snapshot.messages : [];
-  // Saved history overlaps the live timeline after a read. Render that suffix once,
-  // using the timeline so tool chips and skill markers keep their original positions.
-  const events = live.timeline[sid] || [];
-  const eventIndexes = new Set(events.filter(e => e.kind === 'message').map(e => e.data.message_index));
-  const firstLive = messages.findIndex(m => m.message_index !== undefined && eventIndexes.has(m.message_index));
-  const history = firstLive < 0 ? messages : messages.slice(0, firstLive);
+  const events = timeline(messages, live.timeline[sid] || []);
   return <div class="shell">
     <aside class={`sidebar ${menu ? 'open' : ''}`}>
       <div class="brand">◉ Atlas <small>COCKPIT</small>
@@ -247,16 +243,12 @@ function Cockpit({
             <p>Start a session to talk with Atlas.</p>
             <button onClick={() => newSession()}>Start a conversation</button>
           </div>}
-          {history.filter(m => !m.call_id || !history.some(p => p.tool_calls?.some(t => t.id === m.call_id)))
-            .map(m => <MessageView
-            message={m}
-            results={history}
-          />)}
           {events.map(e => {
-            if (e.kind === 'message') {
+            if (e.kind === 'saved' || e.kind === 'message') {
               return <MessageView
                 key={e.id}
                 message={e.data as unknown as Message}
+                results={messages}
               />;
             }
             if (e.kind === 'tool_start') {
