@@ -110,9 +110,16 @@ jobs:
             mkdir -p "../results/$dest/$label"
             cp -r "$dir"* "../results/$dest/$label/"
           done
-          # Aggregate the last 14 runs' results and summarize with the rig itself.
+          # R11: aggregate the 14 newest run directories (runs/<date>/<run_id>,
+          # sorted by run id), not the 14 newest results.jsonl files — a run
+          # spans several machines.
           rm -rf aggregate && mkdir -p aggregate
-          find ../results/runs -name results.jsonl -print0 | sort -zr | head -z -n 14 | xargs -0 cat > aggregate/results.jsonl || true
+          find ../results/runs -mindepth 2 -maxdepth 2 -type d | sort -r > all_runs.txt
+          head -n 14 all_runs.txt > newest_runs.txt
+          : > aggregate/results.jsonl
+          while IFS= read -r d; do
+            find "$d" -name results.jsonl -print0 | xargs -0 cat >> aggregate/results.jsonl || true
+          done < newest_runs.txt
           uv run atlas fieldtest report aggregate --json > ../results/summary.json
           uv run atlas fieldtest report aggregate > ../results/summary.md
           cd ../results
