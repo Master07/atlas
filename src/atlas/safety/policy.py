@@ -1127,8 +1127,15 @@ def _scan_segment_tokens(
     targets: list[Path],
     unknown_tokens: list[str],
     win32: bool = False,
+    cwd_unknown: set[str] | None = None,
 ) -> None:
-    """Resolve one segment's path tokens against ``running`` (or mark unknown)."""
+    """Resolve one segment's path tokens against ``running`` (or mark unknown).
+
+    ``cwd_unknown`` records which unknown tokens are unknown only because the
+    running cwd is (a mover with an unresolvable target), so ``decide()`` can
+    word the reason correctly (R9). Tokens that cannot be resolved at all are
+    in ``unknown_tokens`` only.
+    """
     prog_idx = _program_index(segment)
     is_dd = prog_idx is not None and _program_name(segment[prog_idx]) == "dd"
     for token in segment:
@@ -1160,10 +1167,14 @@ def _scan_segment_tokens(
                 continue
             if unknown and not _is_cwd_independent(word):
                 unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
                 continue
             if _substitute_cwd_refs(word, running, prev) is None:
                 # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
                 unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
                 continue
             for candidate in _expand_glob(word, running, prev):
                 path = _resolve_token(candidate, running, prev)
@@ -1276,10 +1287,13 @@ def _apply_mover(
 
 
 #: A per-segment token scanner: ``(segment, running, prev, unknown, targets,
-#: unknown_tokens, win32) -> None``. :func:`_process_clause` runs one over
-#: every clause; the path scan and the B4 write scan each pass their own.
+#: unknown_tokens, win32, cwd_unknown) -> None``. :func:`_process_clause` runs
+#: one over every clause; the path scan and the B4 write scan each pass theirs.
 _SegmentScanner = Callable[
-    [list[str], "str | Path", "str | Path | None", bool, list[Path], list[str], bool],
+    [
+        list[str], "str | Path", "str | Path | None", bool, list[Path],
+        list[str], bool, "set[str] | None",
+    ],
     None,
 ]
 
@@ -1295,6 +1309,7 @@ def _process_clause(
     win32: bool,
     movers: frozenset[str],
     scan: _SegmentScanner = _scan_segment_tokens,
+    cwd_unknown: set[str] | None = None,
 ) -> tuple[str | Path, str | Path | None, bool]:
     """Scan one clause (segments joined by ``|``/``&&``/``||``).
 
@@ -1324,7 +1339,7 @@ def _process_clause(
                 part = clause[p][0]
                 scan(
                     part, snapshot, snapshot_prev, local_unknown, targets,
-                    unknown_tokens, win32,
+                    unknown_tokens, win32, cwd_unknown,
                 )
                 if local_unknown:
                     continue
@@ -1337,7 +1352,7 @@ def _process_clause(
             continue
         scan(
             segment, local, local_prev, local_unknown, targets, unknown_tokens,
-            win32,
+            win32, cwd_unknown,
         )
         if not local_unknown:
             new_running, failed, seen = _apply_mover(segment, local, win32, movers)
@@ -1825,6 +1840,7 @@ def _scan_write_tokens(
     targets: list[Path],
     unknown_tokens: list[str],
     win32: bool = False,
+    cwd_unknown: set[str] | None = None,
 ) -> None:
     """Resolve one segment's write-target words (B4; mirrors _scan_segment_tokens)."""
     for token in _segment_write_words(segment):
@@ -1843,10 +1859,14 @@ def _scan_write_tokens(
                 continue
             if unknown and not _is_cwd_independent(word):
                 unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
                 continue
             if _substitute_cwd_refs(word, running, prev) is None:
                 # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
                 unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
                 continue
             for candidate in _expand_glob(word, running, prev):
                 if _is_null_write_target(candidate, win32):
@@ -1870,7 +1890,7 @@ def _scan_write_tokens(
 
 def _scan_with(
     command: str, cwd: str | Path, scan: _SegmentScanner
-) -> tuple[list[Path], list[str]]:
+) -> tuple[list[Path], list[str], set[str]]:
     """Walk every clause with running-cwd tracking, resolving via ``scan``.
 
     Shared by :func:`_scan_shell_paths` (every path token) and
@@ -1885,6 +1905,7 @@ def _scan_with(
     unknown = False
     targets: list[Path] = []
     unknown_tokens: list[str] = []
+    cwd_unknown: set[str] = set()
     triples = _segments_with_separators(_tokenize(command))
     idx, total = 0, len(triples)
     while idx < total:
@@ -1905,9 +1926,10 @@ def _scan_with(
             win32,
             movers,
             scan,
+            cwd_unknown,
         )
         idx = end + 1
-    return targets, unknown_tokens
+    return targets, unknown_tokens, cwd_unknown
 
 
 def _scan_shell_paths(
@@ -1942,7 +1964,19 @@ def _scan_shell_paths(
     (`env`/`command`/…) or a path (`./cd`) leaves the cwd unknown instead of
     guessing which shell it runs in.
     """
-    return _scan_with(command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens)
+    targets, unknown, _ = _scan_with(
+        command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens
+    )
+    return targets, unknown
+
+
+def _scan_shell_paths_ctx(
+    command: str, cwd: str | Path | None = None
+) -> tuple[list[Path], list[str], set[str]]:
+    """Like :func:`_scan_shell_paths`, plus the tokens unknown only via the cwd (R9)."""
+    return _scan_with(
+        command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens
+    )
 
 
 def _scan_shell_writes(
@@ -1955,6 +1989,14 @@ def _scan_shell_writes(
     of file-writing programs, and PowerShell destinations. Null devices are
     dropped, never reported.
     """
+    targets, unknown, _ = _scan_with(command, cwd, _scan_write_tokens)
+    return targets, unknown
+
+
+def _scan_shell_writes_ctx(
+    command: str, cwd: str | Path
+) -> tuple[list[Path], list[str], set[str]]:
+    """Like :func:`_scan_shell_writes`, plus the cwd-only unknown tokens (R9)."""
     return _scan_with(command, cwd, _scan_write_tokens)
 
 
@@ -2682,7 +2724,11 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.
-        shell_targets, shell_unknown_tokens = _scan_shell_paths(command, run_cwd)
+        (
+            shell_targets,
+            shell_unknown_tokens,
+            cwd_unknown_tokens,
+        ) = _scan_shell_paths_ctx(command, run_cwd)
         protected_names = {p.name for p in protected}
         for target in shell_targets:
             if _is_within_normed(target, deny_roots):
@@ -2697,6 +2743,8 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
                 hit = _win83_protected_hit(str(target), protected_names)
                 if hit is not None:
                     return "deny", f"protected file (Windows short name): {target}"
+        unresolved_unknown = False
+        cwd_unknown_any = False
         if shell_unknown_tokens:
             # The cwd is unknown after an unresolvable `cd`: a protected
             # basename anywhere in a token denies (fail closed); the rest cap
@@ -2708,28 +2756,49 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
                     token, protected_names, fold, platform.name != "win32",
                     win32=platform.name == "win32",
                 ):
-                    return "deny", f"protected file: {token} (cwd unknown after cd)"
+                    where = (
+                        "cwd unknown after cd"
+                        if token in cwd_unknown_tokens
+                        else "unresolvable path token"
+                    )
+                    return "deny", f"protected file: {token} ({where})"
             shell_unknown = True
+            for token in shell_unknown_tokens:
+                if token in cwd_unknown_tokens:
+                    cwd_unknown_any = True
+                else:
+                    unresolved_unknown = True
         # B4: shell write targets (redirects, tee/cp/mv/install/ln/rsync,
-        # touch/mkdir/rm/rmdir/truncate, sed -i files, dd of=, and the
-        # PowerShell writers, including nested inline scripts) must stay
-        # inside the allowed roots. Reads outside behave as today, and a
-        # relative write while the cwd is unknown caps at ask, like any
-        # other unknown token.
-        write_targets, write_unknown = _scan_shell_writes(command, run_cwd)
+        # touch/mkdir/rm/rmdir/truncate, sed -i files, dd of=, sort -o, split,
+        # curl/wget, tar, unzip, git -C, find -fprint, patch -o, chmod/gzip/zip
+        # and awk redirects, and the PowerShell writers, including nested
+        # inline scripts) must stay inside the allowed roots. Reads outside
+        # behave as today, and a relative write while the cwd is unknown caps
+        # at ask, like any other unknown token.
+        (
+            write_targets,
+            write_unknown,
+            write_cwd_unknown,
+        ) = _scan_shell_writes_ctx(command, run_cwd)
         for _, nested_script, nested_undecodable in _nested_inline_scripts(command):
             if nested_undecodable or not nested_script:
                 continue
-            nested_targets, nested_write_unknown = _scan_shell_writes(
-                nested_script, run_cwd
+            nested_targets, nested_write_unknown, nested_cwd_unknown = (
+                _scan_shell_writes_ctx(nested_script, run_cwd)
             )
             write_targets.extend(nested_targets)
             write_unknown.extend(nested_write_unknown)
+            write_cwd_unknown |= nested_cwd_unknown
         for target in write_targets:
             if not _is_within_normed(target, roots_normed):
                 return "deny", f"path outside allowed roots: {target}"
         if write_unknown:
             shell_unknown = True
+            for token in write_unknown:
+                if token in write_cwd_unknown:
+                    cwd_unknown_any = True
+                else:
+                    unresolved_unknown = True
         if settings.policy.shell_allowlist:
             allowed = {_program_name(p) for p in settings.policy.shell_allowlist}
             programs = _shell_programs(command)
@@ -2783,9 +2852,16 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
         return "ask", "skill changes always need confirmation"
 
     # N3: tokens seen while the shell cwd is unknown (`cd` with an
-    # unresolvable target) can be ask at most, never allow.
+    # unresolvable target), or that cannot be resolved at all, can be ask at
+    # most, never allow. The reason names the actual cause (R9).
     if tool.name == "shell_run" and shell_unknown:
-        return "ask", "cwd unknown after cd with an unresolvable target"
+        if shell_complex:
+            return "ask", f"shell command too complex to auto-approve: {shell_complex}"
+        if unresolved_unknown:
+            return "ask", "unresolvable path token"
+        if cwd_unknown_any:
+            return "ask", "cwd unknown after cd with an unresolvable target"
+        return "ask", "unresolvable path token"
 
     if folder_modes and targets and tool.risk == "confirm":
         modes = [_folder_mode(target, folder_modes) for target in targets]
