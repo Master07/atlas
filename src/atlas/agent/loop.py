@@ -138,7 +138,7 @@ class Agent:
                       verdict="deny", reason="rejected before policy gate", approval=None)
         self._audit_stack.append(record)
         try:
-            result = self._execute_guarded(name, args)
+            result = self._execute_guarded(name, args, call_id)
         finally:
             self._audit_stack.pop()
         record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
@@ -153,7 +153,7 @@ class Agent:
                    output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
         return result
 
-    def _execute_guarded(self, name: str, args: Any) -> str:
+    def _execute_guarded(self, name: str, args: Any, call_id: str | None = None) -> str:
         tool_obj = self._find_tool(name)
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"
@@ -167,12 +167,12 @@ class Agent:
             return "ERROR invalid arguments: expected an object"
 
         try:
-            return self._execute_inner(name, tool_obj, args)
+            return self._execute_inner(name, tool_obj, args, call_id)
         except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
             return f"ERROR {type(exc).__name__}: {exc}"
 
-    def _execute_inner(self, name: str, tool_obj: Tool, args: dict) -> str:
+    def _execute_inner(self, name: str, tool_obj: Tool, args: dict, call_id: str | None = None) -> str:
         """Gate, confirm and run one tool call; raises to `_execute`'s guard.
 
         Everything between `_find_tool` and `invoke` — the cwd default, the
@@ -253,6 +253,7 @@ class Agent:
             if self.confirm_detail_fn is not None:
                 confirmation = Confirmation(
                         tool=name,
+                        call_id=call_id,
                         question=question,
                         args=args,
                         reason=reason,

@@ -196,6 +196,14 @@ function Cockpit({
     ...settled.filter(a => !pending.some(p => p.id === a.id)),
     ...live.completed.filter(a => !pending.some(p => p.id === a.id) && !settled.some(p => p.id === a.id))
   ];
+  const approvalCard = (a: Approval) => <ApprovalCard
+    key={a.id}
+    approval={a}
+    decision={live.decisions[a.id] || a.decision as string | undefined}
+    decide={decide}
+  />;
+  const callApprovals = (callId: string) => chatApprovals
+    .filter(a => a.session_id === sid && a.call_id === callId).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);
@@ -275,14 +283,15 @@ function Cockpit({
                 key={e.id}
                 message={e.data as unknown as Message}
                 results={messages}
+                afterTool={callApprovals}
               />;
             }
             if (e.kind === 'tool_start') {
               const t = live.tools[sid]?.find(t => t.call_id === e.data.call_id);
-              return t && <ToolChip
-                key={e.id}
-                tool={t}
-              />;
+              return <div key={e.id} class="tool-call">
+                {t && <ToolChip tool={t} />}
+                {callApprovals(String(e.data.call_id))}
+              </div>;
             }
             if (e.kind === 'skill_start' || e.kind === 'skill_end') {
               return <p
@@ -294,12 +303,10 @@ function Cockpit({
             }
             return null;
           })}
-          {chatApprovals.filter(a => a.session_id === sid).map(a => <ApprovalCard
-            key={a.id}
-            approval={a}
-            decision={live.decisions[a.id] || a.decision as string | undefined}
-            decide={decide}
-          />)}
+          {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
+            e.kind === 'tool_start' ? e.data.call_id === a.call_id :
+              (e.data as unknown as Message).tool_calls?.some(t => t.id === a.call_id)
+          )).map(approvalCard)}
           {live.errors[sid] && <p
             role="alert"
             class="error"

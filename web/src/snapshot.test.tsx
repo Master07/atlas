@@ -57,3 +57,33 @@ test('opening a session already running disables its composer', async () => {
   const r = render(<App />);
   await waitFor(() => expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true));
 });
+
+test.each([false, true])('approval stays at its tool before the reply (saved: %s)', async saved => {
+  setup();
+  const approval = {id: 'a', call_id: 'call', session_id: 's', tool: 'fs_write', args: {path: 'x'}};
+  vi.mocked(api.approvals).mockResolvedValue({live: [approval], jobs: [], memory: []});
+  const session = vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: saved ? [
+    {role: 'assistant', text: '', message_index: 1,
+      tool_calls: [{id: 'call', tool: 'fs_write', args: {path: 'x'}}]},
+    {role: 'assistant', text: 'Final reply', message_index: 2}
+  ] : []});
+  vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
+  const r = render(<App />);
+  await waitFor(() => expect(session).toHaveBeenCalled());
+  if (!saved) {
+    for (const [id, kind, data] of [
+      [1, 'tool_start', {call_id: 'call', tool: 'fs_write', args: {path: 'x'}}],
+      [2, 'message', {role: 'assistant', text: 'Final reply', message_index: 2}]
+    ] as const) {
+      act(() => void Stream.current.dispatchEvent(new MessageEvent(kind, {data: JSON.stringify({
+        id, kind, session_id: 's', data
+      })})));
+    }
+  }
+  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
+  await r.findByText('Decision: Allowed once');
+  const card = r.container.querySelector('.approval')!;
+  const reply = r.getByText('Final reply');
+  expect(card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(r.container.querySelectorAll('.approval')).toHaveLength(1);
+});

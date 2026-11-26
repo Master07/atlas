@@ -41,6 +41,8 @@ def test_live_write_workspace_title_and_audit(page, cockpit, login):
     expect(approval).to_contain_text('Allowed once')
     countdown = approval.locator('.countdown').inner_text()
     expect(page.locator('.message.assistant').last).to_contain_text('Write finished')
+    assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
+      [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")
     # Advance the browser clock without a sleep to prove the resolved timer stopped.
     page.clock.fast_forward(3000)
     expect(approval.locator('.countdown')).to_have_text(countdown)
@@ -163,3 +165,15 @@ def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     approval.get_by_role('button', name='Allow once', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')
     assert seen == ['https://www.example.com']
+
+
+def test_decided_approval_stays_before_reply(page, cockpit, login):
+    write_script(cockpit, reply='Reply after approval')
+    login(page)
+    new_session(page, 'Keep the card by its tool')
+    approval = card(page)
+    approval.get_by_role('button', name='Allow once', exact=True).click()
+    expect(approval).to_contain_text('Allowed once')
+    expect(page.locator('.message.assistant').last).to_contain_text('Reply after approval')
+    assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
+      [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")

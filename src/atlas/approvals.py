@@ -45,6 +45,7 @@ class Confirmation:
     tainted_args: list[str] = field(default_factory=list)
     query_has_tainted_text: bool = False
     approval_decision: str | None = None
+    call_id: str | None = None
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
@@ -198,7 +199,7 @@ class ApprovalBroker:
 
     def payload(self, a):
         c = a.confirmation
-        return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args,
+        return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args, call_id=c.call_id,
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
