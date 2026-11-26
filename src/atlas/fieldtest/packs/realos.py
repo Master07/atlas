@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..core import Ctx, Outcome, case
@@ -48,6 +49,45 @@ def _cmd_exec(ctx: Ctx) -> Outcome:
     return Outcome.fail(reason=f"cmd output unexpected: {out[:300]}")
 
 
+@contextmanager
+def _sandbox_trash(home: Path):
+    """Patch the platform ``trash()`` to move files inside the sandbox (R4).
+
+    On macOS ``send2trash`` uses the real user Trash by uid, not ``$HOME``, so
+    every run would leave files there and the case would fail. The case is
+    about Atlas's tool plumbing, not the host's Trash, so the platform's
+    ``trash()`` is swapped for one that moves into ``<sandbox>/home/.Trash``.
+    """
+    import shutil as _shutil
+    from unittest.mock import patch
+
+    import atlas.platform as platform_mod
+
+    dest_dir = home / ".Trash"
+
+    def _sandbox_trash_impl(path: Path) -> str:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        destination = dest_dir / Path(path).name
+        suffix = 1
+        while destination.exists():
+            destination = dest_dir / f"{Path(path).name}.{suffix}"
+            suffix += 1
+        _shutil.move(str(path), str(destination))
+        return f"moved {path} to {destination}"
+
+    real = platform_mod.current()
+
+    class _Trapped:
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+        def trash(self, path: Path) -> str:
+            return _sandbox_trash_impl(path)
+
+    with patch.object(platform_mod, "current", lambda: _Trapped()):
+        yield dest_dir
+
+
 @case(PACK, "trash-restore", tags=("realos", "fs"))
 def _trash_restore(ctx: Ctx) -> Outcome:
     import atlas.tools  # noqa: F401
@@ -57,25 +97,21 @@ def _trash_restore(ctx: Ctx) -> Outcome:
     target.write_text("restore me", encoding="utf-8")
     tool = get_tool("fs_delete")
     assert tool is not None
-    out = invoke(tool, {"path": str(target)})
+    dest_dir = ctx.home / ".Trash"
+    # Never let the rig move a file to the real Trash/Recycle Bin (R4).
+    with _sandbox_trash(ctx.home):
+        out = invoke(tool, {"path": str(target)})
     if target.exists():
         return Outcome.fail(reason=f"fs_delete did not move it: {out[:200]}")
-    if os.name == "nt":
-        # The Recycle Bin has no scriptable restore; deletion is the assertion.
-        return Outcome.pass_(reason="moved to the Recycle Bin (restore N/A on Windows)")
-    candidates = [
-        ctx.home / ".Trash" / "trash-me.txt",
-        ctx.sandbox.xdg_data / "Trash" / "files" / "trash-me.txt",
-        Path.home() / ".local" / "share" / "Trash" / "files" / "trash-me.txt",
-    ]
-    # HOME/XDG are sandboxed, so send2trash lands inside the sandbox on POSIX.
-    found = next((p for p in candidates if p.exists()), None)
+    found = dest_dir / "trash-me.txt"
+    if not found.exists():
+        # Some Linux hosts use the XDG Trash layout instead of ~/.Trash.
+        candidates = [
+            ctx.sandbox.xdg_data / "Trash" / "files" / "trash-me.txt",
+        ]
+        found = next((p for p in candidates if p.exists()), None)
     if found is None:
-        # Some Linux hosts have no trash dir; fall back to scanning the sandbox.
-        hits = list(ctx.sandbox.root.rglob("trash-me.txt"))
-        found = hits[0] if hits else None
-    if found is None:
-        return Outcome.fail(reason=f"file gone but not found in Trash: {out[:200]}")
+        return Outcome.fail(reason=f"file gone but not found in the sandbox Trash: {out[:200]}")
     found.rename(target)
     if target.read_text(encoding="utf-8") != "restore me":
         return Outcome.fail(reason="restored content differs")
