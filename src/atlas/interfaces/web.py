@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import queue
 from typing import Any
+from .events import EventBus
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -203,6 +207,11 @@ def build_app(
     app.state.auth = auth
     app.add_middleware(WebGuard, auth=auth)
     app.state.broker = broker
+    bus = EventBus()
+    app.state.bus = bus
+    if hasattr(runner, "agent"):
+        runner.agent.on_event = lambda kind, data: bus.publish(kind, data, runner.agent.session_id)
+        runner.agent.surface = "web"
 
     def require_auth(authorization):
         # Authentication is enforced centrally, including unknown API routes.
@@ -232,6 +241,34 @@ def build_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return INDEX_HTML
+
+    @app.get("/api/events")
+    async def events(request: Request, session: str | None = None):
+        from fastapi.responses import StreamingResponse
+        try:
+            after = int(request.headers["last-event-id"]) if "last-event-id" in request.headers else None
+        except ValueError:
+            raise HTTPException(400, "invalid Last-Event-ID")
+        q, replay = bus.subscribe(after, session)
+        async def stream():
+            def frame(event):
+                return f"id: {event['id']}\nevent: {event['kind']}\ndata: {json.dumps(event)}\n\n"
+            try:
+                yield ": connected\n\n"
+                for event in replay:
+                    yield frame(event)
+                heartbeat = asyncio.get_running_loop().time()
+                while not await request.is_disconnected():
+                    try:
+                        yield frame(q.get_nowait())
+                    except queue.Empty:
+                        if asyncio.get_running_loop().time() - heartbeat >= 15:
+                            yield ": heartbeat\n\n"
+                            heartbeat = asyncio.get_running_loop().time()
+                        await asyncio.sleep(0.05)
+            finally:
+                bus.unsubscribe(q)
+        return StreamingResponse(stream(), media_type="text/event-stream")
 
     @app.get("/api/health")
     def health(authorization: str | None = Header(default=None)) -> dict:
