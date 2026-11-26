@@ -1,0 +1,33 @@
+from test_web_security import client
+
+
+def test_policy_no_secrets_and_fieldtest_boundary(client, monkeypatch, tmp_path):
+    monkeypatch.setenv('OPENAI_API_KEY','PLANTED-PROVIDER-SECRET')
+    client.headers['Authorization'] = 'Bearer test-secret'
+    r = client.get('/api/policy')
+    assert r.status_code == 200
+    assert 'PLANTED-PROVIDER-SECRET' not in r.text and 'test-secret' not in r.text
+    assert 'protected_paths' in r.json() and 'config_file' in r.json()
+    assert client.get('/api/fieldtest/summary', params={'dir':'/etc'}).status_code == 400
+
+
+def test_skill_dry_run_never_invokes(client, monkeypatch, tmp_path):
+    from atlas.skills.store import SkillStore
+    from atlas.skills.model import build_skill
+    settings = client.app.state.auth.settings
+    settings.workspace = tmp_path
+    store = SkillStore(settings)
+    store.save(build_skill('demo','demo','body',steps=[{'tool':'fs_read','args':{'path':str(tmp_path/'file')}}], allowed_tools=['fs_read']))
+    def forbidden(*a, **k): raise AssertionError('executed')
+    monkeypatch.setattr('atlas.agent.loop.invoke', forbidden)
+    monkeypatch.setattr('atlas.tools.base.invoke', forbidden)
+    client.headers['Authorization'] = 'Bearer test-secret'
+    r = client.post('/api/skills/demo/test', json={'inputs':{}})
+    assert r.status_code == 200 and r.json()['steps'][0]['tool'] == 'fs_read'
+    for action in ('disable','enable'):
+        assert client.post('/api/skills/demo/'+action).status_code == 200
+        assert client.get('/api/skills').json()['skills'][0]['enabled'] == (action == 'enable')
+    assert 'SKILL.md' in client.get('/api/skills/demo').text or 'rendered' in client.get('/api/skills/demo').json()
+    assert client.get('/api/skills/demo/versions/1').status_code == 200
+    assert client.get('/api/memory').status_code == 200
+    assert client.get('/api/jobs').status_code == 200

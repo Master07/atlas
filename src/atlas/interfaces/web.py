@@ -421,6 +421,8 @@ def build_app(
         runner.reset()
         return {"ok": True}
 
+    from .web_reads import install_read_routes
+    install_read_routes(app, settings)
     return app
 
 
