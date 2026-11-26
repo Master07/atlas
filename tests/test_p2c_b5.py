@@ -88,7 +88,10 @@ def test_cd_heavy_5k_command_under_budget(bws: Settings) -> None:
     started = time.perf_counter()
     _decide(bws, command)
     ms = (time.perf_counter() - started) * 1000.0
-    assert ms < 100.0, f"{ms:.1f}ms over budget"
+    # Same rule as the flat 5k test above: 100 ms on POSIX, 500 ms on the hosted Windows
+    # runner (it measured ~150 ms here). The nightly perf pack keeps 100 ms everywhere.
+    budget = 500.0 if os.name == "nt" else 100.0
+    assert ms < budget, f"{ms:.1f}ms over the {budget:.0f} ms budget"
 
 
 # --- normalise once per call, not per token -------------------------------

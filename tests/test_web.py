@@ -241,3 +241,50 @@ main()
     assert result.returncode == 0, result.stderr
     assert result.stdout.count('Login: ') == 1
     assert 'Uvicorn running' not in result.stderr
+
+
+def test_cli_output_survives_a_legacy_console_encoding(tmp_path):
+    """Piped output on Windows uses cp1252; a non-ASCII character must not crash the CLI."""
+    import io
+    import os
+    import subprocess
+    import sys
+    script = """
+from types import SimpleNamespace
+import atlas.secrets as secrets
+values = {}
+secrets._keyring = lambda: SimpleNamespace(
+    get_password=lambda service, name: values.get((service, name)),
+    set_password=lambda service, name, value: values.update({(service, name): value}))
+import sys
+from atlas.cli import main
+sys.argv = ['atlas', 'web', '--print-login']
+main()
+"""
+    home = tmp_path / 'home'
+    home.mkdir()
+    config = tmp_path / 'config.toml'
+    config.write_text(
+        f'workspace = "{(tmp_path / "ws").as_posix()}"\nstate_dir = "{(tmp_path / "st").as_posix()}"\n',
+        encoding='utf-8',
+    )
+    env = {**os.environ, 'PYTHONIOENCODING': 'cp1252', 'HOME': str(home), 'USERPROFILE': str(home),
+           'XDG_CONFIG_HOME': str(home / 'c'), 'XDG_STATE_HOME': str(home / 's'),
+           'APPDATA': str(home / 'a'), 'LOCALAPPDATA': str(home / 'l'), 'ATLAS_CONFIG': str(config)}
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, timeout=20, env=env)
+    assert result.returncode == 0, result.stderr.decode('cp1252', 'replace')
+    assert result.stdout.decode('cp1252').count('Login: ') == 1
+
+    # The helper itself: unencodable characters become '?', the encoding is kept.
+    from atlas.cli import _safe_console_streams
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding='cp1252')
+    old = sys.stdout
+    try:
+        sys.stdout = stream
+        _safe_console_streams()
+        print('arrow → check ✓')
+        stream.flush()
+    finally:
+        sys.stdout = old
+    assert raw.getvalue() == b'arrow ? check ?\n'

@@ -814,10 +814,11 @@ def web(
         settings.web.port = port
     from atlas.interfaces.web import run_web
 
-    console.print(
-        f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
-        "[dim](Ctrl-C to stop)[/dim]"
-    )
+    if not print_login:
+        console.print(
+            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
+            "[dim](Ctrl-C to stop)[/dim]"
+        )
     try:
         run_web(settings, print_login=print_login, rotate_token=rotate_token)
     except KeyboardInterrupt:
@@ -1130,8 +1131,28 @@ def _confirm(question: str) -> bool:
     return typer.confirm(question, default=False)
 
 
+def _safe_console_streams() -> None:
+    """Never crash on a character the console can't encode.
+
+    Piped or redirected output on Windows uses the legacy code page (often cp1252),
+    which can't encode characters like an arrow or a check mark, and printing one
+    raised UnicodeEncodeError. Keep the stream's encoding, but replace what it can't
+    show with '?'.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("_", "-")
+        if encoding in ("utf-8", "utf8") or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            stream.reconfigure(errors="replace")
+        except (ValueError, OSError):  # a stream that can't be reconfigured
+            pass
+
+
 def main() -> None:
     from atlas.tools.shell import set_stream_sink
+
+    _safe_console_streams()
 
     set_stream_sink(lambda line: console.print(line, markup=False, highlight=False))
     app()
