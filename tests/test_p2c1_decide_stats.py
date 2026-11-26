@@ -152,3 +152,28 @@ def test_decide_frames_are_thread_local(dws, monkeypatch):
     assert [s["norm"] for s in results] == [count, count]
     assert [s["hits"] for s in results] == [0, 0]
     assert decide_stats() == ZERO
+
+
+@pytest.mark.parametrize("command", [None, "cd -P notes0 && echo hi"])
+def test_fs_counter_matches_path_calls(dws, monkeypatch, command):
+    from collections import Counter
+    from atlas.fieldtest.packs.perf import _long_command
+
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    # Isolate path normalization from config/state discovery in the deny pack.
+    dws.policy.deny_paths_replace = True
+    calls = Counter()
+    # Count explicit operations, not stat calls made internally by pathlib.
+    for name in ("resolve", "exists", "is_dir"):
+        original = getattr(Path, name)
+
+        def spy(self, *args, _name=name, _original=original, **kwargs):
+            calls[_name] += 1
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, spy)
+    stats = {}
+    decide(get_tool("shell_run"), _args(dws, command or _long_command()),
+           _configure(dws), stats=stats)
+    assert all(calls[name] > 0 for name in ("resolve", "exists", "is_dir"))
+    assert stats["fs"] == sum(calls.values()), dict(calls)

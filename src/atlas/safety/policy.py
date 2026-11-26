@@ -14,7 +14,7 @@ from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
 from ..job_approvals import JOB_APPROVALS_FILENAME
 from ..platform import PolicyError, current, effective_platform, normpath
-from ..platform.base import _NORMALIZER_STATS
+from ..platform.base import _NORMALIZER_STATS, _normalizer_fs
 from ..skills.store import STATE_FILENAME as SKILLS_STATE_FILENAME
 from ..tools.base import Tool
 from .scope import SCOPE_FILENAME, in_scope, load_scope, scope_file
@@ -154,7 +154,7 @@ def _resolved_dir(path: str | Path) -> Path:
     as a clean one. Resolving here keeps both sides in the same form.
     """
     try:
-        return Path(path).resolve(strict=False)
+        return _normalizer_fs(Path(path).resolve, strict=False)
     except (OSError, RuntimeError):
         return Path(path)
 
@@ -1076,7 +1076,7 @@ def _skip_leaf(expanded: str, cwd: str | Path) -> Path | None:
     if parent is None:
         return None
     try:
-        exists = (Path(cwd) / expanded).exists()
+        exists = _normalizer_fs((Path(cwd) / expanded).exists)
     except OSError:
         return None
     if exists:
@@ -1097,8 +1097,8 @@ def _effective_cwd(args: dict, settings: Settings) -> Path:
         run_cwd = Path(os.path.expanduser(str(cwd_arg)))
         if not run_cwd.is_absolute():
             run_cwd = Path.cwd() / run_cwd
-        return run_cwd.resolve()
-    return Path(settings.workspace).resolve()
+        return _normalizer_fs(run_cwd.resolve)
+    return _normalizer_fs(Path(settings.workspace).resolve)
 
 
 # Programs that move the shell's working directory. `cd` is universal; `pushd`
@@ -1323,7 +1323,7 @@ def _apply_mover(
     if not probe.is_absolute():
         probe = Path(running) / target
     try:
-        exists = probe.is_dir()
+        exists = _normalizer_fs(probe.is_dir)
     except OSError:
         return running, True, True
     if not exists:
@@ -1332,7 +1332,7 @@ def _apply_mover(
         # `cd -P` resolves symlinks: `cd -P notes/link/..` lands in the
         # workspace, not in notes. (POSIX only; win32 stays lexical.)
         try:
-            return probe.resolve(), False, True
+            return _normalizer_fs(probe.resolve), False, True
         except (OSError, RuntimeError):
             # RuntimeError is a symlink loop; leave the cwd unknown (H6).
             return running, True, True
