@@ -1,6 +1,7 @@
 from __future__ import annotations
 from atlas.providers.errors import redact_secrets
 
+import copy
 import difflib
 import os
 import shlex
@@ -15,9 +16,9 @@ import typer
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
+from rich.panel import Panel as RichPanel
+from rich.table import Table as RichTable
+from rich.text import Text as RichText
 
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
@@ -29,12 +30,68 @@ from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
+def _safe_display(value):
+    """Inspect supported Rich trees before wrapping can split a credential.
+
+    Copy caller-owned objects; an unsupported renderable must never silently
+    bypass the output boundary.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, RichText):
+        result = value.copy()
+        result.plain = redact_secrets(value.plain)
+        return result
+    if isinstance(value, Markdown):
+        return Markdown(redact_secrets(value.markup), code_theme=value.code_theme,
+                        justify=value.justify, style=value.style,
+                        hyperlinks=value.hyperlinks,
+                        inline_code_lexer=value.inline_code_lexer,
+                        inline_code_theme=value.inline_code_theme)
+    if isinstance(value, RichPanel):
+        result = copy.copy(value)
+        result.renderable = _safe_display(value.renderable)
+        result.title = _safe_display(value.title)
+        result.subtitle = _safe_display(value.subtitle)
+        return result
+    if isinstance(value, RichTable):
+        result = copy.copy(value)
+        result.title = _safe_display(value.title)
+        result.caption = _safe_display(value.caption)
+        result.columns = [copy.copy(column) for column in value.columns]
+        for column in result.columns:
+            column.header = _safe_display(column.header)
+            column.footer = _safe_display(column.footer)
+            column._cells = [_safe_display(cell) for cell in column._cells]
+        return result
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    raise TypeError(f"Uninspected console renderable: {type(value).__name__}")
+
+
+class Text(RichText):
+    def __init__(self, text="", *args, **kwargs):
+        super().__init__(redact_secrets(text), *args, **kwargs)
+
+
+class Panel(RichPanel):
+    def __init__(self, renderable, *args, **kwargs):
+        for name in ("title", "subtitle"):
+            if name in kwargs:
+                kwargs[name] = _safe_display(kwargs[name])
+        super().__init__(_safe_display(renderable), *args, **kwargs)
+
+
+class Table(RichTable):
+    def add_row(self, *cells, **kwargs):
+        return super().add_row(*(_safe_display(cell) for cell in cells), **kwargs)
+
+
 class SecretSafeConsole(Console):
     def print(self, *objects, **kwargs):
-        objects = tuple(redact_secrets(o) if isinstance(o, str) else
-                        Markdown(redact_secrets(o.markup)) if isinstance(o, Markdown) else o
-                        for o in objects)
-        return super().print(*objects, **kwargs)
+        return super().print(*(_safe_display(o) for o in objects), **kwargs)
 
 
 console = SecretSafeConsole()
@@ -226,7 +283,7 @@ def _edit_text(initial: str) -> str | None:
 
 
 def _skill_diff(old: str, new: str, name: str, version: int) -> str:
-    return "\n".join(
+    return redact_secrets("\n".join(
         difflib.unified_diff(
             old.splitlines(),
             new.splitlines(),
@@ -234,7 +291,7 @@ def _skill_diff(old: str, new: str, name: str, version: int) -> str:
             tofile=f"{name} v{version}",
             lineterm="",
         )
-    )
+    ))
 
 
 @app.command()
