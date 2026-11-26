@@ -223,12 +223,14 @@ function Cockpit({
         </a>)}
       </nav>
       <h3>Recent sessions</h3>
-      {sessions.slice(0, 8).map(s => <a
+      <div class="recent-list" aria-label="Recent sessions">
+      {sessions.map(s => <a
         class="recent"
         href={'#chat/' + s.id}
       >
         {s.title || 'New session'}
       </a>)}
+      </div>
       <footer>
         <button onClick={() => api.logout().then(onUnauthorized).catch(fail)}>Log out</button>
       </footer>

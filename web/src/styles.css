@@ -227,7 +227,20 @@ input[type="checkbox"] {
   font-size: 11px;
 }
 
+.sidebar > :not(.recent-list) {
+  flex-shrink: 0;
+}
+
+.recent-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 44px;
+  overflow-y: auto;
+}
+
 .recent {
+  flex-shrink: 0;
   color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;

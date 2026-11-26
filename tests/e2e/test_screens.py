@@ -157,3 +157,22 @@ def test_settings_sources_roots_and_config_path(page, cockpit, login):
     expect(content).to_contain_text('config.toml')
     expect(content).not_to_contain_text(str(cockpit.repo))
     assert 'sk-e2e-planted-never-render-this' not in page.content()
+
+
+def test_recent_session_titles_keep_line_height(page, cockpit, login):
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    sessions = [{'id': str(i), 'title': f'Recent session {i}', 'updated': i, 'message_count': 0}
+                for i in range(12)]
+    page.route('**/api/sessions', lambda r: r.fulfill(json={'sessions': sessions}))
+    login(page)
+    links = page.locator('.recent-list .recent')
+    expect(links).to_have_count(12)
+    sizes = links.evaluate_all("""links => links.map(link => ({
+      height: link.getBoundingClientRect().height,
+      lineHeight: parseFloat(getComputedStyle(link).lineHeight)
+    }))""")
+    assert all(size['height'] >= size['lineHeight'] for size in sizes)
+    area = page.locator('.recent-list')
+    assert area.evaluate('(el) => el.scrollHeight > el.clientHeight')
+    links.last.scroll_into_view_if_needed()
+    expect(links.last).to_be_visible()
