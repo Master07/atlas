@@ -462,6 +462,7 @@ class Agent:
         self._emit("run_started")
         self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
@@ -483,6 +484,7 @@ class Agent:
         self._emit("run_started")
         self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
