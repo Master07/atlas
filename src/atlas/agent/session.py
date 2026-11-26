@@ -44,6 +44,7 @@ class SessionStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS sessions "
                 "(id TEXT PRIMARY KEY, created REAL, updated REAL, messages TEXT)"
@@ -52,10 +53,11 @@ class SessionStore:
             for column, declaration in (("title", "TEXT DEFAULT ''"), ("message_count", "INTEGER DEFAULT 0")):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {declaration}")
-            for sid, payload in conn.execute("SELECT id, messages FROM sessions"):
-                messages = json.loads(payload)
-                title, count = self._metadata(messages)
-                conn.execute("UPDATE sessions SET title=?, message_count=? WHERE id=?", (title, count, sid))
+            if not {"title", "message_count"}.issubset(columns):
+                for sid, payload in conn.execute("SELECT id, messages FROM sessions"):
+                    messages = json.loads(payload)
+                    title, count = self._metadata(messages)
+                    conn.execute("UPDATE sessions SET title=?, message_count=? WHERE id=?", (title, count, sid))
 
     @staticmethod
     def _metadata(messages):

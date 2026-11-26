@@ -170,6 +170,11 @@ class ApprovalBroker:
             self._grants.add(_grant_key(confirmation))
         return result
 
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            prefix = f"{session_id}:"
+            self._grants = {grant for grant in self._grants if not grant.startswith(prefix)}
+
     def resolve(
         self, approval_id: str, decision: str, requester: str | None = None
     ) -> bool:
@@ -177,13 +182,13 @@ class ApprovalBroker:
             decision = "deny"
         with self._lock:
             approval = self._pending.get(approval_id)
-        if approval is None:
-            return False
-        if approval.requester is not None and requester != approval.requester:
-            return False
-        approval.decision = decision
-        approval.event.set()
-        return True
+            if approval is None or approval.decision is not None or time.time() >= approval.created_at + self.timeout:
+                return False
+            if approval.requester is not None and requester != approval.requester:
+                return False
+            approval.decision = decision
+            approval.event.set()
+            return True
 
     def _emit(self, kind, data, session_id):
         try:

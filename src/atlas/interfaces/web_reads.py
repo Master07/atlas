@@ -10,7 +10,7 @@ from .. import __version__, job_approvals
 from ..config import find_config_file, default_config_dir
 from ..platform.base import effective_platform
 from ..safety import decide
-from ..skills.model import SkillError, render
+from ..skills.model import SkillError, SkillNotFound, render
 from ..skills.runtime import coerce_inputs, _step_args
 from ..skills.store import SkillStore
 from ..tools import all_tools
@@ -22,7 +22,7 @@ def install_read_routes(app, settings):
     @app.exception_handler(SkillError)
     async def invalid_skill(request, exc):
         from starlette.responses import JSONResponse
-        return JSONResponse({'detail': str(exc)}, status_code=400)
+        return JSONResponse({'detail': str(exc)}, status_code=404 if isinstance(exc, SkillNotFound) else 400)
 
     @app.get('/api/skills')
     def skills():
@@ -126,9 +126,12 @@ def install_read_routes(app, settings):
     @app.get('/api/fieldtest/summary')
     def fieldtest_summary(dir: str | None = None):
         from ..fieldtest.cli import _load_run, _summarize
-        path = Path(dir).expanduser().resolve() if dir else (settings.state_dir/'fieldtest').resolve()
-        roots = (settings.state_dir.resolve(), settings.workspace.resolve())
-        target = (path/'results.jsonl').resolve()
+        try:
+            path = Path(dir).expanduser().resolve() if dir else (settings.state_dir/'fieldtest').resolve()
+            roots = (settings.state_dir.resolve(), settings.workspace.resolve())
+            target = (path/'results.jsonl').resolve()
+        except (OSError, ValueError, RuntimeError):
+            raise HTTPException(400, 'invalid results directory')
         if not any(path.is_relative_to(r) and target.is_relative_to(r) for r in roots):
             raise HTTPException(400, 'directory outside state dir and workspace')
         try:

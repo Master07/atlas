@@ -3,7 +3,6 @@ import json
 import threading
 from .logs import append_log
 from .approvals import _redact_args
-from .taint import strings
 
 _lock = threading.Lock()
 

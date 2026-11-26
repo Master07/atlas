@@ -29,3 +29,15 @@ def test_audit_filters(tmp_path):
     assert read(s, tool='a')[0]['ts'] == 1
     assert read(s, before=2)[0]['tool'] == 'a'
     assert read(s, verdict='deny')[0]['tool'] == 'b'
+
+
+def test_audit_is_protected_even_inside_workspace(tmp_path):
+    from atlas.safety import decide
+    from atlas.tools import get_tool
+    s=Settings(workspace=tmp_path, state_dir=tmp_path/'state')
+    assert decide(get_tool('fs_write'), {'path':str(s.state_dir/'audit.jsonl'),'content':'tamper'}, s)[0] == 'deny'
+
+
+def test_nested_audit_name_is_protected():
+    from atlas.safety.policy import _protected_substring
+    assert _protected_substring("open('audit.jsonl.1','w')", False) is not None

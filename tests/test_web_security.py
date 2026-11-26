@@ -52,3 +52,33 @@ def test_ephemeral(monkeypatch, capsys):
     app = build_app(Settings(), runner=Runner())
     assert app.state.auth.token
     assert "ephemeral" in capsys.readouterr().out.lower()
+
+
+def test_idle_expiry_and_cookie_cap(client):
+    import time
+    auth=client.app.state.auth
+    for _ in range(20): auth.login()
+    assert len(auth.sessions) == 8
+    sid=auth.login()
+    auth.sessions[sid]=time.monotonic()-43201
+    assert not auth.cookie_valid(sid)
+
+
+def test_every_api_route_has_guard(client):
+    for route in client.app.routes:
+        if not route.path.startswith('/api/') or route.path == '/api/login': continue
+        path=route.path
+        import re
+        path=re.sub(r'\{[^}]+\}', 'example', path)
+        for method in route.methods:
+            r=client.request(method,path)
+            assert r.status_code == 401, (method,path,r.status_code)
+            r=client.request(method,path,headers={'Host':'evil.example:8765'})
+            assert r.status_code == 421
+
+
+def test_login_never_echoes_token(client, caplog):
+    for payload in ({'token':'test-secret','extra':'x'}, {'token':{'value':'test-secret'}}):
+        r=client.post('/api/login',json=payload)
+        assert 'test-secret' not in r.text
+    assert 'test-secret' not in caplog.text

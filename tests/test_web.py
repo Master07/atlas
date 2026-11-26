@@ -93,11 +93,11 @@ def test_token_required_when_set(monkeypatch) -> None:
     assert ok.status_code == 200
 
 
-def test_non_loopback_without_token_is_refused(monkeypatch) -> None:
+def test_non_loopback_without_token_is_generated(monkeypatch) -> None:
     monkeypatch.delenv("ATLAS_WEB_TOKEN", raising=False)
     settings = Settings()
     settings.web.host = "0.0.0.0"
-    assert "non-loopback" in (check_web(settings) or "").lower()
+    assert check_web(settings) is None
 
 
 def test_non_loopback_with_token_allowed(monkeypatch) -> None:

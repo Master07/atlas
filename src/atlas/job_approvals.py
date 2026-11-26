@@ -4,6 +4,8 @@ import json
 import os
 import time
 import uuid
+import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -14,6 +16,31 @@ from .config import Settings
 PENDING = "pending"
 MAX_RECORDS = 200
 JOB_APPROVALS_FILENAME = "job_approvals.json"
+
+
+# Weak subscribers avoid retaining web apps/buses after shutdown. Observers are
+# scoped by state directory and never affect queue persistence or execution.
+_observers = []
+_observer_lock = threading.Lock()
+
+
+def subscribe(settings: Settings, callback) -> None:
+    with _observer_lock:
+        _observers[:] = [(path, ref) for path, ref in _observers if ref() is not None]
+        _observers.append((settings.state_dir.resolve(), weakref.WeakMethod(callback)))
+
+
+def _emit(settings: Settings, kind: str, record: dict) -> None:
+    with _observer_lock:
+        live = [(path, ref) for path, ref in _observers if ref() is not None]
+        _observers[:] = live
+    for path, ref in live:
+        callback = ref()
+        if path == settings.state_dir.resolve() and callback is not None:
+            try:
+                callback(kind, record, record.get("session_id"))
+            except Exception:
+                pass
 
 
 def _path(settings: Settings) -> Path:
@@ -77,6 +104,7 @@ def request(
         del records[:-MAX_RECORDS]
 
     _mutate(settings, add)
+    _emit(settings, "approval", dict(record))
     return approval_id
 
 
@@ -96,7 +124,10 @@ def resolve(settings: Settings, approval_id: str, decision: str) -> bool:
             return True
         return False
 
-    return bool(_mutate(settings, apply))
+    resolved = bool(_mutate(settings, apply))
+    if resolved:
+        _emit(settings, "approval_resolved", {"id": approval_id, "decision": decision})
+    return resolved
 
 
 def status(settings: Settings, approval_id: str) -> str | None:

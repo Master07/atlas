@@ -92,4 +92,15 @@ class WebGuard:
             await send(message)
         if status:
             return await Response(status_code=status)(scope, receive, secure_send)
-        await self.app(scope, receive, secure_send)
+        started = False
+        async def tracked_send(message):
+            nonlocal started
+            if message['type'] == 'http.response.start':
+                started = True
+            await secure_send(message)
+        try:
+            await self.app(scope, receive, tracked_send)
+        except Exception:
+            if started:
+                raise
+            await Response(status_code=500)(scope, receive, secure_send)

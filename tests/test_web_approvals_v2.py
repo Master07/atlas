@@ -59,3 +59,25 @@ def test_taint_only_tool_results(tmp_path):
     a.client.n = 1
     a.run(secret)
     assert not captured[-1].tainted
+
+
+def test_jobs_and_memory_shared_resolvers_and_events(client, monkeypatch, tmp_path):
+    from atlas import job_approvals, memory_maintenance
+    settings = client.app.state.auth.settings
+    settings.workspace = tmp_path
+    client.headers['Authorization'] = 'Bearer test-secret'
+    job = job_approvals.request(settings, 'write', {}, 'test', 30)
+    mem = memory_maintenance.propose_unattended(settings, '# MEMORY.md\nnew\n')
+    data = client.get('/api/approvals').json()
+    assert data['jobs'][0]['id'] == job and data['memory'][0]['id'] == mem
+    assert len([e for e in client.app.state.bus.ring if e['kind'] == 'approval']) == 2
+    original_job, original_memory = job_approvals.resolve, memory_maintenance.resolve_proposal_approval
+    calls=[]
+    def job_spy(*args): calls.append('job'); return original_job(*args)
+    def memory_spy(*args): calls.append('memory'); return original_memory(*args)
+    monkeypatch.setattr(job_approvals, 'resolve', job_spy)
+    monkeypatch.setattr(memory_maintenance, 'resolve_proposal_approval', memory_spy)
+    for aid in (job,mem):
+        assert client.post('/api/approvals/'+aid, json={'decision':'allow'}).status_code == 200
+    assert calls == ['job','memory','job']
+    assert settings.memory_file.read_text(encoding='utf-8') == '# MEMORY.md\nnew\n'

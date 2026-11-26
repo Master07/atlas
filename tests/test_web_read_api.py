@@ -31,3 +31,20 @@ def test_skill_dry_run_never_invokes(client, monkeypatch, tmp_path):
     assert client.get('/api/skills/demo/versions/1').status_code == 200
     assert client.get('/api/memory').status_code == 200
     assert client.get('/api/jobs').status_code == 200
+
+
+def test_fieldtest_summary_symlink_boundary(client, tmp_path):
+    import json
+    client.headers['Authorization']='Bearer test-secret'
+    settings=client.app.state.auth.settings
+    settings.workspace=tmp_path/'workspace'
+    result=settings.workspace/'results'
+    result.mkdir(parents=True)
+    target=result/'results.jsonl'
+    target.write_text(json.dumps({'pack':'skills','case':'test','verdict':'pass','ms':1,'machine':{'label':'local'}})+'\n',encoding='utf-8')
+    r=client.get('/api/fieldtest/summary',params={'dir':str(result)})
+    assert r.json()['summary']['local/skills']['pass']==1
+    outside=tmp_path/'outside.jsonl'
+    outside.write_text('{}\n',encoding='utf-8')
+    target.unlink();target.symlink_to(outside)
+    assert client.get('/api/fieldtest/summary',params={'dir':str(result)}).status_code==400

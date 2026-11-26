@@ -22,9 +22,20 @@ class EventBus:
                     continue
                 if q.full():
                     # One marker per overflow burst, followed by the newest event.
-                    while not q.empty():
-                        q.get_nowait()
-                    q.put_nowait({'id': event['id'], 'kind': 'lagged', 'session_id': session_id, 'data': {}})
+                    retained = []
+                    while True:
+                        try:
+                            old = q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if old["kind"] != "lagged":
+                            retained.append(old)
+                    keep = retained[-(self.queue_size - 2):] if self.queue_size > 2 else []
+                    dropped = retained[:len(retained) - len(keep)]
+                    marker_id = dropped[-1]['id'] if dropped else event['id'] - 1
+                    q.put_nowait({'id': marker_id, 'kind': 'lagged', 'session_id': session_id, 'data': {}})
+                    for old in keep:
+                        q.put_nowait(old)
                 q.put_nowait(event)
             return event
 

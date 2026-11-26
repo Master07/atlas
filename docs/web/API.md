@@ -1,0 +1,174 @@
+# Cockpit backend API (P3a)
+
+The current single-page cockpit remains at `/`. Preact screens and browser tests are P3b/P3c.
+No endpoint invokes a tool directly or saves a skill. Runs, triggers and skill steps use the
+agent loop and `decide()`. Shell output arrives once, in `tool_end`; incremental output is P4.
+
+## Authentication and boundary
+
+`atlas web` loads `web.token_env` (default `ATLAS_WEB_TOKEN`) from keyring, then env/.env.
+If absent it generates `secrets.token_urlsafe(32)` and saves it with `set_secret`.
+An unusable keyring gives an ephemeral token and a console notice. Tokens are required on loopback too.
+The console prints `http://127.0.0.1:<port>/#token=...`. The fragment never reaches HTTP logs.
+`--print-login` prints the stored login URL and exits. `--rotate-token` replaces the token before
+serving. Restart/rotation invalidates all in-memory cookie sessions. With an unavailable keyring,
+a printed ephemeral token is useful only for its running process.
+
+The page POSTs `{token}` to `/api/login`, clears the input and removes the fragment. A successful
+login returns `{ok:true}` and a random server-side `atlas_session` cookie: HttpOnly,
+SameSite=Strict, Path=/, Secure for HTTPS. Maximum eight sessions; oldest idle sessions are
+evicted. Idle expiry is 12 hours. The cookie never holds the token.
+
+All `/api/*` except login require either the cookie or `Authorization: Bearer <token>`.
+Bearer comparison is constant-time. Every request, including `/`, errors and OPTIONS, requires
+exact Host `127.0.0.1:<port>`, `localhost:<port>` or `[::1]:<port>`; an explicitly configured
+non-loopback host and port is also accepted. No wildcard Host or proxy forwarding trust.
+
+Cookie-authenticated POST/PUT/PATCH/DELETE and GET `/api/events` require exact Origin
+`<request scheme>://<accepted Host>`. Missing/null Origin is rejected. Bearer clients can omit
+Origin. Login requires JSON with the secret token; a form cannot log in. There is no CORS middleware
+and no `Access-Control-Allow-*` header, including on OPTIONS.
+
+Every response has CSP `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'
+'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. API responses use
+`Cache-Control: no-store`. Inline allowances support the legacy page and its event handlers.
+The unauthenticated page contains no conversation/configuration data.
+
+## Routes and guards
+
+Every row has the Host check and security headers. **Auth** means Bearer or cookie.
+**Cookie Origin** is required only for cookie auth; Bearer calls do not require Origin.
+
+| Route | Method | Authentication | Cookie Origin | Result |
+|---|---|---|---|---|
+| `/` | GET | none | no | HTML |
+| `/api/login` | POST | token in JSON | no | `{ok}` and cookie |
+| `/api/logout` | POST | Auth | yes | `{ok}`, deletes cookie/server session |
+| `/api/health` | GET | Auth | no | `{ok,provider,model,policy,tools,jobs}` |
+| `/api/tools` | GET | Auth | no | `{tools:[{name,risk,description}]}` |
+| `/api/events` | GET | Auth | yes | SSE; optional `session`, `Last-Event-ID` |
+| `/api/sessions` | POST | Auth | yes | `{id}` |
+| `/api/sessions` | GET | Auth | no | `{sessions:[{id,created,updated,title,message_count}]}` |
+| `/api/sessions/{id}` | GET | Auth | no | `{id,messages}` |
+| `/api/sessions/{id}` | DELETE | Auth | yes | 204 |
+| `/api/sessions/{id}/run` | POST | Auth | yes | `{text}` → 202 `{run_id}` |
+| `/api/run` | POST | Auth | yes | `{instruction}` → `{reply}`, synchronous compatibility |
+| `/api/reset` | POST | Auth | yes | `{ok}`, clears default session history |
+| `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
+| `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"}` → `{ok}` |
+| `/api/audit` | GET | Auth | no | `{records}` |
+| `/api/skills` | GET | Auth | no | `{skills}` |
+| `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
+| `/api/skills/{name}/versions/{version}` | GET | Auth | no | `{rendered,version}` |
+| `/api/skills/{name}/enable` | POST | Auth | yes | `{ok}` |
+| `/api/skills/{name}/disable` | POST | Auth | yes | `{ok}` |
+| `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
+| `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
+| `/api/jobs` | GET | Auth | no | `{jobs}` |
+| `/api/policy` | GET | Auth | no | effective policy and config edit path |
+| `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |
+
+Unknown API paths and unsupported methods still pass the same boundary before 404/405.
+OPTIONS has no special exemption and supplies no CORS permission.
+
+## Sessions and runs
+
+IDs are 12 hexadecimal characters. Listing accepts `limit` (clamped to 500) and `offset`.
+Titles are the first user message, control characters removed, at most 80 characters.
+Counts omit system messages. Existing databases are migrated additively and backfilled.
+Display messages contain `role`, `text`, optional `tool_calls:[{id,tool,args}]` or `call_id`
+for tool results. System prompts/provider payloads are excluded.
+
+Runners load saved history lazily. `web.max_runners` defaults to four. Only idle runners
+are evicted, in least-recently-used order. Different sessions run concurrently; one session
+is serialized. A run reserves its slot before returning 202. Deleting a busy session returns 409.
+Deleting an idle session removes its runner and persisted history. Reset keeps the default ID.
+The `run_id` identifies the accepted request; events are correlated by session ID.
+
+## Event stream
+
+SSE frames: `id: <integer>`, `event: <kind>`, `data: <JSON envelope>`, blank line.
+Envelope: `{id,kind,session_id,data}`. IDs increase across sessions within one server process.
+A connection comment arrives immediately, and heartbeat comments every 15 seconds.
+`?session=<id>` filters events; omission includes every session. `Last-Event-ID` replays events
+after that ID from a 500-event ring. Older cursors receive `lagged` before available history.
+Each subscriber has a bounded queue; overflow drops oldest entries and keeps a single lag marker
+and the newest events. On `lagged`, reload session/history/approvals via their read APIs.
+Disconnecting releases the subscriber. Callback failures never escape into the agent.
+
+| Kind | Data |
+|---|---|
+| `run_started` | `{}` |
+| `message` | `{role,text}` for user and final assistant |
+| `tool_start` | `{call_id,tool,args}` |
+| `tool_end` | `{call_id,ok,duration_ms,output,truncated}`; output ≤16 KiB UTF-8 |
+| `skill_start`, `skill_end` | `{name}` |
+| `approval` | full live approval payload |
+| `approval_resolved` | `{id,decision}` |
+| `done` | `{reply}` |
+| `error` | `{error}` (exception type) |
+| `lagged` | `{}` |
+
+Approvals queued by unattended jobs/memory also emit `approval` and `approval_resolved` through
+state-directory-scoped observers. Their `session_id` is null; `/api/approvals` supplies the
+current snapshot. These queue events use the existing job record shape.
+
+## Approvals and audit
+
+Live approvals contain full untruncated `args`, `risk`, `reason`, `question`, `preview`,
+`grantable`, `created_at`, `expires_at`, `session_id`, `surface`, `id`, `tool`,
+`url_parts`, `tainted`, `tainted_args` and `query_has_tainted_text`.
+`url_parts` is keyed by argument name (dotted paths for nested values), with
+`{scheme,host,port,path,query:[[key,value],...]}`; explicit ports are numbers, absent ports null.
+Query strings are decoded, preserving repeated keys and blank values.
+Taint means an exact overlap of 12 or more characters with tool results since the last user
+message. Record storage and candidate inspection are bounded to 64 KiB; taint is advisory.
+User messages alone never taint. Query values are inspected before other string arguments.
+
+`live` uses the broker; `jobs` uses the existing job queue; `memory` contains pending memory
+proposal records with the full diff in `preview`. `approvals` aliases `live` for older clients.
+Jobs/memory accept only allow/deny. Memory resolution uses the shared hash-checked resolver;
+stale/tampered proposals cannot be applied. Teaching and security/shell calls cannot get session
+grants. Live grants are scoped to session plus exact tool arguments.
+
+`audit.jsonl` and one rotated backup use `log_max_bytes` and UTF-8. Records contain epoch `ts`,
+`session_id`, `surface`, `tool`, `verdict`, a safe categorical `reason`, `approval` (nullable),
+`ok`, `error` (nullable category), `duration_ms`, and `args` shapes (`<type:length>`).
+Raw policy reasons can contain arguments, so only fixed reason categories are persisted.
+Arguments, tool outputs and exception text never enter audit records. Both files are protected.
+`/api/audit` accepts `limit` (≤500), epoch `before`, exact `tool` and `verdict`; it returns newest
+first and skips malformed lines across both files.
+
+## Screen data
+
+Skills include name, description, version, enabled, available, reason, triggers, allowed_tools
+and validation errors. Rendered skill content is Markdown text, not HTML. Toggle writes use
+SkillStore, without creating versions. Testing validates/coerces inputs and evaluates each
+step with `decide()`; it never invokes a tool. Saved step outputs are represented with symbolic
+placeholders, so output-dependent args/verdicts are a preview rather than an execution guarantee.
+
+Memory size is UTF-8 bytes. Jobs include `describe_job`, `next_fire_time` (ISO timestamp) and
+`last_result` (latest matching jobs.log line). Policy reports mode, shell allowlist, effective
+roots/deny/protected paths, browser/app allowlists, surface rules, provider/model, platform,
+Atlas version, and `config_file` to edit. Secret metadata uses `source_of`, never secret values.
+Fieldtest `dir` defaults to `<state_dir>/fieldtest`; directory and resolved results file must
+stay inside state dir or workspace, including through symlinks. The existing report aggregation
+code supplies the summary; absent results give an empty summary.
+
+## Errors
+
+| Status | Meaning |
+|---|---|
+| 400 | Invalid event cursor, decision, run text, skill/input or fieldtest directory |
+| 401 | Missing/invalid/expired credentials or bad login JSON/token |
+| 403 | Cookie request with missing/null/foreign Origin |
+| 404 | Unknown resource, deleted/invalid session ID or unknown approval |
+| 405 | Unsupported method after boundary checks |
+| 409 | Session/all slots busy, stale job or stale/tampered memory approval |
+| 421 | Unaccepted Host (empty body) |
+| 422 | Invalid request shape or query type (no input values echoed) |
+| 500 | Unexpected server failure (empty body) |
+
+A failed model run reports `error` via SSE. The synchronous compatibility runner retains its
+`ERROR <type>: ...` reply behavior. Consumers must render all text/Markdown/arguments as untrusted.
