@@ -278,7 +278,7 @@ main()
     # The helper itself: unencodable characters become '?', the encoding is kept.
     from atlas.cli import _safe_console_streams
     raw = io.BytesIO()
-    stream = io.TextIOWrapper(raw, encoding='cp1252')
+    stream = io.TextIOWrapper(raw, encoding='cp1252', newline='\n')  # no \r\n on Windows
     old = sys.stdout
     try:
         sys.stdout = stream
