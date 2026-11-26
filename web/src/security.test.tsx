@@ -45,3 +45,12 @@ test('decided approval stops its timer, dims the card and preserves the choice',
  const {act}=await import('@testing-library/preact');await act(async()=>{await vi.advanceTimersByTimeAsync(20000)});
  expect(r.container.textContent).toBe(before);expect(r.getByText('Decision: Allowed once')).toBeTruthy();
 });
+
+test('Markdown nests indented lists once and separates ordered from bulleted lists',()=>{
+ const r=render(<Markdown text={'- first\n  - nested\n    - deeper\n- second\n1. numbered\n2. again'}/>);
+ const markdown=r.container.querySelector('.markdown')!;
+ expect(markdown.querySelector('ul > li > ul > li')?.textContent).toBe('nested');
+ expect(markdown.querySelector('ul ul ul')).toBeNull();
+ expect(markdown.children[0].tagName).toBe('UL');expect(markdown.children[1].tagName).toBe('OL');
+ expect(markdown.children[1].querySelectorAll('li')).toHaveLength(2);
+});

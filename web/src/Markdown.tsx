@@ -77,6 +77,34 @@ function markdownEnd(text: string) {
   }
   return end;
 }
+function listLine(line: string) {
+  const match = /^( *)([-*]|\d+\.)\s+(.*)$/.exec(line);
+  return match && {indent: match[1].length, ordered: /\d/.test(match[2]), body: match[3]};
+}
+
+function list(lines: string[], start: number, nested = false): {node: ComponentChildren; end: number} {
+  const first = listLine(lines[start])!;
+  const items: ComponentChildren[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const current = listLine(lines[i]);
+    if (!current || current.indent < first.indent || current.ordered !== first.ordered) break;
+    const body: ComponentChildren[] = inline(current.body);
+    i++;
+    if (!nested) {
+      while (i < lines.length) {
+        const child = listLine(lines[i]);
+        if (!child || child.indent < first.indent + 2) break;
+        const result = list(lines, i, true);
+        body.push(result.node);
+        i = result.end;
+      }
+    }
+    items.push(<li>{body}</li>);
+  }
+  return {node: first.ordered ? <ol>{items}</ol> : <ul>{items}</ul>, end: i};
+}
+
 export function Markdown({text}:{text:string}){
  const end=markdownEnd(text);
  const tail=text.slice(end);
@@ -84,7 +112,7 @@ export function Markdown({text}:{text:string}){
  const lines=text.replace(/\r\n/g,'\n').split('\n'),out:ComponentChildren[]=[];
  for(let i=0;i<lines.length;){const line=lines[i];if(line.startsWith('```')){const code:string[]=[];i++;while(i<lines.length&&!lines[i].startsWith('```'))code.push(lines[i++]);i++;out.push(<pre><code>{code.join('\n')}</code></pre>);continue}
  const heading=line.match(/^(#{1,6})\s+(.*)/);if(heading){const content=inline(heading[2]);out.push(heading[1].length===1?<h2>{content}</h2>:heading[1].length===2?<h3>{content}</h3>:<h4>{content}</h4>);i++;continue}
- if(/^\s*([-*]|\d+\.)\s+/.test(line)){const ordered=/^\s*\d/.test(line),items:ComponentChildren[]=[];while(i<lines.length&&/^\s*([-*]|\d+\.)\s+/.test(lines[i]))items.push(<li>{inline(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/,''))}</li>);out.push(ordered?<ol>{items}</ol>:<ul>{items}</ul>);continue}
+ if(listLine(line)){const result=list(lines,i);out.push(result.node);i=result.end;continue}
  if(!line.trim()){i++;continue}const paragraph=[lines[i++]];while(i<lines.length&&lines[i].trim()&&!/^(#|```|[-*] |\d+\. )/.test(lines[i]))paragraph.push(lines[i++]);out.push(<p>{inline(paragraph.join('\n'))}</p>);
  }
  return <div class="markdown">{out}{tail&&<><p>Long text shown as plain text</p><pre>{tail}</pre></>}</div>;
