@@ -187,6 +187,15 @@ class Agent:
         if name == "shell_run" and not args.get("cwd"):
             args["cwd"] = str(self.settings.workspace)
 
+        # Normalize filesystem paths once, before both the gate and invocation.
+        # Leave absolute paths and user-home syntax to the existing normalizer.
+        if name.startswith("fs_"):
+            keys = ("root",) if name == "fs_search" else ("src", "dst") if name == "fs_move" else ("path",)
+            for key in keys:
+                value = args.get(key, "." if name in ("fs_list", "fs_search") else None)
+                if isinstance(value, str) and not value.startswith("~") and not Path(value).is_absolute():
+                    args[key] = str(self.settings.workspace.absolute() / value)
+
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
         # stays callable so skills can chain; it only ever narrows further.
@@ -242,7 +251,7 @@ class Agent:
                     "(ask the user to confirm teaching it, then retry)"
                 )
 
-        decision, reason = decide(tool_obj, args, self.settings)
+        decision, reason = decide(tool_obj, args, self.settings.for_surface(self.surface if self.interactive else "job"))
         self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
             return f"DENIED by policy: {reason}"

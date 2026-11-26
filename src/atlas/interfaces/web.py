@@ -59,6 +59,7 @@ def build_app(
     from fastapi import FastAPI, HTTPException
     from fastapi.responses import FileResponse, PlainTextResponse
 
+    settings = settings.for_surface("web")
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
         log_path=settings.state_dir / "approvals.log",
