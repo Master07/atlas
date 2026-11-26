@@ -139,7 +139,9 @@ def build_app(
             if m.get("tool_call_id"):
                 display["call_id"] = m["tool_call_id"]
             messages.append(display)
-        return {"id": sid, "messages": messages}
+        with manager.lock:
+            running = bool(manager.runners.get(sid, {}).get("busy"))
+        return {"id": sid, "messages": messages, "running": running}
 
     @app.delete("/api/sessions/{sid}", status_code=204)
     def delete_session(sid: str):

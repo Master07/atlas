@@ -50,3 +50,10 @@ test('a successful approval cannot return while the next queue read is stale', a
   await r.findByText('Decision: Allowed once');
   expect(r.container.querySelector('.inspector')!.textContent).toContain('0 waiting');
 });
+
+test('opening a session already running disables its composer', async () => {
+  setup();
+  vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: [], running: true} as never);
+  const r = render(<App />);
+  await waitFor(() => expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true));
+});

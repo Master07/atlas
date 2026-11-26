@@ -51,6 +51,7 @@ export const api = {
   session: (id: string) => request<{
     id: string;
     messages: Message[];
+    running?: boolean;
   }>('sessions/' + name(id)),
   create: () => request<{
     id: string;

@@ -60,6 +60,7 @@ function Cockpit({
   const [snapshot, setSnapshot] = useState<{
     sid: string;
     messages: Message[];
+    running?: boolean;
   }>({
     sid: '',
     messages: []
@@ -131,7 +132,8 @@ function Cockpit({
       if (active) {
         setSnapshot({
           sid,
-          messages: s.messages
+          messages: s.messages,
+          running: s.running
         });
       }
     }).catch(fail);
@@ -179,6 +181,7 @@ function Cockpit({
     ...settled.filter(a => !pending.some(p => p.id === a.id)),
     ...live.completed.filter(a => !pending.some(p => p.id === a.id) && !settled.some(p => p.id === a.id))
   ];
+  const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);
   return <div class="shell">
@@ -302,7 +305,7 @@ function Cockpit({
         class="composer"
         onSubmit={async e => {
           e.preventDefault();
-          if (sending || live.running[sid] || !draft.trim()) {
+          if (sending || running || !draft.trim()) {
             return;
           }
           setSending(true);
@@ -324,7 +327,7 @@ function Cockpit({
         <textarea
           id="message"
           value={draft}
-          disabled={sending || live.running[sid]}
+          disabled={sending || running}
           onInput={e => setDraft(e.currentTarget.value)}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -341,7 +344,7 @@ function Cockpit({
         >🎙</button>
         <button
           class="primary"
-          disabled={!draft.trim() || sending || live.running[sid]}
+          disabled={!draft.trim() || sending || running}
         >Send</button>
       </form>}
     </main>
