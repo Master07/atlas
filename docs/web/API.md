@@ -122,8 +122,12 @@ Live approvals contain full untruncated `args`, `risk`, `reason`, `question`, `p
 `url_parts` is keyed by argument name (dotted paths for nested values), with
 `{scheme,host,port,path,query:[[key,value],...]}`; explicit ports are numbers, absent ports null.
 Query strings are decoded, preserving repeated keys and blank values.
-Taint means an exact overlap of 12 or more characters with tool results since the last user
-message. Record storage and candidate inspection are bounded to 64 KiB; taint is advisory.
+The `tainted` flag is **advisory**: it detects exact overlaps of 12 or more characters
+with tool results since the last user message. Text split into shorter pieces, case-changed,
+or encoded (for example, base64) can escape detection. URL query percent-encoding is decoded
+before comparison, but arbitrary encodings are not. Shared boilerplate can be flagged even
+when it is harmless. The UI must never present `tainted: false` as "safe".
+Record storage and candidate inspection are bounded to 64 KiB.
 User messages alone never taint. Query values are inspected before other string arguments.
 
 `live` uses the broker; `jobs` uses the existing job queue; `memory` contains pending memory

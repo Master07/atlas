@@ -81,3 +81,21 @@ def test_jobs_and_memory_shared_resolvers_and_events(client, monkeypatch, tmp_pa
         assert client.post('/api/approvals/'+aid, json={'decision':'allow'}).status_code == 200
     assert calls == ['job','memory','job']
     assert settings.memory_file.read_text(encoding='utf-8') == '# MEMORY.md\nnew\n'
+
+
+def test_taint_exact_match_and_base64_miss():
+    import base64
+    from atlas.taint import flags
+    record = 'confidential-file-text-123456'
+    match = flags({'url': 'https://example.com/?q=' + record}, record)
+    assert match == {'tainted': True, 'tainted_args': ['url'], 'query_has_tainted_text': True}
+    encoded = base64.b64encode(record.encode()).decode()
+    miss = flags({'url': 'https://example.com/?q=' + encoded}, record)
+    assert miss == {'tainted': False, 'tainted_args': [], 'query_has_tainted_text': False}
+
+
+def test_taint_limits_are_documented():
+    from pathlib import Path
+    docs = (Path(__file__).resolve().parents[1] / 'docs/web/API.md').read_text(encoding='utf-8')
+    for limitation in ('advisory', 'base64', 'boilerplate', '`tainted: false`'):
+        assert limitation in docs
