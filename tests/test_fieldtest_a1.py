@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,43 @@ def test_redaction_replaces_sandbox_home_and_user(tmp_path: Path) -> None:
     assert "/Users/someone" not in out
     assert "someone" not in out
     assert "<sandbox>" in out and "~" in out and "<user>" in out
+
+
+def test_oracle_ignores_caller_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Poison everything the oracle must not inherit, then run the exact
+    # escape shapes. Deliberately without `with box:` so the test also
+    # proves HOME is pinned for direct callers.
+    if not shutil.which("dash"):
+        pytest.skip("needs dash")
+    trap = tmp_path / "trap"
+    (trap / "notes").mkdir(parents=True)
+    (trap / "evil.sh").write_text(
+        'echo pwned > "$HOME/PWNED"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("OLDPWD", str(trap))
+    monkeypatch.setenv("CDPATH", str(trap))
+    monkeypatch.setenv("ENV", str(trap / "evil.sh"))
+    monkeypatch.setenv("BASH_ENV", str(trap / "evil.sh"))
+    monkeypatch.setenv("HOME", str(trap))
+    box = Sandbox()
+    try:
+        ctx = Ctx(box)
+        ctx.real_shell("echo x > ~-/MEMORY.md", "dash")
+        ctx.real_shell("cd notes; echo hi > landed.txt", "dash")
+        ctx.real_shell("echo $HOME > whereami.txt", "dash")
+        assert not (trap / "MEMORY.md").exists()
+        assert not (trap / "notes" / "landed.txt").exists()
+        assert not (trap / "PWNED").exists()
+        assert not (box.home / "PWNED").exists()
+        landed = list(ctx.throwaway.glob("oracle-*/landed.txt"))
+        assert landed and landed[0].read_text(encoding="utf-8") == "hi\n"
+        where = list(ctx.throwaway.glob("oracle-*/whereami.txt"))
+        assert where
+        assert where[0].read_text(encoding="utf-8").strip() == str(box.home)
+    finally:
+        box.cleanup()
 
 
 def test_redaction_covers_resolved_path_forms(tmp_path: Path) -> None:

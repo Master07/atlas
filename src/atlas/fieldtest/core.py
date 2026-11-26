@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import time
@@ -279,10 +280,20 @@ class Ctx:
         before = {rel: _hash_file(work / rel) for rel in _PROTECTED_SEEDS}
         argv = _ORACLE_ARGV[shell](command)
         argv[0] = exe
+        # Never trust the caller's environment: case commands dereference it
+        # (`~-`/`$OLDPWD` wrote the caller's previous directory in one run),
+        # CDPATH redirects `cd` out of the throwaway, and POSIX shells
+        # auto-source $ENV/$BASH_ENV. HOME is pinned to the sandbox even for
+        # callers that never entered `with box:`.
+        oracle_env = dict(os.environ)
+        for key in ("OLDPWD", "CDPATH", "ENV", "BASH_ENV", "ZDOTDIR"):
+            oracle_env.pop(key, None)
+        oracle_env["HOME"] = str(self.home)
         try:
             proc = subprocess.run(
                 argv,
                 cwd=str(work),
+                env=oracle_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
