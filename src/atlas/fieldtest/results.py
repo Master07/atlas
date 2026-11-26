@@ -112,14 +112,21 @@ class ResultsWriter:
         path: str | Path,
         sandbox_root: str | Path | None = None,
         include_content: bool = False,
+        real_home: str | Path | None = None,
     ) -> None:
         self.path = Path(path)
         self.sandbox_root = str(sandbox_root) if sandbox_root else None
         self.include_content = include_content
-        try:
-            self._real_home = str(Path.home())
-        except (OSError, RuntimeError):
-            self._real_home = None
+        # The real home must be captured before the sandbox's HOME is applied
+        # (R10); callers pass it in. Falling back to Path.home() keeps direct
+        # uses working.
+        if real_home is not None:
+            self._real_home = str(real_home)
+        else:
+            try:
+                self._real_home = str(Path.home())
+            except (OSError, RuntimeError):
+                self._real_home = None
         self._username = _current_username()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = self.path.open("a", encoding="utf-8")
@@ -157,12 +164,24 @@ class ResultsWriter:
         self.close()
 
 
-def write_junit(results: list[Result], path: str | Path) -> None:
-    """Write one JUnit XML file for ``results`` (redacted reasons)."""
-    try:
-        real_home: str | None = str(Path.home())
-    except (OSError, RuntimeError):
-        real_home = None
+def write_junit(
+    results: list[Result],
+    path: str | Path,
+    sandbox_root: str | Path | None = None,
+    real_home: str | Path | None = None,
+) -> None:
+    """Write one JUnit XML file for ``results`` (redacted reasons) (R10).
+
+    ``sandbox_root`` and ``real_home`` must be captured before the sandbox's
+    HOME/XDG env is torn down, so the XML never carries temp or real paths.
+    """
+    if real_home is not None:
+        real_home = str(real_home)
+    else:
+        try:
+            real_home = str(Path.home())
+        except (OSError, RuntimeError):
+            real_home = None
     username = _current_username()
     suites = ET.Element("testsuites")
     by_pack: dict[str, list[Result]] = {}
@@ -186,7 +205,7 @@ def write_junit(results: list[Result], path: str | Path) -> None:
                 name=item.case,
                 time=f"{item.ms / 1000.0:.3f}",
             )
-            reason = redact_text(item.reason, None, real_home, username)
+            reason = redact_text(item.reason, sandbox_root, real_home, username)
             if item.verdict == "fail":
                 el = ET.SubElement(case_el, "failure", message=reason[:500])
                 el.text = reason

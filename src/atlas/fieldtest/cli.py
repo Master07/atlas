@@ -107,10 +107,13 @@ def run(
     except SandboxRefusal as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(2)
+    # Capture the real home before the sandbox's HOME is applied, so JSONL and
+    # JUnit redaction covers it (R10).
+    real_home = Path.home()
     results: list[Result] = []
     with box:
         writer = ResultsWriter(out / "results.jsonl", sandbox_root=box.root,
-                               include_content=include_content)
+                               include_content=include_content, real_home=real_home)
         # The fingerprint on disk never carries raw hostnames or paths.
         (out / "fingerprint.json").write_text(
             json.dumps(machine, indent=2, sort_keys=True), encoding="utf-8"
@@ -164,7 +167,7 @@ def run(
             writer.write(result)
             typer.echo(f"{item.pack}/{item.id} ... {outcome.verdict.upper()} ({ms:.1f}ms)")
         writer.close()
-    write_junit(results, out / "junit.xml")
+    write_junit(results, out / "junit.xml", sandbox_root=box.root, real_home=real_home)
 
     total = len(results)
     typer.echo("")
