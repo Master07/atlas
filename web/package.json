@@ -1,0 +1,23 @@
+{
+  "name": "atlas-cockpit",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Atlas Cockpit v2 UI. Built assets are committed to src/atlas/interfaces/web_ui/ so `atlas web` needs no Node.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "preact": "11.2.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "2.10.6",
+    "@testing-library/preact": "3.2.6",
+    "jsdom": "29.1.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.0"
+  }
+}
