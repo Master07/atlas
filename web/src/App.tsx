@@ -1,5 +1,5 @@
 import './styles.css';
-import { useEffect, useReducer, useState } from 'preact/hooks';
+import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import { Memory, Schedules, Audit, Settings } from './ReadScreens';
 import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
@@ -12,15 +12,21 @@ export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.str
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
 export function App() {
   const [auth, setAuth] = useState(true);
+  const credentialVersion = useRef(0);
   useEffect(() => {
-    const unauthorized = () => setAuth(false);
+    const unauthorized = () => { credentialVersion.current++; setAuth(false); };
     const credential = () => {
       if (!new URLSearchParams(location.hash.slice(1)).has('token')) {
         return;
       }
       const login = consumeFragment();
+      const version = ++credentialVersion.current;
       setAuth(false);
-      void login.then(() => setAuth(true)).catch(() => setAuth(false));
+      void login.then(() => {
+        if (version === credentialVersion.current) setAuth(true);
+      }).catch(() => {
+        if (version === credentialVersion.current) setAuth(false);
+      });
     };
     window.addEventListener('atlas:unauthorized', unauthorized);
     window.addEventListener('hashchange', credential);

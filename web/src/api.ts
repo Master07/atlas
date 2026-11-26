@@ -4,7 +4,10 @@ export class ApiError extends Error {
     super(message);
   }
 }
+let credentialEpoch = 0;
 export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  if (path === 'login' || path === 'logout') credentialEpoch++;
+  const epoch = credentialEpoch;
   const response = await fetch('/api/' + path, {
     method,
     credentials: 'same-origin',
@@ -15,17 +18,22 @@ export async function request<T>(path: string, method = 'GET', body?: unknown): 
       body: JSON.stringify(body)
     })
   });
+  const payload = response.status === 204 ? undefined : await response.json().catch(error => {
+    if (response.ok) throw error;
+    return {};
+  });
+  if (epoch !== credentialEpoch) throw new DOMException('Obsolete request', 'AbortError');
   if (!response.ok) {
     if (response.status === 401) {
+      credentialEpoch++;
       window.dispatchEvent(new Event('atlas:unauthorized'));
     }
-    const payload = await response.json().catch(() => ({}));
     const message = response.status === 422
       ? 'The request was invalid. Check the inputs and try again.'
       : payload.detail || `Request failed (${response.status}). Try again.`;
     throw new ApiError(response.status, message);
   }
-  return response.status === 204 ? undefined as T : response.json();
+  return payload as T;
 }
 const name = (s: string) => encodeURIComponent(s);
 export const api = {
