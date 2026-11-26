@@ -148,8 +148,15 @@ class OpenAICompatClient:
             detail = extract_message(resp)
             raise ModelError(
                 category,
-                build_message(category, detail, key_hint=self._key_hint, unreachable_hint=self._unreachable_hint),
+                build_message(
+                    category,
+                    detail,
+                    status=resp.status_code,
+                    key_hint=self._key_hint,
+                    unreachable_hint=self._unreachable_hint,
+                ),
                 detail=sanitize(detail),
+                status=resp.status_code,
             )
 
         data = resp.json()

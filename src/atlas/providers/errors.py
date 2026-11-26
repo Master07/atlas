@@ -165,15 +165,20 @@ class ModelError(Exception):
     right here in the constructor (K2) — safe to show in the SSE ``error``
     event, the console, the chat, or an HTTP response, even if a caller built
     this directly from an untrusted string instead of via ``build_message``.
+    ``status`` is the real HTTP status (0 when there wasn't one, e.g.
+    unreachable) — kept even though ``category`` buckets several statuses
+    together, so K3's "never the provider's text outside an actual 400" can
+    still be checked precisely.
     """
 
-    def __init__(self, category: str, message: str, detail: str = "") -> None:
+    def __init__(self, category: str, message: str, detail: str = "", *, status: int = 0) -> None:
         message = sanitize(message)
         detail = sanitize(detail) if detail else ""
         super().__init__(message)
         self.category = category
         self.message = message
         self.detail = detail
+        self.status = status
 
 
 def category_for_status(status: int) -> str:
@@ -216,6 +221,7 @@ def build_message(
     category: str,
     detail: str,
     *,
+    status: int = 0,
     key_hint: str | None = None,
     unreachable_hint: str | None = None,
 ) -> str:
@@ -233,19 +239,25 @@ def build_message(
     if category == "not_found":
         return "The model provider couldn't find this model. Check the model name in Settings."
     if category == "invalid_request":
+        # K3: the provider's own text is shown only for an actual HTTP 400.
+        # Every other status that falls in this bucket (402, 405, 409, 422,
+        # ...) gets fixed advice only — never the provider's text — while
+        # the real status stays on ModelError.status for anyone who needs it.
+        if status == 400 and detail:
+            return f"The model provider rejected the request: {detail}"
         return (
-            f"The model provider rejected the request: {detail}"
-            if detail
-            else "The model provider rejected the request."
+            "The model provider rejected the request. "
+            "Check the model name, parameters and request, then try again."
         )
     if category == "rate_limit":
         return (
             "The model provider says you're being rate-limited or are out of quota. "
             "Wait a bit and try again, or check your plan."
         )
-    # provider_error, and any category we don't recognize.
-    prefix = "The model provider had an internal error."
-    return f"{prefix} {detail}. Try again in a moment." if detail else f"{prefix} Try again in a moment."
+    # provider_error (5xx), and any category we don't recognize: fixed
+    # advice only (K3) — a 5xx body is the provider's internals, never the
+    # user's, so it must never be shown even sanitized.
+    return "The model provider had an internal error. Try again in a moment."
 
 
 def looks_like_temperature_rejection(detail: str) -> bool:
