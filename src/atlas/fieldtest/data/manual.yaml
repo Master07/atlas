@@ -1,0 +1,20 @@
+# Manual pack: guided steps a person walks through with `atlas fieldtest manual`.
+# Each step has an instruction, what to check, and a pass/fail/notes prompt.
+- id: voice-wake-trigger
+  instruction: 'Set voice.wake_word to "atlas", teach a skill with trigger "standup", then say "atlas standup" into the mic.'
+  check: The standup skill runs without asking the model to choose, and the reply is spoken.
+- id: telegram-approval-phone
+  instruction: On your real phone, ask Atlas (Telegram) to do something confirm-risk, e.g. "write hello to workspace/tg.txt".
+  check: The approval card with Allow/Deny buttons arrives; Allow runs it, Deny stops it, and the chat shows the outcome.
+- id: web-cockpit-approve-deny
+  instruction: 'Run `atlas web`, open the cockpit, and trigger two confirm-risk tools from chat.'
+  check: Approve one inline (it runs) and deny the other (it stops); both show in the audit log.
+- id: teach-y-n-edit
+  instruction: 'Run `atlas teach`, describe a tiny skill, then exercise y, n, and edit across three runs.'
+  check: y saves v1 + history, n saves nothing, and an edit that breaks validation is re-shown with the error.
+- id: record-from-chat
+  instruction: 'In `atlas chat`, do a 2-3 tool task, then say "save that as a skill called manual-rec".'
+  check: The approval preview shows the real steps/inputs; approving saves it and `skill_use` replays the steps.
+- id: scheduled-job-live
+  instruction: Add a job with `cron = "* * * * *"` that writes the time to workspace/tick.txt, run `atlas schedule`, and watch one minute.
+  check: The job fires on the minute while you watch, tick.txt appears, and `atlas jobs list` shows the run.

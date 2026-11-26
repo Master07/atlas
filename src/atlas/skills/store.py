@@ -8,11 +8,13 @@ lives in ``<state_dir>/skills.json`` so toggling never creates a version.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import stat
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +54,14 @@ def _read_text_guarded(path: Path) -> str:
         raise
     with handle:
         return handle.read()
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte; ``os.write`` may write short."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
 
 
 def _is_link(path: Path) -> bool:
@@ -351,16 +361,14 @@ class SkillStore:
             # History first, then SKILL.md: a crash between the two leaves the
             # attempted version in history with SKILL.md on its previous
             # version, so the current version is always in history.
-            # Follow-up (N5): make these writes dirfd-relative (open the
-            # skill dir with O_DIRECTORY|O_NOFOLLOW and write via dir_fd) so
-            # a swap after the guard above cannot redirect them; the guard
-            # narrows but does not close the TOCTOU window.
+            # Both writes go through _safe_atomic_write: on POSIX every
+            # component is opened O_DIRECTORY|O_NOFOLLOW and the tmp file
+            # and rename stay inside the parent dir fd, so a swap after
+            # the guard above is refused instead of followed (B6).
             history_path = self._history_path(skill.name, version)
-            history_path.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(history_path, content)
+            self._safe_atomic_write(history_path, content)
             skill_path = self.skill_path(skill.name)
-            skill_path.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(skill_path, content)
+            self._safe_atomic_write(skill_path, content)
             return version
 
     def _current_version(self, name: str) -> int:
@@ -380,6 +388,174 @@ class SkillStore:
         # on every platform (render() output round-trips exactly).
         tmp.write_text(content, encoding="utf-8", newline="")
         os.replace(tmp, path)
+
+    def _safe_atomic_write(self, path: Path, content: str) -> None:
+        """Write ``content`` to ``path`` atomically, refusing swapped links.
+
+        On POSIX every directory component from ``skills/`` down is opened
+        with ``O_DIRECTORY|O_NOFOLLOW``, missing ones created with
+        ``mkdirat``; the tmp file is created ``O_CREAT|O_EXCL`` via the
+        parent dir fd (a planted tmp symlink is unlinked, never followed)
+        and renamed with a dir-fd-relative ``os.replace``. Any component
+        that is a link, or vanishes or stops being a directory mid-write,
+        raises :class:`SkillError` and nothing is written outside the tree.
+        """
+        if os.name == "nt":
+            self._safe_atomic_write_windows(path, content, path.parent.name)
+            return
+        o_dir = getattr(os, "O_DIRECTORY", None)
+        o_nofollow = getattr(os, "O_NOFOLLOW", None)
+        if o_dir is None or o_nofollow is None:
+            self._atomic_write(path, content)  # ancient POSIX: plain writer
+            return
+        data = content.encode("utf-8")
+        try:
+            rel = path.relative_to(self.skills_dir)
+        except ValueError:
+            raise SkillError(f"refusing {path}: outside the skills tree") from None
+        parts = rel.parts
+        if len(parts) < 2 or any(p in ("", ".", "..") for p in parts):
+            raise SkillError(f"refusing {path}: bad skills-tree path")
+        *dir_parts, filename = parts
+        tmpname = filename + ".tmp"
+        dir_flags = os.O_RDONLY | o_dir | o_nofollow
+        with ExitStack() as stack:
+            parent_fd = self._open_skills_root(dir_flags, path)
+            stack.callback(os.close, parent_fd)
+            for comp in dir_parts:
+                try:
+                    os.mkdir(comp, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass  # the open below validates what is there
+                try:
+                    fd = os.open(comp, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
+                        raise
+                    raise SkillError(
+                        f"refusing {path}: {comp} is a symlink or was swapped "
+                        "(not followed)"
+                    ) from exc
+                stack.callback(os.close, fd)
+                parent_fd = fd
+            try:
+                os.unlink(tmpname, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            try:
+                wfd = os.open(
+                    tmpname,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o666,
+                    dir_fd=parent_fd,
+                )
+            except FileExistsError as exc:
+                raise SkillError(
+                    f"refusing {path}: tmp name reappeared (not followed)"
+                ) from exc
+            try:
+                _write_all(wfd, data)
+            finally:
+                os.close(wfd)
+            try:
+                os.replace(tmpname, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except OSError:
+                try:
+                    os.unlink(tmpname, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+
+    def _open_skills_root(self, dir_flags: int, path: Path) -> int:
+        """Open ``skills/`` without following a link, creating it if missing."""
+        try:
+            return os.open(self.skills_dir, dir_flags)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            raise SkillError(
+                f"refusing {path}: skills/ is a symlink or was swapped (not followed)"
+            ) from exc
+        os.makedirs(self.skills_dir, exist_ok=True)
+        try:
+            return os.open(self.skills_dir, dir_flags)
+        except OSError as exc:
+            if exc.errno not in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
+                raise
+            raise SkillError(
+                f"refusing {path}: skills/ is a symlink or was swapped (not followed)"
+            ) from exc
+
+    def _safe_atomic_write_windows(self, path: Path, content: str, name: str) -> None:
+        """Write ``path`` via tmp+replace, then re-check for reparse points.
+
+        Windows has no dirfd-relative atomic rename, so this is best-effort:
+        the file is written, ``_guard`` re-checks the skill's locations, and
+        when a reparse point appeared the write is rolled back (the previous
+        bytes restored, or the new file removed) and :class:`SkillError` is
+        raised. A swap landing exactly around the rename can still slip
+        through, which the POSIX dirfd writer does not allow.
+        """
+        data = content.encode("utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        backup: bytes | None = None
+        try:
+            if not _is_link(path) and path.is_file():
+                backup = path.read_bytes()
+        except OSError:
+            backup = None
+        try:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                _write_all(fd, data)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        try:
+            self._guard(name)
+        except SkillError as exc:
+            restore_tmp = path.with_name(path.name + ".rollback.tmp")
+            try:
+                if backup is None:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.unlink(restore_tmp)
+                    except FileNotFoundError:
+                        pass
+                    rfd = os.open(restore_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                    try:
+                        _write_all(rfd, backup)
+                    finally:
+                        os.close(rfd)
+                    os.replace(restore_tmp, path)
+            except OSError:
+                pass  # rollback failed; the SkillError below still reports it
+            finally:
+                for residue in (tmp, restore_tmp):
+                    try:
+                        os.unlink(residue)
+                    except OSError:
+                        pass
+            raise SkillError(
+                f"rolled back {path}: reparse appeared after write "
+                f"(best-effort): {exc}"
+            ) from exc
 
     def _check_trigger_conflicts(self, skill: Skill) -> None:
         claimed = {t.strip().lower() for t in skill.triggers}

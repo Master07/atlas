@@ -3,6 +3,7 @@ from __future__ import annotations
 import glob
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -66,6 +67,21 @@ def _is_within(path: Path, roots: list[Path]) -> bool:
     return False
 
 
+def _is_within_normed(path: Path, roots: list[Path]) -> bool:
+    """Like :func:`_is_within`, but every argument is already normalised (B5).
+
+    Compares part tuples instead of walking ``path.parents``: the parents walk
+    builds a fresh Path per ancestor per root, which dominates ``decide()``
+    time on long commands. A longer-parts prefix is exactly ancestor-or-self.
+    """
+    parts = path.parts
+    for root in roots:
+        rp = root.parts
+        if len(rp) <= len(parts) and parts[: len(rp)] == rp:
+            return True
+    return False
+
+
 def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
     """The first effective deny path that contains ``path``, else None."""
     for denied in settings.policy.effective_deny_paths():
@@ -74,19 +90,57 @@ def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
     return None
 
 
+#: Per-``decide()`` memo cache stack (B5). ``decide()`` pushes a fresh dict on
+#: entry and pops it on exit, so every ``_safe_norm`` call in one decision —
+#: roots, tokens, nested scripts — computes each distinct path once. Outside
+#: ``decide()`` the stack is empty and ``_safe_norm`` behaves exactly as before.
+_DECIDE_CACHE_STACK: list[dict[str, Path | None]] = []
+
+
+def _decide_cache() -> dict[str, Path | None] | None:
+    """The active per-``decide()`` memo cache, or None outside ``decide()``."""
+    return _DECIDE_CACHE_STACK[-1] if _DECIDE_CACHE_STACK else None
+
+
 def _safe_norm(path: str | Path) -> Path | None:
+    memo = _decide_cache()
+    if memo is None:
+        try:
+            return normpath(path)
+        except (PolicyError, OSError, RuntimeError):
+            # A symlink loop makes resolve() raise RuntimeError; treat it like an
+            # unresolvable path so callers fail closed instead of crashing (H6).
+            return None
+    key = str(path)
+    if key in memo:
+        return memo[key]
     try:
-        return normpath(path)
+        result: Path | None = normpath(path)
     except (PolicyError, OSError, RuntimeError):
-        # A symlink loop makes resolve() raise RuntimeError; treat it like an
-        # unresolvable path so callers fail closed instead of crashing (H6).
-        return None
+        result = None
+    memo[key] = result
+    return result
+
+
+def _resolved_dir(path: str | Path) -> Path:
+    """Resolve a base dir like Settings.allowed_roots does (R3).
+
+    The allowed roots are resolved by ``Settings.allowed_roots`` while the
+    protected files were not, so on a host whose temp dir is reached through a
+    symlink (``/var`` → ``/private/var``) and under simulated win32 rules
+    (which do not resolve) the two sides disagree and a protected write reads
+    as a clean one. Resolving here keeps both sides in the same form.
+    """
+    try:
+        return Path(path).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(path)
 
 
 def _protected_paths(settings: Settings) -> list[Path]:
     """Workspace control files that fs_*/shell may read but never write (R1)."""
-    workspace = Path(settings.workspace)
-    state = Path(settings.state_dir)
+    workspace = _resolved_dir(settings.workspace)
+    state = _resolved_dir(settings.state_dir)
     return [
         workspace / "IDENTITY.md",
         workspace / "SOUL.md",
@@ -200,6 +254,78 @@ _COMMAND_INTRODUCERS = frozenset(
 )
 
 
+_ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+    "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _decode_ansi_c(body: str) -> str:
+    """Decode a ``$'…'`` body the way bash does (R8).
+
+    Handles the C escapes, ``\\xHH``, ``\\NNN`` octal, ``\\uHHHH``,
+    ``\\UHHHHHHHH`` and ``\\cX``. An unknown escape keeps its backslash, so
+    ``$'\\q'`` stays ``\\q``; nothing here can hide a protected name from the
+    caller, because a ``$'…'`` token is also never "simple".
+    """
+    out: list[str] = []
+    i, n = 0, len(body)
+    hexdigits = "0123456789abcdefABCDEF"
+    while i < n:
+        ch = body[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            out.append("\\")
+            break
+        esc = body[i]
+        i += 1
+        if esc in _ANSI_C_ESCAPES:
+            out.append(_ANSI_C_ESCAPES[esc])
+            continue
+        if esc == "x":
+            j = i
+            while j < n and j < i + 2 and body[j] in hexdigits:
+                j += 1
+            if j > i:
+                out.append(chr(int(body[i:j], 16)))
+            else:
+                out.append("\\x")
+            i = j
+            continue
+        if esc in "01234567":
+            j = i - 1
+            while j < n and j < i + 2 and body[j] in "01234567":
+                j += 1
+            out.append(chr(int(body[i - 1:j], 8)))
+            i = j
+            continue
+        if esc in "uU":
+            width = 4 if esc == "u" else 8
+            j = i
+            while j < n and j < i + width and body[j] in hexdigits:
+                j += 1
+            if j > i:
+                try:
+                    out.append(chr(int(body[i:j], 16)))
+                except ValueError:
+                    out.append("?")
+            i = j
+            continue
+        if esc == "c":
+            if i < n:
+                out.append(chr(ord(body[i]) & 0x1F))
+                i += 1
+            continue
+        out.append("\\")
+        out.append(esc)
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str]:
     """Split a shell command into tokens, keeping Windows backslashes.
 
@@ -207,7 +333,9 @@ def _tokenize(command: str) -> list[str]:
     - ``\\`` escapes the next character (kept literally so ``C:\\Windows`` survives).
     - Operators (``;`` ``|`` ``&&`` ``&`` ``<`` ``>``) become their own tokens, and a
       glued redirect (``>x``, ``>>x``, ``2>x``) is split into operator + path.
-    - An unquoted newline (or ``\\r\\n``) ends the command like ``;``; a
+    - An unquoted newline ends the command like ``;``; ``\r`` is always a
+      literal word character, even before ``\n`` (H3, exactly like sh: bash
+      and dash try ``cd 'notes\r'``, they never strip it). A
       backslash-newline is a line continuation (no separator). Heredoc bodies
       (``<<DELIM`` … ``DELIM``) are skipped: they are stdin data, not commands.
     """
@@ -289,6 +417,27 @@ def _tokenize(command: str) -> list[str]:
                 arith_depth -= 1
             i += 1
             continue
+        if ch == "'" and buf and buf[-1] == "$":
+            # ANSI-C quoting `$'…'`: decode the body so `$'\x4d'EMORY.md`
+            # resolves to `MEMORY.md` and cannot slip past protected matching
+            # (R8). The `$` is dropped; the decoded text joins the word.
+            buf.pop()
+            i += 1
+            body: list[str] = []
+            while i < n:
+                c = command[i]
+                if c == "\\" and i + 1 < n:
+                    body.append(c)
+                    body.append(command[i + 1])
+                    i += 2
+                    continue
+                if c == "'":
+                    i += 1
+                    break
+                body.append(c)
+                i += 1
+            buf.append(_decode_ansi_c("".join(body)))
+            continue
         if ch in "'\"":
             quote = ch
             i += 1
@@ -341,17 +490,20 @@ def _tokenize(command: str) -> list[str]:
             nl = command.find("\n", i)
             i = n if nl == -1 else nl
             continue
-        if ch == "\n" or (ch == "\r" and i + 1 < n and command[i + 1] == "\n"):
+        if ch == "\n":
             flush()
             after_heredoc, heredoc_strip = False, False
             command_start = True
             tokens.append(";")
-            i += 2 if ch == "\r" else 1
+            i += 1
             i = skip_heredocs(i)
             continue
         if ch == "\r":
-            # Only `\r\n` is a line break; a lone `\r` is a literal character
-            # inside the word, exactly like sh (H3).
+            # `\r` is always a literal character inside the word, even before
+            # `\n`: bash and dash try `cd 'notes\r'`, they never strip it, so
+            # only `\n` ends the command (H3). Dropping the `\r` modelled `cd
+            # notes` as succeeding while the real shell stayed put — the
+            # oracle caught the gap (B1).
             buf.append(ch)
             i += 1
             continue
@@ -626,6 +778,181 @@ def _cwd_ref_unresolvable(token: str) -> bool:
     return bool(_CWD_TILDE_INDEX.search(token))
 
 
+#: Brace-expansion bound (B2): a word expanding to more results is unknown.
+_BRACE_BOUND = 64
+
+
+class _BraceBound(Exception):
+    """A brace expansion exceeded :data:`_BRACE_BOUND` results."""
+
+
+_RANGE_INT = re.compile(r"-?\d+")
+
+
+def _brace_range(content: str) -> list[str] | None:
+    """Values for ``x..y[..step]``, or None when ``content`` is not a range (B2).
+
+    Numeric ranges keep zero-padding (modern bash/zsh); when padding is
+    present the plain form is emitted too, so bash 3.2 (which strips it) is
+    covered as well. Mixed ranges (``{a..3}``), a zero step and a step whose
+    sign contradicts the direction are literal, like in bash.
+    """
+    parts = content.split("..")
+    if len(parts) not in (2, 3):
+        return None
+    step: int | None = None
+    if len(parts) == 3:
+        if not _RANGE_INT.fullmatch(parts[2]):
+            return None
+        step = int(parts[2])
+        if step == 0:
+            return None
+    lo_s, hi_s = parts[0], parts[1]
+    if _RANGE_INT.fullmatch(lo_s or "x") and _RANGE_INT.fullmatch(hi_s or "x"):
+        lo, hi = int(lo_s), int(hi_s)
+        if step is None:
+            incr = 1 if hi >= lo else -1
+        elif (hi >= lo) != (step > 0):
+            return None
+        else:
+            incr = step
+        stop = hi + (1 if incr > 0 else -1)
+        if len(range(lo, stop, incr)) > _BRACE_BOUND:
+            raise _BraceBound
+        width = 0
+        for raw in (lo_s, hi_s):
+            digits = raw[1:] if raw.startswith("-") else raw
+            if len(digits) > 1 and digits.startswith("0"):
+                width = max(width, len(digits))
+        out: list[str] = []
+        for value in range(lo, stop, incr):
+            text = str(value)
+            if width:
+                sign = "-" if text.startswith("-") else ""
+                text = sign + text[len(sign) :].rjust(width, "0")
+                out.append(text)
+                if str(value) != text:
+                    out.append(str(value))
+            else:
+                out.append(text)
+        return out
+    if len(lo_s) == 1 and len(hi_s) == 1 and lo_s.isdigit() == hi_s.isdigit():
+        lo_c, hi_c = ord(lo_s), ord(hi_s)
+        if step is None:
+            incr = 1 if hi_c >= lo_c else -1
+        elif (hi_c >= lo_c) != (step > 0):
+            return None
+        else:
+            incr = step
+        stop = hi_c + (1 if incr > 0 else -1)
+        if len(range(lo_c, stop, incr)) > _BRACE_BOUND:
+            raise _BraceBound
+        return [chr(c) for c in range(lo_c, stop, incr)]
+    return None
+
+
+def _split_top_level(content: str) -> list[str]:
+    """Split ``content`` on commas outside any nested braces (B2)."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for k, ch in enumerate(content):
+        if ch == "{" and not (k and content[k - 1] == "\\"):
+            depth += 1
+        elif ch == "}" and not (k and content[k - 1] == "\\"):
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _find_brace_group(word: str) -> tuple[int, int, list[str]] | None:
+    """``(start, end, alternatives)`` for the first expandable group (B2).
+
+    The leftmost ``{`` that is neither ``$``- nor ``\\``-preceded opens a
+    group when it has a matching ``}`` and the top-level content holds a
+    comma or a valid ``..`` range; anything else (``{}``, ``{a}``,
+    ``${…}``, ``\\{…``) is literal.
+    """
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] != "{" or (i and word[i - 1] in "$\\"):
+            i += 1
+            continue
+        depth = 0
+        j = i
+        while j < n:
+            if word[j] == "{" and not (j and word[j - 1] == "\\"):
+                depth += 1
+            elif word[j] == "}" and not (j and word[j - 1] == "\\"):
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n or depth != 0:
+            i += 1  # unbalanced: literal, keep scanning
+            continue
+        content = word[i + 1 : j]
+        pieces = _split_top_level(content)
+        if len(pieces) > 1:
+            return (i, j, pieces)
+        values = _brace_range(content)
+        if values is not None:
+            return (i, j, values)
+        i += 1  # not a group: literal, keep scanning
+    return None
+
+
+def _expand_braces_into(word: str, out: list[str]) -> None:
+    """Append the brace expansions of ``word`` to ``out`` (B2)."""
+    group = _find_brace_group(word)
+    if group is None:
+        if len(out) >= _BRACE_BOUND:
+            raise _BraceBound
+        out.append(word)
+        return
+    start, end, alternatives = group
+    prefix, suffix = word[:start], word[end + 1 :]
+    for alt in alternatives:
+        _expand_braces_into(prefix + alt + suffix, out)
+
+
+def _expand_braces(word: str) -> list[str] | None:
+    """Brace-expand one word (``{a,b}``, ``{1..3}``); None over 64 results (B2).
+
+    Modern bash/zsh semantics; ``{}``, ``{a}`` and ``$``- or
+    ``\\``-preceded braces stay literal.
+    """
+    if "{" not in word:
+        return [word]
+    out: list[str] = []
+    try:
+        _expand_braces_into(word, out)
+    except _BraceBound:
+        return None
+    return out
+
+
+def _unescape_word(word: str) -> str:
+    """Remove POSIX backslash escapes (``\\X`` → ``X``); a trailing ``\\`` stays (B2)."""
+    if "\\" not in word:
+        return word
+    out: list[str] = []
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\" and i + 1 < n:
+            i += 1
+            out.append(word[i])
+        else:
+            out.append(word[i])
+        i += 1
+    return "".join(out)
+
+
 def _expand_glob(
     token: str, cwd: str | Path, prev: str | Path | None = None
 ) -> list[str]:
@@ -667,8 +994,40 @@ def _resolve_token(
         # than resolving the literal text as a relative path.
         return None
     if not _is_absolute_token(expanded):
+        skipped = _skip_leaf(expanded, cwd)
+        if skipped is not None:
+            return skipped
         expanded = str(Path(cwd) / expanded)
     return _safe_norm(expanded)
+
+
+def _skip_leaf(expanded: str, cwd: str | Path) -> Path | None:
+    """Join a non-path token onto the already-normalised cwd (B5).
+
+    A relative word with no separator and no dot that names nothing in the cwd
+    cannot be a symlink, so resolving it would just re-resolve the cwd: return
+    ``norm(cwd)/leaf`` instead of hitting the filesystem again. The leaf is
+    still reported (so a missing ``skills`` still matches the protected dir) —
+    only the redundant ``resolve()`` is skipped. POSIX only: win32 words keep
+    the full normaliser (stream/8.3 checks). Outside ``decide()`` there is no
+    memo cache, so always take the full path.
+    """
+    if _decide_cache() is None or effective_platform() == "win32":
+        return None
+    if not expanded or "/" in expanded or "\\" in expanded or "." in expanded:
+        return None
+    parent = _safe_norm(cwd)
+    if parent is None:
+        return None
+    try:
+        exists = (Path(cwd) / expanded).exists()
+    except OSError:
+        return None
+    if exists:
+        return None
+    leaf = expanded.lower() if effective_platform() == "darwin" else expanded
+    joined: Path = parent / leaf  # type: ignore[operator]
+    return joined
 
 
 def _effective_cwd(args: dict, settings: Settings) -> Path:
@@ -767,9 +1126,25 @@ def _scan_segment_tokens(
     unknown: bool,
     targets: list[Path],
     unknown_tokens: list[str],
+    win32: bool = False,
+    cwd_unknown: set[str] | None = None,
 ) -> None:
-    """Resolve one segment's path tokens against ``running`` (or mark unknown)."""
+    """Resolve one segment's path tokens against ``running`` (or mark unknown).
+
+    ``cwd_unknown`` records which unknown tokens are unknown only because the
+    running cwd is (a mover with an unresolvable target), so ``decide()`` can
+    word the reason correctly (R9). Tokens that cannot be resolved at all are
+    in ``unknown_tokens`` only.
+    """
+    prog_idx = _program_index(segment)
+    is_dd = prog_idx is not None and _program_name(segment[prog_idx]) == "dd"
     for token in segment:
+        if is_dd and token.startswith("of=") and len(token) > 3:
+            # `dd of=X` writes X even though the token has no spaces (B1):
+            # resolve the value as the write target instead of the whole word.
+            token = token[3:]
+            if not token:
+                continue
         if (
             not token
             or _is_operator(token)
@@ -778,26 +1153,47 @@ def _scan_segment_tokens(
             or _ENV_ASSIGN.match(token)
         ):
             continue
-        if _cwd_ref_unresolvable(token):
-            # `${PWD…}`/`${OLDPWD…}` forms the substitution cannot resolve
-            # exactly, and `~±N` directory-stack indices, may point anywhere:
-            # fail closed instead of resolving them as relative paths (H4).
+        expanded = _expand_braces(token)
+        if expanded is None:
+            # Over the 64-result bound: fail closed (B2).
             unknown_tokens.append(token)
             continue
-        if unknown and not _is_cwd_independent(token):
-            unknown_tokens.append(token)
-            continue
-        if _substitute_cwd_refs(token, running, prev) is None:
-            # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
-            unknown_tokens.append(token)
-            continue
-        for candidate in _expand_glob(token, running, prev):
-            path = _resolve_token(candidate, running, prev)
-            if path is not None:
-                targets.append(path)
-            else:
-                # Unresolvable (e.g. a symlink loop): fail closed (H6).
-                unknown_tokens.append(candidate)
+        for word in expanded:
+            if _cwd_ref_unresolvable(word):
+                # `${PWD…}`/`${OLDPWD…}` forms the substitution cannot resolve
+                # exactly, and `~±N` directory-stack indices, may point anywhere:
+                # fail closed instead of resolving them as relative paths (H4).
+                unknown_tokens.append(word)
+                continue
+            if unknown and not _is_cwd_independent(word):
+                unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
+                continue
+            if _substitute_cwd_refs(word, running, prev) is None:
+                # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
+                unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
+                continue
+            for candidate in _expand_glob(word, running, prev):
+                path = _resolve_token(candidate, running, prev)
+                if path is not None:
+                    targets.append(path)
+                else:
+                    # Unresolvable (e.g. a symlink loop): fail closed (H6).
+                    unknown_tokens.append(candidate)
+                if not win32:
+                    plain = _unescape_word(candidate)
+                    if plain != candidate:
+                        # `M\EMORY.md` opens MEMORY.md in sh, so the unescaped
+                        # form is checked too (B2). POSIX shells only: on
+                        # win32 a backslash is a separator, not an escape.
+                        unescaped = _resolve_token(plain, running, prev)
+                        if unescaped is not None:
+                            targets.append(unescaped)
+                        else:
+                            unknown_tokens.append(plain)
 
 
 def _is_mover_word(token: str, win32: bool, movers: frozenset[str]) -> bool:
@@ -855,6 +1251,16 @@ def _apply_mover(
     target, physical, bad_flag = _cd_target(segment, idx, win32)
     if bad_flag or target is None or _cd_target_unresolvable(target, win32):
         return running, True, True
+    if not win32 and _unescape_word(target) != target:
+        # `cd M\Y` and `cd "M\Y"` resolve differently and quote context is
+        # gone post-tokenize; fail closed (B2).
+        return running, True, True
+    expanded = _expand_braces(target)
+    if expanded is None or len(expanded) > 1:
+        # Over the bound, or several words where the shell takes one
+        # argument (`cd a b` fails); fail closed (B2).
+        return running, True, True
+    target = expanded[0]
     if _WINDOWS_ABS.match(target):
         return target, False, True  # drive/UNC: lexical (unprobeable off Windows)
     probe = Path(os.path.expanduser(target))
@@ -880,6 +1286,18 @@ def _apply_mover(
     return Path(os.path.normpath(probe)), False, True
 
 
+#: A per-segment token scanner: ``(segment, running, prev, unknown, targets,
+#: unknown_tokens, win32, cwd_unknown) -> None``. :func:`_process_clause` runs
+#: one over every clause; the path scan and the B4 write scan each pass theirs.
+_SegmentScanner = Callable[
+    [
+        list[str], "str | Path", "str | Path | None", bool, list[Path],
+        list[str], bool, "set[str] | None",
+    ],
+    None,
+]
+
+
 def _process_clause(
     clause: list[tuple[list[str], str | None, str | None]],
     running: str | Path,
@@ -890,6 +1308,8 @@ def _process_clause(
     unknown_tokens: list[str],
     win32: bool,
     movers: frozenset[str],
+    scan: _SegmentScanner = _scan_segment_tokens,
+    cwd_unknown: set[str] | None = None,
 ) -> tuple[str | Path, str | Path | None, bool]:
     """Scan one clause (segments joined by ``|``/``&&``/``||``).
 
@@ -917,8 +1337,9 @@ def _process_clause(
             snapshot, snapshot_prev = local, local_prev
             for p in range(k, end + 1):
                 part = clause[p][0]
-                _scan_segment_tokens(
-                    part, snapshot, snapshot_prev, local_unknown, targets, unknown_tokens
+                scan(
+                    part, snapshot, snapshot_prev, local_unknown, targets,
+                    unknown_tokens, win32, cwd_unknown,
                 )
                 if local_unknown:
                     continue
@@ -929,8 +1350,9 @@ def _process_clause(
                 local_prev = None
             k = end + 1
             continue
-        _scan_segment_tokens(
-            segment, local, local_prev, local_unknown, targets, unknown_tokens
+        scan(
+            segment, local, local_prev, local_unknown, targets, unknown_tokens,
+            win32, cwd_unknown,
         )
         if not local_unknown:
             new_running, failed, seen = _apply_mover(segment, local, win32, movers)
@@ -947,6 +1369,569 @@ def _process_clause(
             return running, None, True
         return running, prev, False
     return local, local_prev, local_unknown
+
+
+#: Redirect operators that open a file for writing (B4): `>`, `>>`, `>|`
+#: (noclobber override), `&>`/`&>>` (both streams) and `>&file` (both
+#: streams, glued). `>&N`/`>&-` duplicate a file descriptor instead of
+#: naming a file; the tokenizer emits those as one token (`>&1`), so exact
+#: matching excludes them.
+_WRITE_REDIRECTS = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
+
+
+def _is_write_redirect(token: str) -> bool:
+    """True for redirect operators that open a file for writing (B4)."""
+    return token in _WRITE_REDIRECTS
+
+
+#: System output sinks: writing there never touches the filesystem (B4).
+_NULL_PATHS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+#: Windows device names, matched by basename, case-insensitively (B4).
+_NULL_BASENAMES = frozenset({"nul", "con"})
+
+
+def _is_null_write_target(token: str, win32: bool) -> bool:
+    """True when a raw write-target word names a null device (B4).
+
+    The ``/dev/*`` sinks match exactly; ``$null`` is PowerShell's sink
+    (case-insensitive). ``NUL``/``CON`` match by basename, case-insensitively,
+    with an optional trailing colon — but only under win32 rules, where they
+    are devices: on POSIX ``nul`` is an ordinary filename, so exempting it
+    there would let an outside-roots write through. Checked on the raw word,
+    before resolution: the resolved form of ``/dev/stdout`` is a ``/dev/fd``
+    entry, not the sink itself.
+    """
+    if token in _NULL_PATHS:
+        return True
+    if token.lower() == "$null":
+        return True
+    if not win32:
+        return False
+    base = token.replace("\\", "/").rsplit("/", 1)[-1]
+    if base.endswith(":"):
+        base = base[:-1]
+    return base.lower() in _NULL_BASENAMES
+
+
+def _is_null_path(path: Path) -> bool:
+    """True when a resolved write target is a system sink (B4).
+
+    Catches writes through a symlink to ``/dev/null``: the raw word is an
+    ordinary name, but the resolved path is the sink.
+    """
+    return str(path) in _NULL_PATHS
+
+
+#: Short flags that take a value, per program (B4, case-sensitive). Anything
+#: else starting with `-` is a switch (or a cluster of switches) and takes
+#: nothing. Note `rsync -t` is `--times` (a switch), not a target directory.
+_SHORT_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "cp": frozenset({"t"}),
+    "mv": frozenset({"t"}),
+    "install": frozenset({"t", "m", "o", "g"}),
+    "ln": frozenset({"t"}),
+    "rsync": frozenset({"e", "T"}),
+    "touch": frozenset({"r", "t", "d"}),
+    "mkdir": frozenset({"m"}),
+    "truncate": frozenset({"r", "s"}),
+    "sed": frozenset({"e", "f"}),
+    # B4 writers added in R2.
+    "sort": frozenset({"o", "T"}),
+    "curl": frozenset({"o"}),
+    "wget": frozenset({"O", "P", "o", "a"}),
+    "tar": frozenset({"f", "C"}),
+    "unzip": frozenset({"d"}),
+    "patch": frozenset({"o", "d"}),
+    # `-C DIR` selects the repo; `-c name=value` takes a value too and must
+    # not be mistaken for the subcommand.
+    "git": frozenset({"C", "c"}),
+}
+
+#: Long flags that take a value, per program (B4, `--flag value` or `--flag=value`).
+_LONG_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "cp": frozenset({"target-directory"}),
+    "mv": frozenset({"target-directory"}),
+    "install": frozenset({"target-directory", "mode", "owner", "group"}),
+    "ln": frozenset({"target-directory"}),
+    "rsync": frozenset({"rsh", "temp-dir", "log-file"}),
+    "touch": frozenset({"reference", "date"}),
+    "mkdir": frozenset({"mode"}),
+    "truncate": frozenset({"reference", "size"}),
+    "sed": frozenset({"expression", "file"}),
+    # B4 writers added in R2.
+    "sort": frozenset({"output", "temporary-directory"}),
+    "curl": frozenset({"output", "output-dir"}),
+    "wget": frozenset({
+        "output-document", "directory-prefix", "output-file", "append-output",
+    }),
+    "tar": frozenset({"file", "directory"}),
+    "unzip": frozenset({"directory"}),
+    "patch": frozenset({"output", "directory"}),
+    "git": frozenset({"git-dir", "work-tree"}),
+}
+
+
+def _split_operands(
+    args: list[str], program: str
+) -> tuple[list[str], dict[str, str], set[str]]:
+    """Split program args into ``(positionals, values, flags)`` (B4).
+
+    ``values`` maps each value-flag to its value (short flags by letter,
+    long flags by name); ``flags`` holds every short letter and long name
+    seen, for markers like ``sed -i`` and ``install -d``. Handles ``--``
+    (the rest is positional), glued values (``-tDIR``, ``--mode=755``) and
+    short clusters (``-rf``). A lone ``-`` is a stdin/stdout marker, not a
+    path. Inside ``sed`` a cluster stops at ``i``: ``-iSUFFIX`` is in-place
+    with a backup suffix, not ``-e`` with a script.
+    """
+    short_values = _SHORT_VALUE_FLAGS.get(program, frozenset())
+    long_values = _LONG_VALUE_FLAGS.get(program, frozenset())
+    positionals: list[str] = []
+    values: dict[str, str] = {}
+    flags: set[str] = set()
+    verbatim = False
+    i, n = 0, len(args)
+    while i < n:
+        token = args[i]
+        i += 1
+        if verbatim:
+            positionals.append(token)
+            continue
+        if token == "--":
+            verbatim = True
+            continue
+        if token == "-" or not token:
+            continue
+        if token.startswith("--"):
+            name, eq, val = token[2:].partition("=")
+            flags.add(name)
+            if eq:
+                if name in long_values:
+                    values[name] = val
+            elif name in long_values and i < n:
+                values[name] = args[i]
+                i += 1
+            continue
+        if token.startswith("-") and len(token) > 1:
+            j = 1
+            while j < len(token):
+                ch = token[j]
+                flags.add(ch)
+                if program == "sed" and ch == "i":
+                    break  # -i[SUFFIX]: the rest is the backup suffix
+                if ch in short_values:
+                    if j + 1 < len(token):
+                        values[ch] = token[j + 1 :]
+                    elif i < n:
+                        values[ch] = args[i]
+                        i += 1
+                    break
+                j += 1
+            continue
+        positionals.append(token)
+    return positionals, values, flags
+
+
+#: PowerShell flags whose value is a path (B4, case-insensitive).
+#: `-Path`/`-LiteralPath` are sources for Copy/Move (reads) and write
+#: targets for the rest.
+_PS_PATH_FLAGS = frozenset({"path", "literalpath", "filepath", "destination"})
+#: PowerShell flags whose value is data, never a path (B4). An unknown flag
+#: never consumes the next token (fail closed: it stays positional), so a
+#: switch like `-Force` can never swallow a path.
+_PS_VALUE_FLAGS = frozenset(
+    {
+        "value",
+        "itemtype",
+        "type",
+        "name",
+        "encoding",
+        "delimiter",
+        "separator",
+        "width",
+        "inputobject",
+        "filter",
+        "include",
+        "exclude",
+    }
+)
+
+
+def _split_ps_operands(args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Split cmdlet args into ``(positionals, values)`` (B4).
+
+    Flag names are case-insensitive; `-Flag:value` and `-Flag value` both
+    bind. Only path flags and known value-flags consume a following token.
+    """
+    positionals: list[str] = []
+    values: dict[str, str] = {}
+    i, n = 0, len(args)
+    verbatim = False
+    while i < n:
+        token = args[i]
+        i += 1
+        if verbatim:
+            positionals.append(token)
+            continue
+        if token == "--":
+            verbatim = True
+            continue
+        if token == "-":
+            continue
+        if token.startswith("-") and len(token) > 1 and not token.startswith("--"):
+            name, colon, glued = token[1:].partition(":")
+            name = name.lower()
+            if colon:
+                values[name] = glued
+            elif name in _PS_PATH_FLAGS or name in _PS_VALUE_FLAGS:
+                if i < n:
+                    values[name] = args[i]
+                    i += 1
+            # else: a switch (or an unknown flag) — takes nothing.
+            continue
+        positionals.append(token)
+    return positionals, values
+
+
+#: Programs whose last operand is the write destination (B4). `-t DIR` /
+#: `--target-directory` overrides it for cp/mv/install/ln.
+_LAST_OPERAND_WRITERS = frozenset({"cp", "mv", "install", "ln", "rsync", "split"})
+#: Programs where every operand is a write target (B4). `chmod`/`chown`/
+#: `chgrp` mutate metadata in place; `gzip` rewrites its operands; `zip`'s
+#: first operand is the archive.
+_ALL_OPERAND_WRITERS = frozenset(
+    {"touch", "mkdir", "rm", "rmdir", "truncate", "tee", "chmod", "chown",
+     "chgrp", "gzip"}
+)
+#: Programs whose *first* positional is a write target (B4).
+_FIRST_OPERAND_WRITERS = frozenset({"zip"})
+#: Programs whose write target is carried by a short/long flag value (B4).
+_SORT_WRITERS = frozenset({"sort"})
+_CURL_WRITERS = frozenset({"curl"})
+_WGET_WRITERS = frozenset({"wget"})
+_TAR_WRITERS = frozenset({"tar"})
+_UNZIP_WRITERS = frozenset({"unzip"})
+_PATCH_WRITERS = frozenset({"patch"})
+_GIT_WRITERS = frozenset({"git"})
+#: `git` subcommands that write into the repo selected by `-C`/`--git-dir`/
+#: `--work-tree`. A read subcommand (`status`, `log`, …) stays a read (R2).
+_GIT_WRITE_SUBCOMMANDS = frozenset(
+    {
+        "init", "clone", "add", "commit", "checkout", "switch", "restore",
+        "reset", "rm", "mv", "clean", "apply", "am", "rebase", "merge",
+        "pull", "fetch", "push", "stash", "tag", "branch", "config", "gc",
+        "prune", "pack-refs", "update-ref", "worktree", "submodule",
+        "filter-branch", "commit-tree", "notes", "cherry-pick", "revert",
+        "repack",
+    }
+)
+#: PowerShell cmdlets that write to a path (B4, matched case-insensitively).
+_PS_WRITERS = frozenset(
+    {
+        "out-file",
+        "set-content",
+        "add-content",
+        "new-item",
+        "remove-item",
+        "copy-item",
+        "move-item",
+    }
+)
+#: Programs whose write targets B4 models from the command line (R2). Anything
+#: outside this set and :data:`_READ_ONLY_PROGRAMS` fails closed: an argument
+#: that resolves outside the roots caps the command at ask.
+_MODELED_WRITERS = (
+    _LAST_OPERAND_WRITERS
+    | _ALL_OPERAND_WRITERS
+    | _FIRST_OPERAND_WRITERS
+    | _SORT_WRITERS
+    | _CURL_WRITERS
+    | _WGET_WRITERS
+    | _TAR_WRITERS
+    | _UNZIP_WRITERS
+    | _PATCH_WRITERS
+    | _GIT_WRITERS
+    | _PS_WRITERS
+    | frozenset({
+        "dd", "sed", "awk",
+        # Interpreters whose inline scripts the nested scan models (R1).
+        "sh", "bash", "zsh", "dash", "ksh", "pwsh", "powershell", "cmd",
+    })
+)
+#: Programs known to only read their path arguments (R2). A command made only
+#: of these may use paths outside the roots without asking; everything else
+#: needs a human when it names an outside path.
+_READ_ONLY_PROGRAMS = frozenset(
+    {
+        "cat", "ls", "head", "tail", "wc", "grep", "rg", "stat", "file",
+        "diff", "cmp", "less", "more", "du", "find", "type", "echo", "printf",
+        "true", "false", "pwd", "which", "where", "whoami", "id", "uname",
+        "date", "basename", "dirname", "realpath", "readlink", "test", "[",
+        "get-content", "get-childitem", "get-item", "select-string",
+        "measure-object", "resolve-path", "split-path", "join-path",
+        "test-path", "write-output", "write-host", "out-host",
+    }
+)
+
+
+def _strip_redirects(tokens: list[str]) -> list[str]:
+    """Drop redirect operators and their file targets (B4).
+
+    Lets program-arg parsing see operands only: in ``cp a b > log`` the
+    destination is ``b``, not the redirect target ``log``.
+    """
+    out: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        token = tokens[i]
+        if _is_redirect(token):
+            i += 1 if _redirect_is_dup(token) else 2
+            continue
+        out.append(token)
+        i += 1
+    return out
+
+
+def _sed_write_words(args: list[str]) -> list[str]:
+    """Files a ``sed -i`` edits in place (B4); ``[]`` without ``-i``."""
+    positionals, values, flags = _split_operands(args, "sed")
+    if "i" not in flags and "in-place" not in flags:
+        return []
+    if "e" in values or "expression" in values or "f" in values or "file" in values:
+        return positionals  # -e/-f carry the script; every operand is a file
+    return positionals[1:]  # else the first operand is the script
+
+
+def _ps_write_words(program: str, args: list[str]) -> list[str]:
+    """Destination words of a PowerShell writing cmdlet (B4)."""
+    positionals, values = _split_ps_operands(args)
+    paths = []
+    for key in ("path", "filepath", "literalpath"):
+        if values.get(key):
+            paths.append(values[key])
+    if program in ("copy-item", "move-item"):
+        # -Path is the source (a read); only -Destination writes.
+        if values.get("destination"):
+            return [values["destination"]]
+        if paths and positionals:
+            return [positionals[0]]
+        if len(positionals) >= 2:
+            return [positionals[-1]]
+        return []
+    if program == "remove-item":
+        return paths + positionals  # -Path takes an array; every operand writes
+    if paths:
+        return paths
+    if positionals:
+        return [positionals[0]]  # the rest is content (-Value), not a path
+    return []
+
+
+def _segment_write_words(segment: list[str]) -> list[str]:
+    """Raw write-target words of one command segment (B4).
+
+    Redirect targets plus the destination operands of file-writing programs
+    (``tee``/``cp``/``mv``/``install``/``ln``/``rsync``,
+    ``touch``/``mkdir``/``rm``/``rmdir``/``truncate``, ``sed -i`` files,
+    ``dd of=``, and the PowerShell writers).
+    """
+    words: list[str] = []
+    i, n = 0, len(segment)
+    while i < n:
+        if _is_write_redirect(segment[i]):
+            if (
+                i + 1 < n
+                and segment[i + 1]
+                and not _is_operator(segment[i + 1])
+                and not _is_redirect(segment[i + 1])
+            ):
+                words.append(segment[i + 1])
+            i += 2
+            continue
+        i += 1
+    idx = _program_index(segment)
+    if idx is None:
+        return words
+    program = _program_name(segment[idx])
+    args = _strip_redirects(segment[idx + 1 :])
+    if program == "dd":
+        for token in args:
+            if token.startswith("of=") and len(token) > 3:
+                words.append(token[3:])
+        return words
+    if program in _PS_WRITERS:
+        words.extend(_ps_write_words(program, args))
+        return words
+    if program == "sed":
+        words.extend(_sed_write_words(args))
+        return words
+    if program == "find":
+        # -fprint FILE / -fprintf FILE FMT / -fls FILE write a path (R2).
+        k = 0
+        while k < len(args):
+            if args[k] in ("-fprint", "-fprint0", "-fprintf", "-fls") and k + 1 < len(args):
+                words.append(args[k + 1])
+                k += 2
+                continue
+            k += 1
+        return words
+    if program == "awk":
+        # awk print redirections: `{print > "OUT/a"}`, `… >> f` (R2).
+        for arg in args:
+            for match in re.finditer(r">>?\s*[\"']?([^\s\"';]+)", arg):
+                words.append(match.group(1))
+        return words
+    if program == "git":
+        positionals, values, _ = _split_operands(args, "git")
+        subcommand = next((p for p in positionals if p), "").lower()
+        if subcommand in _GIT_WRITE_SUBCOMMANDS:
+            for key in ("C", "git-dir", "work-tree"):
+                if values.get(key):
+                    words.append(values[key])
+        return words
+    if program in _SORT_WRITERS | _CURL_WRITERS | _WGET_WRITERS | _TAR_WRITERS | _UNZIP_WRITERS | _PATCH_WRITERS:
+        _, values, _ = _split_operands(args, program)
+        for key, value in values.items():
+            if program == "sort" and key not in ("o", "output", "T", "temporary-directory"):
+                continue
+            if program == "curl" and key not in ("o", "output", "output-dir"):
+                continue
+            if program == "wget" and key not in (
+                "O", "P", "o", "a",
+                "output-document", "directory-prefix", "output-file", "append-output",
+            ):
+                continue
+            if program == "tar" and key not in ("f", "C", "file", "directory"):
+                continue
+            if program == "unzip" and key not in ("d", "directory"):
+                continue
+            if program == "patch" and key not in ("o", "d", "output", "directory"):
+                continue
+            if program == "git" and key not in ("C", "git-dir", "work-tree"):
+                continue
+            words.append(value)
+        return words
+    if program in _FIRST_OPERAND_WRITERS:
+        positionals, _, _ = _split_operands(args, program)
+        if positionals:
+            words.append(positionals[0])  # zip: first operand is the archive
+        return words
+    if program in _LAST_OPERAND_WRITERS:
+        positionals, values, flags = _split_operands(args, program)
+        target_dir = values.get("t") or values.get("target-directory")
+        if target_dir:
+            words.append(target_dir)
+        elif program == "install" and ("d" in flags or "directory" in flags):
+            words.extend(positionals)  # install -d creates every operand
+        elif len(positionals) >= 2:
+            words.append(positionals[-1])
+        # A lone operand is a source, not a destination (`cp a`, `ln -s a`).
+        return words
+    if program in _ALL_OPERAND_WRITERS:
+        positionals, _, _ = _split_operands(args, program)
+        words.extend(positionals)
+        return words
+    return words
+
+
+def _scan_write_tokens(
+    segment: list[str],
+    running: str | Path,
+    prev: str | Path | None,
+    unknown: bool,
+    targets: list[Path],
+    unknown_tokens: list[str],
+    win32: bool = False,
+    cwd_unknown: set[str] | None = None,
+) -> None:
+    """Resolve one segment's write-target words (B4; mirrors _scan_segment_tokens)."""
+    for token in _segment_write_words(segment):
+        if not token or _is_null_write_target(token, win32):
+            continue
+        expanded = _expand_braces(token)
+        if expanded is None:
+            # Over the 64-result bound: fail closed.
+            unknown_tokens.append(token)
+            continue
+        for word in expanded:
+            if _is_null_write_target(word, win32):
+                continue
+            if _cwd_ref_unresolvable(word):
+                unknown_tokens.append(word)
+                continue
+            if unknown and not _is_cwd_independent(word):
+                unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
+                continue
+            if _substitute_cwd_refs(word, running, prev) is None:
+                # Needs the previous cwd (`~-`/`$OLDPWD`) and it is unknown.
+                unknown_tokens.append(word)
+                if cwd_unknown is not None:
+                    cwd_unknown.add(word)
+                continue
+            for candidate in _expand_glob(word, running, prev):
+                if _is_null_write_target(candidate, win32):
+                    continue
+                path = _resolve_token(candidate, running, prev)
+                if path is None:
+                    unknown_tokens.append(candidate)
+                    continue
+                if not _is_null_path(path):
+                    targets.append(path)
+                if not win32:
+                    plain = _unescape_word(candidate)
+                    if plain != candidate and not _is_null_write_target(plain, win32):
+                        unescaped = _resolve_token(plain, running, prev)
+                        if unescaped is not None:
+                            if not _is_null_path(unescaped):
+                                targets.append(unescaped)
+                        else:
+                            unknown_tokens.append(plain)
+
+
+def _scan_with(
+    command: str, cwd: str | Path, scan: _SegmentScanner
+) -> tuple[list[Path], list[str], set[str]]:
+    """Walk every clause with running-cwd tracking, resolving via ``scan``.
+
+    Shared by :func:`_scan_shell_paths` (every path token) and
+    :func:`_scan_shell_writes` (B4 write targets only). See
+    :func:`_scan_shell_paths` for the tracking semantics.
+    """
+    base = Path(cwd)
+    win32 = effective_platform() == "win32"
+    movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
+    running: str | Path = base
+    prev: str | Path | None = None  # cwd before the last successful mover
+    unknown = False
+    targets: list[Path] = []
+    unknown_tokens: list[str] = []
+    cwd_unknown: set[str] = set()
+    triples = _segments_with_separators(_tokenize(command))
+    idx, total = 0, len(triples)
+    while idx < total:
+        # One clause: segments joined by `|`/`&&`/`||`; `;` and `&` end it.
+        end = idx
+        while end < total and triples[end][2] in ("|", "&&", "||"):
+            end += 1
+        # A dangling operator leaves `end == total`; guard the index (H2).
+        background = end < total and triples[end][2] == "&"
+        running, prev, unknown = _process_clause(
+            triples[idx : end + 1],
+            running,
+            prev,
+            unknown,
+            background,
+            targets,
+            unknown_tokens,
+            win32,
+            movers,
+            scan,
+            cwd_unknown,
+        )
+        idx = end + 1
+    return targets, unknown_tokens, cwd_unknown
 
 
 def _scan_shell_paths(
@@ -981,36 +1966,40 @@ def _scan_shell_paths(
     (`env`/`command`/…) or a path (`./cd`) leaves the cwd unknown instead of
     guessing which shell it runs in.
     """
-    base = Path(cwd) if cwd else Path.cwd()
-    win32 = effective_platform() == "win32"
-    movers = _SHELL_CWD_MOVERS | (_WIN32_CWD_MOVERS if win32 else frozenset())
-    running: str | Path = base
-    prev: str | Path | None = None  # cwd before the last successful mover
-    unknown = False
-    targets: list[Path] = []
-    unknown_tokens: list[str] = []
-    triples = _segments_with_separators(_tokenize(command))
-    idx, total = 0, len(triples)
-    while idx < total:
-        # One clause: segments joined by `|`/`&&`/`||`; `;` and `&` end it.
-        end = idx
-        while end < total and triples[end][2] in ("|", "&&", "||"):
-            end += 1
-        # A dangling operator leaves `end == total`; guard the index (H2).
-        background = end < total and triples[end][2] == "&"
-        running, prev, unknown = _process_clause(
-            triples[idx : end + 1],
-            running,
-            prev,
-            unknown,
-            background,
-            targets,
-            unknown_tokens,
-            win32,
-            movers,
-        )
-        idx = end + 1
-    return targets, unknown_tokens
+    targets, unknown, _ = _scan_with(
+        command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens
+    )
+    return targets, unknown
+
+
+def _scan_shell_paths_ctx(
+    command: str, cwd: str | Path | None = None
+) -> tuple[list[Path], list[str], set[str]]:
+    """Like :func:`_scan_shell_paths`, plus the tokens unknown only via the cwd (R9)."""
+    return _scan_with(
+        command, Path(cwd) if cwd else Path.cwd(), _scan_segment_tokens
+    )
+
+
+def _scan_shell_writes(
+    command: str, cwd: str | Path
+) -> tuple[list[Path], list[str]]:
+    """Write targets plus relative targets seen while the cwd is unknown (B4).
+
+    Same running-cwd tracking as :func:`_scan_shell_paths`, but only the
+    words the command writes to: redirect targets, the destination operands
+    of file-writing programs, and PowerShell destinations. Null devices are
+    dropped, never reported.
+    """
+    targets, unknown, _ = _scan_with(command, cwd, _scan_write_tokens)
+    return targets, unknown
+
+
+def _scan_shell_writes_ctx(
+    command: str, cwd: str | Path
+) -> tuple[list[Path], list[str], set[str]]:
+    """Like :func:`_scan_shell_writes`, plus the cwd-only unknown tokens (R9)."""
+    return _scan_with(command, cwd, _scan_write_tokens)
 
 
 def _shell_path_targets(command: str, cwd: str | Path | None = None) -> list[Path]:
@@ -1125,6 +2114,8 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
             return "comment"
         if ch == "`":
             return "backtick"
+        if ch == "$" and i + 1 < n and command[i + 1] == "'":
+            return "ANSI-C quoting"
         if ch == "$" and i + 1 < n and command[i + 1] in "{(":
             return "parameter/command expansion"
         if ch in "<>" and i + 1 < n and command[i + 1] == "(":
@@ -1158,11 +2149,22 @@ def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
             i += 1
             continue
         if _is_redirect(token):
+            if (
+                not _redirect_is_dup(token)
+                and i + 1 < n
+                and tokens[i + 1].startswith("\\")
+            ):
+                # A redirect target is a command word too (B2).
+                return "command word starts with a backslash"
             i += 1 if _redirect_is_dup(token) else 2
             continue
         if token and _ENV_ASSIGN.match(token):
             i += 1
             continue
+        if token.startswith("\\"):
+            # `\echo`, `\;`: a backslash-first word hides its meaning from a
+            # naive scan, so it is never simple (B2).
+            return "command word starts with a backslash"
         if expect_program:
             if check_keywords and (
                 token in _SIMPLE_KEYWORDS or token.startswith("(")
@@ -1178,6 +2180,29 @@ def _simple_token_reason(tokens: list[str], check_keywords: bool) -> str | None:
     return None
 
 
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-delete", "-ok"})
+
+
+def _complex_runner_reason(command: str) -> str | None:
+    """First find/xargs construct that hides a program from the scan, or None.
+
+    ``find … -exec/-execdir/-delete/-ok`` and ``xargs`` run programs the
+    segment scan never sees as programs, so like nested inline programs they
+    are never "simple" (B1). Plain ``find`` (search only) stays simple. This
+    only ever tightens a verdict, so a false positive is safe.
+    """
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is None:
+            continue
+        program = _program_name(segment[idx])
+        if program == "xargs":
+            return "xargs runs another program"
+        if program == "find" and any(t in _FIND_EXEC_FLAGS for t in segment[idx + 1 :]):
+            return "find runs another program (-exec/-execdir/-delete/-ok)"
+    return None
+
+
 def _shell_is_simple(command: str, platform: str) -> str | None:
     """None when the scanner can model ``command`` completely, else a reason (S1)."""
     win32 = platform == "win32"
@@ -1187,6 +2212,9 @@ def _shell_is_simple(command: str, platform: str) -> str | None:
     nested = _nested_inline_reason(command)
     if nested is not None:
         return nested
+    runner = _complex_runner_reason(command)
+    if runner is not None:
+        return runner
     return _simple_token_reason(_tokenize(command), check_keywords=not win32)
 
 
@@ -1210,7 +2238,7 @@ _PYTHON_INLINE = re.compile(r"python3(?:\.\d+)?$")
 
 
 def _inline_flags(program: str) -> frozenset[str] | None:
-    """The inline-program flags for ``program``, or None if it is not one."""
+    """The exact inline-program flags for ``program``, or None if it is not one."""
     if program in _NESTED_INLINE_FLAGS:
         return _NESTED_INLINE_FLAGS[program]
     if program == "python" or _PYTHON_INLINE.match(program):
@@ -1218,40 +2246,171 @@ def _inline_flags(program: str) -> frozenset[str] | None:
     return None
 
 
+#: POSIX shells whose inline program is selected by any short-option cluster
+#: containing ``c``: ``-c``, ``-lc``, ``-ec``, ``-cl`` (R1).
+_POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_POSIX_LETTER_RUN = re.compile(r"[A-Za-z]*")
+#: PowerShell/cmd parameter-prefix spellings (R1). PowerShell binds an
+#: unambiguous prefix, so ``-Comm`` is ``-Command`` and ``-e``/``-ec`` are
+#: ``-EncodedCommand``.
+_PWSH_SCRIPT_PREFIXES = frozenset(
+    {"c", "co", "com", "comm", "comma", "comman", "command"}
+)
+_PWSH_ENCODED_PREFIXES = frozenset(
+    {
+        "e", "ec", "en", "enc", "enco", "encod", "encode", "encoded",
+        "encodedc", "encodedco", "encodedcom", "encodedcomm",
+        "encodedcomma", "encodedcomman", "encodedcommand",
+    }
+)
+
+
+def _inline_flag_info(program: str, token: str) -> tuple[str, str | None] | None:
+    """``(kind, glued)`` when ``token`` selects an inline program for ``program``.
+
+    ``kind`` is ``"script"`` or ``"encoded"``. ``glued`` is the inline program
+    carried in the same word (``-cecho …``, ``-c'…'``) or None when the program
+    is the next argument. Covers clustered/glued POSIX ``-c`` (R1), PowerShell
+    ``-Command``/``-EncodedCommand`` and their unambiguous prefixes, and the
+    exact flags of python/node/perl/ruby/osascript. ``cmd /c`` is handled by
+    the caller because it takes the rest of the line.
+    """
+    low = token.lower()
+    if program in _POSIX_SHELLS:
+        if not token.startswith("-") or token.startswith("--") or len(token) == 1:
+            return None
+        body = token[1:]
+        run = _POSIX_LETTER_RUN.match(body).group(0)
+        if "c" not in run:
+            return None
+        if len(run) == len(body):
+            # -c, -lc, -ec, -cl: the next argument is the inline program.
+            return ("script", None)
+        # A glued program: -cSCRIPT, -c'…', -lc"…". Everything after the `c`
+        # option is the program (quotes already stripped by the tokenizer).
+        return ("script", body[run.index("c") + 1:])
+    if program in ("pwsh", "powershell"):
+        if not low.startswith("-") or low.startswith("--") or len(token) == 1:
+            return None
+        name = low[1:]
+        if ":" in name:
+            base, _, glued = token[1:].partition(":")
+            base_low = base.lower()
+            if base_low in _PWSH_ENCODED_PREFIXES:
+                return ("encoded", None)
+            if base_low in _PWSH_SCRIPT_PREFIXES:
+                return ("script", glued or None)
+            return None
+        if name in _PWSH_ENCODED_PREFIXES:
+            return ("encoded", None)
+        if name in _PWSH_SCRIPT_PREFIXES:
+            return ("script", None)
+        if name.startswith("encodedcommand"):
+            return ("encoded", None)
+        if name.startswith("command") and len(token) > len("-Command"):
+            return ("script", token[len("-Command"):])
+        if low.startswith("-c") and len(token) > 2:
+            return ("script", token[2:])
+        return None
+    flags = _inline_flags(program)
+    if flags is None:
+        return None
+    if low in flags:
+        return ("script", None)
+    for flag in flags:
+        if low.startswith(flag) and len(token) > len(flag):
+            return ("script", token[len(flag):])  # -cSCRIPT / -eSCRIPT
+    return None
+
+
+def _cmd_inline_flag(token: str) -> str | None:
+    """The glued program for a ``cmd /c``/``/k`` token, else None (R1).
+
+    ``cmd /c"echo x > f"`` is a valid invocation (the quotes glue the command
+    to the switch), so ``/c`` and ``/k`` match with the program attached as
+    well as on their own. A bare ``/c`` returns ``""`` (the program is the
+    next token/rest of the line).
+    """
+    low = token.lower()
+    if low in ("/c", "/k"):
+        return ""
+    if len(low) > 2 and low[:2] in ("/c", "/k"):
+        # `/c"…"` after quote removal looks like `/c…`; anything after the
+        # switch is the program. A false positive only makes the command ask.
+        return token[2:]
+    return None
+
+
+def _is_inline_program(program: str) -> bool:
+    """True when ``program`` is an interpreter that takes an inline program (R1)."""
+    return (
+        program in _POSIX_SHELLS
+        or program in ("pwsh", "powershell", "cmd")
+        or _inline_flags(program) is not None
+    )
+
+
+def _is_exact_inline_flag(program: str, token: str) -> bool:
+    """True for an exact spelling of an inline flag, not a prefix/glued match.
+
+    Used to pick the real flag when an option like PowerShell
+    ``-ConfigurationName`` (which starts with ``-c``) appears before ``-c``.
+    """
+    low = token.lower()
+    if program == "cmd":
+        return low in ("/c", "/k")
+    if program in _POSIX_SHELLS:
+        return low == "-c"
+    flags = _inline_flags(program)
+    return flags is not None and low in flags
+
+
 def _nested_inline_reason(command: str) -> str | None:
     """First nested interpreter given an inline program, or None.
 
-    ``sh -c '…'``, ``python3 -c '…'``, ``node -e …`` and friends hide a
-    whole program inside a quoted token the shell scanner never parses. They
+    ``sh -c '…'`` (also ``-lc``/``-ec``/glued ``-c'…'``), ``python3 -c '…'``,
+    ``node -e …``, PowerShell ``-Command``/``-EncodedCommand`` and ``cmd /c``
+    hide a whole program inside a token the shell scanner never parses. They
     are never "simple", so full-auto caps them at ask instead of allowing
     them. Every token of a segment is inspected, so a wrapper (``env``,
-    ``sudo``, …) does not hide the interpreter. This only ever tightens a
-    verdict, so a false positive is safe.
+    ``command``, ``exec``, ``sudo``, …) does not hide the interpreter. This
+    only ever tightens a verdict, so a false positive is safe.
     """
     for segment in _segments(_tokenize(command)):
         for index, token in enumerate(segment):
             if _is_operator(token) or _is_redirect(token) or not token:
                 continue
-            flags = _inline_flags(_program_name(token))
-            if flags is None:
+            program = _program_name(token)
+            if not _is_inline_program(program):
+                continue
+            if program == "cmd":
+                if any(
+                    _cmd_inline_flag(later) is not None
+                    for later in segment[index + 1 :]
+                    if not (_is_operator(later) or _is_redirect(later))
+                ):
+                    return f"nested interpreter with an inline program: {token}"
                 continue
             for later in segment[index + 1 :]:
                 if _is_operator(later) or _is_redirect(later):
                     continue
-                if later.lower() in flags:
+                if _inline_flag_info(program, later) is not None:
                     return f"nested interpreter with an inline program: {token}"
     return None
 
 
-#: Protected basenames that must never be written through a shell command,
-#: matched anywhere in the raw command string (R4, deliberately blunt). The
-#: policy already tells the model to use fs_read for protected files.
+#: Protected basenames matched inside nested inline scripts (B1). The R4
+#: blunt raw-command rule is gone; this list now applies only to the script
+#: string of ``sh -c``/``python -c``/… (where tokenization yields no clean
+#: path, e.g. ``open('MEMORY.md','w')``). ``SKILL.md`` is included because a
+#: nested script naming it almost always targets the skills tree.
 _PROTECTED_SUBSTRINGS = (
     "MEMORY.md",
     "MEMORY.proposed.md",
     "IDENTITY.md",
     "SOUL.md",
     "USER.md",
+    "SKILL.md",
     "scope.txt",
     "skills.json",
     "job_approvals.json",
@@ -1263,6 +2422,7 @@ def _protected_substring(command: str, fold_case: bool) -> str | None:
 
     Case-insensitive where the host filesystem folds case (darwin/win32);
     exact otherwise. ``skills/`` counts as the protected skills directory.
+    Used only for nested inline scripts (B1), never for the outer command.
     """
     haystack = command.lower() if fold_case else command
     for name in _PROTECTED_SUBSTRINGS:
@@ -1274,20 +2434,266 @@ def _protected_substring(command: str, fold_case: bool) -> str | None:
     return None
 
 
-def _matches_protected_name(token: str, names: set[str], fold_case: bool) -> bool:
+_DRIVE_COLON = re.compile(r"^[A-Za-z]:")
+_WIN83_COMPONENT = re.compile(r"^[^~]{1,6}~\d+")
+
+
+def _strip_ntfs_stream(token: str) -> str:
+    """Remove NTFS stream suffixes (``name:stream[:$TYPE]``) under win32 rules (B3).
+
+    The drive colon (``C:\\…``) is not a stream, so stripping starts after the
+    drive position. A stream suffix belongs to one name, so each remaining
+    component is cut at its own first colon: a colon in an earlier component
+    (``${PWD:-x}/../MEMORY.md``) must not amputate the rest of the token and
+    hide a protected basename from the unknown-token check.
+    """
+    prefix = ""
+    rest = token
+    if _DRIVE_COLON.match(token):
+        prefix, rest = token[:2], token[2:]
+    if ":" not in rest:
+        return token
+    sep = "\\" if "\\" in rest else "/"
+    return prefix + sep.join(part.split(":", 1)[0] for part in rest.split(sep))
+
+
+def _short_stem(component: str) -> str | None:
+    """The stem of an 8.3-shaped component (``MEMOR~1.MD`` → ``MEMOR``), else None (B3)."""
+    match = _WIN83_COMPONENT.match(component)
+    if match is None:
+        return None
+    return match.group(0).split("~", 1)[0]
+
+
+def _win83_protected_hit(text: str, names: set[str]) -> str | None:
+    """First 8.3-shaped component whose stem prefix-matches a protected name (B3).
+
+    Case-insensitive. Only the short-name rule: exact components are for the
+    resolved-path check, since a same-named file elsewhere is a different file.
+    """
+    lowered = {name.lower() for name in names}
+    for part in text.replace("\\", "/").split("/"):
+        part = part.rstrip(" .")  # win32 drops trailing dots/spaces per component
+        stem = _short_stem(part)
+        if stem is not None and any(
+            name.startswith(stem.lower()) for name in lowered
+        ):
+            return part
+    return None
+
+
+def _matches_protected_name(
+    token: str, names: set[str], fold_case: bool, unescape: bool = False,
+    win32: bool = False,
+) -> bool:
     """True when any path component of ``token`` names a protected file or dir.
 
     Used for tokens seen while the shell cwd is unknown: the token may point
     anywhere, so a protected basename anywhere in it denies (fail closed).
+    With ``unescape`` (POSIX shells), backslash escapes are removed first,
+    so ``M\\EMORY.md`` matches (B2). Under win32 rules (B3) an NTFS stream
+    suffix is stripped first (``MEMORY.md:secret`` → ``MEMORY.md``), and an
+    8.3-shaped component whose stem prefix-matches a protected name
+    (``MEMOR~1.MD`` → ``MEMORY.md``) matches too.
     """
+    if win32:
+        token = _strip_ntfs_stream(token)
+    if unescape:
+        token = _unescape_word(token)
     parts = token.replace("\\", "/").split("/")
+    if win32:
+        # Windows drops trailing dots and spaces from every path component
+        # (except under `\\?\`), so `MEMORY.md.` and `MEMORY.md ` name the
+        # same file as `MEMORY.md` (R3).
+        parts = [p.rstrip(" .") for p in parts]
     if fold_case:
         names = {n.lower() for n in names}
         parts = [p.lower() for p in parts]
-    return any(p in names for p in parts)
+    if any(p in names for p in parts):
+        return True
+    return win32 and _win83_protected_hit(token, names) is not None
+
+
+def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
+    """``(program, script, undecodable)`` for each nested inline program.
+
+    ``cmd /c`` takes the rest of the line; every other interpreter takes the
+    next argument after its flag. ``-EncodedCommand`` and a missing script
+    argument cannot be decoded, so they are flagged undecodable (B1).
+    """
+    scripts: list[tuple[str, str, bool]] = []
+    for segment in _segments(_tokenize(command)):
+        for index, token in enumerate(segment):
+            if _is_operator(token) or _is_redirect(token) or not token:
+                continue
+            program = _program_name(token)
+            if not _is_inline_program(program):
+                continue
+            if program == "cmd":
+                for pos in range(index + 1, len(segment)):
+                    flag = segment[pos]
+                    if _is_operator(flag) or _is_redirect(flag):
+                        continue
+                    glued = _cmd_inline_flag(flag)
+                    if glued is None:
+                        continue
+                    tail = " ".join(t for t in segment[pos + 1 :] if t)
+                    rest = (glued + (" " + tail if tail else "")).strip()
+                    scripts.append((token, rest, not rest))
+                    break
+                continue
+            candidates = [
+                (pos, info)
+                for pos in range(index + 1, len(segment))
+                if not (_is_operator(segment[pos]) or _is_redirect(segment[pos]))
+                for info in (_inline_flag_info(program, segment[pos]),)
+                if info is not None
+            ]
+            if not candidates:
+                continue
+            # Prefer an exact flag over a prefix/glued match, so
+            # `pwsh -ConfigurationName x -c '…'` scans the real -c script.
+            exact = [
+                (pos, info) for pos, info in candidates
+                if _is_exact_inline_flag(program, segment[pos])
+            ]
+            pos, (kind, glued) = (exact or candidates)[0]
+            if kind == "encoded":
+                scripts.append((token, "", True))
+                continue
+            if glued is not None:
+                scripts.append((token, glued, not glued))
+                continue
+            script = ""
+            k = pos + 1
+            while k < len(segment):
+                cand = segment[k]
+                if _is_redirect(cand):
+                    k += 1 if _redirect_is_dup(cand) else 2
+                    continue
+                if _is_operator(cand) or not cand:
+                    k += 1
+                    continue
+                script = cand
+                break
+            scripts.append((token, script, not script))
+    return scripts
+
+
+def _nested_script_hits(
+    command: str,
+    cwd: str | Path,
+    protected: list,
+    deny_roots: list,
+    fold_case: bool,
+    unescape: bool = False,
+    win32: bool = False,
+) -> tuple[str | None, bool]:
+    """``(hit_reason, unknown)`` from scanning nested inline scripts (B1).
+
+    Each inline script is scanned as a nested shell command at the same cwd
+    for protected and deny-list targets; a hit denies. Undecodable scripts
+    are unknown (ask at most). The substring check catches one-liners such as
+    ``open('MEMORY.md','w')`` where no clean path token exists. Under win32
+    rules (B3) the scan also strips NTFS stream suffixes and matches 8.3
+    short-name stems against the protected names.
+    """
+    unknown = False
+    names = {p.name for p in protected}
+    for program, script, undecodable in _nested_inline_scripts(command):
+        if undecodable or not script:
+            unknown = True
+            continue
+        sub = _protected_substring(script, fold_case)
+        if sub is not None:
+            return f"protected file in nested script ({program}): {sub}", False
+        targets, unknown_tokens = _scan_shell_paths(script, cwd)
+        for target in targets:
+            if _is_within(target, deny_roots):
+                return f"path is on the deny list (nested {program}): {target}", False
+            if _is_within(target, protected):
+                return f"protected file (nested {program}): {target}", False
+            if win32:
+                hit = _win83_protected_hit(str(target), names)
+                if hit is not None:
+                    return (
+                        f"protected file (nested {program}, "
+                        f"Windows short name): {hit}"
+                    ), False
+        if unknown_tokens:
+            for token in unknown_tokens:
+                if _matches_protected_name(
+                    token, names, fold_case, unescape, win32=win32
+                ):
+                    return f"protected file (nested {program}, cwd unknown): {token}", False
+            unknown = True
+    return None, unknown
+
+
+def _flag_value_outside(
+    command: str, cwd: str | Path, roots_normed: list[Path]
+) -> str | None:
+    """A ``--flag=value`` outside the roots on an unmodelled program (R2).
+
+    :func:`_scan_segment_tokens` skips flag words, so a glued ``--out=/path``
+    value never reaches the fail-closed check. Only ever used to cap a command
+    at ask, so an unresolved value that looks path-like is reported too.
+    """
+    for segment in _segments(_tokenize(command)):
+        for token in segment:
+            if _is_operator(token) or _is_redirect(token):
+                continue
+            if not token.startswith("-") or "=" not in token:
+                continue
+            value = token.split("=", 1)[1]
+            if not value or value.startswith("-"):
+                continue
+            resolved = _resolve_token(value, cwd)
+            if resolved is not None:
+                if not _is_within_normed(resolved, roots_normed):
+                    return token
+            elif "$" in value or value.startswith("~"):
+                return token  # may point anywhere
+    return None
+
+
+def _ln_target_outside(
+    command: str, cwd: str | Path, roots_normed: list[Path]
+) -> Path | None:
+    """The first ``ln`` link target that resolves outside the roots, else None (R2).
+
+    The *target* is the thing being linked to (``ln -s OUT link`` links to
+    OUT), which a later write through the new link lands in. ``-t DIR`` makes
+    every operand a link target; a lone operand is the target created in the
+    cwd.
+    """
+    for segment in _segments(_tokenize(command)):
+        idx = _program_index(segment)
+        if idx is None or _program_name(segment[idx]) != "ln":
+            continue
+        args = _strip_redirects(segment[idx + 1 :])
+        positionals, values, _ = _split_operands(args, "ln")
+        target_dir = values.get("t") or values.get("target-directory")
+        if target_dir or len(positionals) < 2:
+            sources = positionals
+        else:
+            sources = positionals[:-1]
+        for source in sources:
+            resolved = _resolve_token(source, cwd)
+            if resolved is not None and not _is_within_normed(resolved, roots_normed):
+                return resolved
+    return None
 
 
 def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
+    _DECIDE_CACHE_STACK.append({})
+    try:
+        return _decide_inner(tool, args, settings)
+    finally:
+        _DECIDE_CACHE_STACK.pop()
+
+
+def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     mode = settings.policy.mode
     platform = current()
     try:
@@ -1295,18 +2701,21 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
     except PolicyError as exc:
         return "deny", f"invalid path: {exc}"
 
+    # B5: the deny, protected and allowed roots are normalised once here, not
+    # once per token; every check below compares already-normalised paths.
     deny_roots = [p for p in (_safe_norm(dp) for dp in settings.policy.effective_deny_paths()) if p]
     protected = _protected_paths(settings)
+    protected_normed = [p for p in (_safe_norm(p) for p in protected) if p]
 
     # The deny list always wins, for reads and writes alike.
     for target in targets:
-        if _is_within(target, deny_roots):
+        if _is_within_normed(target, deny_roots):
             return "deny", f"path is on the deny list: {target}"
 
     # Workspace control files (persona, MEMORY.md, skills/, scope, logs) are never writable.
     if tool.name in _WRITES_PATH:
         for target in targets:
-            if _is_within(target, protected):
+            if _is_within_normed(target, protected_normed):
                 return "deny", f"protected file (not writable): {target}"
 
     folder_modes = settings.policy.paths
@@ -1346,21 +2755,12 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         return "deny", "policy mode is read-only"
 
     roots = settings.allowed_roots()
+    roots_normed = [p for p in (_safe_norm(r) for r in roots) if p]
     shell_unknown = False
     shell_complex = ""
 
     if tool.name == "shell_run":
         command = str(args.get("command", ""))
-        # R4: a protected basename anywhere in the raw command denies. This is
-        # deliberately blunt — it also denies `cat MEMORY.md`; the policy
-        # tells the model to use fs_read for protected files. It catches the
-        # name even when it sits inside a quoted nested program (`sh -c …`).
-        hit = _protected_substring(command, platform.name in ("darwin", "win32"))
-        if hit is not None:
-            return (
-                "deny",
-                f"protected file: {hit} (in shell command; use fs_read to read it)",
-            )
         # S1: only fully-modelled commands may be auto-approved below.
         shell_complex = _shell_is_simple(command, platform.name) or ""
         label = platform.dangerous_shell_match(command)
@@ -1378,39 +2778,141 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         resolved_cwd = _safe_norm(str(run_cwd))
         if resolved_cwd is None:
             return "deny", "invalid path: cwd"
-        if _is_within(resolved_cwd, deny_roots):
+        if _is_within_normed(resolved_cwd, deny_roots):
             return "deny", f"path is on the deny list: {resolved_cwd}"
-        if not _is_within(resolved_cwd, roots):
+        if not _is_within_normed(resolved_cwd, roots_normed):
             return "deny", f"path outside allowed roots: {resolved_cwd}"
+
+        # B1: nested inline scripts are scanned at the same cwd for
+        # protected and deny-list targets; a hit denies. Undecodable scripts
+        # (-EncodedCommand, missing arg) are unknown (ask at most). This
+        # replaces the R4 blunt raw-substring rule: quoted mentions no longer
+        # deny, but resolved reads/writes and nested targets still do.
+        fold_case = platform.name in ("darwin", "win32")
+        nested_hit, nested_unknown = _nested_script_hits(
+            command, run_cwd, protected, deny_roots, fold_case,
+            platform.name != "win32",
+            win32=platform.name == "win32",
+        )
+        if nested_hit is not None:
+            return "deny", nested_hit
+        if nested_unknown:
+            shell_unknown = True
 
         # Deny-list / protected must win even for paths used inside a shell command.
         # Reads stay conservative: protected files are denied in the shell, use fs_read.
-        shell_targets, shell_unknown_tokens = _scan_shell_paths(command, run_cwd)
+        (
+            shell_targets,
+            shell_unknown_tokens,
+            cwd_unknown_tokens,
+        ) = _scan_shell_paths_ctx(command, run_cwd)
+        protected_names = {p.name for p in protected}
         for target in shell_targets:
-            if _is_within(target, deny_roots):
+            if _is_within_normed(target, deny_roots):
                 return "deny", f"path is on the deny list: {target}"
-            if _is_within(target, protected):
+            if _is_within_normed(target, protected_normed):
                 return "deny", f"protected file: {target} (use fs_read to read it)"
             if folder_modes and _folder_mode(target, folder_modes) == "deny":
                 return "deny", f"folder policy denies: {target}"
+            if platform.name == "win32":
+                # 8.3 shapes the normaliser accepts as literal names
+                # (`MEMOR~1.MDXX`): the stem may still alias a protected file.
+                hit = _win83_protected_hit(str(target), protected_names)
+                if hit is not None:
+                    return "deny", f"protected file (Windows short name): {target}"
+        unresolved_unknown = False
+        cwd_unknown_any = False
         if shell_unknown_tokens:
             # The cwd is unknown after an unresolvable `cd`: a protected
             # basename anywhere in a token denies (fail closed); the rest cap
-            # the verdict at ask below, never allow.
-            protected_names = {p.name for p in protected}
+            # the verdict at ask below, never allow. Rejected paths (ADS,
+            # unexpanded 8.3 names) land here too: unknown, never dropped.
             fold = platform.name in ("darwin", "win32")
             for token in shell_unknown_tokens:
-                if _matches_protected_name(token, protected_names, fold):
-                    return "deny", f"protected file: {token} (cwd unknown after cd)"
+                if _matches_protected_name(
+                    token, protected_names, fold, platform.name != "win32",
+                    win32=platform.name == "win32",
+                ):
+                    where = (
+                        "cwd unknown after cd"
+                        if token in cwd_unknown_tokens
+                        else "unresolvable path token"
+                    )
+                    return "deny", f"protected file: {token} ({where})"
             shell_unknown = True
+            for token in shell_unknown_tokens:
+                if token in cwd_unknown_tokens:
+                    cwd_unknown_any = True
+                else:
+                    unresolved_unknown = True
+        # B4: shell write targets (redirects, tee/cp/mv/install/ln/rsync,
+        # touch/mkdir/rm/rmdir/truncate, sed -i files, dd of=, sort -o, split,
+        # curl/wget, tar, unzip, git -C, find -fprint, patch -o, chmod/gzip/zip
+        # and awk redirects, and the PowerShell writers, including nested
+        # inline scripts) must stay inside the allowed roots. Reads outside
+        # behave as today, and a relative write while the cwd is unknown caps
+        # at ask, like any other unknown token.
+        (
+            write_targets,
+            write_unknown,
+            write_cwd_unknown,
+        ) = _scan_shell_writes_ctx(command, run_cwd)
+        for _, nested_script, nested_undecodable in _nested_inline_scripts(command):
+            if nested_undecodable or not nested_script:
+                continue
+            nested_targets, nested_write_unknown, nested_cwd_unknown = (
+                _scan_shell_writes_ctx(nested_script, run_cwd)
+            )
+            write_targets.extend(nested_targets)
+            write_unknown.extend(nested_write_unknown)
+            write_cwd_unknown |= nested_cwd_unknown
+        for target in write_targets:
+            if not _is_within_normed(target, roots_normed):
+                return "deny", f"path outside allowed roots: {target}"
+        if write_unknown:
+            shell_unknown = True
+            for token in write_unknown:
+                if token in write_cwd_unknown:
+                    cwd_unknown_any = True
+                else:
+                    unresolved_unknown = True
         if settings.policy.shell_allowlist:
             allowed = {_program_name(p) for p in settings.policy.shell_allowlist}
             programs = _shell_programs(command)
             if not programs or any(p not in allowed for p in programs):
                 return "deny", f"command not in shell allowlist: {programs}"
+        # R2: a symlink whose link target (the thing it points at) is outside
+        # the roots writes through to that path (`ln -s OUT l; cp x l/`), so
+        # creating it is denied outright.
+        ln_target = _ln_target_outside(command, run_cwd, roots_normed)
+        if ln_target is not None:
+            return "deny", f"path outside allowed roots (symlink target): {ln_target}"
+        # R2 fail-closed: a program whose writes the scan does not model may
+        # write any path argument, so an argument outside the roots caps the
+        # command at ask. Programs known to only read stay allowed. This runs
+        # after the allowlist so an unlisted program still denies.
+        command_programs = _shell_programs(command)
+        if any(
+            p not in _READ_ONLY_PROGRAMS and p not in _MODELED_WRITERS
+            for p in command_programs
+        ):
+            outside_arg = next(
+                (
+                    t for t in shell_targets
+                    if not _is_within_normed(t, roots_normed)
+                ),
+                None,
+            )
+            if outside_arg is None:
+                outside_arg = _flag_value_outside(command, run_cwd, roots_normed)
+            if outside_arg is not None:
+                return "ask", (
+                    "path outside allowed roots on a program with "
+                    f"unmodelled writes: {outside_arg}"
+                )
 
     for target in targets:
-        if not _is_within(target, roots):
+        if not _is_within_normed(target, roots_normed):
             return "deny", f"path outside allowed roots: {target}"
 
     if (
@@ -1429,9 +2931,16 @@ def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
         return "ask", "skill changes always need confirmation"
 
     # N3: tokens seen while the shell cwd is unknown (`cd` with an
-    # unresolvable target) can be ask at most, never allow.
+    # unresolvable target), or that cannot be resolved at all, can be ask at
+    # most, never allow. The reason names the actual cause (R9).
     if tool.name == "shell_run" and shell_unknown:
-        return "ask", "cwd unknown after cd with an unresolvable target"
+        if shell_complex:
+            return "ask", f"shell command too complex to auto-approve: {shell_complex}"
+        if unresolved_unknown:
+            return "ask", "unresolvable path token"
+        if cwd_unknown_any:
+            return "ask", "cwd unknown after cd with an unresolvable target"
+        return "ask", "unresolvable path token"
 
     if folder_modes and targets and tool.risk == "confirm":
         modes = [_folder_mode(target, folder_modes) for target in targets]

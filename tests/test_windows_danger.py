@@ -54,7 +54,12 @@ def test_recursive_delete_denied(command: str) -> None:
 
 def test_non_recursive_delete_asks() -> None:
     assert _decide("del C:\\temp\\file.txt")[0] == "ask"
-    assert _decide("Remove-Item C:\\temp\\file.txt")[0] == "ask"
+    # B4: Remove-Item outside the allowed roots now denies; an inside
+    # target still only asks (never the recursive-delete hard deny).
+    assert _decide("Remove-Item notes\\old.txt")[0] == "ask"
+    decision, reason = _decide("Remove-Item C:\\temp\\file.txt")
+    assert decision == "deny"
+    assert "outside allowed roots" in reason
 
 
 def test_near_miss_program_names_not_denied() -> None:
