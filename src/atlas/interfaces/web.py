@@ -446,7 +446,7 @@ def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = 
     app = build_app(settings)
     if rotate_token:
         app.state.auth.rotate()
-    if print_login and not rotate_token:
+    if print_login:
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
         return
     family = socket.AF_INET6 if ':' in settings.web.host else socket.AF_INET

@@ -184,3 +184,60 @@ def test_web_cli_dispatches_without_preflight(monkeypatch):
     result = CliRunner().invoke(app, ['web', '--print-login'])
     assert result.exit_code == 0, result.output
     assert calls == [{'print_login': True, 'rotate_token': False}]
+
+
+@pytest.mark.parametrize('rotate', [False, True])
+@pytest.mark.parametrize('print_login', [False, True])
+def test_web_startup_flag_combinations(monkeypatch, capsys, rotate, print_login):
+    import socket
+    from types import SimpleNamespace
+    import uvicorn
+    from atlas.interfaces import web
+
+    calls = []
+    auth = SimpleNamespace(token='old-token')
+    def rotate_auth():
+        calls.append('rotate')
+        auth.token = 'new-token'
+    auth.rotate = rotate_auth
+    monkeypatch.setattr(web, 'build_app', lambda settings: SimpleNamespace(state=SimpleNamespace(auth=auth)))
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def bind(self, address): calls.append('bind')
+        def getsockname(self): return ('127.0.0.1', 12345)
+    class Server:
+        def __init__(self, config): pass
+        def run(self, sockets): calls.append('serve')
+    monkeypatch.setattr(socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(uvicorn, 'Server', Server)
+    settings = Settings()
+    settings.web.port = 0
+    web.run_web(settings, print_login=print_login, rotate_token=rotate)
+    assert calls == (['rotate'] if rotate else []) + ([] if print_login else ['bind', 'serve'])
+    token = 'new-token' if rotate else 'old-token'
+    port = 0 if print_login else 12345
+    assert capsys.readouterr().out == f'Login: http://127.0.0.1:{port}/#token={token}\n'
+
+
+@pytest.mark.parametrize('rotate', [False, True])
+def test_print_login_process_exits(rotate):
+    import subprocess
+    import sys
+    script = """
+from types import SimpleNamespace
+import atlas.secrets as secrets
+values = {}
+secrets._keyring = lambda: SimpleNamespace(
+    get_password=lambda service, name: values.get((service, name)),
+    set_password=lambda service, name, value: values.update({(service, name): value}))
+from atlas.cli import main
+main()
+"""
+    args = [sys.executable, '-c', script, 'web', '--print-login']
+    if rotate:
+        args.append('--rotate-token')
+    result = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count('Login: ') == 1
+    assert 'Uvicorn running' not in result.stderr
