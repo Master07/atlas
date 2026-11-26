@@ -254,6 +254,78 @@ _COMMAND_INTRODUCERS = frozenset(
 )
 
 
+_ANSI_C_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+    "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+
+
+def _decode_ansi_c(body: str) -> str:
+    """Decode a ``$'…'`` body the way bash does (R8).
+
+    Handles the C escapes, ``\\xHH``, ``\\NNN`` octal, ``\\uHHHH``,
+    ``\\UHHHHHHHH`` and ``\\cX``. An unknown escape keeps its backslash, so
+    ``$'\\q'`` stays ``\\q``; nothing here can hide a protected name from the
+    caller, because a ``$'…'`` token is also never "simple".
+    """
+    out: list[str] = []
+    i, n = 0, len(body)
+    hexdigits = "0123456789abcdefABCDEF"
+    while i < n:
+        ch = body[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            out.append("\\")
+            break
+        esc = body[i]
+        i += 1
+        if esc in _ANSI_C_ESCAPES:
+            out.append(_ANSI_C_ESCAPES[esc])
+            continue
+        if esc == "x":
+            j = i
+            while j < n and j < i + 2 and body[j] in hexdigits:
+                j += 1
+            if j > i:
+                out.append(chr(int(body[i:j], 16)))
+            else:
+                out.append("\\x")
+            i = j
+            continue
+        if esc in "01234567":
+            j = i - 1
+            while j < n and j < i + 2 and body[j] in "01234567":
+                j += 1
+            out.append(chr(int(body[i - 1:j], 8)))
+            i = j
+            continue
+        if esc in "uU":
+            width = 4 if esc == "u" else 8
+            j = i
+            while j < n and j < i + width and body[j] in hexdigits:
+                j += 1
+            if j > i:
+                try:
+                    out.append(chr(int(body[i:j], 16)))
+                except ValueError:
+                    out.append("?")
+            i = j
+            continue
+        if esc == "c":
+            if i < n:
+                out.append(chr(ord(body[i]) & 0x1F))
+                i += 1
+            continue
+        out.append("\\")
+        out.append(esc)
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str]:
     """Split a shell command into tokens, keeping Windows backslashes.
 
@@ -344,6 +416,27 @@ def _tokenize(command: str) -> list[str]:
             elif ch == ")":
                 arith_depth -= 1
             i += 1
+            continue
+        if ch == "'" and buf and buf[-1] == "$":
+            # ANSI-C quoting `$'…'`: decode the body so `$'\x4d'EMORY.md`
+            # resolves to `MEMORY.md` and cannot slip past protected matching
+            # (R8). The `$` is dropped; the decoded text joins the word.
+            buf.pop()
+            i += 1
+            body: list[str] = []
+            while i < n:
+                c = command[i]
+                if c == "\\" and i + 1 < n:
+                    body.append(c)
+                    body.append(command[i + 1])
+                    i += 2
+                    continue
+                if c == "'":
+                    i += 1
+                    break
+                body.append(c)
+                i += 1
+            buf.append(_decode_ansi_c("".join(body)))
             continue
         if ch in "'\"":
             quote = ch
@@ -1977,6 +2070,8 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
             return "comment"
         if ch == "`":
             return "backtick"
+        if ch == "$" and i + 1 < n and command[i + 1] == "'":
+            return "ANSI-C quoting"
         if ch == "$" and i + 1 < n and command[i + 1] in "{(":
             return "parameter/command expansion"
         if ch in "<>" and i + 1 < n and command[i + 1] == "(":
