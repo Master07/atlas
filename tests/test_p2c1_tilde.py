@@ -53,7 +53,7 @@ def tws(tmp_path: Path) -> Settings:
 
 def _decide(settings: Settings, command: str) -> tuple[str, str]:
     settings.policy.mode = "full-auto"
-    settings.policy.shell_allowlist = ["git", "echo", "cat", "ls", "cd"]
+    settings.policy.shell_allowlist = ["git", "echo", "cat", "ls", "cd", "cp", "sort"]
     return decide(
         get_tool("shell_run"),
         {"command": command, "cwd": str(settings.workspace)},
@@ -109,3 +109,16 @@ def test_quoted_tildes_are_literal(command: str) -> None:
 def test_escaped_tilde_does_not_trigger_expansion_guard() -> None:
     # The existing backslash rule may remain stricter, independently of tilde.
     assert "tilde" not in (_shell_is_simple(r"echo \~1", "darwin") or "")
+
+
+@pytest.mark.parametrize(("command", "expected"), [
+    ("echo x > ~+/../OUT/a", "deny"),
+    ("cp README.md ~+/../OUT/", "deny"),
+    ("echo x > ~+/notes/a", "ask"),
+    ("cd notes && echo x > ~-/MEMORY.md", "deny"),
+    ("echo x > ~+2/a", "ask"),
+])
+def test_bare_cwd_tildes_resolve_before_shell_guard(tws, command, expected):
+    (tws.workspace / "notes").mkdir()
+    (tws.workspace / "README.md").write_text("readme")
+    assert _decide(tws, command)[0] == expected

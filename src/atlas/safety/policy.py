@@ -775,7 +775,7 @@ def _substitute_cwd_refs(
 
 
 _CWD_BRACE_REF = re.compile(r"\$\{([^}]*)\}")
-_CWD_TILDE_REF = re.compile(r"~[+\-\d]")
+_CWD_TILDE_REF = re.compile(r"~[+\-]?\d+")
 
 
 #: Characters bash/dash treat as a word boundary for tilde expansion: whitespace
