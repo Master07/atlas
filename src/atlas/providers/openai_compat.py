@@ -159,8 +159,24 @@ class OpenAICompatClient:
                 ),
             )
 
-        data = resp.json()
-        message = data["choices"][0]["message"]
+        # K6: a 200 with an empty or non-JSON body must not crash with a raw
+        # JSONDecodeError — turn it into a sanitized, categorized error.
+        try:
+            data = resp.json()
+        except ValueError:
+            raise ModelError(
+                "provider_error",
+                build_message("provider_error", "", status=resp.status_code),
+                status=resp.status_code,
+            ) from None
+        try:
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise ModelError(
+                "provider_error",
+                build_message("provider_error", "", status=resp.status_code),
+                status=resp.status_code,
+            ) from None
 
         calls: list[ToolCall] = []
         for tc in message.get("tool_calls") or []:

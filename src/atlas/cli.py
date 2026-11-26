@@ -326,8 +326,12 @@ def teach() -> None:
             "Do not call any other tool unless you must read a file to get a "
             f"fact right.\n\nDescription: {description}"
         )
+    except ModelError as exc:
+        # K6: the providers now raise ModelError, not a bare httpx.HTTPError.
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -511,8 +515,11 @@ def skills_test(
     agent.new_session()
     try:
         reply = agent.run_triggered_skill(f"test skill {name}", name, values)
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -869,14 +876,19 @@ def maintain_memory(
     )
 
     try:
-        client = build_client(settings.provider, settings.model, temperature=0.2)
+        # K6: use the configured setting (unset means unsent, F2's rule),
+        # instead of hard-coding 0.2.
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
         text = distill(client, settings, days)
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
@@ -1021,14 +1033,19 @@ def triage(
 
     settings = load_settings()
     try:
-        client = build_client(settings.provider, settings.model, temperature=0.2)
+        # K6: use the configured setting (unset means unsent, F2's rule),
+        # instead of hard-coding 0.2.
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
         result = run_triage(client, text, target)
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     console.print(Markdown(result or "(no output)"))
 

@@ -157,7 +157,16 @@ class AnthropicClient:
                 ),
             )
 
-        data = resp.json()
+        # K6: a 200 with an empty or non-JSON body must not crash with a raw
+        # JSONDecodeError — turn it into a sanitized, categorized error.
+        try:
+            data = resp.json()
+        except ValueError:
+            raise ModelError(
+                "provider_error",
+                build_message("provider_error", "", status=resp.status_code),
+                status=resp.status_code,
+            ) from None
 
         text = "".join(
             b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
