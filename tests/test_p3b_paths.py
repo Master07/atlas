@@ -72,3 +72,53 @@ def test_web_policy_reports_effective_roots(tmp_path, monkeypatch):
     with TestClient(build_app(agent.settings), base_url='http://127.0.0.1:8765') as client:
         response = client.get('/api/policy', headers={'Authorization': 'Bearer probe'})
         assert response.json()['allowed_roots'] == [str(agent.settings.workspace)]
+
+
+@pytest.mark.parametrize('name,args', [
+    ('fs_read', {'path': 'a'}), ('fs_write', {'path': 'a', 'content': 'x'}),
+    ('fs_mkdir', {'path': 'a'}), ('fs_delete', {'path': 'a'}),
+    ('fs_list', {}), ('fs_search', {'pattern': '*.txt'}), ('fs_move', {'src': 'a', 'dst': 'b'}),
+])
+def test_every_fs_path_matches_between_gate_and_invoke(tmp_path, monkeypatch, name, args):
+    import atlas.agent.loop as loop
+    agent = make_agent(tmp_path, 'web')
+    gated, invoked = [], []
+    monkeypatch.setattr(loop, 'decide', lambda t, a, s: (gated.append(dict(a)) or ('allow', 'probe')))
+    monkeypatch.setattr(loop, 'invoke', lambda t, a: (invoked.append(dict(a)) or 'probe'))
+    agent._execute(name, args)
+    assert gated == invoked
+    for key in ('path', 'root', 'src', 'dst'):
+        if key in gated[0]:
+            assert Path(gated[0][key]).is_relative_to(agent.settings.workspace)
+
+
+@pytest.mark.parametrize('path', ['~/a', '/absolute/a'])
+def test_absolute_and_home_path_syntax_stays_unchanged(tmp_path, monkeypatch, path):
+    import atlas.agent.loop as loop
+    agent = make_agent(tmp_path, 'web')
+    seen = []
+    monkeypatch.setattr(loop, 'decide', lambda t, a, s: (seen.append(a) or ('deny', 'probe')))
+    agent._execute('fs_read', {'path': path})
+    assert seen[0]['path'] == path
+
+
+def test_recorded_skill_paths_resolve_after_nested_input_substitution(tmp_path, monkeypatch):
+    from atlas.skills.record import build_from_session
+    from atlas.skills.store import SkillStore
+    from atlas.providers.base import ToolCall
+    agent = make_agent(tmp_path, 'web')
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    messages = [
+        {'role': 'user', 'content': 'write a note'},
+        {'role': 'assistant', 'tool_calls': [ToolCall(
+            id='recorded', name='fs_write', arguments={'path': 'notes/recorded.txt', 'content': 'recorded'})]},
+        {'role': 'tool', 'tool_call_id': 'recorded', 'content': 'wrote note'},
+    ]
+    skill = build_from_session(messages, 'recorded', 'Recorded path test', agent.tools)
+    SkillStore(agent.settings).save(skill)
+    result = agent._execute('skill_use', {'name': 'recorded'})
+    assert 'ERROR' not in result
+    assert (agent.settings.workspace / 'notes/recorded.txt').read_text() == 'recorded'
+    assert list(repo.iterdir()) == []
