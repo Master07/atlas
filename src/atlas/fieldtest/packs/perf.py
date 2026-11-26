@@ -70,6 +70,16 @@ def _decide_5k(ctx: Ctx) -> Outcome:
 @case(PACK, "startup-help", tags=("perf",))
 def _startup_help(ctx: Ctx) -> Outcome:
     budget = _budget("startup-help")
+    # Warm up once so a cold __pycache__ or first-run import cannot fail the
+    # budget (R13).
+    subprocess.run(
+        [sys.executable, "-m", "atlas.cli", "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
     times: list[float] = []
     for _ in range(int(budget.get("iterations", 20))):
         started = time.perf_counter()
