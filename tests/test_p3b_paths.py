@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import os
 import pytest
 
 from atlas.agent import Agent
@@ -99,6 +100,15 @@ def test_absolute_and_home_path_syntax_stays_unchanged(tmp_path, monkeypatch, pa
     seen = []
     monkeypatch.setattr(loop, 'decide', lambda t, a, s: (seen.append(a) or ('deny', 'probe')))
     agent._execute('fs_read', {'path': path})
+    if os.name == 'nt' and path.startswith('/'):
+        # On Windows a rooted path without a drive ("/absolute/a") isn't absolute: it means
+        # the root of the current drive. It is anchored to the workspace's drive, keeping its
+        # root, and is never nested under the workspace like a relative path.
+        resolved = Path(seen[0]['path'])
+        assert resolved.drive == Path(agent.settings.workspace).drive
+        assert str(resolved).endswith('\\absolute\\a')
+        assert not resolved.is_relative_to(agent.settings.workspace)
+        return
     assert seen[0]['path'] == path
 
 
