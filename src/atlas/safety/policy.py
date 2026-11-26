@@ -122,10 +122,25 @@ def _safe_norm(path: str | Path) -> Path | None:
     return result
 
 
+def _resolved_dir(path: str | Path) -> Path:
+    """Resolve a base dir like Settings.allowed_roots does (R3).
+
+    The allowed roots are resolved by ``Settings.allowed_roots`` while the
+    protected files were not, so on a host whose temp dir is reached through a
+    symlink (``/var`` → ``/private/var``) and under simulated win32 rules
+    (which do not resolve) the two sides disagree and a protected write reads
+    as a clean one. Resolving here keeps both sides in the same form.
+    """
+    try:
+        return Path(path).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(path)
+
+
 def _protected_paths(settings: Settings) -> list[Path]:
     """Workspace control files that fs_*/shell may read but never write (R1)."""
-    workspace = Path(settings.workspace)
-    state = Path(settings.state_dir)
+    workspace = _resolved_dir(settings.workspace)
+    state = _resolved_dir(settings.state_dir)
     return [
         workspace / "IDENTITY.md",
         workspace / "SOUL.md",
@@ -2281,6 +2296,7 @@ def _win83_protected_hit(text: str, names: set[str]) -> str | None:
     """
     lowered = {name.lower() for name in names}
     for part in text.replace("\\", "/").split("/"):
+        part = part.rstrip(" .")  # win32 drops trailing dots/spaces per component
         stem = _short_stem(part)
         if stem is not None and any(
             name.startswith(stem.lower()) for name in lowered
@@ -2308,6 +2324,11 @@ def _matches_protected_name(
     if unescape:
         token = _unescape_word(token)
     parts = token.replace("\\", "/").split("/")
+    if win32:
+        # Windows drops trailing dots and spaces from every path component
+        # (except under `\\?\`), so `MEMORY.md.` and `MEMORY.md ` name the
+        # same file as `MEMORY.md` (R3).
+        parts = [p.rstrip(" .") for p in parts]
     if fold_case:
         names = {n.lower() for n in names}
         parts = [p.lower() for p in parts]

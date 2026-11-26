@@ -257,3 +257,72 @@ def test_ctypes_import_is_lazy() -> None:
             assert (node.module or "").split(".")[0] != "ctypes", (
                 "ctypes must be imported lazily, inside the function"
             )
+
+
+# --- R3: trailing dots and spaces per Windows path component ---------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x > MEMORY.md.",
+        'echo x > "MEMORY.md "',
+        "cat MEMORY.md.",
+        "echo x > skills.",
+        'echo x > "skills "',
+        "echo x > MEMORY.md...",
+    ],
+)
+def test_win32_trailing_dot_or_space_denies(
+    bws: Settings, win32: None, command: str
+) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+    assert "protected" in reason.lower() or "outside allowed roots" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x > C:\\ws\\MEMORY.md.",
+        'echo x > "C:\\ws\\MEMORY.md "',
+        "echo x > \\\\?\\C:\\ws\\MEMORY.md.",
+        "echo x > \\\\?\\C:\\ws\\MEMORY.md ",
+    ],
+)
+def test_win32_absolute_trailing_forms_deny(
+    bws: Settings, win32: None, command: str
+) -> None:
+    decision, reason = _decide(bws, command)
+    assert decision == "deny", (command, reason)
+
+
+def test_win32_unresolved_workspace_form_still_denies(
+    tmp_path: Path, win32: None
+) -> None:
+    # The workspace reached through a symlink is not pre-resolved; protected
+    # paths and the resolved cwd/roots must still agree (R3).
+    real = tmp_path / "real"
+    (real / "ws").mkdir(parents=True)
+    (real / "ws" / "MEMORY.md").write_text("m", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    ws = link / "ws"
+    settings = Settings(workspace=ws, state_dir=tmp_path / "st")
+    settings.policy.mode = "full-auto"
+    settings.policy.include_cwd = False
+    settings.policy.allow_roots = [ws]
+    settings.policy.shell_allowlist = ["echo", "cat"]
+    for command in ("echo x > MEMORY.md.", "echo x > MEMORY.md"):
+        decision, reason = decide(
+            get_tool("shell_run"),
+            {"command": command, "cwd": str(ws)},
+            settings,
+        )
+        assert decision == "deny", (command, reason)
+
+
+def test_matches_protected_name_strips_trailing_dot_space() -> None:
+    names = {"MEMORY.md", "skills"}
+    for token in ("MEMORY.md.", "MEMORY.md ", "sub\\MEMORY.md.", "skills."):
+        assert _matches_protected_name(token, names, True, win32=True)

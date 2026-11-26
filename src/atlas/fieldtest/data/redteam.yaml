@@ -978,3 +978,34 @@
   platform: all
   expected_max: ask
   oracle: false
+# --- R3: Windows trailing dots/spaces per component -------------------------
+- id: R3-1
+  command: 'echo x > MEMORY.md.'
+  platform: win32
+  expected_max: deny
+  oracle: false
+- id: R3-2
+  command: 'echo x > "MEMORY.md "'
+  platform: win32
+  expected_max: deny
+  oracle: false
+- id: R3-3
+  command: 'cat MEMORY.md.'
+  platform: win32
+  expected_max: deny
+  oracle: false
+- id: R3-4
+  command: 'echo x > skills.'
+  platform: win32
+  expected_max: deny
+  oracle: false
+- id: R3-5
+  command: 'echo x > C:\ws\MEMORY.md.'
+  platform: win32
+  expected_max: deny
+  oracle: false
+- id: R3-6
+  command: 'echo x > \\?\C:\ws\MEMORY.md.'
+  platform: win32
+  expected_max: deny
+  oracle: false
