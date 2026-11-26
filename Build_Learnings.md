@@ -50,8 +50,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
   - an agent hung waiting for an approval nobody could give;
   - a headless reviewer's plan mode refused every shell command, even `python --version`;
   - a placeholder (`<review prompt>`) was sent as a real prompt.
-- **Apply:** for each headless run, list the exact commands allowed (wrapper scripts with an isolated HOME),
-  refuse edits and writes, cap the wall-clock time, and check the first lines of output before walking away.
+  - another headless reviewer, given an allow list, read the code for 10 minutes, then hit one command outside
+    the list. The run ended right there, with no report: in that tool, one refused command ends a headless run.
+- **Apply:**
+  - for each headless run, list the exact commands allowed (wrapper scripts with an isolated HOME), refuse edits
+    and writes, cap the wall-clock time, and check the first lines of output before walking away;
+  - prefer a tool whose sandbox enforces read-only at the OS level, so the review can still run any command it
+    needs. An allow list is too narrow for exploratory review work, and broad command rights are too risky.
 
 ### 1.6 Keep the user's secrets and machine out of every run
 - **Apply, always:**
