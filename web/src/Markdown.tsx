@@ -1,22 +1,91 @@
 import type {ComponentChildren} from 'preact';
-// A text parser: HTML is never interpreted. Only these delimiters create elements.
-function inline(s:string):ComponentChildren[] {
- const out:ComponentChildren[]=[];let i=0;
- while(i<s.length){
-  if(s[i]==='`'){const end=s.indexOf('`',i+1);if(end>i){out.push(<code>{s.slice(i+1,end)}</code>);i=end+1;continue}}
-  if(s[i]==='['){const m=s.slice(i).match(/^\[([^\]]+)\]\(([^\s)]+)\)/);if(m){if(/^https?:\/\//i.test(m[2]))out.push(<a href={m[2]} rel="noopener noreferrer" target="_blank">{m[1]}</a>);else out.push(m[0]);i+=m[0].length;continue}}
-  const double=s.startsWith('**',i),single=s[i]==='*';
-  if(double||single){const delimiter=double?'**':'*';let end=s.indexOf(delimiter,i+delimiter.length);if(double&&s.slice(end,end+3)==='***')end++;if(end>i){const body=inline(s.slice(i+delimiter.length,end));out.push(double?<strong>{body}</strong>:<em>{body}</em>);i=end+delimiter.length;continue}}
-  let end=i+1;while(end<s.length&&!['`','[','*'].includes(s[end]))end++;out.push(s.slice(i,end));i=end;
- }
- return out;
+
+// Searches only move forward. Failed delimiter searches are cached as well.
+function inline(s: string, depth = 0): ComponentChildren[] {
+  const out: ComponentChildren[] = [];
+  const next = new Map<string, number>();
+  function find(delimiter: string, from: number) {
+    const cached = next.get(delimiter);
+    if (cached === -1 || (cached !== undefined && cached >= from)) return cached;
+    const end = s.indexOf(delimiter, from);
+    next.set(delimiter, end);
+    return end;
+  }
+  let i = 0;
+  let plain = 0;
+  function emit(node: ComponentChildren, end: number) {
+    if (plain < i) out.push(s.slice(plain, i));
+    out.push(node);
+    i = end;
+    plain = end;
+  }
+  while (i < s.length) {
+    if (s[i] === '[') {
+      const close = find(']', i + 1);
+      if (close > i + 1 && s[close + 1] === '(') {
+        const end = find(')', close + 2);
+        if (end > close + 2) {
+          // The candidate is consumed even for an unsupported URL scheme.
+          const url = s.slice(close + 2, end);
+          if (!/\s/.test(url)) {
+            const label = s.slice(i + 1, close);
+            emit(/^https?:\/\//i.test(url)
+              ? <a href={url} rel="noopener noreferrer" target="_blank">{label}</a>
+              : s.slice(i, end + 1), end + 1);
+            continue;
+          }
+          // A malformed candidate cannot begin a nested valid link before its ].
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    if (s[i] === '`' || s[i] === '*') {
+      const char = s[i];
+      let run = i + 1;
+      while (s[run] === char) run++;
+      const count = run - i;
+      if (count > (char === '*' ? 2 : 1)) { i = run; continue; }
+      const delimiter = s.slice(i, run);
+      let end = find(delimiter, run);
+      if (delimiter === '**' && end >= 0 && s.startsWith('***', end)) end++;
+      if (end > run && (char === '`' || depth < 2)) {
+        const body = s.slice(run, end);
+        emit(char === '`' ? <code>{body}</code>
+          : count === 2 ? <strong>{inline(body, depth + 1)}</strong>
+          : <em>{inline(body, depth + 1)}</em>, end + delimiter.length);
+        continue;
+      }
+      i = run;
+      continue;
+    }
+    i++;
+  }
+  if (plain < s.length) out.push(s.slice(plain));
+  return out;
+}
+
+// Count UTF-8 bytes without allocating a copy of an arbitrarily large input.
+function markdownEnd(text: string) {
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    if (bytes > 200 * 1024) break;
+    end += char.length;
+  }
+  return end;
 }
 export function Markdown({text}:{text:string}){
+ const end=markdownEnd(text);
+ const tail=text.slice(end);
+ text=text.slice(0,end);
  const lines=text.replace(/\r\n/g,'\n').split('\n'),out:ComponentChildren[]=[];
  for(let i=0;i<lines.length;){const line=lines[i];if(line.startsWith('```')){const code:string[]=[];i++;while(i<lines.length&&!lines[i].startsWith('```'))code.push(lines[i++]);i++;out.push(<pre><code>{code.join('\n')}</code></pre>);continue}
  const heading=line.match(/^(#{1,6})\s+(.*)/);if(heading){const content=inline(heading[2]);out.push(heading[1].length===1?<h2>{content}</h2>:heading[1].length===2?<h3>{content}</h3>:<h4>{content}</h4>);i++;continue}
  if(/^\s*([-*]|\d+\.)\s+/.test(line)){const ordered=/^\s*\d/.test(line),items:ComponentChildren[]=[];while(i<lines.length&&/^\s*([-*]|\d+\.)\s+/.test(lines[i]))items.push(<li>{inline(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/,''))}</li>);out.push(ordered?<ol>{items}</ol>:<ul>{items}</ul>);continue}
  if(!line.trim()){i++;continue}const paragraph=[lines[i++]];while(i<lines.length&&lines[i].trim()&&!/^(#|```|[-*] |\d+\. )/.test(lines[i]))paragraph.push(lines[i++]);out.push(<p>{inline(paragraph.join('\n'))}</p>);
  }
- return <div class="markdown">{out}</div>;
+ return <div class="markdown">{out}{tail&&<><p>Long text shown as plain text</p><pre>{tail}</pre></>}</div>;
 }
