@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
-from .errors import ModelError, build_message, category_for_status, extract_message, sanitize
+from .errors import (
+    ModelError,
+    build_message,
+    category_for_status,
+    extract_message,
+    looks_like_temperature_rejection,
+    mark_temperature_unsupported,
+    sanitize,
+    temperature_unsupported,
+)
 
 
 class OpenAICompatClient:
@@ -20,7 +30,7 @@ class OpenAICompatClient:
         model: str,
         base_url: str,
         api_key: str = "",
-        temperature: float = 0.2,
+        temperature: float | None = None,
         timeout: float = 120.0,
         client: httpx.Client | None = None,
         key_hint: str | None = None,
@@ -72,12 +82,13 @@ class OpenAICompatClient:
                 out.append({"role": role, "content": m.get("content") or ""})
         return out
 
-    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+    def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
         payload: dict = {
             "model": self.model,
             "messages": self._wire_messages(messages),
-            "temperature": self.temperature,
         }
+        if include_temperature and self.temperature is not None:
+            payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = [
                 {
@@ -90,7 +101,31 @@ class OpenAICompatClient:
                 }
                 for t in tools
             ]
+        return payload
 
+    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+        # F2: once this provider+model has rejected temperature, never send
+        # it again for the rest of the process.
+        include_temperature = not temperature_unsupported(self.base_url, self.model)
+        payload = self._payload(messages, tools, include_temperature)
+        try:
+            return self._send(payload)
+        except ModelError as exc:
+            if (
+                include_temperature
+                and self.temperature is not None
+                and exc.category == "invalid_request"
+                and looks_like_temperature_rejection(exc.detail)
+            ):
+                mark_temperature_unsupported(self.base_url, self.model)
+                print(
+                    f"atlas: {self.model} rejected the temperature setting; retrying without it",
+                    file=sys.stderr,
+                )
+                return self._send(self._payload(messages, tools, include_temperature=False))
+            raise
+
+    def _send(self, payload: dict) -> LLMResponse:
         try:
             resp = self._client.post(
                 f"{self.base_url}/chat/completions", json=payload, headers=self._headers

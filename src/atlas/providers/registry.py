@@ -59,7 +59,7 @@ PROVIDERS: dict[str, dict] = {
 def build_client(
     provider: str,
     model: str,
-    temperature: float = 0.2,
+    temperature: float | None = None,
     client: httpx.Client | None = None,
 ) -> LLMClient:
     if provider not in PROVIDERS:

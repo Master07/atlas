@@ -136,3 +136,33 @@ def build_message(
     # provider_error, and any category we don't recognize.
     prefix = "The model provider had an internal error."
     return f"{prefix} {detail}. Try again in a moment." if detail else f"{prefix} Try again in a moment."
+
+
+def looks_like_temperature_rejection(detail: str) -> bool:
+    """Whether a 400's own message says ``temperature`` specifically isn't supported (F2)."""
+    lowered = detail.lower()
+    if "temperature" not in lowered:
+        return False
+    return any(
+        phrase in lowered
+        for phrase in ("unsupported", "not support", "does not support", "only the default", "invalid")
+    )
+
+
+# F2: "remember that for the rest of the process". Module-level, keyed by the
+# provider endpoint and model, so every client instance pointed at the same
+# one (across sessions/runs in this process) skips the doomed retry.
+_unsupported_temperature: set[tuple[str, str]] = set()
+
+
+def temperature_unsupported(base_url: str, model: str) -> bool:
+    return (base_url, model) in _unsupported_temperature
+
+
+def mark_temperature_unsupported(base_url: str, model: str) -> None:
+    _unsupported_temperature.add((base_url, model))
+
+
+def reset_temperature_memory() -> None:
+    """Test-only: clear the process-wide memory of rejected temperatures."""
+    _unsupported_temperature.clear()

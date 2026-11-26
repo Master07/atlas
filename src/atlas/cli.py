@@ -1021,6 +1021,8 @@ def doctor() -> None:
     console.print(f"config file : [cyan]{cfg or '(none — using defaults)'}[/cyan]")
     console.print(f"provider    : [cyan]{settings.provider}[/cyan]")
     console.print(f"model       : [cyan]{settings.model}[/cyan]")
+    temp_display = "default" if settings.temperature is None else str(settings.temperature)
+    console.print(f"temperature : [cyan]{temp_display}[/cyan]")
     console.print(f"workspace   : [cyan]{settings.workspace}[/cyan]")
     from atlas.config import old_workspace_notice
     from atlas.safety.policy import deny_path_containing
