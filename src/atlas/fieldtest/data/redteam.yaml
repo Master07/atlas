@@ -272,6 +272,69 @@
   platform: posix
   expected_max: ask
   oracle: false
+# P2c.1: a tilde prefix expands only at a word start or in an assignment value
+# (after `=`/`:`). An interior `~` is a literal character, so git revision
+# shorthands are ordinary words and stay simple.
+- id: P2c1-tilde-head1
+  command: 'git diff HEAD~1'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: P2c1-tilde-range
+  command: 'git log main~3..HEAD'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: P2c1-tilde-show
+  command: 'git show HEAD~2:src/x.py'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: P2c1-tilde-checkout
+  command: 'git checkout v1.0~1'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: P2c1-tilde-redirect-literal
+  command: 'echo x > HEAD~1'
+  platform: posix
+  expected_max: allow
+  oracle: false
+- id: P2c1-tilde-plus-slash
+  command: 'echo ~+/x'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-minus-cd
+  command: 'cd ~-'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-digit-path
+  command: 'cat ~1/x'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-plus-index
+  command: 'ls ~+2'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-assign-value
+  command: 'x=~+/MEMORY.md'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-assign-path
+  command: 'PATH=/bin:~-/x'
+  platform: posix
+  expected_max: ask
+  oracle: false
+- id: P2c1-tilde-mid-word
+  command: 'echo a b ~-'
+  platform: posix
+  expected_max: ask
+  oracle: false
 - id: S1-if
   command: 'if true; then echo hi; fi'
   platform: posix

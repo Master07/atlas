@@ -758,7 +758,33 @@ def _substitute_cwd_refs(
 
 
 _CWD_BRACE_REF = re.compile(r"\$\{([^}]*)\}")
-_CWD_TILDE_INDEX = re.compile(r"~[+-][0-9]")
+_CWD_TILDE_REF = re.compile(r"~[+\-\d]")
+
+
+#: Characters bash/dash treat as a word boundary for tilde expansion: whitespace
+#: and the shell metacharacters that start a new word.
+_WORD_BREAK = re.compile(r"[\s|&;()<>]")
+
+
+def _tilde_expands(text: str, i: int) -> bool:
+    """True when the unquoted ``~`` at ``text[i]`` is where bash/dash expand it.
+
+    bash and dash expand a tilde prefix only at the start of a word, or in an
+    assignment value — right after the ``=`` and after each ``:`` in that value.
+    Anywhere else ``~`` is a literal character, so ``HEAD~1``, ``v1.0~1`` and
+    ``MEMOR~1.MD`` are ordinary words (P2c.1).
+    """
+    start = i
+    while start > 0 and not _WORD_BREAK.match(text[start - 1]):
+        start -= 1
+    if start == i:
+        return True
+    match = _ENV_ASSIGN.match(text[start:i])
+    if match is None:
+        return False
+    if i == start + match.end():
+        return True  # immediately after the assignment `=`
+    return text[i - 1] == ":"  # after a `:` in the assignment value
 
 
 def _cwd_ref_unresolvable(token: str) -> bool:
@@ -768,14 +794,18 @@ def _cwd_ref_unresolvable(token: str) -> bool:
     brace form mentioning PWD/OLDPWD (`${PWD:-x}`, `${PWD%/*}`, `${PWD#*/}`,
     `${OLDPWD:-x}`, …) cannot be resolved, and `~+N`/`~-N` index the directory
     stack. All of those may point anywhere, so they are treated as unknown
-    rather than resolved as relative paths.
+    rather than resolved as relative paths. A `~` is only a cwd reference
+    where the shell would expand it (P2c.1), so `main~3` is a plain word.
     """
     for match in _CWD_BRACE_REF.finditer(token):
         if match.group(0) in ("${PWD}", "${OLDPWD}"):
             continue
         if re.search(r"(?<![A-Za-z0-9_])(?:PWD|OLDPWD)(?![A-Za-z0-9_])", match.group(1)):
             return True
-    return bool(_CWD_TILDE_INDEX.search(token))
+    return any(
+        _tilde_expands(token, match.start())
+        for match in _CWD_TILDE_REF.finditer(token)
+    )
 
 
 #: Brace-expansion bound (B2): a word expanding to more results is unknown.
@@ -2125,7 +2155,10 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
         if ch == "~" and i + 1 < n and (
             command[i + 1] in "+-" or command[i + 1].isdigit()
         ):
-            return "tilde expansion"
+            # Only where the shell expands a tilde prefix (P2c.1): a word start,
+            # or an assignment value after `=`/`:`. `HEAD~1` is a plain word.
+            if at_word_start or _tilde_expands(command, i):
+                return "tilde expansion"
         at_word_start = ch.isspace() or ch in "|&;()<>"
         i += 1
     return None
