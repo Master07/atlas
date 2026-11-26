@@ -14,6 +14,7 @@ from .errors import (
     extract_message,
     mark_temperature_unsupported,
     sanitize,
+    register_model_name,
     temperature_rejected,
     temperature_unsupported,
 )
@@ -39,6 +40,7 @@ class OpenAICompatClient:
     ) -> None:
         self.kind = "openai"
         self.model = model
+        register_model_name(model)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self._client = client or httpx.Client(timeout=timeout)

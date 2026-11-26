@@ -13,6 +13,7 @@ from .errors import (
     extract_message,
     mark_temperature_unsupported,
     sanitize,
+    register_model_name,
     temperature_rejected,
     temperature_unsupported,
 )
@@ -34,6 +35,7 @@ class AnthropicClient:
     ) -> None:
         self.kind = "anthropic"
         self.model = model
+        register_model_name(model)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.max_tokens = max_tokens

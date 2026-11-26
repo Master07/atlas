@@ -54,7 +54,13 @@ def register_secret(value: str | None) -> None:
     """Remember a literal, actually-configured secret value for ``sanitize()``."""
     if not value or len(value) < 4:
         return
-    variants = {value}
+    variants = {
+        value, urllib.parse.quote_plus(value),
+        "".join(f"%{b:02X}" for b in value.encode()),
+        "".join(f"%{b:02x}" for b in value.encode()),
+        base64.urlsafe_b64encode(value.encode()).decode(),
+        base64.urlsafe_b64encode(value.encode()).decode().rstrip("="),
+    }
     try:
         variants.add(urllib.parse.quote(value, safe=""))
     except Exception:  # noqa: BLE001 - never let registration break a caller
@@ -116,45 +122,114 @@ _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{1
 # letters and digits. Real secrets are usually one *unbroken* alnum blob;
 # human-readable, hyphen-separated things (model names, dates) are not, so
 # only a run whose longest '-'/'_'-free segment is itself long counts.
-_CANDIDATE_RUN = re.compile(r"\b[A-Za-z0-9_-]{24,}\b")
+
+_CANDIDATE_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}=*")
+_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_MODEL_ID = re.compile(r"[a-z]{1,12}(?:-[a-z]{1,12})*-\d{1,8}(?:-(?:[a-z]{1,12}|\d{1,8}))*")
+_model_names: set[str] = set()
+
+
+def register_model_name(name: str) -> None:
+    """Keep the configured model's identifier readable in diagnostics."""
+    with _known_secrets_lock:
+        _model_names.add(name)
 
 
 def _looks_key_like(token: str) -> bool:
-    if not (any(c.isalpha() for c in token) and any(c.isdigit() for c in token)):
-        return False
-    segments = re.split(r"[-_]", token)
-    return max(len(s) for s in segments) >= 20
+    with _known_secrets_lock:
+        model = token in _model_names
+    return (not model and not _MODEL_ID.fullmatch(token)
+            and any(c.isalpha() for c in token) and any(c.isdigit() for c in token))
 
 
-def _redact_if_key_like(match: re.Match) -> str:
-    token = match.group(0)
-    return "[redacted]" if _looks_key_like(token) else token
+_HTML_VALUE = re.compile(
+    rf"""(?i)\bname\s{{0,8}}=\s{{0,8}}["']{_SENSITIVE_NAME}["'][^>]{{0,256}}?\bvalue\s{{0,8}}=\s{{0,8}}(?:"
+    ([^"]*)"|'([^']*)')""".replace("\n    ", "")
+)
+_USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://[^\s/:@]{1,256}:([^\s@]+)@")
+_DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])")
+_WRAPPED_CHUNK = re.compile(r"[A-Za-z0-9+/_=-]{8,}")
+
+
+def _decoded_view(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Decode once, retaining the original span of every decoded character."""
+    chars, spans = [], []
+    pos = 0
+    for match in _DECODE_UNIT.finditer(text):
+        for i in range(pos, match.start()):
+            chars.append(text[i])
+            spans.append((i, i + 1))
+        chars.append(chr(int(match[1], 16)) if match[1] else
+                     chr(int(match[2], 16)) if match[2] else " ")
+        spans.append(match.span())
+        pos = match.end()
+    for i in range(pos, len(text)):
+        chars.append(text[i])
+        spans.append((i, i + 1))
+    return "".join(chars), spans
+
+
+def _secret_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for secret in _known_secret_snapshot():
+        pos = 0
+        while (pos := text.find(secret, pos)) >= 0:
+            spans.append((pos, pos + len(secret)))
+            pos += len(secret)
+    for pattern in (_PREFIXED_KEY, _JWT, _UUID):
+        spans.extend(m.span() for m in pattern.finditer(text))
+    spans.extend(m.span() for m in _CANDIDATE_RUN.finditer(text) if _looks_key_like(m[0]))
+    for pattern in (_SENSITIVE_KV, _HTML_VALUE):
+        for m in pattern.finditer(text):
+            # Last participating capture is the value (the KV first group is its label).
+            groups = range(2, 5) if pattern is _SENSITIVE_KV else range(1, 3)
+            spans.extend(m.span(i) for i in groups if m[i])
+    for m in _AUTH_SCHEME.finditer(text):
+        spans.append((m.end(1), m.end()))
+    spans.extend(m.span(1) for m in _USERINFO.finditer(text))
+    # Continuation lines are consumed only immediately after a credential.
+    offset, continuing = 0, False
+    for line in text.splitlines(keepends=True):
+        chunk = line.strip()
+        if continuing and _WRAPPED_CHUNK.fullmatch(chunk):
+            spans.append((offset, offset + len(line.rstrip("\r\n"))))
+        else:
+            continuing = any(a < offset + len(line) and b > offset for a, b in spans)
+        offset += len(line)
+    return spans
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]], *, preserve_length: bool = False) -> str:
+    merged = []
+    for start, end in sorted(spans):
+        if start == end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    parts, pos = [], 0
+    for start, end in merged:
+        parts.extend((text[pos:start], "*" * (end - start) if preserve_length else "[redacted]"))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
-    """The provider's own text, every secret shape redacted, length capped last.
-
-    Order (K1): exact configured credentials, then named sensitive fields,
-    then Bearer/Basic, then recognized key prefixes and JWTs, then the
-    generic long-random-run catch-all — only *then* is the result capped.
-    """
+    """Redact bounded provider diagnostics, then cap their display length."""
     if not text:
         return ""
-    redacted = text[:_PROVIDER_INPUT_CAP]
-
-    for secret in _known_secret_snapshot():
-        if secret and secret in redacted:
-            redacted = redacted.replace(secret, "[redacted]")
-
-    redacted = _SENSITIVE_KV.sub(lambda m: m.group(1) + "[redacted]", redacted)
-    redacted = _AUTH_SCHEME.sub(lambda m: m.group(1) + " [redacted]", redacted)
-    redacted = _PREFIXED_KEY.sub("[redacted]", redacted)
-    redacted = _JWT.sub("[redacted]", redacted)
-    redacted = _CANDIDATE_RUN.sub(_redact_if_key_like, redacted)
-
-    redacted = " ".join(redacted.split())
+    text = text[:_PROVIDER_INPUT_CAP]
+    spans = _secret_spans(text)
+    decoded, mapping = _decoded_view(text)
+    if decoded != text:
+        for start, end in _secret_spans(decoded):
+            if start < end:
+                spans.append((mapping[start][0], mapping[end - 1][1]))
+    redacted = " ".join(_mask_spans(text, spans).split())
     if len(redacted) > limit:
-        redacted = redacted[: limit - 1].rstrip() + "\u2026"
+        redacted = redacted[:limit - 1].rstrip() + "…"
     return redacted
 
 
