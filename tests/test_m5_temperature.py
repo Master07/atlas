@@ -26,6 +26,7 @@ def test_unrelated_400_keeps_temperature(factory, body):
 
 @pytest.mark.parametrize('factory', [OpenAICompatClient, AnthropicClient])
 def test_structured_only_signal_retries(factory):
+    """Positive control that passes on old code; the negative tests establish M5."""
     reset_temperature_memory()
     requests = []
     def handler(request):

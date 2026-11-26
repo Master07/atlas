@@ -43,14 +43,22 @@ def test_runner_and_events(tmp_path):
 
 def test_api_history_and_session_events(monkeypatch):
     app, client = _web_app_and_client(monkeypatch, Client())
-    absent(client.post('/api/run', json={'instruction':'hi'}).text)
-    sid = client.post('/api/sessions').json()['id']
-    client.post(f'/api/sessions/{sid}/run', json={'text':'hi'})
+    response = client.post('/api/run', json={'instruction':'hi'})
+    assert response.status_code == 200
+    absent(response.text)
+    created = client.post('/api/sessions')
+    assert created.status_code == 200
+    sid = created.json()['id']
+    assert client.post(f'/api/sessions/{sid}/run', json={'text':'hi'}).status_code == 202
     for _ in range(200):
         if not app.state.sessions.runners.get(sid, {}).get('busy'): break
         time.sleep(.01)
-    absent(json.dumps(list(app.state.bus.ring)))
-    absent(client.get(f'/api/sessions/{sid}').text)
+    events = [e for e in app.state.bus.ring if e.get('session_id') == sid]
+    assert 'done' in {e['kind'] for e in events}
+    absent(json.dumps(events))
+    history = client.get(f'/api/sessions/{sid}')
+    assert history.status_code == 200
+    absent(history.text)
 
 def test_tool_exception_and_tool_end(tmp_path):
     def broken():
@@ -132,15 +140,22 @@ def test_throwing_tool_through_http_history_and_session_events(monkeypatch):
             return LLMResponse(text=None, tool_calls=[ToolCall('broken', 'broken', {})])
     app, client = _web_app_and_client(monkeypatch, ToolClient())
     response = client.post('/api/run', json={'instruction':'hi'})
+    assert response.status_code == 200
     absent(response.text, TOOL_SECRET)
     assert 'RuntimeError' in response.json()['reply']
-    sid = client.post('/api/sessions').json()['id']
-    client.post(f'/api/sessions/{sid}/run', json={'text':'hi'})
+    created = client.post('/api/sessions')
+    assert created.status_code == 200
+    sid = created.json()['id']
+    assert client.post(f'/api/sessions/{sid}/run', json={'text':'hi'}).status_code == 202
     for _ in range(200):
         if not app.state.sessions.runners.get(sid, {}).get('busy'): break
         time.sleep(.01)
-    absent(json.dumps(list(app.state.bus.ring)), TOOL_SECRET)
-    absent(client.get(f'/api/sessions/{sid}').text, TOOL_SECRET)
+    events = [e for e in app.state.bus.ring if e.get('session_id') == sid]
+    assert {'tool_end', 'done'} <= {e['kind'] for e in events}
+    absent(json.dumps(events), TOOL_SECRET)
+    history = client.get(f'/api/sessions/{sid}')
+    assert history.status_code == 200
+    absent(history.text, TOOL_SECRET)
 
 def test_registered_output_variants_and_strong_formats():
     from atlas.providers.errors import redact_secrets

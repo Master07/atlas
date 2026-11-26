@@ -217,6 +217,7 @@ def test_k4_400_mentioning_temperature_for_an_unrelated_reason_never_retries(cap
 
 
 def test_k4_real_400_with_structured_param_retries_exactly_once() -> None:
+    """Positive control that passes on old code; M5 negative tests establish the fix."""
     # OpenAI's own structured error.param == "temperature" — decided from
     # that field, never from the (possibly truncated) display text.
     server = _SequencedServer([(400, TEMP_REJECTED_WITH_PARAM_OPENAI), (200, OK_OPENAI)])

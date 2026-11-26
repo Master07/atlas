@@ -1,5 +1,6 @@
 import base64
 import random
+import re
 import string
 import urllib.parse
 import uuid
@@ -41,8 +42,12 @@ def test_generated_formats(seed):
     formats = [secret, 'api_key='+secret, '<input name="api_key" value="'+secret+'">', urllib.parse.quote(secret, safe=''), ''.join(f'\\u{ord(c):04x}' for c in secret), 'Bearer '+secret[:8]+'\n'+secret[8:]]
     embedded = rng.choice(formats)
     out = sanitize('failed: '+embedded)
+    assert '[redacted]' in out
+    decoded = urllib.parse.unquote_plus(re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m[1], 16)), out))
+    assert secret not in decoded
     for i in range(len(secret)-7):
         assert secret[i:i+8] not in out
+        assert secret[i:i+8] not in decoded
 
 def test_unpadded_registered_base64url():
     secret = 'plain words/with+chars!'

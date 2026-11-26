@@ -132,6 +132,9 @@ def test_sessions_run_sse_never_leaks_a_runtimeerrors_text(monkeypatch) -> None:
         e for e in app.state.bus.ring if e["session_id"] == sid and e["kind"] == "error"
     ]
     assert len(error_events) == 1
+    history = client.get(f"/api/sessions/{sid}")
+    assert history.status_code == 200
+    assert PLANTED_RUNTIME_KEY not in history.text
     assert PLANTED_RUNTIME_KEY not in error_events[0]["data"]["error"]
     assert error_events[0]["data"]["error"] == GENERIC_ERROR_MESSAGE
 

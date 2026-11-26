@@ -8,6 +8,8 @@ of one — while legitimate model names are left alone.
 from __future__ import annotations
 
 import random
+import re
+import urllib.parse
 import string
 
 import pytest
@@ -200,11 +202,19 @@ def test_property_many_generated_keys_never_leak(fmt_seed: int) -> None:
     surrounding = f"{_random_sentence(rng)} {embedded} {_random_sentence(rng)}"
     out = sanitize(surrounding)
 
+    assert '[redacted]' in out
+    decoded = urllib.parse.unquote_plus(re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m[1], 16)), out))
+    assert secret not in decoded
     assert secret not in out
     for window in _windows(secret):
+        assert window not in decoded
         assert window not in out, f"format={fmt!r} window={window!r} leaked in {out!r}"
 
     # Legitimate model names survive even right next to a redacted key.
     model_text = sanitize(f"model gpt-5-mini failed: {embedded}")
+    assert "[redacted]" in model_text
     assert "gpt-5-mini" in model_text
     assert secret not in model_text
+    decoded_model = urllib.parse.unquote_plus(re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m[1], 16)), model_text))
+    assert secret not in decoded_model
+    assert all(window not in decoded_model for window in _windows(secret))

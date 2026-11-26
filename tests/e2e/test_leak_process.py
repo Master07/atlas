@@ -189,7 +189,9 @@ def test_every_format_real_process_sse_dom_http_cli(real_process, tmp_path, monk
             expect(page.get_by_role("navigation", name="Main")).to_be_visible()
             for kind, index in [("error", i) for i in range(len(CASES))] + [("reply", 0), ("tool", 0)]:
                 mode.update(kind=kind, index=index)
-                captured.append(client.post("/api/run", json={"instruction": "hi"}).text)
+                response = client.post("/api/run", json={"instruction": "hi"})
+                assert response.status_code == 200
+                captured.append(response.text)
                 sid = new_session(page)
                 frames, ready, done = [], threading.Event(), threading.Event()
                 errors = []
@@ -218,11 +220,15 @@ def test_every_format_real_process_sse_dom_http_cli(real_process, tmp_path, monk
                 assert done.wait(15)
                 reader.join(2)
                 assert not errors, errors
+                terminal = [json.loads(line[6:]) for line in frames if line.startswith("data: ")]
+                assert any(e.get("session_id") == sid and e["kind"] == ("error" if kind == "error" else "done") for e in terminal)
+                history = client.get(f"/api/sessions/{sid}")
+                assert history.status_code == 200
                 expect(page.get_by_label("Ask Atlas")).to_be_enabled()
                 # An error renders as `.message.error`; a reply or tool run as `.message.assistant`.
                 expect(page.locator(".message.error" if kind == "error" else ".message.assistant").last).to_be_visible()
                 captured.extend(("\n".join(frames), page.locator("body").inner_text(),
-                                 client.get(f"/api/sessions/{sid}").text,
+                                 history.text,
                                  client.get("/api/approvals").text,
                                  client.get("/api/audit").text))
                 for args in (["run", "hi"], ["teach"], ["skills", "test", "demo"], ["maintain-memory"], ["triage", "report"]):
