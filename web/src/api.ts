@@ -1,0 +1,120 @@
+import type { Data, Session, Message, Queues, Skill } from './types';
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+let credentialEpoch = 0;
+export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+  if (path === 'login' || path === 'logout') credentialEpoch++;
+  const epoch = credentialEpoch;
+  const response = await fetch('/api/' + path, {
+    method,
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    ...(body === undefined ? {} : {
+      body: JSON.stringify(body)
+    })
+  });
+  const payload = response.status === 204 ? undefined : await response.json().catch(error => {
+    if (response.ok) throw error;
+    return {};
+  });
+  if (epoch !== credentialEpoch) throw new DOMException('Obsolete request', 'AbortError');
+  if (!response.ok) {
+    if (response.status === 401) {
+      credentialEpoch++;
+      window.dispatchEvent(new Event('atlas:unauthorized'));
+    }
+    const message = response.status === 422
+      ? 'The request was invalid. Check the inputs and try again.'
+      : payload.detail || `Request failed (${response.status}). Try again.`;
+    throw new ApiError(response.status, message);
+  }
+  return payload as T;
+}
+const name = (s: string) => encodeURIComponent(s);
+export const api = {
+  login: (token: string) => request('login', 'POST', {
+    token
+  }),
+  logout: () => request('logout', 'POST'),
+  health: () => request<Data>('health'),
+  tools: () => request<{
+    tools: Data[];
+  }>('tools'),
+  sessions: () => request<{
+    sessions: Session[];
+  }>('sessions'),
+  session: (id: string) => request<{
+    id: string;
+    messages: Message[];
+    running?: boolean;
+  }>('sessions/' + name(id)),
+  create: () => request<{
+    id: string;
+  }>('sessions', 'POST'),
+  delete: (id: string) => request('sessions/' + name(id), 'DELETE'),
+  run: (id: string, text: string) => request<{
+    run_id: string;
+  }>('sessions/' + name(id) + '/run', 'POST', {
+    text
+  }),
+  legacyRun: (instruction: string) => request<{
+    reply: string;
+  }>('run', 'POST', {
+    instruction
+  }),
+  reset: () => request('reset', 'POST'),
+  approvals: () => request<Queues>('approvals'),
+  decide: (id: string, decision: string) => request('approvals/' + name(id), 'POST', {
+    decision
+  }),
+  audit: (filters: Record<string, string>) => request<{
+    records: Data[];
+  }>('audit?' + new URLSearchParams(filters)),
+  skills: () => request<{
+    skills: Skill[];
+  }>('skills'),
+  skill: (s: string) => request<{
+    rendered: string;
+    versions: number[];
+  }>('skills/' + name(s)),
+  version: (s: string, v: string) => request<{
+    rendered: string;
+  }>('skills/' + name(s) + '/versions/' + name(v)),
+  toggle: (s: string, enabled: boolean) =>
+    request('skills/' + name(s) + '/' + (enabled ? 'enable' : 'disable'), 'POST'),
+  test: (s: string, inputs: Data) => request<{
+    dry_run: boolean;
+    steps: Data[];
+  }>('skills/' + name(s) + '/test', 'POST', {
+    inputs
+  }),
+  memory: () => request<{
+    text: string;
+    size: number;
+    proposal_pending: boolean;
+  }>('memory'),
+  jobs: () => request<{
+    jobs: Data[];
+  }>('jobs'),
+  policy: () => request<Data>('policy'),
+  fieldtest: () => request<{
+    summary: Data;
+    no_results: boolean;
+  }>('fieldtest/summary')
+};
+export async function consumeFragment() {
+  let token = new URLSearchParams(location.hash.slice(1)).get('token');
+  if (token !== null) {
+    history.replaceState(null, '', location.pathname + location.search);
+    try {
+      await api.login(token);
+    } finally {
+      token = null;
+    }
+  }
+}

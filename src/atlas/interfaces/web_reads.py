@@ -63,8 +63,8 @@ def install_read_routes(app, settings):
         steps = []
         for index, step in enumerate(skill.steps):
             args = _step_args(step.tool, step.args, values, effective_platform())
-            if step.tool == 'shell_run' and not args.get('cwd'):
-                args['cwd'] = str(settings.workspace)
+            from ..tools.paths import workspace_args
+            args = workspace_args(step.tool, args, settings.workspace)
             tool = tools.get(step.tool)
             if not available or not store.is_enabled(name):
                 verdict, reason = 'deny', why or 'skill disabled'

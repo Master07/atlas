@@ -76,7 +76,7 @@ def test_n2_int_arguments_are_an_error_not_a_crash(tmp_path: Path) -> None:
 
 def test_n2_none_arguments_behave_like_empty_object(tmp_path: Path) -> None:
     _, from_none = _run_one(tmp_path, None)
-    _, from_empty = _run_one(tmp_path / "b", {})
+    _, from_empty = _run_one(tmp_path, {})
     assert from_none == from_empty
 
 

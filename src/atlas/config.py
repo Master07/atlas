@@ -191,6 +191,13 @@ class Settings(BaseModel):
     def db_path(self) -> Path:
         return self.state_dir / "sessions.db"
 
+    def for_surface(self, surface: str) -> "Settings":
+        """Do not inherit the launch directory outside interactive CLI sessions."""
+        if surface == "cli":
+            return self
+        policy = self.policy.model_copy(update={"include_cwd": False})
+        return self.model_copy(update={"policy": policy})
+
     def allowed_roots(self) -> list[Path]:
         roots = [self.workspace]
         if self.policy.include_cwd:

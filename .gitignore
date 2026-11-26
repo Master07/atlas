@@ -15,3 +15,6 @@ workspace/memory/[0-9]*.md
 workspace/*.log
 workspace/*.jsonl
 workspace/sessions.db
+
+# Cockpit UI (web/): dependencies are installed locally; built assets live in src/atlas/interfaces/web_ui/
+web/node_modules/

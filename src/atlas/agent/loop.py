@@ -183,9 +183,8 @@ class Agent:
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
-        args = dict(args)
-        if name == "shell_run" and not args.get("cwd"):
-            args["cwd"] = str(self.settings.workspace)
+        from ..tools.paths import workspace_args
+        args = workspace_args(name, args, self.settings.workspace)
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
@@ -242,7 +241,7 @@ class Agent:
                     "(ask the user to confirm teaching it, then retry)"
                 )
 
-        decision, reason = decide(tool_obj, args, self.settings)
+        decision, reason = decide(tool_obj, args, self.settings.for_surface(self.surface if self.interactive else "job"))
         self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
             return f"DENIED by policy: {reason}"
@@ -451,8 +450,9 @@ class Agent:
             self.new_session()
 
         self._emit("run_started")
-        self._emit("message", role="user", text=user_text)
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
+        self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
@@ -472,8 +472,9 @@ class Agent:
             self.new_session()
 
         self._emit("run_started")
-        self._emit("message", role="user", text=user_text)
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
+        self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
@@ -526,7 +527,7 @@ class Agent:
                 final = response.text or ""
                 self.messages.append({"role": "assistant", "content": final})
                 self.store.save(self.session_id, self.messages)
-                self._emit("message", role="assistant", text=final)
+                self._emit("message", role="assistant", text=final, message_index=len(self.messages) - 1)
                 self._emit("done", reply=final)
                 return final
 
