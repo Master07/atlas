@@ -70,7 +70,7 @@ border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pr
   <h1>Atlas <span style="color:var(--muted);font-weight:400">cockpit</span></h1>
   <div class="sub" id="health">connecting…</div>
   <div class="bar">
-    <input id="token" placeholder="API token (only if ATLAS_WEB_TOKEN is set)" autocomplete="off"/>
+    <input type="password" id="token" placeholder="Login token" autocomplete="off"/>
     <button onclick="loadHealth()">Connect</button>
     <button onclick="reset()">New session</button>
   </div>
@@ -99,14 +99,27 @@ function add(cls,label,text,html){const d=document.createElement('div');d.classN
   d.appendChild(c);log.appendChild(d);log.scrollTop=log.scrollHeight;}
 async function api(path,opts={}){
   const headers={'Content-Type':'application/json'};
-  const t=token.value.trim(); if(t) headers['Authorization']='Bearer '+t;
   const r=await fetch(path,{...opts,headers});
   if(!r.ok) throw new Error(r.status+' '+(await r.text()));
   return r.json();
 }
+let eventStream;
+async function connectEvents(){
+  if(eventStream) eventStream.close();
+  eventStream=new EventSource('/api/events');
+  eventStream.addEventListener('approval',pollApprovals);
+  eventStream.addEventListener('approval_resolved',pollApprovals);
+  eventStream.addEventListener('lagged',pollApprovals);
+  await pollApprovals();
+}
 async function loadHealth(){
-  try{const h=await api('/api/health');
-    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`;}
+  try{
+    if(token.value.trim()){
+      await api('/api/login',{method:'POST',body:JSON.stringify({token:token.value.trim()})});
+      token.value='';
+    }
+    const h=await api('/api/health');
+    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`; await connectEvents();}
   catch(e){document.getElementById('health').textContent='error: '+e.message;}
 }
 function renderApprovals(list){
@@ -116,7 +129,7 @@ function renderApprovals(list){
     const head=document.createElement('div'); head.className='ahead'; head.textContent='Approval needed · '+a.surface;
     const q=document.createElement('div'); q.className='q';
     let body=a.tool;
-    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]).slice(0,300);
+    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]);
     if(a.reason) body+='\\n('+a.reason+')';
     if(a.preview) body+='\\npreview:\\n'+a.preview;
     q.textContent=body;
@@ -137,7 +150,7 @@ function renderApprovals(list){
   }
 }
 async function pollApprovals(){
-  try{const d=await api('/api/approvals'); renderApprovals(d.approvals||[]);}catch(e){}
+  try{const d=await api('/api/approvals'); renderApprovals([...(d.live||[]),...(d.jobs||[]),...(d.memory||[])]);}catch(e){}
 }
 async function decide(id,decision){
   try{await api('/api/approvals/'+id,{method:'POST',body:JSON.stringify({decision})});}catch(e){}
@@ -146,15 +159,21 @@ async function decide(id,decision){
 async function send(){
   const text=instr.value.trim(); if(!text) return;
   instr.value=''; add('you','you ›',text);
-  const timer=setInterval(pollApprovals,800);
   try{const r=await api('/api/run',{method:'POST',body:JSON.stringify({instruction:text})});
       add('atlas','atlas ›',r.reply||'(no reply)',true);}
   catch(e){add('err','error ›',e.message);}
-  finally{clearInterval(timer); apbox.innerHTML='';}
+  finally{pollApprovals();}
 }
 async function reset(){ try{await api('/api/reset',{method:'POST'}); add('atlas','atlas ›','started a new session');}catch(e){add('err','error ›',e.message);} }
 instr.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-loadHealth();
+(async function(){
+  const fragment=new URLSearchParams(location.hash.slice(1));
+  if(fragment.has('token')){
+    token.value=fragment.get('token');
+    try{await loadHealth();}
+    finally{history.replaceState(null,'',location.pathname+location.search);}
+  }else await loadHealth();
+})();
 </script>
 </body></html>"""
 
