@@ -14,7 +14,10 @@ an event, a log line or a console print.
 """
 from __future__ import annotations
 
+import base64
 import re
+import threading
+import urllib.parse
 
 CATEGORIES = (
     "unreachable",       # connection refused, DNS, timeout
@@ -25,24 +28,120 @@ CATEGORIES = (
     "provider_error",     # 5xx, or anything unexpected
 )
 
-# Anything that looks like a secret: sk-... keys, bearer tokens, and long
-# base64-ish runs (as a catch-all for keys we don't have a prefix for).
-_KEY_LIKE = re.compile(
-    r"sk-[A-Za-z0-9_-]{8,}"
-    r"|xai-[A-Za-z0-9_-]{8,}"
-    r"|Bearer\s+\S+"
-    r"|[A-Za-z0-9+/]{24,}={0,2}",
+_MESSAGE_CAP = 300
+
+# ---------------------------------------------------------------------------
+# K1.1: the actually-configured credentials. Every secret Atlas resolves
+# (provider keys, the Telegram token, the web token) is registered here —
+# see ``secrets.get_secret`` — so sanitize() redacts its *exact* value (and
+# its URL-encoded and base64 forms) no matter what shape it has.
+# ---------------------------------------------------------------------------
+_known_secrets: list[str] = []
+_known_secrets_lock = threading.Lock()
+
+
+def register_secret(value: str | None) -> None:
+    """Remember a literal, actually-configured secret value for ``sanitize()``."""
+    if not value or len(value) < 4:
+        return
+    variants = {value}
+    try:
+        variants.add(urllib.parse.quote(value, safe=""))
+    except Exception:  # noqa: BLE001 - never let registration break a caller
+        pass
+    try:
+        variants.add(base64.b64encode(value.encode("utf-8")).decode("ascii"))
+    except Exception:  # noqa: BLE001
+        pass
+    with _known_secrets_lock:
+        for variant in variants:
+            if variant and variant not in _known_secrets:
+                _known_secrets.append(variant)
+        # Longest first: a shorter variant must never shadow a longer one
+        # that contains it.
+        _known_secrets.sort(key=len, reverse=True)
+
+
+def reset_known_secrets() -> None:
+    """Test-only: clear the process-wide memory of configured secret values."""
+    with _known_secrets_lock:
+        _known_secrets.clear()
+
+
+def _known_secret_snapshot() -> list[str]:
+    with _known_secrets_lock:
+        return list(_known_secrets)
+
+
+# ---------------------------------------------------------------------------
+# K1.2: the *value* of a sensitive field — in a query string, a form body,
+# JSON, or a header — with any of '=', ':' or '": ' as the separator.
+# ---------------------------------------------------------------------------
+_SENSITIVE_NAME = (
+    r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
+)
+_SENSITIVE_KV = re.compile(
+    rf"(?i)(\b{_SENSITIVE_NAME}\b\s*[\"']?\s*[:=]\s*[\"']?)([^\"'\n,}}&]+)"
+)
+
+# K1.3: everything after Bearer/Basic, conservatively, to the end of the
+# line or a quote.
+_AUTH_SCHEME = re.compile(r"(?i)\b(Bearer|Basic)\s+[^\"'\n]*")
+
+# K1.4: known key prefixes. Tolerant of a single interior space (a key
+# sometimes arrives "wrapped" by logging/formatting, splitting it into
+# whitespace-separated chunks); each chunk must still look key-like.
+_PREFIXES = ("sk-proj-", "sk-ant-", "sk-", "xai-", "gsk_", "hf_", "ghp_", "gho_", "AIza")
+_PREFIX_ALTERNATION = "|".join(re.escape(p) for p in sorted(_PREFIXES, key=len, reverse=True))
+_PREFIXED_KEY = re.compile(
+    rf"(?:{_PREFIX_ALTERNATION})[A-Za-z0-9_-]*(?:[ \t]+[A-Za-z0-9_-]{{2,}})*",
     re.IGNORECASE,
 )
 
-_MESSAGE_CAP = 300
+# A JWT: three dot-separated base64url parts, header always "eyJ..." (the
+# base64 of '{"').
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+
+# K1.4 catch-all: a long URL-safe run (letters, digits, '-', '_') with both
+# letters and digits. Real secrets are usually one *unbroken* alnum blob;
+# human-readable, hyphen-separated things (model names, dates) are not, so
+# only a run whose longest '-'/'_'-free segment is itself long counts.
+_CANDIDATE_RUN = re.compile(r"\b[A-Za-z0-9_-]{24,}\b")
+
+
+def _looks_key_like(token: str) -> bool:
+    if not (any(c.isalpha() for c in token) and any(c.isdigit() for c in token)):
+        return False
+    segments = re.split(r"[-_]", token)
+    return max(len(s) for s in segments) >= 20
+
+
+def _redact_if_key_like(match: re.Match) -> str:
+    token = match.group(0)
+    return "[redacted]" if _looks_key_like(token) else token
 
 
 def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:
-    """The provider's own text, key-shaped substrings redacted, length capped."""
+    """The provider's own text, every secret shape redacted, length capped last.
+
+    Order (K1): exact configured credentials, then named sensitive fields,
+    then Bearer/Basic, then recognized key prefixes and JWTs, then the
+    generic long-random-run catch-all — only *then* is the result capped.
+    """
     if not text:
         return ""
-    redacted = _KEY_LIKE.sub("[redacted]", text)
+    redacted = text
+
+    for secret in _known_secret_snapshot():
+        if secret and secret in redacted:
+            redacted = redacted.replace(secret, "[redacted]")
+
+    redacted = _SENSITIVE_KV.sub(lambda m: m.group(1) + "[redacted]", redacted)
+    redacted = _AUTH_SCHEME.sub(lambda m: m.group(1) + " [redacted]", redacted)
+    redacted = _PREFIXED_KEY.sub("[redacted]", redacted)
+    redacted = _JWT.sub("[redacted]", redacted)
+    redacted = _CANDIDATE_RUN.sub(_redact_if_key_like, redacted)
+
     redacted = " ".join(redacted.split())
     if len(redacted) > limit:
         redacted = redacted[: limit - 1].rstrip() + "\u2026"

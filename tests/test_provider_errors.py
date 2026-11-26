@@ -191,7 +191,11 @@ def test_sanitize_caps_at_300_characters() -> None:
 
 def test_sanitize_redacts_bearer_and_base64_look_alikes() -> None:
     assert "[redacted]" in sanitize("token: Bearer abcdefghijklmnop")
-    assert "[redacted]" in sanitize("blob: " + "A" * 40)
+    # K1: the generic catch-all now requires both letters and digits, so it
+    # doesn't flag long hyphenated, human-readable text (e.g. a model name)
+    # as key-like — see tests/test_k1_sanitize.py for the full behavior.
+    assert "[redacted]" in sanitize("blob: " + "AbCd1234" * 5)
+    assert "[redacted]" not in sanitize("blob: " + "A" * 40)
     assert sanitize("") == ""
     assert sanitize(None) == ""
 

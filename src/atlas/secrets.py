@@ -19,6 +19,21 @@ def _keyring():
         return None
 
 
+def _remember(value: str | None) -> None:
+    """K1.1: every secret Atlas actually resolves is remembered so the
+    sanitizer can redact its exact value wherever it later shows up,
+    regardless of the shape it has. Lazy import avoids a circular import
+    (``providers`` imports this module)."""
+    if not value:
+        return
+    try:
+        from .providers.errors import register_secret
+
+        register_secret(value)
+    except Exception:  # noqa: BLE001 - never let this break a secret lookup
+        pass
+
+
 def get_secret(name: str | None, default: str | None = None) -> str | None:
     if not name:
         return default
@@ -29,8 +44,11 @@ def get_secret(name: str | None, default: str | None = None) -> str | None:
         except Exception:  # noqa: BLE001 - a locked/missing backend must not break callers
             value = None
         if value:
+            _remember(value)
             return value
-    return os.environ.get(name, default)
+    value = os.environ.get(name, default)
+    _remember(value)
+    return value
 
 
 def set_secret(name: str, value: str) -> None:
