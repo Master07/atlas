@@ -1,8 +1,9 @@
 from __future__ import annotations
-from atlas.providers.errors import redact_secrets
+from atlas.providers.errors import install_log_redaction, redact_secrets
 
 import copy
 import difflib
+import io
 import os
 import shlex
 import subprocess
@@ -90,8 +91,62 @@ class Table(RichTable):
 
 
 class SecretSafeConsole(Console):
+    """A console that never shows a registered secret.
+
+    Each object is redacted before rendering (``_safe_display``). Then the whole output
+    is rendered once more as plain text and checked again, because Rich markup or
+    Markdown can split a secret into fragments that each pass the first check and are
+    joined back together on screen (``sk-ddd[bold]ddd…[/bold]``). If that final check
+    finds anything, the redacted plain text is printed instead, without styles.
+    """
+
+    _strict = True
+
     def print(self, *objects, **kwargs):
-        return super().print(*(_safe_display(o) for o in objects), **kwargs)
+        safe = [_safe_display(o) for o in objects] if self._strict else list(objects)
+        # Check what the *original* objects render to: redacting the source first can hide
+        # only one fragment of a split secret and leave the rest visible.
+        plain = self._render_plain(objects, kwargs)
+        if redact_secrets(plain) != plain:
+            return super().print(RichText(redact_secrets(plain)), end="", markup=False,
+                                 highlight=False, emoji=False)
+        return super().print(*safe, **kwargs)
+
+    def _render_plain(self, objects, kwargs) -> str:
+        probe = Console(file=io.StringIO(), width=4000, color_system=None, force_terminal=False,
+                        highlight=False, emoji=self._emoji, markup=self._markup)
+        try:
+            probe.print(*objects, **{k: v for k, v in kwargs.items()
+                                    if k in ("sep", "end", "markup", "emoji", "highlight")})
+        except Exception:  # noqa: BLE001 - bad markup etc.: the real print raises as before
+            return ""
+        return probe.file.getvalue()
+
+
+class _LenientSecretSafeConsole(SecretSafeConsole):
+    """For Typer's own help and error panels: only the final plain-text check applies."""
+
+    _strict = False
+
+
+def _secret_safe_typer_console() -> None:
+    """Typer prints usage errors ("'sk-…' is not a valid integer") on its own console."""
+    import typer.rich_utils as rich_utils
+
+    original = getattr(rich_utils, "_get_rich_console", None)
+    if original is None or getattr(original, "_atlas_safe", False):
+        return
+
+    def safe(stderr: bool = False) -> Console:
+        result = original(stderr=stderr)
+        result.__class__ = _LenientSecretSafeConsole
+        return result
+
+    safe._atlas_safe = True
+    rich_utils._get_rich_console = safe
+
+
+_secret_safe_typer_console()
 
 
 console = SecretSafeConsole()
@@ -1246,7 +1301,8 @@ def _confirm(question: str) -> bool:
     if not sys.stdin.isatty():
         console.print(f"[yellow]no terminal to confirm — skipping:[/yellow] {question}")
         return False
-    return typer.confirm(question, default=False)
+    # A TTY prompt goes straight to the terminal, past the console's redaction.
+    return typer.confirm(redact_secrets(question), default=False)
 
 
 def _safe_console_streams() -> None:
@@ -1271,6 +1327,7 @@ def main() -> None:
     from atlas.tools.shell import set_stream_sink
 
     _safe_console_streams()
+    install_log_redaction()
 
     set_stream_sink(lambda line: console.print(line, markup=False, highlight=False))
     app()
