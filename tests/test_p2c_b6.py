@@ -211,10 +211,16 @@ def test_b6_hardlinked_target_keeps_single_link(tmp_path: Path) -> None:
 # --- Windows: recheck after write, best-effort -------------------------------
 
 
-def test_b6_windows_recheck_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_b6_windows_recheck_restores_previous_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R12: a behavioural rollback assertion. The write lands, the recheck
+    # fails, and the exact previous bytes must be restored — not merely
+    # "removed or different".
     store = _store(tmp_path)
     store.save(build_skill("demo", "Demo.", "v1"))
     target = tmp_path / "ws" / "skills" / "demo" / "SKILL.md"
+    original = target.read_bytes()
 
     def fake_guard(name: str) -> None:
         raise SkillError("refusing skills/demo: reparse appeared")
@@ -222,10 +228,24 @@ def test_b6_windows_recheck_rolls_back(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(store, "_guard", fake_guard)
     with pytest.raises(SkillError, match="reparse|rolled back|best-effort"):
         store._safe_atomic_write_windows(target, "evil body", "demo")  # type: ignore[attr-defined]
-    # Rollback removed the just-written file; no tmp residue left behind.
-    assert not target.exists() or target.read_text(encoding="utf-8") != "evil body"
+    assert target.read_bytes() == original
+    assert b"evil body" not in target.read_bytes()
     assert list((tmp_path / "ws" / "skills").rglob("*.tmp")) == []
 
 
-def test_b6_windows_doc_says_best_effort() -> None:
-    assert "best-effort" in (SkillStore._safe_atomic_write_windows.__doc__ or "")  # type: ignore[attr-defined]
+def test_b6_windows_recheck_removes_new_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No previous file to restore: rollback must delete the just-written file.
+    store = _store(tmp_path)
+    target = tmp_path / "ws" / "skills" / "fresh" / "SKILL.md"
+    target.parent.mkdir(parents=True)
+
+    def fake_guard(name: str) -> None:
+        raise SkillError("refusing skills/fresh: reparse appeared")
+
+    monkeypatch.setattr(store, "_guard", fake_guard)
+    with pytest.raises(SkillError, match="reparse|rolled back|best-effort"):
+        store._safe_atomic_write_windows(target, "evil body", "fresh")  # type: ignore[attr-defined]
+    assert not target.exists()
+    assert list((tmp_path / "ws" / "skills").rglob("*.tmp")) == []
