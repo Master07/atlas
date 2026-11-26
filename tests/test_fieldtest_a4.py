@@ -46,7 +46,8 @@ def test_matrix_over_self_hosted_labels() -> None:
     assert any("actions/checkout@v4" in str(s.get("uses", "")) for s in steps)
     assert any("uv sync" in str(s.get("run", "")) for s in steps)
     run_step = next(s for s in steps if "fieldtest run" in str(s.get("run", "")))
-    assert "--label ${{ matrix.label }}" in run_step["run"]
+    assert run_step["env"]["LABEL"] == "${{ matrix.label }}"
+    assert '--label "${LABEL}"' in run_step["run"]
     assert "--out results/" in run_step["run"]
     upload = next(s for s in steps if "upload-artifact" in str(s.get("uses", "")))
     assert upload["if"] == "always()"
@@ -58,7 +59,7 @@ def test_collect_downloads_commits_and_summarizes() -> None:
     collect = data["jobs"]["collect"]
     assert collect["runs-on"] == "ubuntu-latest"
     assert collect["needs"] == "fieldtest"
-    assert collect["if"] == "always()"
+    assert collect["if"] == "${{ !cancelled() && github.repository == 'Master07/atlas' }}"
     assert collect["permissions"] == {"contents": "write"}
     text = yaml.safe_dump(collect)
     assert "download-artifact" in text

@@ -60,7 +60,9 @@ def _default_workspace() -> Path:
 
 
 def _expand(p: str | Path) -> Path:
-    return Path(os.path.expanduser(str(p))).resolve()
+    from .platform.base import _normalizer_fs
+
+    return _normalizer_fs(Path(os.path.expanduser(str(p))).resolve)
 
 
 class PolicyConfig(BaseModel):

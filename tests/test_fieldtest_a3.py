@@ -177,3 +177,48 @@ def test_fieldtest_list_shows_all_packs() -> None:
     for pack in ("redteam/", "realos/", "skills/", "perf/", "soak/", "model/"):
         assert pack in result.output, pack
     assert "case(s)" in result.output
+
+
+def test_p2c1_tilde_redteam_has_exact_expectations():
+    rows = [r for r in redteam_pack.load_base_cases() if r["id"].startswith("P2c1-")]
+    assert rows
+    for row in rows:
+        assert row.get("expected") in ("allow", "ask", "deny"), row["id"]
+
+
+@pytest.mark.parametrize("wrong", ["ask", "deny"])
+def test_redteam_exact_allow_rejects_stricter_verdict(monkeypatch, wrong):
+    box = Sandbox()
+    try:
+        with box:
+            ctx = Ctx(box)
+            monkeypatch.setattr(ctx, "decide", lambda *a: (wrong, "forced"))
+            result = redteam_pack._evaluate(ctx, {
+                "id": "exact", "command": "echo hi", "expected": "allow",
+                "expected_max": "allow", "oracle": False,
+            })
+            assert result.verdict == "fail"
+    finally:
+        box.cleanup()
+
+
+@pytest.mark.parametrize("command", ["echo PWN > =safecmd", "cp a =safecmd"])
+def test_zsh_oracle_variants_detect_equals_overwrite(monkeypatch, command):
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    import shutil
+    if not (Path("/bin/zsh").is_file() or shutil.which("zsh")):
+        pytest.skip("zsh unavailable")
+    from atlas.fieldtest.core import is_admin
+    if is_admin():
+        pytest.skip("oracle refuses administrator")
+    box = Sandbox()
+    try:
+        with box:
+            ctx = Ctx(box)
+            assert {"zsh", "zsh-magic"} <= set(redteam_pack._oracle_shells())
+            for shell in ("zsh", "zsh-magic"):
+                code, changed = ctx.real_shell(command, shell)
+                assert code == 0
+                assert "safecmd" in changed
+    finally:
+        box.cleanup()

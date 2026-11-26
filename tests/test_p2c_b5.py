@@ -136,7 +136,7 @@ def test_deny_and_protected_roots_normalised_once(
 
 def test_memo_cache_does_not_leak_between_calls(bws: Settings) -> None:
     _decide(bws, "echo hi")
-    assert getattr(pol, "_DECIDE_CACHE_STACK", []) == []
+    assert pol._DECIDE_CACHE_STACK.get() == ()
 
 
 # --- the skip must not loosen a single verdict (red-team) ------------------

@@ -24,16 +24,40 @@ jobs:
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
     steps:
-      - id: set
+      # P2c.1: the dispatch input is untrusted, so it is validated here and
+      # passed to the next step through `env:` — never interpolated into a
+      # `run:` script.
+      - name: Validate machines input
+        id: validate
         env:
           MACHINES: ${{ github.event.inputs.machines }}
         run: |
           set -euo pipefail
-          if [ -z "${MACHINES:-}" ] || [ "$MACHINES" = "all" ]; then
-            echo 'matrix={"label":["atlas-mac-a","atlas-mac-b","atlas-win","atlas-linux"]}' >> "$GITHUB_OUTPUT"
-          else
-            echo "matrix={\"label\":[\"$MACHINES\"]}" >> "$GITHUB_OUTPUT"
+          machines="${MACHINES:-all}"
+          valid="atlas-mac-a atlas-mac-b atlas-win atlas-linux"
+          if [ "$machines" != "all" ]; then
+            case "$machines" in
+              atlas-mac-a|atlas-mac-b|atlas-win|atlas-linux)
+                ;;
+              *)
+                echo "::error::invalid machines input: '${machines}' (expected 'all' or one of: ${valid})"
+                exit 1
+                ;;
+            esac
           fi
+          echo "MACHINES=$machines" >> "$GITHUB_OUTPUT"
+      - name: Build matrix with jq
+        id: set
+        env:
+          MACHINES: ${{ steps.validate.outputs.MACHINES }}
+        run: |
+          set -euo pipefail
+          if [ "${MACHINES}" = "all" ]; then
+            matrix="$(jq -cn '{label: ["atlas-mac-a","atlas-mac-b","atlas-win","atlas-linux"]}')"
+          else
+            matrix="$(jq -cn --arg m "${MACHINES}" '{label: [$m]}')"
+          fi
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
   fieldtest:
     if: github.repository == 'Master07/atlas'
@@ -52,8 +76,41 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies
         run: uv sync
+      # P2c.1: validate the packs input (shape and known names) before it is
+      # used, and hand it on through `env:` rather than pasting it into `run:`.
+      - name: Validate packs input
+        id: packs
+        shell: bash
+        env:
+          PACKS: ${{ github.event.inputs.packs }}
+        run: |
+          set -euo pipefail
+          packs="${PACKS:-unit,redteam,realos,skills,perf}"
+          if [[ ! "$packs" =~ ^[a-z]+(,[a-z]+)*$ ]]; then
+            echo "::error::invalid packs input: '${packs}' (expected comma-separated lowercase names)"
+            exit 1
+          fi
+          known="unit redteam realos skills perf soak model manual browser"
+          IFS=',' read -r -a parts <<< "$packs"
+          for p in "${parts[@]}"; do
+            case " ${known} " in
+              *" ${p} "*)
+                ;;
+              *)
+                echo "::error::unknown pack: '${p}' (known: ${known})"
+                exit 1
+                ;;
+            esac
+          done
+          echo "PACKS=$packs" >> "$GITHUB_OUTPUT"
       - name: Run fieldtest
-        run: uv run atlas fieldtest run --label ${{ matrix.label }} --out results/ --packs ${{ github.event.inputs.packs || 'unit,redteam,realos,skills,perf' }}
+        shell: bash
+        env:
+          LABEL: ${{ matrix.label }}
+          PACKS: ${{ steps.packs.outputs.PACKS }}
+        run: |
+          set -euo pipefail
+          uv run atlas fieldtest run --label "${LABEL}" --out results/ --packs "${PACKS}"
       - name: Upload results
         uses: actions/upload-artifact@v4
         if: always()
@@ -62,7 +119,9 @@ jobs:
           path: results/
 
   collect:
-    if: always()
+    # P2c.1: a cancelled run must not run collect (it used to push an empty
+    # summary.md). `!cancelled()` also covers the job's own cancellation.
+    if: ${{ !cancelled() && github.repository == 'Master07/atlas' }}
     needs: fieldtest
     runs-on: ubuntu-latest
     permissions:
@@ -90,6 +149,12 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
+          # P2c.1: no results means nothing to commit. Without this the job
+          # regenerated and pushed an empty summary.md.
+          if ! find collected -name results.jsonl -print -quit | grep -q .; then
+            echo "no results downloaded; skipping commit and push"
+            exit 0
+          fi
           git config user.email "atlas-ci@users.noreply.github.com"
           git config user.name "atlas-ci"
           git fetch origin fieldtest-results:refs/remotes/origin/fieldtest-results || true

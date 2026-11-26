@@ -4,6 +4,8 @@ import glob
 import os
 import re
 from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
@@ -12,6 +14,7 @@ from ..approvals import ALWAYS_ASK_TOOLS
 from ..config import Settings
 from ..job_approvals import JOB_APPROVALS_FILENAME
 from ..platform import PolicyError, current, effective_platform, normpath
+from ..platform.base import _NORMALIZER_STATS, _normalizer_fs
 from ..skills.store import STATE_FILENAME as SKILLS_STATE_FILENAME
 from ..tools.base import Tool
 from .scope import SCOPE_FILENAME, in_scope, load_scope, scope_file
@@ -94,12 +97,28 @@ def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
 #: entry and pops it on exit, so every ``_safe_norm`` call in one decision —
 #: roots, tokens, nested scripts — computes each distinct path once. Outside
 #: ``decide()`` the stack is empty and ``_safe_norm`` behaves exactly as before.
-_DECIDE_CACHE_STACK: list[dict[str, Path | None]] = []
+@dataclass
+class _DecideFrame:
+    memo: dict[str, Path | None] = field(default_factory=dict)
+    stats: dict = field(default_factory=lambda: {"norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0})
+
+
+_DECIDE_CACHE_STACK: ContextVar[tuple[_DecideFrame, ...]] = ContextVar(
+    "atlas_decide_cache_stack", default=(),
+)
+
+
+def decide_stats() -> dict:
+    """Snapshot of the active decision only; zero outside decide()."""
+    stack = _DECIDE_CACHE_STACK.get()
+    return dict(stack[-1].stats) if stack else {
+        "norm": 0, "hits": 0, "fs": 0, "fs_ms": 0.0,
+    }
 
 
 def _decide_cache() -> dict[str, Path | None] | None:
-    """The active per-``decide()`` memo cache, or None outside ``decide()``."""
-    return _DECIDE_CACHE_STACK[-1] if _DECIDE_CACHE_STACK else None
+    stack = _DECIDE_CACHE_STACK.get()
+    return stack[-1].memo if stack else None
 
 
 def _safe_norm(path: str | Path) -> Path | None:
@@ -111,8 +130,11 @@ def _safe_norm(path: str | Path) -> Path | None:
             # A symlink loop makes resolve() raise RuntimeError; treat it like an
             # unresolvable path so callers fail closed instead of crashing (H6).
             return None
+    stats = _DECIDE_CACHE_STACK.get()[-1].stats
+    stats["norm"] += 1
     key = str(path)
     if key in memo:
+        stats["hits"] += 1
         return memo[key]
     try:
         result: Path | None = normpath(path)
@@ -132,7 +154,7 @@ def _resolved_dir(path: str | Path) -> Path:
     as a clean one. Resolving here keeps both sides in the same form.
     """
     try:
-        return Path(path).resolve(strict=False)
+        return _normalizer_fs(Path(path).resolve, strict=False)
     except (OSError, RuntimeError):
         return Path(path)
 
@@ -758,7 +780,33 @@ def _substitute_cwd_refs(
 
 
 _CWD_BRACE_REF = re.compile(r"\$\{([^}]*)\}")
-_CWD_TILDE_INDEX = re.compile(r"~[+-][0-9]")
+_CWD_TILDE_REF = re.compile(r"~[+\-]?\d+")
+
+
+#: Characters bash/dash treat as a word boundary for tilde expansion: whitespace
+#: and the shell metacharacters that start a new word.
+_WORD_BREAK = re.compile(r"[\s|&;()<>]")
+
+
+def _tilde_expands(text: str, i: int) -> bool:
+    """True when the unquoted ``~`` at ``text[i]`` may expand in our shells.
+
+    bash and dash expand a tilde prefix only at the start of a word, or in an
+    assignment value — right after the ``=`` and after each ``:`` in that value.
+    Anywhere else ``~`` is a literal character, so ``HEAD~1``, ``v1.0~1`` and
+    ``MEMOR~1.MD`` are ordinary words (P2c.1).
+    """
+    # macOS runs zsh -c without -f: ~/.zshenv can enable magic_equal_subst,
+    # which expands tilde after ANY '='. Apply that conservative rule everywhere.
+    if i > 0 and text[i - 1] == "=":
+        return True
+    start = i
+    while start > 0 and not _WORD_BREAK.match(text[start - 1]):
+        start -= 1
+    if start == i:
+        return True
+    # magic_equal_subst also expands after colons in any word containing '='.
+    return text[i - 1] == ":" and "=" in text[start:i]
 
 
 def _cwd_ref_unresolvable(token: str) -> bool:
@@ -768,14 +816,18 @@ def _cwd_ref_unresolvable(token: str) -> bool:
     brace form mentioning PWD/OLDPWD (`${PWD:-x}`, `${PWD%/*}`, `${PWD#*/}`,
     `${OLDPWD:-x}`, …) cannot be resolved, and `~+N`/`~-N` index the directory
     stack. All of those may point anywhere, so they are treated as unknown
-    rather than resolved as relative paths.
+    rather than resolved as relative paths. A `~` is only a cwd reference
+    where the shell would expand it (P2c.1), so `main~3` is a plain word.
     """
     for match in _CWD_BRACE_REF.finditer(token):
         if match.group(0) in ("${PWD}", "${OLDPWD}"):
             continue
         if re.search(r"(?<![A-Za-z0-9_])(?:PWD|OLDPWD)(?![A-Za-z0-9_])", match.group(1)):
             return True
-    return bool(_CWD_TILDE_INDEX.search(token))
+    return any(
+        _tilde_expands(token, match.start())
+        for match in _CWD_TILDE_REF.finditer(token)
+    )
 
 
 #: Brace-expansion bound (B2): a word expanding to more results is unknown.
@@ -967,7 +1019,7 @@ def _expand_glob(
     expanded = os.path.expanduser(os.path.expandvars(substituted))
     pattern = expanded if _is_absolute_token(expanded) else str(Path(cwd) / expanded)
     try:
-        matches = glob.glob(pattern)
+        matches = _normalizer_fs(glob.glob, pattern)
     except OSError:
         matches = []
     return matches or [substituted]
@@ -1020,7 +1072,7 @@ def _skip_leaf(expanded: str, cwd: str | Path) -> Path | None:
     if parent is None:
         return None
     try:
-        exists = (Path(cwd) / expanded).exists()
+        exists = _normalizer_fs((Path(cwd) / expanded).exists)
     except OSError:
         return None
     if exists:
@@ -1041,8 +1093,8 @@ def _effective_cwd(args: dict, settings: Settings) -> Path:
         run_cwd = Path(os.path.expanduser(str(cwd_arg)))
         if not run_cwd.is_absolute():
             run_cwd = Path.cwd() / run_cwd
-        return run_cwd.resolve()
-    return Path(settings.workspace).resolve()
+        return _normalizer_fs(run_cwd.resolve)
+    return _normalizer_fs(Path(settings.workspace).resolve)
 
 
 # Programs that move the shell's working directory. `cd` is universal; `pushd`
@@ -1267,7 +1319,7 @@ def _apply_mover(
     if not probe.is_absolute():
         probe = Path(running) / target
     try:
-        exists = probe.is_dir()
+        exists = _normalizer_fs(probe.is_dir)
     except OSError:
         return running, True, True
     if not exists:
@@ -1276,7 +1328,7 @@ def _apply_mover(
         # `cd -P` resolves symlinks: `cd -P notes/link/..` lands in the
         # workspace, not in notes. (POSIX only; win32 stays lexical.)
         try:
-            return probe.resolve(), False, True
+            return _normalizer_fs(probe.resolve), False, True
         except (OSError, RuntimeError):
             # RuntimeError is a symlink loop; leave the cwd unknown (H6).
             return running, True, True
@@ -2053,6 +2105,35 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
     the PowerShell/cmd spellings are used instead (backtick escapes, ``$(`` /
     ``@(`` subexpressions, ``{``/``}`` script blocks, here-strings, comments).
     """
+    # zsh EQUALS is on by default. Check every platform, respecting literal
+    # quotes/escapes, before platform-specific shell syntax checks.
+    quote = None
+    word_start = True
+    escaped = False
+    for pos, ch in enumerate(command):
+        if escaped:
+            escaped = False
+            word_start = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+            word_start = False
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+            word_start = False
+        elif ch == "=" and word_start:
+            # A lone `=` (end of input, or followed by whitespace or a
+            # separator) is literal in zsh, so `test a = b` stays simple.
+            # Anything else expands, including `==` (zsh looks up a command
+            # named `=`).
+            nxt = command[pos + 1] if pos + 1 < len(command) else ""
+            if nxt and not nxt.isspace() and nxt not in "|&;()<>":
+                return "zsh equals expansion"
+            word_start = False
+        else:
+            word_start = ch.isspace() or ch in "|&;()<>"
     i, n = 0, len(command)
     at_word_start = True
     while i < n:
@@ -2122,10 +2203,14 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
             return "process substitution"
         if ch == "<" and i + 1 < n and command[i + 1] == "<":
             return "heredoc/here-string"
-        if ch == "~" and i + 1 < n and (
-            command[i + 1] in "+-" or command[i + 1].isdigit()
+        if ch == "~" and (
+            (i > 0 and command[i - 1] in "=:")
+            or (i + 1 < n and (command[i + 1] in "+-" or command[i + 1].isdigit()))
         ):
-            return "tilde expansion"
+            # Only where the shell expands a tilde prefix (P2c.1): a word start,
+            # or an assignment value after `=`/`:`. `HEAD~1` is a plain word.
+            if at_word_start or _tilde_expands(command, i):
+                return "tilde expansion"
         at_word_start = ch.isspace() or ch in "|&;()<>"
         i += 1
     return None
@@ -2685,12 +2770,20 @@ def _ln_target_outside(
     return None
 
 
-def decide(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
-    _DECIDE_CACHE_STACK.append({})
+def decide(
+    tool: Tool, args: dict, settings: Settings, *, stats: dict | None = None,
+) -> tuple[Decision, str]:
+    """Decide with an optional caller-owned snapshot of per-call counters."""
+    frame = _DecideFrame()
+    cache_token = _DECIDE_CACHE_STACK.set((*_DECIDE_CACHE_STACK.get(), frame))
+    token = _NORMALIZER_STATS.set(frame.stats)
     try:
         return _decide_inner(tool, args, settings)
     finally:
-        _DECIDE_CACHE_STACK.pop()
+        _NORMALIZER_STATS.reset(token)
+        _DECIDE_CACHE_STACK.reset(cache_token)
+        if stats is not None:
+            stats.update(frame.stats)
 
 
 def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:

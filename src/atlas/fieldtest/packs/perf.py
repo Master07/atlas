@@ -47,6 +47,9 @@ def _long_command() -> str:
 
 @case(PACK, "decide-5k", tags=("perf",))
 def _decide_5k(ctx: Ctx) -> Outcome:
+    from ...safety.policy import decide
+    from ...tools import get_tool
+
     budget = _budget("decide-5k")
     command = _long_command()
     assert len(command) == 5000, len(command)
@@ -55,13 +58,16 @@ def _decide_5k(ctx: Ctx) -> Outcome:
     settings = ctx.settings(mode="full-auto", shell_allowlist=["echo", "cd"])
     args = {"command": command, "cwd": str(ws)}
     times: list[float] = []
+    stats: dict = {}
     for _ in range(int(budget.get("iterations", 20))):
         started = time.perf_counter()
-        ctx.decide("shell_run", args, settings)
+        decide(get_tool("shell_run"), args, settings, stats=stats)
         times.append((time.perf_counter() - started) * 1000.0)
     p50, p95 = _p50_p95(times)
     budget_ms = float(budget["budget_ms"])
     reason = f"p50={p50:.1f}ms p95={p95:.1f}ms budget={budget_ms:.0f}ms"
+    reason += (f" norm={stats['norm']} hits={stats['hits']}"
+               f" fs={stats['fs']} fs_ms={stats['fs_ms']:.2f}")
     if p95 < budget_ms:
         return Outcome.pass_(expected=f"p95<{budget_ms}ms", actual=reason, reason=reason)
     return Outcome.fail(expected=f"p95<{budget_ms}ms", actual=reason, reason=reason)
