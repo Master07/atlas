@@ -355,6 +355,11 @@ def build_app(
             "jobs": [describe_job(job) for job in settings.jobs],
         }
 
+    @app.get("/api/audit")
+    def audit(limit: int = 100, before: float | None = None, tool: str | None = None, verdict: str | None = None):
+        from ..audit import read
+        return {"records": read(settings, limit, before, tool, verdict)}
+
     @app.get("/api/tools")
     def tools(authorization: str | None = Header(default=None)) -> dict:
         require_auth(authorization)

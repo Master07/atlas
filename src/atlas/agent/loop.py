@@ -73,6 +73,7 @@ class Agent:
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
+        self._audit_stack = []
 
     def _emit(self, kind: str, **data) -> None:
         try:
@@ -132,7 +133,19 @@ class Agent:
         call_id = call_id or uuid.uuid4().hex
         started = time.monotonic()
         self._emit("tool_start", call_id=call_id, tool=name, args=args)
-        result = self._execute_guarded(name, args)
+        record = dict(ts=time.time(), session_id=self.session_id, surface=self.surface,
+                      tool=name if self._find_tool(name) else "<unknown>",
+                      verdict="deny", reason="rejected before policy gate", approval=None)
+        self._audit_stack.append(record)
+        try:
+            result = self._execute_guarded(name, args)
+        finally:
+            self._audit_stack.pop()
+        record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
+                      error=("tool_error" if result.startswith("ERROR") else None),
+                      duration_ms=round((time.monotonic() - started) * 1000))
+        from ..audit import write
+        write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
         raw = result.encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
@@ -230,6 +243,7 @@ class Agent:
                 )
 
         decision, reason = decide(tool_obj, args, self.settings)
+        self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
             return f"DENIED by policy: {reason}"
         if decision == "ask":
@@ -238,8 +252,7 @@ class Agent:
             if preview:
                 question += f"\n\n{preview}"
             if self.confirm_detail_fn is not None:
-                approved = self.confirm_detail_fn(
-                    Confirmation(
+                confirmation = Confirmation(
                         tool=name,
                         question=question,
                         args=args,
@@ -249,9 +262,11 @@ class Agent:
                         risk=tool_obj.risk,
                         **flags(args, self._tool_result_record),
                     )
-                )
+                approved = self.confirm_detail_fn(confirmation)
+                self._audit_stack[-1]["approval"] = confirmation.approval_decision or ("allow" if approved else "deny")
             else:
                 approved = self.confirm_fn(question)
+                self._audit_stack[-1]["approval"] = "allow" if approved else "deny"
             if not approved:
                 return "Tool not approved (declined or blocked by policy)."
 

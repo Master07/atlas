@@ -151,6 +151,7 @@ def _build_agent(settings: Settings) -> Agent:
         all_tools(),
         echo=lambda _line: None,
         confirm_fn=lambda _question: False,
+        surface="telegram",
     )
 
 

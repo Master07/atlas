@@ -68,6 +68,7 @@ def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> 
         # Scheduled runs are unattended: skill_propose/skill_forget are denied
         # outright, so a job can never teach a skill (not even via the queue).
         interactive=False,
+        surface="job",
     )
 
 
