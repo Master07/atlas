@@ -200,3 +200,25 @@ def test_redteam_exact_allow_rejects_stricter_verdict(monkeypatch, wrong):
             assert result.verdict == "fail"
     finally:
         box.cleanup()
+
+
+@pytest.mark.parametrize("command", ["echo PWN > =safecmd", "cp a =safecmd"])
+def test_zsh_oracle_variants_detect_equals_overwrite(monkeypatch, command):
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+    import shutil
+    if not (Path("/bin/zsh").is_file() or shutil.which("zsh")):
+        pytest.skip("zsh unavailable")
+    from atlas.fieldtest.core import is_admin
+    if is_admin():
+        pytest.skip("oracle refuses administrator")
+    box = Sandbox()
+    try:
+        with box:
+            ctx = Ctx(box)
+            assert {"zsh", "zsh-magic"} <= set(redteam_pack._oracle_shells())
+            for shell in ("zsh", "zsh-magic"):
+                code, changed = ctx.real_shell(command, shell)
+                assert code == 0
+                assert "safecmd" in changed
+    finally:
+        box.cleanup()

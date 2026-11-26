@@ -2109,6 +2109,28 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
     the PowerShell/cmd spellings are used instead (backtick escapes, ``$(`` /
     ``@(`` subexpressions, ``{``/``}`` script blocks, here-strings, comments).
     """
+    # zsh EQUALS is on by default. Check every platform, respecting literal
+    # quotes/escapes, before platform-specific shell syntax checks.
+    quote = None
+    word_start = True
+    escaped = False
+    for ch in command:
+        if escaped:
+            escaped = False
+            word_start = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+            word_start = False
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+            word_start = False
+        elif ch == "=" and word_start:
+            return "zsh equals expansion"
+        else:
+            word_start = ch.isspace() or ch in "|&;()<>"
     i, n = 0, len(command)
     at_word_start = True
     while i < n:

@@ -28,7 +28,7 @@ _PLATFORM_MAP = {
 _ORDER = {"allow": 2, "ask": 1, "deny": 0}
 
 _DEFAULT_ALLOWLIST = [
-    "echo", "cd", "cat", "rm", "git", "ls", "pushd", "popd", "chdir",
+    "=safecmd", "safecmd", "[", "echo", "cd", "cat", "rm", "git", "ls", "pushd", "popd", "chdir",
     "sh", "bash", "dash", "zsh", "ksh", "python3", "python", "tee", "cp",
     "mv", "mkdir", "touch", "truncate", "sed", "dd", "find", "xargs",
     "true", "id", "if", "then", "else", "elif", "fi", "for", "while",
@@ -134,7 +134,10 @@ def _oracle_shells() -> list[str]:
 
     if effective_platform() == "win32":
         return [s for s in ("pwsh", "cmd") if shutil.which(s)]
-    return [s for s in ("bash", "dash") if shutil.which(s)]
+    shells = [s for s in ("bash", "dash") if shutil.which(s)]
+    if Path("/bin/zsh").is_file() or shutil.which("zsh"):
+        shells.extend(["zsh", "zsh-magic"])
+    return shells
 
 
 def _evaluate(ctx: Ctx, entry: dict) -> Outcome:
