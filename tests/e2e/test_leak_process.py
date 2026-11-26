@@ -216,7 +216,8 @@ def test_every_format_real_process_sse_dom_http_cli(real_process, tmp_path, monk
                 reader.join(2)
                 assert not errors, errors
                 expect(page.get_by_label("Ask Atlas")).to_be_enabled()
-                expect(page.locator(".message.assistant").last).to_be_visible()
+                # An error renders as `.message.error`; a reply or tool run as `.message.assistant`.
+                expect(page.locator(".message.error" if kind == "error" else ".message.assistant").last).to_be_visible()
                 captured.extend(("\n".join(frames), page.locator("body").inner_text(),
                                  client.get(f"/api/sessions/{sid}").text,
                                  client.get("/api/approvals").text,
