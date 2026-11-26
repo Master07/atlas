@@ -97,7 +97,7 @@ _SENSITIVE_NAME = (
     r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
 )
 _SENSITIVE_KV = re.compile(
-    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\"'\s&,;}}<]+))"
+    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )
 
 # Authentication values are one token; Basic must look base64 encoded.

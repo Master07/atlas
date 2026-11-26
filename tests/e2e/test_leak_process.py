@@ -31,6 +31,8 @@ PREFIXED = "sk-abcdefgh12345678ijklmnop90123456"
 UUID = "3f2a9c1e-77b4-4d1a-9a0e-5c6b7d8e9f01"
 BASE64 = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 CASES = [
+    ('api_key="abcd1234\nefgh5678\nijkl9012"', ["abcd1234", "efgh5678", "ijkl9012"]),
+    ("api_key='abcd1234\nefgh5678\nijkl9012'", ["abcd1234", "efgh5678", "ijkl9012"]),
     ("sk-abcdefgh\n12345678\nijklmnop\n90123456", [PREFIXED, "abcdefgh", "12345678", "ijklmnop", "90123456"]),
     ("api_key=abcd1234\nefgh5678\nijkl9012", ["abcd1234", "efgh5678", "ijkl9012"]),
     (f'<input name="api_key" value="{KEY}">', [KEY]),
@@ -52,7 +54,7 @@ from atlas.tools.base import Tool, _REGISTRY
 registry.PROVIDERS["openai"]["base_url"] = os.environ["P3C_PROVIDER"]
 register_secret("plain secret/with+chars")
 def broken():
-    raise RuntimeError("sk-" + "e"*48)
+    raise RuntimeError(os.environ.get("P3C_TOOL_ERROR", "sk-" + "e"*48))
 _REGISTRY["p3c_broken"] = Tool("p3c_broken", "Local leak test", {"type":"object","properties":{}}, "safe", broken)
 from atlas import cli
 from atlas.config import load_settings
@@ -65,7 +67,7 @@ settings.memory_dir.mkdir(parents=True, exist_ok=True)
 if os.environ.get("P3C_RUNTIME"):
     class Client:
         def chat(self, *a, **k):
-            raise RuntimeError("sk-" + "e"*48)
+            raise RuntimeError(os.environ.get("P3C_TOOL_ERROR", "sk-" + "e"*48))
     cli.build_client = lambda *a, **k: Client()
 cli.main()
 """
@@ -122,6 +124,7 @@ def real_process(tmp_path):
     config.write_text(f'provider = "openai"\nmodel = "demo"\nworkspace = "{workspace.as_posix()}"\nstate_dir = "{state.as_posix()}"\nmemory_autolog = false\n')
     env.update(ATLAS_CONFIG=str(config), PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring",
                OPENAI_API_KEY=REPLY_SECRET, ATLAS_WEB_TOKEN="local-sweep-login",
+               P3C_TOOL_ERROR='api_key="abcd1234\nefgh5678\nijkl9012"',
                P3C_PROVIDER=f"http://127.0.0.1:{provider.server_port}/v1",
                PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"),
                NO_PROXY="127.0.0.1,localhost")
