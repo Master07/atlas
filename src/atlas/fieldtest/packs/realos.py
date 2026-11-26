@@ -306,16 +306,44 @@ def _telegram_fake(ctx: Ctx) -> Outcome:
 
     received: list[dict] = []
 
+    def _message_result(payload: dict, message_id: int) -> dict:
+        """A complete Telegram Message, so python-telegram-bot can decode it (R7)."""
+        chat = payload.get("chat_id")
+        try:
+            chat_id = int(chat)
+        except (TypeError, ValueError):
+            chat_id = chat if chat is not None else 1
+        return {
+            "message_id": message_id,
+            "date": int(time.time()),
+            "chat": {"id": chat_id, "type": "private"},
+            "text": payload.get("text", ""),
+        }
+
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
+            import urllib.parse
+
             length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length) if length else b"{}"
-            try:
-                payload = json_mod.loads(body.decode("utf-8"))
-            except ValueError:
-                payload = {}
+            body = self.rfile.read(length) if length else b""
+            content_type = self.headers.get("Content-Type", "")
+            payload: dict = {}
+            if "application/json" in content_type:
+                try:
+                    payload = json_mod.loads(body.decode("utf-8"))
+                except ValueError:
+                    payload = {}
+            elif body:
+                # python-telegram-bot sends form-urlencoded bodies.
+                parsed = urllib.parse.parse_qs(body.decode("utf-8"))
+                payload = {k: v[-1] if len(v) == 1 else v for k, v in parsed.items()}
             received.append({"path": self.path, "payload": payload})
-            reply = json_mod.dumps({"ok": True, "result": {"message_id": len(received)}}).encode("utf-8")
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "sendMessage":
+                result: object = _message_result(payload, len(received))
+            else:
+                result = True
+            reply = json_mod.dumps({"ok": True, "result": result}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(reply)))
