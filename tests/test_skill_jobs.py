@@ -402,7 +402,7 @@ def test_health_json_shows_skill_jobs(monkeypatch) -> None:
         ]
     )
     client = TestClient(build_app(settings, runner=_FakeRunner(), broker=ApprovalBroker()))
-    data = client.get("/api/health").json()
+    data = client.get("/api/health", headers={"Host":"127.0.0.1:8765", "Authorization":"Bearer " + client.app.state.auth.token}).json()
     assert data["jobs"] == [
         {
             "name": "s",

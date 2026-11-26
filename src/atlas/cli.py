@@ -803,6 +803,8 @@ def voice() -> None:
 def web(
     host: str = typer.Option(None, help="Bind host (default 127.0.0.1)."),
     port: int = typer.Option(None, help="Bind port (default 8765)."),
+    print_login: bool = typer.Option(False, help="Print the login URL."),
+    rotate_token: bool = typer.Option(False, help="Replace the web token."),
 ) -> None:
     """Serve the local web cockpit (loopback by default)."""
     settings = load_settings()
@@ -810,18 +812,14 @@ def web(
         settings.web.host = host
     if port:
         settings.web.port = port
-    from atlas.interfaces.web import check_web, run_web
+    from atlas.interfaces.web import run_web
 
-    problem = check_web(settings)
-    if problem:
-        console.print(f"[red]{escape(problem)}[/red]")
-        raise typer.Exit(1)
     console.print(
         f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
         "[dim](Ctrl-C to stop)[/dim]"
     )
     try:
-        run_web(settings)
+        run_web(settings, print_login=print_login, rotate_token=rotate_token)
     except KeyboardInterrupt:
         console.print("\n[dim]stopped[/dim]")
     except (ProviderError, RuntimeError) as exc:

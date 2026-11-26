@@ -649,7 +649,8 @@ class SkillStore:
             pass  # removed under us; nothing left to quarantine
 
     def set_enabled(self, name: str, enabled: bool) -> None:
-        self.skill_path(name)  # validates the name shape
+        if not self.skill_path(name).is_file():
+            raise SkillNotFound(f"no such skill: {name!r}")
         with exclusive_lock(self.state_path.with_suffix(".lock")):
             state, error = self._load_state()
             if error is not None:

@@ -147,7 +147,8 @@ class VoiceConfig(BaseModel):
 class WebConfig(BaseModel):
     host: str = "127.0.0.1"  # loopback by default
     port: int = 8765
-    token_env: str = "ATLAS_WEB_TOKEN"  # if set in env, the API requires a Bearer token
+    token_env: str = "ATLAS_WEB_TOKEN"
+    max_runners: int = 4
 
 
 class SurfacesConfig(BaseModel):
