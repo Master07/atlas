@@ -37,6 +37,7 @@ class OpenAICompatClient:
         key_hint: str | None = None,
         unreachable_hint: str | None = None,
     ) -> None:
+        self.kind = "openai"
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
@@ -107,17 +108,20 @@ class OpenAICompatClient:
     def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
         # F2: once this provider+model has rejected temperature, never send
         # it again for the rest of the process.
-        include_temperature = not temperature_unsupported(self.base_url, self.model)
+        include_temperature = not temperature_unsupported(self.kind, self.base_url, self.model)
         payload = self._payload(messages, tools, include_temperature)
         try:
             return self._send(payload)
         except ModelError as exc:
             if include_temperature and self.temperature is not None and exc.retry_without_temperature:
-                mark_temperature_unsupported(self.base_url, self.model)
-                print(
-                    f"atlas: {self.model} rejected the temperature setting; retrying without it",
-                    file=sys.stderr,
-                )
+                # K7: only the caller that actually flips the flag warns;
+                # concurrent callers still retry (each needs its own
+                # response) but silently.
+                if mark_temperature_unsupported(self.kind, self.base_url, self.model):
+                    print(
+                        f"atlas: {self.model} rejected the temperature setting; retrying without it",
+                        file=sys.stderr,
+                    )
                 return self._send(self._payload(messages, tools, include_temperature=False))
             raise
 

@@ -337,19 +337,39 @@ def temperature_rejected(status: int, detail: str, param: str | None, code: str 
 
 
 # F2: "remember that for the rest of the process". Module-level, keyed by the
-# provider endpoint and model, so every client instance pointed at the same
-# one (across sessions/runs in this process) skips the doomed retry.
-_unsupported_temperature: set[tuple[str, str]] = set()
+# provider kind, endpoint and model, so every client instance pointed at the
+# same one (across sessions/runs in this process) skips the doomed retry.
+#
+# K7: two sessions hitting the same endpoint+model concurrently used to both
+# lose the race between "ask" and "mark unsupported", so both retried AND
+# both printed the warning. A lock per (kind, base_url, model) key serializes
+# the check-and-set, and mark_temperature_unsupported() reports back whether
+# *this* call was the one that actually flipped it, so only one caller warns.
+_unsupported_temperature: set[tuple[str, str, str]] = set()
+_temperature_lock = threading.Lock()
 
 
-def temperature_unsupported(base_url: str, model: str) -> bool:
-    return (base_url, model) in _unsupported_temperature
+def temperature_unsupported(kind: str, base_url: str, model: str) -> bool:
+    with _temperature_lock:
+        return (kind, base_url, model) in _unsupported_temperature
 
 
-def mark_temperature_unsupported(base_url: str, model: str) -> None:
-    _unsupported_temperature.add((base_url, model))
+def mark_temperature_unsupported(kind: str, base_url: str, model: str) -> bool:
+    """Record that this provider+model rejected temperature.
+
+    Returns True only for the single call that actually added the entry, so
+    callers can gate a one-time warning print on the return value instead of
+    every concurrent caller printing it.
+    """
+    key = (kind, base_url, model)
+    with _temperature_lock:
+        if key in _unsupported_temperature:
+            return False
+        _unsupported_temperature.add(key)
+        return True
 
 
 def reset_temperature_memory() -> None:
     """Test-only: clear the process-wide memory of rejected temperatures."""
-    _unsupported_temperature.clear()
+    with _temperature_lock:
+        _unsupported_temperature.clear()

@@ -231,6 +231,101 @@ def test_k4_real_400_with_structured_param_retries_exactly_once() -> None:
         server.stop()
 
 
+# ---------------------------------------------------------------------------
+# K7: concurrent failures must not double the retry's warning. Two threads
+# hitting the same endpoint+model at once each still retry (four requests,
+# since each needs its own successful response) but the "rejected the
+# temperature setting" line prints exactly once, not twice.
+# ---------------------------------------------------------------------------
+
+
+class _TemperatureGatedServer:
+    """Rejects any request carrying "temperature"; accepts ones without it.
+
+    Deterministic regardless of how the two threads' initial/retry requests
+    interleave (unlike a fixed response sequence, which depends on arrival
+    order matching a specific pattern).
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        lock = threading.Lock()
+        requests = self.requests
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length)
+                body = json.loads(raw) if raw else {}
+                with lock:
+                    requests.append(body)
+                if "temperature" in body:
+                    status, payload = 400, TEMP_REJECTED_OPENAI
+                else:
+                    status, payload = 200, OK_OPENAI
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_a) -> None:
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.server.server_address
+        return f"http://{host}:{port}/v1"
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.thread.join(5)
+
+
+def test_k7_two_concurrent_sessions_warn_exactly_once(capsys) -> None:
+    server = _TemperatureGatedServer()
+    try:
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            client = openai_client(server.base_url, temperature=0.7)
+            barrier.wait(timeout=5)  # maximize the chance both race together
+            try:
+                response = client.chat([{"role": "user", "content": "hi"}], [])
+                results.append(response.text or "")
+            except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+
+        assert not errors, errors
+        assert results == ["ok", "ok"]
+        # Each session needed its own successful response, so four requests
+        # total (two rejected-with-temperature, two accepted-without).
+        assert len(server.requests) == 4
+        with_temperature = [r for r in server.requests if "temperature" in r]
+        without_temperature = [r for r in server.requests if "temperature" not in r]
+        assert len(with_temperature) == 2
+        assert len(without_temperature) == 2
+        # The warning is a process-wide "first one to learn it" fact, not a
+        # per-request one: exactly one line, not two.
+        err = capsys.readouterr().err
+        assert err.count("rejected the temperature setting") == 1
+    finally:
+        server.stop()
+
+
 def test_config_default_temperature_is_none(tmp_path) -> None:
     settings = Settings(workspace=tmp_path, state_dir=tmp_path / "state")
     assert settings.temperature is None
