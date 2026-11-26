@@ -207,3 +207,12 @@ test('settings screen loads the field-test summary', async () => {
   await waitFor(() => expect(r.getByText('No field-test results yet')).toBeTruthy());
   expect(r.getByText('readonly')).toBeTruthy();
 });
+
+
+test('skill front matter preserves exact text separately from safe Markdown body', () => {
+  const header = '---\nname: test\nsteps:\n  - tool: fs_read\n---\n';
+  const r = render(<SkillBody body={header + 'A **separate** body <script>bad()</script>'} steps={null} />);
+  expect(r.container.querySelector('.skill-frontmatter')?.textContent).toBe(header);
+  expect(r.container.querySelector('.markdown p')?.textContent).toContain('A separate body');
+  expect(r.container.querySelector('script')).toBeNull();
+});

@@ -97,6 +97,7 @@ def test_skills_toggle_detail_dry_run_and_teach(page, cockpit, login, monkeypatc
     expect(page.get_by_text('E2E notes skill', exact=True)).to_be_visible()
     page.get_by_role('button', name='e2e-notes', exact=True).click()
     expect(page.get_by_text('Skill body from SKILL.md', exact=True)).to_be_visible()
+    expect(page.locator('pre.skill-frontmatter')).to_contain_text('name: e2e-notes')
     page.get_by_role('button', name='Disable', exact=True).click()
     expect(page.get_by_role('button', name='Enable', exact=True)).to_be_visible()
     assert not store.is_enabled('e2e-notes')
