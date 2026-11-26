@@ -119,7 +119,7 @@ def _windows_legacy_dirs() -> list[Path]:
 def _dir_has_config(path: Path) -> bool:
     """True when ``path`` holds Atlas config (``config.toml`` or ``.env``)."""
     try:
-        return (path / "config.toml").is_file() or (path / ".env").is_file()
+        return _normalizer_fs((path / "config.toml").is_file) or _normalizer_fs((path / ".env").is_file)
     except OSError:
         return False
 
@@ -127,7 +127,10 @@ def _dir_has_config(path: Path) -> bool:
 def _dir_has_state(path: Path) -> bool:
     """True when ``path`` holds any state file."""
     try:
-        return path.is_dir() and any(child.is_file() for child in path.iterdir())
+        return _normalizer_fs(path.is_dir) and any(
+            _normalizer_fs(child.is_file)
+            for child in _normalizer_fs(lambda: list(path.iterdir()))
+        )
     except OSError:
         return False
 
@@ -160,10 +163,10 @@ def _prefer_with_content(primary: Path, legacy: Path | list[Path], kind: str) ->
         if has(candidate):
             _note_legacy_dir(kind, candidate)
             return candidate
-    if primary.exists():
+    if _normalizer_fs(primary.exists):
         return primary
     for candidate in legacies:
-        if candidate.exists():
+        if _normalizer_fs(candidate.exists):
             _note_legacy_dir(kind, candidate)
             return candidate
     return primary

@@ -47,13 +47,16 @@ def test_counters_are_zero_outside_decide() -> None:
 def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
     settings = _configure(dws)
-    settings.policy.deny_paths_replace = True
+    home = dws.workspace.parent / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / "state"))
     settings.policy.include_cwd = False
     stats = {}
     decide(get_tool("shell_run"), _args(dws, "echo hi"), settings, stats=stats)
-    assert stats["norm"] == 18
+    assert stats["norm"] == 43
     assert stats["hits"] == 3
-    assert stats["fs"] == 21
+    assert stats["fs"] == 56
     assert stats["fs_ms"] >= 0.0
 
 
@@ -156,17 +159,22 @@ def test_decide_frames_are_thread_local(dws, monkeypatch):
     assert decide_stats() == ZERO
 
 
-@pytest.mark.parametrize("command", [None, "cd -P notes0 && echo hi"])
+@pytest.mark.parametrize("command", [None, "cd -P notes0 && echo hi", "cat notes*"])
 def test_fs_counter_matches_path_calls(dws, monkeypatch, command):
     from collections import Counter
     from atlas.fieldtest.packs.perf import _long_command
 
     monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
-    # Isolate path normalization from config/state discovery in the deny pack.
-    dws.policy.deny_paths_replace = True
+    home = dws.workspace.parent / "home"
+    legacy = home / "Library" / "Application Support" / "atlas"
+    legacy.mkdir(parents=True)
+    (legacy / "config.toml").write_text("")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(home / "state"))
     calls = Counter()
     # Count explicit operations, not stat calls made internally by pathlib.
-    for name in ("resolve", "exists", "is_dir"):
+    for name in ("resolve", "exists", "is_dir", "is_file", "iterdir"):
         original = getattr(Path, name)
 
         def spy(self, *args, _name=name, _original=original, **kwargs):
@@ -174,6 +182,14 @@ def test_fs_counter_matches_path_calls(dws, monkeypatch, command):
             return _original(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, name, spy)
+    import glob
+    original_glob = glob.glob
+
+    def spy_glob(*args, **kwargs):
+        calls["glob"] += 1
+        return original_glob(*args, **kwargs)
+
+    monkeypatch.setattr(glob, "glob", spy_glob)
     stats = {}
     decide(get_tool("shell_run"), _args(dws, command or _long_command()),
            _configure(dws), stats=stats)

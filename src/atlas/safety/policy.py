@@ -1019,7 +1019,7 @@ def _expand_glob(
     expanded = os.path.expanduser(os.path.expandvars(substituted))
     pattern = expanded if _is_absolute_token(expanded) else str(Path(cwd) / expanded)
     try:
-        matches = glob.glob(pattern)
+        matches = _normalizer_fs(glob.glob, pattern)
     except OSError:
         matches = []
     return matches or [substituted]
