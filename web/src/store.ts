@@ -136,6 +136,7 @@ export function connect(
     }
     source = new EventSource('/api/events');
     source.onopen = () => {
+      if (stopped) return;
       failures = 0;
       connection(false);
       if (opened) {
@@ -149,6 +150,7 @@ export function connect(
       'approval', 'approval_resolved', 'done', 'error', 'lagged'
     ];
     for (const kind of kinds) source.addEventListener(kind, event => {
+      if (stopped) return;
       if (event instanceof MessageEvent) {
         try {
           receive(JSON.parse(event.data));
@@ -158,6 +160,7 @@ export function connect(
       }
     });
     source.onerror = () => {
+      if (stopped) return;
       failures++;
       if (failures >= 3) {
         connection(true);
@@ -166,7 +169,7 @@ export function connect(
       fetch('/api/health', {
         credentials: 'same-origin'
       }).then(r => {
-        if (r.status === 401) {
+        if (!stopped && r.status === 401) {
           unauthorized();
         }
       }).catch(() => {});
