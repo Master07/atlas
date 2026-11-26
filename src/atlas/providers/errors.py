@@ -401,52 +401,28 @@ def extract_error_fields(response) -> dict:
     return {}
 
 
-_TEMP_REJECT_MARKERS = (
-    "unsupported",
-    "not support",
-    "doesn't support",
-    "does not support",
-    "isn't supported",
-    "is not supported",
-    "only the default",
-)
-
 
 def looks_like_temperature_rejection(detail: str) -> bool:
-    """Whether the diagnostic specifically says temperature is unsupported (K4).
-
-    Deliberately narrow: a 400 that merely *mentions* temperature in passing
-    (e.g. "Invalid top_p; temperature is 0.7") must not match — only text
-    that says, near the word, that it specifically isn't supported. Checked
-    as a window around "temperature" rather than a fixed word order, so it
-    catches both "unsupported value: 'temperature' ..." (OpenAI) and
-    "temperature: unsupported value, ..." (an OpenAI-compatible server that
-    puts the field name first).
-    """
-    lowered = (detail or "").lower()
-    idx = lowered.find("temperature")
-    if idx == -1:
+    """Text-only fallback: the unsupported wording must refer to temperature."""
+    text = (detail or "").lower()
+    if "must be between" in text or "out of range" in text:
         return False
-    window = lowered[max(0, idx - 40) : idx + 60]
-    return any(marker in window for marker in _TEMP_REJECT_MARKERS)
+    return bool(re.search(
+        r"(?:unsupported (?:parameter|value)[: ]{0,3}|unsupported )['\"]?temperature\b"
+        r"|\btemperature['\"]?[: ]{0,8}(?:is (?:not supported|unsupported)|unsupported|"
+        r"does not support|doesn't support)"
+        r"|(?:does not|doesn't) support (?:the )?['\"]?temperature\b",
+        text,
+    ))
 
 
 def temperature_rejected(status: int, detail: str, param: str | None, code: str | None) -> bool:
-    """Whether to retry once without temperature (K4).
-
-    Retries only on an actual HTTP 400, preferring the provider's structured
-    fields (OpenAI's ``error.param``/``error.code``) over its display text,
-    and never the truncated/sanitized text shown to the user. A 422, or a
-    400 that merely mentions temperature for an unrelated reason (e.g. a
-    top_p error that happens to echo the temperature value), never retries.
-    """
+    """Structured fields take precedence over text; unrelated parameters veto."""
     if status != 400:
         return False
-    if param == "temperature":
-        return True
-    if code and "temperature" in str(code).lower():
-        return True
-    return looks_like_temperature_rejection(detail or "")
+    if param is not None or code is not None:
+        return param == "temperature" and code in {"unsupported_value", "unsupported_parameter"}
+    return looks_like_temperature_rejection(detail)
 
 
 # F2: "remember that for the rest of the process". Module-level, keyed by the

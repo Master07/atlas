@@ -177,7 +177,7 @@ TOP_P_MENTIONS_TEMPERATURE_OPENAI = {
     "error": {"message": "Invalid top_p; temperature is 0.7", "param": "top_p"}
 }
 TEMP_REJECTED_WITH_PARAM_OPENAI = {
-    "error": {"message": "Unsupported value: 'temperature' is not supported.", "param": "temperature"}
+    "error": {"message": "Please adjust the request.", "param": "temperature", "code": "unsupported_value"}
 }
 
 
