@@ -34,6 +34,55 @@ class ApprovalBody(BaseModel):
 WEB_UI = Path(__file__).with_name("web_ui")
 
 
+
+class RedactJSONResponses:
+    """ASGI middleware: redact secrets in every JSON response body before it leaves.
+
+    One boundary for all routes and error handlers (job instructions in /api/jobs and
+    /api/health, a skill name echoed in a 404, …), so a new route can't forget it.
+    Streams (SSE) and other content types pass through untouched; the event stream is
+    redacted where events are published.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        start = None
+        chunks: list[bytes] = []
+
+        async def wrapped(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                headers = dict((k.lower(), v) for k, v in message.get("headers", []))
+                if headers.get(b"content-type", b"").startswith(b"application/json"):
+                    start = message
+                    return
+                return await send(message)
+            if message["type"] == "http.response.body" and start is not None:
+                chunks.append(message.get("body", b""))
+                if message.get("more_body"):
+                    return
+                body = b"".join(chunks)
+                try:
+                    import json
+
+                    from ..providers.errors import redact_values
+
+                    body = json.dumps(redact_values(json.loads(body)), separators=(",", ":"),
+                                      ensure_ascii=False).encode("utf-8")
+                except ValueError:
+                    pass  # not valid JSON after all: leave it as it is
+                headers = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
+                headers.append((b"content-length", str(len(body)).encode()))
+                await send({**start, "headers": headers})
+                return await send({"type": "http.response.body", "body": body})
+            return await send(message)
+
+        return await self.app(scope, receive, wrapped)
+
 def _default_runner(settings: Settings, session_id: str | None = None) -> AgentRunner:
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     store = SessionStore(settings.db_path)
@@ -77,6 +126,8 @@ def build_app(
         return JSONResponse({"detail": "invalid request"}, status_code=422)
     app.state.auth = auth
     app.add_middleware(WebGuard, auth=auth)
+    # Outermost: every JSON response body, from any route or error handler, is redacted.
+    app.add_middleware(RedactJSONResponses)
     app.state.broker = broker
     bus = EventBus()
     app.state.bus = bus

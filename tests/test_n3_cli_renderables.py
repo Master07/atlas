@@ -70,5 +70,8 @@ def test_unknown_renderable_is_rejected():
     class Unknown:
         def __rich_console__(self, console, options):
             yield SECRET
-    with pytest.raises(TypeError, match='Uninspected'):
-        cli.SecretSafeConsole(file=io.StringIO()).print(Unknown())
+    # Masking now happens on Rich's rendered buffer, so even a renderable this module
+    # has never seen is checked after it renders (it used to be refused outright).
+    stream = io.StringIO()
+    cli.SecretSafeConsole(file=stream).print(Unknown())
+    assert 'dddddddd' not in stream.getvalue() and '*' in stream.getvalue()

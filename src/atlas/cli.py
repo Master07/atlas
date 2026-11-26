@@ -1,5 +1,5 @@
 from __future__ import annotations
-from atlas.providers.errors import _ANSI, install_log_redaction, mask_rendered, redact_secrets
+from atlas.providers.errors import displayed_secret_spans, install_log_redaction, redact_secrets
 
 import copy
 import difflib
@@ -92,84 +92,67 @@ class Table(RichTable):
 
 
 class SecretSafeConsole(Console):
-    """A console that never shows a registered secret.
+    """A console that never shows a secret: masking happens inside Rich's own output path.
 
-    Output is rendered for this console exactly as Rich would print it (same width,
-    styles and layout), then masked in place by ``mask_rendered`` before it's written:
-    registered secrets are found even when Rich markup, Markdown, a panel border or a
-    line wrap splits them, and strong-prefixed keys and JWTs are masked too. Masking
-    only replaces the secret's own characters with ``*``, so the layout stays the same.
-
-    In strict mode (Atlas's own console) an object Rich can render but this class has
-    never been checked against still raises, so a new kind of output gets a test.
+    Rich renders everything (print, log, prompts, live displays, Typer's panels) into a
+    buffer of segments, already laid out for this console: its width, encoding (ASCII
+    borders on an ASCII stream), theme, styles and settings. Just before that buffer is
+    written, recorded or captured, ``_mask_buffer`` finds every secret in the joined text
+    of the segments (``displayed_secret_spans``: registered secrets across wraps, borders
+    and markup; fragments of them; strong-prefixed keys and JWTs) and in hyperlink
+    targets, and replaces only those characters with ``*``. Output without a secret is
+    exactly what plain Rich prints.
     """
 
-    _strict = True
+    def _mask_buffer(self) -> None:
+        buffer = self._buffer
+        if not buffer:
+            return
+        texts = ["" if segment.control else segment.text for segment in buffer]
+        spans = displayed_secret_spans("".join(texts))
+        has_links = any(segment.style is not None and segment.style.link for segment in buffer)
+        if not spans and not has_links:
+            return
+        masked, pos, k = [], 0, 0
+        for segment, text in zip(buffer, texts):
+            start, end = pos, pos + len(text)
+            pos = end
+            value, style = segment.text, segment.style
+            while k < len(spans) and spans[k][1] <= start:
+                k += 1
+            if text and k < len(spans) and spans[k][0] < end:
+                chars, j = list(value), k
+                while j < len(spans) and spans[j][0] < end:
+                    for i in range(max(spans[j][0], start), min(spans[j][1], end)):
+                        chars[i - start] = "*"
+                    j += 1
+                value = "".join(chars)
+            if style is not None and style.link:
+                link = style.link
+                link_spans = displayed_secret_spans(link)
+                safe_link = redact_secrets(link)
+                if link_spans:
+                    chars = list(safe_link)
+                    for a, b in link_spans:
+                        chars[a:b] = "*" * (b - a)
+                    safe_link = "".join(chars)
+                if safe_link != link:
+                    style = style.update_link(safe_link)
+            masked.append(Segment(value, style, segment.control))
+        buffer[:] = masked
 
-    def print(self, *objects, **kwargs):
-        return self._guarded("print", objects, kwargs)
+    def _write_buffer(self) -> None:
+        if self._buffer_index == 0:
+            self._mask_buffer()
+        super()._write_buffer()
 
-    def log(self, *objects, **kwargs):
-        # The caller is three frames further away: log -> _guarded -> _render.
-        kwargs["_stack_offset"] = kwargs.get("_stack_offset", 1) + 3
-        return self._guarded("log", objects, kwargs)
-
-    def _renderer(self) -> Console:
-        """A private plain console with this one's settings, writing to a string.
-
-        Rendering there (not via self.capture()) leaves this console's buffer, capture,
-        recording, live display and log-time state untouched.
-        """
-        sub = Console(
-            file=io.StringIO(), width=self.width, height=self.height,
-            color_system=self.color_system, force_terminal=self.is_terminal, force_jupyter=False,
-            soft_wrap=self.soft_wrap, tab_size=self.tab_size, markup=self._markup,
-            emoji=self._emoji, emoji_variant=self._emoji_variant, highlight=self._highlight,
-            highlighter=self.highlighter, safe_box=self.safe_box, legacy_windows=False,
-            log_time=self._log_render.show_time, log_path=self._log_render.show_path,
-            log_time_format=self._log_render.time_format,
-            get_datetime=self.get_datetime, get_time=self.get_time,
-        )
-        sub._thread_locals.theme_stack = self._thread_locals.theme_stack
-        return sub
-
-    def _render(self, method, objects, kwargs) -> str:
-        sub = self._renderer()
-        getattr(sub, method)(*objects, **kwargs)
-        return sub.file.getvalue()
-
-    def _guarded(self, method, objects, kwargs):
-        # Two renders, because each catches what the other can't:
-        # - the original objects: markup or Markdown may split a secret that only
-        #   reassembles on screen (masked here, across layout);
-        # - the source-redacted objects: Rich may truncate a secret ("sk-ddd…"), and a
-        #   truncated secret no longer matches after rendering.
-        safe = [_safe_display(o) for o in objects] if self._strict else list(objects)
-        raw = self._render(method, objects, kwargs)
-        from_original = mask_rendered(raw)
-        masked = mask_rendered(self._render(method, safe, kwargs))
-        if from_original != raw:
-            if len(from_original) == len(masked):
-                # Source redaction keeps lengths, so both renders share one layout:
-                # combine the masks character by character.
-                masked = "".join("*" if o == "*" and r != "*" else m
-                                 for o, r, m in zip(from_original, raw, masked))
-            else:
-                masked = from_original
-        if self.legacy_windows:
-            # Old Windows consoles can't take raw ANSI codes: print the plain text.
-            return super().print(RichText(_ANSI.sub("", masked)), end="", markup=False,
-                                 highlight=False, emoji=False, soft_wrap=True)
-        # Hand the finished text to Rich's own output path, so capture, recording,
-        # locking and broken-pipe handling behave as for any print.
-        with self:
-            self._buffer.append(Segment(masked))
+    def end_capture(self) -> str:
+        self._mask_buffer()
+        return super().end_capture()
 
 
 class _LenientSecretSafeConsole(SecretSafeConsole):
-    """For Typer's own help and error panels: only the final plain-text check applies."""
-
-    _strict = False
+    """For Typer's own help and error panels (the same buffer masking)."""
 
 
 def _secret_safe_typer_console() -> None:

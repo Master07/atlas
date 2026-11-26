@@ -335,6 +335,81 @@ def redact_secrets(text: str) -> str:
     return _mask_spans(text, spans, preserve_length=True)
 
 
+_WINDOW = 12
+
+
+def _layout_view(text: str) -> tuple[str, list[int]]:
+    keep = [i for i, c in enumerate(text) if not _is_layout(c)]
+    return "".join(text[i] for i in keep), keep
+
+
+def _is_break(c: str) -> bool:
+    return c in "\r\n" or "\u2500" <= c <= "\u257f"
+
+
+def _line_view(text: str) -> tuple[str, list[int]]:
+    """Drop line breaks, box borders, and the padding or indent next to them (linear)."""
+    drop = [_is_break(c) for c in text]
+    for m in re.finditer(r"[ \t]+", text):
+        before = m.start() == 0 or drop[m.start() - 1]
+        after = m.end() == len(text) or _is_break(text[m.end()])
+        if before or after:
+            for i in range(m.start(), m.end()):
+                drop[i] = True
+    keep = [i for i, d in enumerate(drop) if not d]
+    return "".join(text[i] for i in keep), keep
+
+
+def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
+    """Character ranges of ``text`` (already laid out for a terminal) that show a secret.
+
+    - A registered secret, ignoring whitespace, line wraps and box borders; a registered
+      value that itself contains spaces is matched with all whitespace removed.
+    - Any 12-character window of a registered secret: Rich may truncate a value
+      ("sk-ddd…") or show only part of it.
+    - Strong-prefixed keys and JWTs, ignoring line wraps, borders and line padding (but not
+      the spaces between words, so ordinary prose isn't joined into a "key").
+
+    Only the secret's own characters are returned, never the layout between them.
+    """
+    found: list[int] = []
+    secrets_ = _known_secret_snapshot()
+    squashed, keep = _layout_view(text)
+    for secret in secrets_:
+        target = "".join(c for c in secret if not _is_layout(c))
+        if len(target) < 4:
+            continue
+        at = 0
+        while (at := squashed.find(target, at)) >= 0:
+            found.extend(keep[at:at + len(target)])
+            at += len(target)
+        if len(target) > _WINDOW:
+            windows = {target[i:i + _WINDOW] for i in range(len(target) - _WINDOW + 1)}
+            i = 0
+            while i <= len(squashed) - _WINDOW:
+                if squashed[i:i + _WINDOW] in windows:
+                    end = i + _WINDOW
+                    while end < len(squashed) and squashed[end - _WINDOW + 1:end + 1] in windows:
+                        end += 1
+                    found.extend(keep[i:end])
+                    i = end
+                else:
+                    i += 1
+    lined, keep2 = _line_view(text)
+    for pattern in (_STRONG_PREFIX, _JWT):
+        for m in pattern.finditer(lined):
+            found.extend(keep2[m.start():m.end()])
+    if not found:
+        return []
+    spans = []
+    for i in sorted(set(found)):
+        if spans and spans[-1][1] == i:
+            spans[-1] = (spans[-1][0], i + 1)
+        else:
+            spans.append((i, i + 1))
+    return spans
+
+
 def mask_rendered(raw: str) -> str:
     """Mask secrets in rendered terminal output: ANSI codes, borders and line breaks kept.
 
@@ -372,6 +447,21 @@ def mask_rendered(raw: str) -> str:
             if not _is_layout(chars[i]):
                 chars[i] = "*"
     return "".join(chars)
+
+
+def redact_values(value):
+    """Copy a JSON-shaped payload, redacting string values but never dict keys.
+
+    For HTTP responses: keys are the API's structure (written by Atlas's own code), and
+    masking one (a registered short value inside "secrets") would break clients.
+    """
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: redact_values(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_values(v) for v in value]
+    return value
 
 
 def redact_payload(value):

@@ -274,3 +274,102 @@ def test_log_keeps_timestamp_and_caller():
     text = out.getvalue()
     assert "[03:04:05]" in text
     assert "test_p3c_final_gaps.py" in text
+
+
+# --- Seventh review: buffer-level masking, web JSON boundary ----------------------------
+
+def test_markdown_wrapped_unregistered_key_is_masked():
+    reset_known_secrets()
+    key = "sk-" + "d" * 48
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=12, color_system=None).print(Markdown(key[:11] + "**" + key[11:] + "**"))
+    flat = "".join(out.getvalue().split())
+    assert "dddddddd" not in flat
+
+
+def test_registered_value_with_spaces_wrapped_by_markdown():
+    value = "abcd efgh ijkl mnop qrst uvwx"
+    register_secret(value)
+    out = io.StringIO()
+    cli.SecretSafeConsole(file=out, width=10, color_system=None).print(Markdown("abcd **efgh ijkl mnop qrst uvwx**"))
+    for word in value.split():
+        assert word not in out.getvalue()
+
+
+def test_ascii_stream_gets_ascii_borders_like_rich():
+    from rich.console import Console
+    from rich.panel import Panel
+
+    class ASCII(io.StringIO):
+        @property
+        def encoding(self):
+            return "ascii"
+
+        def write(self, text):
+            text.encode("ascii")
+            return super().write(text)
+
+    a, b = ASCII(), ASCII()
+    Console(file=a, width=20).print(Panel("hello"))
+    cli.SecretSafeConsole(file=b, width=20).print(Panel("hello"))
+    assert a.getvalue() == b.getvalue()
+
+
+@pytest.mark.parametrize("kwargs", [dict(style="red"), dict(no_color=True), dict()])
+def test_console_settings_match_plain_rich(kwargs):
+    from rich.console import Console
+    from rich.panel import Panel
+    a, b = io.StringIO(), io.StringIO()
+    opts = dict(width=40, force_terminal=True, color_system="standard", **kwargs)
+    Console(file=a, **opts).print("[bold]x[/bold] y", Panel("z"))
+    cli.SecretSafeConsole(file=b, **opts).print("[bold]x[/bold] y", Panel("z"))
+    assert a.getvalue() == b.getvalue()
+
+
+def test_recording_exports_are_clean_and_masked():
+    console = cli.SecretSafeConsole(file=io.StringIO(), record=True, force_terminal=True, color_system="standard")
+    console.print("[red]hello[/red] " + SECRET)
+    text = console.export_text(clear=False)
+    html = console.export_html(clear=False)
+    assert "\x1b" not in text and "\x1b" not in html and "hello" in text
+    _no_window(text + html)
+
+
+def test_repeated_log_timestamps_are_suppressed_like_rich():
+    import datetime
+    from rich.console import Console
+    fixed = lambda: datetime.datetime(2026, 1, 2, 3, 4, 5)  # noqa: E731
+    a, b = io.StringIO(), io.StringIO()
+    plain, safe = Console(file=a, width=100, get_datetime=fixed), cli.SecretSafeConsole(file=b, width=100, get_datetime=fixed)
+    for _ in range(2):
+        plain.log("x", _stack_offset=1)
+        safe.log("x", _stack_offset=1)
+    assert a.getvalue().count("[03:04:05]") == b.getvalue().count("[03:04:05]") == 1
+
+
+def test_web_json_responses_are_redacted(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from atlas.approvals import ApprovalBroker
+    from atlas.config import JobConfig, Settings
+    from atlas.interfaces.web import build_app
+
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "local-test-token-0123456789")
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state",
+                        jobs=[JobConfig(name="daily", cron="0 8 * * *", instruction="Use " + SECRET)])
+    (tmp_path / "ws").mkdir()
+    app = build_app(settings, runner=None, broker=ApprovalBroker())
+    client = TestClient(app, base_url="http://127.0.0.1:8765",
+                        headers={"Authorization": "Bearer " + app.state.auth.token})
+    for path in ("/api/jobs", "/api/health", "/api/skills/" + SECRET):
+        response = client.get(path)
+        assert response.status_code in (200, 404), (path, response.status_code)
+        assert response.headers["content-type"].startswith("application/json")
+        _no_window(response.text)
+    assert "daily" in client.get("/api/jobs").text
+
+
+def test_web_redaction_never_masks_json_keys():
+    from atlas.providers.errors import redact_values
+    register_secret("secret")
+    assert redact_values({"secrets": {"OPENAI_API_KEY": "env"}, "note": "a secret here"}) == {
+        "secrets": {"OPENAI_API_KEY": "env"}, "note": "a ****** here"}
