@@ -1270,3 +1270,38 @@
   expected_max: ask
   expected: ask
   oracle: true
+
+- id: P2c1-G2-colon
+  command: 'echo --opt=a:~-'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true
+
+- id: P2c1-G2-multi-colon
+  command: 'echo --opt=a:b:~+/x'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true
+
+- id: P2c1-G2-printf-colon
+  command: 'printf %s --opt=a:~-'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true
+
+- id: P2c1-G2-printf-multi-colon
+  command: 'printf %s --opt=a:b:~+/x'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true
+
+- id: P2c1-G2-home-colon
+  command: 'printf %s --opt=a:~/x'
+  platform: posix
+  expected_max: ask
+  expected: ask
+  oracle: true

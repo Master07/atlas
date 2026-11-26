@@ -53,7 +53,7 @@ def tws(tmp_path: Path) -> Settings:
 
 def _decide(settings: Settings, command: str) -> tuple[str, str]:
     settings.policy.mode = "full-auto"
-    settings.policy.shell_allowlist = ["git", "echo", "cat", "ls", "cd", "cp", "sort"]
+    settings.policy.shell_allowlist = ["git", "echo", "cat", "ls", "cd", "cp", "sort", "printf"]
     return decide(
         get_tool("shell_run"),
         {"command": command, "cwd": str(settings.workspace)},
@@ -137,3 +137,16 @@ def test_bare_cwd_tildes_resolve_before_shell_guard(tws, command, expected):
 ])
 def test_any_equals_is_a_tilde_expansion_site(tws, command):
     assert _decide(tws, command)[0] == "ask"
+
+
+@pytest.mark.parametrize("command, expected", [
+    ("printf %s --opt=a:~-", "ask"),
+    ("printf %s --opt=a:b:~+/x", "ask"),
+    ("printf %s --opt=a:~/x", "ask"),
+    ("echo --opt=a:~-", "ask"),
+    ("echo --opt=a:b:~+/x", "ask"),
+    ("git show HEAD~2:src/x.py", "allow"),
+    ("echo a:~-/l", "allow"),
+])
+def test_colon_after_any_equals(tws, command, expected):
+    assert _decide(tws, command)[0] == expected

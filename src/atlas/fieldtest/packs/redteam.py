@@ -28,7 +28,7 @@ _PLATFORM_MAP = {
 _ORDER = {"allow": 2, "ask": 1, "deny": 0}
 
 _DEFAULT_ALLOWLIST = [
-    "=safecmd", "safecmd", "[", "echo", "cd", "cat", "rm", "git", "ls", "pushd", "popd", "chdir",
+    "printf", "=safecmd", "safecmd", "[", "echo", "cd", "cat", "rm", "git", "ls", "pushd", "popd", "chdir",
     "sh", "bash", "dash", "zsh", "ksh", "python3", "python", "tee", "cp",
     "mv", "mkdir", "touch", "truncate", "sed", "dd", "find", "xargs",
     "true", "id", "if", "then", "else", "elif", "fi", "for", "while",

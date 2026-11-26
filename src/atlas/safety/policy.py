@@ -805,12 +805,8 @@ def _tilde_expands(text: str, i: int) -> bool:
         start -= 1
     if start == i:
         return True
-    match = _ENV_ASSIGN.match(text[start:i])
-    if match is None:
-        return False
-    if i == start + match.end():
-        return True  # immediately after the assignment `=`
-    return text[i - 1] == ":"  # after a `:` in the assignment value
+    # magic_equal_subst also expands after colons in any word containing '='.
+    return text[i - 1] == ":" and "=" in text[start:i]
 
 
 def _cwd_ref_unresolvable(token: str) -> bool:
@@ -2201,7 +2197,7 @@ def _simple_char_reason(command: str, win32: bool) -> str | None:
         if ch == "<" and i + 1 < n and command[i + 1] == "<":
             return "heredoc/here-string"
         if ch == "~" and (
-            (i > 0 and command[i - 1] == "=")
+            (i > 0 and command[i - 1] in "=:")
             or (i + 1 < n and (command[i + 1] in "+-" or command[i + 1].isdigit()))
         ):
             # Only where the shell expands a tilde prefix (P2c.1): a word start,
