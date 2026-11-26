@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..approvals import Confirmation
+from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
@@ -37,7 +38,11 @@ class Agent:
         confirm_detail_fn: Callable[[Confirmation], bool] | None = None,
         max_turns: int | None = None,
         interactive: bool = True,
+        on_event: Callable[[str, dict], None] | None = None,
+        surface: str = "cli",
     ) -> None:
+        self.on_event = on_event or (lambda kind, data: None)
+        self.surface = surface
         self.client = client
         self.settings = settings
         self.store = store
@@ -64,9 +69,17 @@ class Agent:
         # Tools that ran since the last user message (provenance gate input).
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
+        self._tool_result_record = ""
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
+        self._audit_stack = []
+
+    def _emit(self, kind: str, **data) -> None:
+        try:
+            self.on_event(kind, data)
+        except Exception:
+            pass
 
     def new_session(self) -> str:
         self.session_id = self.store.new()
@@ -116,7 +129,31 @@ class Agent:
             t for t in self.tools if t.name in self._narrowed or t.name == "skill_use"
         ]
 
-    def _execute(self, name: str, args: Any) -> str:
+    def _execute(self, name: str, args: Any, call_id: str | None = None) -> str:
+        call_id = call_id or uuid.uuid4().hex
+        started = time.monotonic()
+        self._emit("tool_start", call_id=call_id, tool=name, args=args)
+        record = dict(ts=time.time(), session_id=self.session_id, surface=self.surface,
+                      tool=name if self._find_tool(name) else "<unknown>",
+                      verdict="deny", reason="rejected before policy gate", approval=None)
+        self._audit_stack.append(record)
+        try:
+            result = self._execute_guarded(name, args)
+        finally:
+            self._audit_stack.pop()
+        record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
+                      error=("tool_error" if result.startswith("ERROR") else None),
+                      duration_ms=round((time.monotonic() - started) * 1000))
+        from ..audit import write
+        write(self.settings, record, args)
+        self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
+        raw = result.encode("utf-8")
+        self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
+                   duration_ms=round((time.monotonic() - started) * 1000),
+                   output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
+        return result
+
+    def _execute_guarded(self, name: str, args: Any) -> str:
         tool_obj = self._find_tool(name)
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"
@@ -206,6 +243,7 @@ class Agent:
                 )
 
         decision, reason = decide(tool_obj, args, self.settings)
+        self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
             return f"DENIED by policy: {reason}"
         if decision == "ask":
@@ -214,17 +252,21 @@ class Agent:
             if preview:
                 question += f"\n\n{preview}"
             if self.confirm_detail_fn is not None:
-                approved = self.confirm_detail_fn(
-                    Confirmation(
+                confirmation = Confirmation(
                         tool=name,
                         question=question,
                         args=args,
                         reason=reason,
                         preview=preview,
+                        session_id=self.session_id,
+                        risk=tool_obj.risk,
+                        **flags(args, self._tool_result_record),
                     )
-                )
+                approved = self.confirm_detail_fn(confirmation)
+                self._audit_stack[-1]["approval"] = confirmation.approval_decision or ("allow" if approved else "deny")
             else:
                 approved = self.confirm_fn(question)
+                self._audit_stack[-1]["approval"] = "allow" if approved else "deny"
             if not approved:
                 return "Tool not approved (declined or blocked by policy)."
 
@@ -249,11 +291,13 @@ class Agent:
             return f"ERROR skill_use needs a skill name, got {name!r}"
         if name in self._skill_stack or len(self._skill_stack) >= 3:
             return "ERROR skill recursion"
+        self._emit("skill_start", name=name)
         self._skill_stack.append(name)
         try:
             return self._run_skill_inner(name, args)
         finally:
             self._skill_stack.pop()
+            self._emit("skill_end", name=name)
 
     def _run_skill_inner(self, name: str, args: dict) -> str:
         store = SkillStore(self.settings)
@@ -406,7 +450,10 @@ class Agent:
         if self.session_id is None:
             self.new_session()
 
+        self._emit("run_started")
+        self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -424,7 +471,10 @@ class Agent:
         if self.session_id is None:
             self.new_session()
 
+        self._emit("run_started")
+        self._emit("message", role="user", text=user_text)
         self.messages.append({"role": "user", "content": user_text})
+        self._tool_result_record = ""
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -434,7 +484,7 @@ class Agent:
             name="skill_use",
             arguments={"name": skill_name, "inputs": inputs or {}},
         )
-        result = self._execute(call.name, call.arguments)
+        result = self._execute(call.name, call.arguments, call.id)
         self.messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
         self.messages.append(
             {
@@ -461,7 +511,7 @@ class Agent:
                         }
                     )
                     for call in response.tool_calls:
-                        result = self._execute(call.name, call.arguments)
+                        result = self._execute(call.name, call.arguments, call.id)
                         self.messages.append(
                             {
                                 "role": "tool",
@@ -476,9 +526,16 @@ class Agent:
                 final = response.text or ""
                 self.messages.append({"role": "assistant", "content": final})
                 self.store.save(self.session_id, self.messages)
+                self._emit("message", role="assistant", text=final)
+                self._emit("done", reply=final)
                 return final
 
-            return "Stopped: reached the maximum number of turns without a final answer."
+            reply = "Stopped: reached the maximum number of turns without a final answer."
+            self._emit("done", reply=reply)
+            return reply
+        except Exception as exc:
+            self._emit("error", error=type(exc).__name__)
+            raise
         finally:
             # Narrowing never leaks past the user message that activated it.
             self._narrowed = None

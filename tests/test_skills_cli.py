@@ -258,3 +258,19 @@ def test_triggered_skill_runs_then_model_answers(
         and "Do the standup." in str(m.get("content"))
         for m in agent.messages
     )
+
+
+import pytest
+
+
+@pytest.mark.parametrize('action', ['enable', 'disable'])
+def test_missing_skill_toggle_cli_writes_nothing(monkeypatch, tmp_path, action):
+    _isolate(monkeypatch, tmp_path)
+    settings = load_settings()
+    before = {p.relative_to(settings.state_dir): p.read_bytes()
+              for p in settings.state_dir.rglob('*') if p.is_file()}
+    result = CliRunner().invoke(cli.app, ['skills', action, 'well-formed-missing'])
+    assert result.exit_code == 1
+    assert 'no such skill' in result.output
+    assert {p.relative_to(settings.state_dir): p.read_bytes()
+            for p in settings.state_dir.rglob('*') if p.is_file()} == before

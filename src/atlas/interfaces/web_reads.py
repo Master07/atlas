@@ -1,0 +1,141 @@
+"""Cockpit screen data. No execution endpoints live here."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+
+from fastapi import HTTPException
+
+from .. import __version__, job_approvals
+from ..config import find_config_file, default_config_dir
+from ..platform.base import effective_platform
+from ..safety import decide
+from ..skills.model import SkillError, SkillNotFound, render
+from ..skills.runtime import coerce_inputs, _step_args
+from ..skills.store import SkillStore
+from ..tools import all_tools
+
+
+def install_read_routes(app, settings):
+    store = SkillStore(settings)
+
+    @app.exception_handler(SkillError)
+    async def invalid_skill(request, exc):
+        from starlette.responses import JSONResponse
+        return JSONResponse({'detail': str(exc)}, status_code=404 if isinstance(exc, SkillNotFound) else 400)
+
+    @app.get('/api/skills')
+    def skills():
+        out = []
+        for summary in store.list_skills():
+            item = asdict(summary)
+            try:
+                item['allowed_tools'] = store.load(summary.name).allowed_tools
+            except SkillError:
+                item['allowed_tools'] = []
+            out.append(item)
+        return {'skills': out}
+
+    @app.get('/api/skills/{name}')
+    def skill(name: str):
+        return {'rendered': render(store.load(name)), 'versions': store.history(name)}
+
+    @app.get('/api/skills/{name}/versions/{version}')
+    def skill_version(name: str, version: int):
+        return {'rendered': render(store.load_version(name, version)), 'version': version}
+
+    @app.post('/api/skills/{name}/enable')
+    def enable(name: str):
+        store.set_enabled(name, True)
+        return {'ok': True}
+
+    @app.post('/api/skills/{name}/disable')
+    def disable(name: str):
+        store.set_enabled(name, False)
+        return {'ok': True}
+
+    @app.post('/api/skills/{name}/test')
+    def test_skill(name: str, body: dict):
+        skill = store.load(name)
+        values = coerce_inputs(skill, body.get('inputs'))
+        available, why = store._availability(skill)
+        tools = {t.name:t for t in all_tools()}
+        steps = []
+        for index, step in enumerate(skill.steps):
+            args = _step_args(step.tool, step.args, values, effective_platform())
+            if step.tool == 'shell_run' and not args.get('cwd'):
+                args['cwd'] = str(settings.workspace)
+            tool = tools.get(step.tool)
+            if not available or not store.is_enabled(name):
+                verdict, reason = 'deny', why or 'skill disabled'
+            elif tool is None:
+                verdict, reason = 'deny', 'tool unavailable on this platform'
+            elif skill.allowed_tools is not None and step.tool not in skill.allowed_tools and step.tool != 'skill_use':
+                verdict, reason = 'deny', 'outside skill allowed_tools'
+            else:
+                verdict, reason = decide(tool, args, settings)
+            steps.append(dict(tool=step.tool, args=args, verdict=verdict, reason=reason))
+            if step.save_as:
+                values[step.save_as] = f'<output of step {index+1}>'
+        return {'steps': steps, 'dry_run': True}
+
+    @app.get('/api/memory')
+    def memory():
+        try:
+            text = settings.memory_file.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            text = ''
+        return {'text': text, 'size': len(text.encode('utf-8')),
+                'proposal_pending': any(r.get('kind') == 'memory_proposal' for r in job_approvals.list_pending(settings))}
+
+    @app.get('/api/jobs')
+    def jobs():
+        from ..scheduler import describe_job
+        from apscheduler.triggers.cron import CronTrigger
+        from datetime import datetime
+        try:
+            lines = (settings.state_dir/'jobs.log').read_text(encoding='utf-8').splitlines()
+        except FileNotFoundError:
+            lines = []
+        result = []
+        for job in settings.jobs:
+            item = describe_job(job)
+            trigger = CronTrigger.from_crontab(job.cron)
+            next_fire = trigger.get_next_fire_time(None, datetime.now().astimezone())
+            item['next_fire_time'] = next_fire.isoformat() if next_fire else None
+            item['last_result'] = next((line for line in reversed(lines) if f'[{job.name}]' in line), None)
+            result.append(item)
+        return {'jobs': result}
+
+    @app.get('/api/policy')
+    def policy():
+        from ..safety.policy import _protected_paths
+        from ..secrets import source_of
+        p = settings.policy
+        return dict(mode=p.mode, shell_allowlist=p.shell_allowlist,
+                    allowed_roots=[str(p) for p in settings.allowed_roots()],
+                    deny_paths=[str(p) for p in p.effective_deny_paths()],
+                    protected_paths=[str(p) for p in _protected_paths(settings)],
+                    browser_allowlist=p.browser_allowlist, app_allowlist=p.app_allowlist,
+                    allow_browser=p.allow_browser, security_enabled=p.security_enabled,
+                    surfaces=settings.surfaces.model_dump(), provider=settings.provider,
+                    model=settings.model, platform=effective_platform(), version=__version__,
+                    config_file=str(find_config_file() or default_config_dir()/'config.toml'),
+                    secrets={'web_token': source_of(settings.web.token_env)})
+
+    @app.get('/api/fieldtest/summary')
+    def fieldtest_summary(dir: str | None = None):
+        from ..fieldtest.cli import _load_run, _summarize
+        try:
+            path = Path(dir).expanduser().resolve() if dir else (settings.state_dir/'fieldtest').resolve()
+            roots = (settings.state_dir.resolve(), settings.workspace.resolve())
+            target = (path/'results.jsonl').resolve()
+        except (OSError, ValueError, RuntimeError):
+            raise HTTPException(400, 'invalid results directory')
+        if not any(path.is_relative_to(r) and target.is_relative_to(r) for r in roots):
+            raise HTTPException(400, 'directory outside state dir and workspace')
+        try:
+            rows = _load_run(path, on_malformed=lambda _:None)
+        except FileNotFoundError:
+            rows = []
+        return {'dir': str(path), 'summary': _summarize(rows), 'no_results': not rows}

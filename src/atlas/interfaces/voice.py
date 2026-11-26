@@ -131,7 +131,7 @@ def run_voice(settings: Settings) -> None:
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     store = SessionStore(settings.db_path)
     agent = Agent(
-        client, settings, store, all_tools(), echo=lambda _s: None, confirm_fn=default_confirm
+        client, settings, store, all_tools(), echo=lambda _s: None, confirm_fn=default_confirm, surface="voice"
     )
     agent.new_session()
     workdir = Path(tempfile.mkdtemp(prefix="atlas-voice-"))

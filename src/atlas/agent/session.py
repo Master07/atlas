@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 import uuid
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -43,10 +44,39 @@ class SessionStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS sessions "
                 "(id TEXT PRIMARY KEY, created REAL, updated REAL, messages TEXT)"
             )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            for column, declaration in (("title", "TEXT DEFAULT ''"), ("message_count", "INTEGER DEFAULT 0")):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {declaration}")
+            if not {"title", "message_count"}.issubset(columns):
+                for sid, payload in conn.execute("SELECT id, messages FROM sessions"):
+                    messages = json.loads(payload)
+                    title, count = self._metadata(messages)
+                    conn.execute("UPDATE sessions SET title=?, message_count=? WHERE id=?", (title, count, sid))
+
+    @staticmethod
+    def _metadata(messages):
+        first = next((str(m.get("content") or "") for m in messages if m.get("role") == "user"), "")
+        title = ''.join(c for c in first if not unicodedata.category(c).startswith('C'))[:80]
+        return title, sum(m.get("role") != "system" for m in messages)
+
+    def exists(self, sid):
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone() is not None
+
+    def delete(self, sid):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+
+    def list(self, limit=50, offset=0):
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, created, updated, title, message_count FROM sessions ORDER BY updated DESC LIMIT ? OFFSET ?", (max(0, min(limit, 500)), max(0, offset))).fetchall()
+        return [dict(zip(("id", "created", "updated", "title", "message_count"), row)) for row in rows]
 
     @contextmanager
     def _connect(self):
@@ -71,10 +101,11 @@ class SessionStore:
 
     def save(self, sid: str, messages: list[dict]) -> None:
         payload = json.dumps([_msg_to_json(m) for m in messages])
+        title, count = self._metadata(messages)
         with self._connect() as conn:
             conn.execute(
-                "UPDATE sessions SET messages=?, updated=? WHERE id=?",
-                (payload, time.time(), sid),
+                "UPDATE sessions SET messages=?, updated=?, title=?, message_count=? WHERE id=?",
+                (payload, time.time(), title, count, sid),
             )
 
     def latest(self) -> str | None:

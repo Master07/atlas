@@ -175,6 +175,8 @@ def _protected_paths(settings: Settings) -> list[Path]:
         workspace / SCOPE_FILENAME,  # legacy location, still honoured; must not be writable
         state / SCOPE_FILENAME,
         state / "approvals.log",
+        state / "audit.jsonl",
+        state / "audit.jsonl.1",
         state / "security-log.jsonl",
         state / "jobs.log",
         state / "heartbeat.log",
@@ -2499,6 +2501,7 @@ _PROTECTED_SUBSTRINGS = (
     "scope.txt",
     "skills.json",
     "job_approvals.json",
+    "audit.jsonl",
 )
 
 

@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import queue
 from typing import Any
+from .events import EventBus
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from .web_auth import WebAuth, WebGuard
 
 from pydantic import BaseModel
 
 from ..agent import Agent, AgentBusy, AgentRunner
 from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
-from ..config import Settings, default_config_dir
+from ..config import Settings
 from ..providers import build_client
-from ..secrets import get_secret
 from ..tools import all_tools
 
 
@@ -62,7 +69,7 @@ border:1px solid var(--line);border-radius:10px;padding:10px 12px;white-space:pr
   <h1>Atlas <span style="color:var(--muted);font-weight:400">cockpit</span></h1>
   <div class="sub" id="health">connecting…</div>
   <div class="bar">
-    <input id="token" placeholder="API token (only if ATLAS_WEB_TOKEN is set)" autocomplete="off"/>
+    <input type="password" id="token" placeholder="Login token" autocomplete="off"/>
     <button onclick="loadHealth()">Connect</button>
     <button onclick="reset()">New session</button>
   </div>
@@ -91,14 +98,27 @@ function add(cls,label,text,html){const d=document.createElement('div');d.classN
   d.appendChild(c);log.appendChild(d);log.scrollTop=log.scrollHeight;}
 async function api(path,opts={}){
   const headers={'Content-Type':'application/json'};
-  const t=token.value.trim(); if(t) headers['Authorization']='Bearer '+t;
   const r=await fetch(path,{...opts,headers});
   if(!r.ok) throw new Error(r.status+' '+(await r.text()));
   return r.json();
 }
+let eventStream;
+async function connectEvents(){
+  if(eventStream) eventStream.close();
+  eventStream=new EventSource('/api/events');
+  eventStream.addEventListener('approval',pollApprovals);
+  eventStream.addEventListener('approval_resolved',pollApprovals);
+  eventStream.addEventListener('lagged',pollApprovals);
+  await pollApprovals();
+}
 async function loadHealth(){
-  try{const h=await api('/api/health');
-    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`;}
+  try{
+    if(token.value.trim()){
+      await api('/api/login',{method:'POST',body:JSON.stringify({token:token.value.trim()})});
+      token.value='';
+    }
+    const h=await api('/api/health');
+    document.getElementById('health').textContent=`provider: ${h.provider}:${h.model} · policy: ${h.policy} · ${h.tools} tools`; await connectEvents();}
   catch(e){document.getElementById('health').textContent='error: '+e.message;}
 }
 function renderApprovals(list){
@@ -108,7 +128,7 @@ function renderApprovals(list){
     const head=document.createElement('div'); head.className='ahead'; head.textContent='Approval needed · '+a.surface;
     const q=document.createElement('div'); q.className='q';
     let body=a.tool;
-    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]).slice(0,300);
+    for(const k in (a.args||{})) body+='\\n'+k+': '+String(a.args[k]);
     if(a.reason) body+='\\n('+a.reason+')';
     if(a.preview) body+='\\npreview:\\n'+a.preview;
     q.textContent=body;
@@ -129,7 +149,7 @@ function renderApprovals(list){
   }
 }
 async function pollApprovals(){
-  try{const d=await api('/api/approvals'); renderApprovals(d.approvals||[]);}catch(e){}
+  try{const d=await api('/api/approvals'); renderApprovals([...(d.live||[]),...(d.jobs||[]),...(d.memory||[])]);}catch(e){}
 }
 async function decide(id,decision){
   try{await api('/api/approvals/'+id,{method:'POST',body:JSON.stringify({decision})});}catch(e){}
@@ -138,24 +158,26 @@ async function decide(id,decision){
 async function send(){
   const text=instr.value.trim(); if(!text) return;
   instr.value=''; add('you','you ›',text);
-  const timer=setInterval(pollApprovals,800);
   try{const r=await api('/api/run',{method:'POST',body:JSON.stringify({instruction:text})});
       add('atlas','atlas ›',r.reply||'(no reply)',true);}
   catch(e){add('err','error ›',e.message);}
-  finally{clearInterval(timer); apbox.innerHTML='';}
+  finally{pollApprovals();}
 }
 async function reset(){ try{await api('/api/reset',{method:'POST'}); add('atlas','atlas ›','started a new session');}catch(e){add('err','error ›',e.message);} }
 instr.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-loadHealth();
+(async function(){
+  const fragment=new URLSearchParams(location.hash.slice(1));
+  if(fragment.has('token')){
+    token.value=fragment.get('token');
+    try{await loadHealth();}
+    finally{history.replaceState(null,'',location.pathname+location.search);}
+  }else await loadHealth();
+})();
 </script>
 </body></html>"""
 
 
-def _token(settings: Settings) -> str:
-    return get_secret(settings.web.token_env, "") or ""
-
-
-def _default_runner(settings: Settings) -> AgentRunner:
+def _default_runner(settings: Settings, session_id: str | None = None) -> AgentRunner:
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     store = SessionStore(settings.db_path)
     agent = Agent(
@@ -166,27 +188,22 @@ def _default_runner(settings: Settings) -> AgentRunner:
         echo=lambda _line: None,
         confirm_fn=lambda _question: False,
     )
-    agent.new_session()
+    if session_id is None:
+        agent.new_session()
+    else:
+        from ..agent.prompts import build_system_prompt
+        agent.session_id = session_id
+        agent.messages = store.load(session_id) or [{"role": "system", "content": build_system_prompt(settings, agent.tools)}]
+        store.save(session_id, agent.messages)
     return AgentRunner(agent)
-
-
-def check_web(settings: Settings) -> str | None:
-    loopback = settings.web.host in {"127.0.0.1", "localhost", "::1"}
-    if not loopback and not _token(settings):
-        return (
-            "Refusing to bind to a non-loopback host without a token. "
-            f"Set {settings.web.token_env} in {default_config_dir() / '.env'}, or use 127.0.0.1."
-        )
-    return None
 
 
 def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
-    from fastapi import FastAPI, Header, HTTPException
+    from fastapi import FastAPI, HTTPException
     from fastapi.responses import HTMLResponse
 
-    runner = runner if runner is not None else _default_runner(settings)
     broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
         log_path=settings.state_dir / "approvals.log",
@@ -194,21 +211,148 @@ def build_app(
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,
     )
-    token = _token(settings)
-    app = FastAPI(title="Atlas")
+    auth = WebAuth(settings)
+    app = FastAPI(title="Atlas", docs_url=None, redoc_url=None, openapi_url=None)
+    from fastapi.exceptions import RequestValidationError
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"detail": "invalid request"}, status_code=422)
+    app.state.auth = auth
+    app.add_middleware(WebGuard, auth=auth)
     app.state.broker = broker
+    bus = EventBus()
+    app.state.bus = bus
+    broker.on_event = bus.publish
+    from .. import job_approvals
+    job_approvals.subscribe(settings, bus.publish)
+    if hasattr(runner, "agent"):
+        runner.agent.on_event = lambda kind, data: bus.publish(kind, data, runner.agent.session_id)
+        runner.agent.surface = "web"
 
-    def require_auth(authorization: str | None) -> None:
-        if token and authorization != f"Bearer {token}":
-            raise HTTPException(status_code=401, detail="unauthorized")
+    from ..agent.sessions import SessionManager
+    store = SessionStore(settings.db_path)
+    default_id = getattr(getattr(runner, "agent", None), "session_id", None) or store.new()
+    def factory(sid):
+        result = _default_runner(settings, sid)
+        result.agent.on_event = lambda kind, data: bus.publish(kind, data, sid)
+        result.agent.surface = "web"
+        return result
+    manager = SessionManager(store, factory, settings.web.max_runners)
+    if runner is not None:
+        manager.runners[default_id] = {"runner": runner, "busy": False, "used": 0}
+    app.state.sessions = manager
+
+    def execute(selected, sid, text):
+        def confirm(conf):
+            conf.session_id = sid
+            return broker.decide("web", conf)
+        trigger = None
+        if hasattr(selected, "agent"):
+            from ..skills.store import SkillStore
+            trigger = SkillStore(settings).match_trigger(text)
+        if trigger:
+            return selected.run_triggered(text, trigger, confirm_detail_fn=confirm, block=False)
+        return selected.run(text, confirm_detail_fn=confirm, block=False)
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        return JSONResponse({"detail": "not found"}, status_code=404)
+
+    @app.exception_handler(AgentBusy)
+    async def busy(request, exc):
+        return JSONResponse({"detail": "session busy"}, status_code=409)
+
+    @app.post("/api/sessions")
+    def create_session():
+        return {"id": store.new()}
+
+    @app.get("/api/sessions")
+    def list_sessions(limit: int = 50, offset: int = 0):
+        return {"sessions": store.list(limit, offset)}
+
+    @app.get("/api/sessions/{sid}")
+    def get_session(sid: str):
+        manager.validate(sid)
+        messages = []
+        for m in store.load(sid):
+            if m["role"] == "system":
+                continue
+            display = {"role": m["role"], "text": m.get("content") or ""}
+            if m.get("tool_calls"):
+                display["tool_calls"] = [{"id": c.id, "tool": c.name, "args": c.arguments} for c in m["tool_calls"]]
+            if m.get("tool_call_id"):
+                display["call_id"] = m["tool_call_id"]
+            messages.append(display)
+        return {"id": sid, "messages": messages}
+
+    @app.delete("/api/sessions/{sid}", status_code=204)
+    def delete_session(sid: str):
+        manager.delete(sid)
+        broker.clear_session(sid)
+        return Response(status_code=204)
+
+    @app.post("/api/sessions/{sid}/run", status_code=202)
+    def start_run(sid: str, body: dict):
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(400, "text required")
+        return {"run_id": manager.start(sid, text, execute)}
+
+    @app.post("/api/login")
+    async def login(request: Request):
+        try:
+            data = await request.json()
+        except Exception:
+            return Response(status_code=401)
+        if not isinstance(data, dict) or not auth.matches(data.get("token")):
+            return Response(status_code=401)
+        response = JSONResponse({"ok": True})
+        response.set_cookie("atlas_session", auth.login(), httponly=True,
+                            samesite="strict", secure=request.url.scheme == "https", path="/")
+        return response
+
+    @app.post("/api/logout")
+    def logout(request: Request):
+        with auth.lock:
+            auth.sessions.pop(request.cookies.get("atlas_session"), None)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie("atlas_session", path="/")
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return INDEX_HTML
 
+    @app.get("/api/events")
+    async def events(request: Request, session: str | None = None):
+        from fastapi.responses import StreamingResponse
+        try:
+            after = int(request.headers["last-event-id"]) if "last-event-id" in request.headers else None
+        except ValueError:
+            raise HTTPException(400, "invalid Last-Event-ID")
+        async def stream():
+            q, replay = bus.subscribe(after, session)
+            def frame(event):
+                return f"id: {event['id']}\nevent: {event['kind']}\ndata: {json.dumps(event)}\n\n"
+            try:
+                yield ": connected\n\n"
+                for event in replay:
+                    yield frame(event)
+                heartbeat = asyncio.get_running_loop().time()
+                while not await request.is_disconnected():
+                    if asyncio.get_running_loop().time() - heartbeat >= 15:
+                        yield ": heartbeat\n\n"
+                        heartbeat = asyncio.get_running_loop().time()
+                    try:
+                        yield frame(q.get_nowait())
+                    except queue.Empty:
+                        await asyncio.sleep(0.05)
+            finally:
+                bus.unsubscribe(q)
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
     @app.get("/api/health")
-    def health(authorization: str | None = Header(default=None)) -> dict:
-        require_auth(authorization)
+    def health() -> dict:
         from ..scheduler import describe_job
 
         return {
@@ -220,9 +364,13 @@ def build_app(
             "jobs": [describe_job(job) for job in settings.jobs],
         }
 
+    @app.get("/api/audit")
+    def audit(limit: int = 100, before: float | None = None, tool: str | None = None, verdict: str | None = None):
+        from ..audit import read
+        return {"records": read(settings, limit, before, tool, verdict)}
+
     @app.get("/api/tools")
-    def tools(authorization: str | None = Header(default=None)) -> dict:
-        require_auth(authorization)
+    def tools() -> dict:
         return {
             "tools": [
                 {"name": t.name, "risk": t.risk, "description": t.description}
@@ -231,44 +379,80 @@ def build_app(
         }
 
     @app.get("/api/approvals")
-    def approvals(authorization: str | None = Header(default=None)) -> dict:
-        require_auth(authorization)
-        return {"approvals": broker.list_pending()}
+    def approvals() -> dict:
+        from .. import job_approvals
+        from ..memory_maintenance import MEMORY_PROPOSAL_KIND
+        pending = job_approvals.list_pending(settings)
+        live = broker.list_pending()
+        return {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
         approval_id: str,
         body: ApprovalBody,
-        authorization: str | None = Header(default=None),
     ) -> dict:
-        require_auth(authorization)
+        if body.decision not in {"allow", "session", "deny"}:
+            raise HTTPException(400, "invalid decision")
         if not broker.resolve(approval_id, body.decision):
-            raise HTTPException(status_code=404, detail="no such pending approval")
+            from .. import job_approvals, memory_maintenance
+            record = job_approvals.get(settings, approval_id)
+            if record is None:
+                raise HTTPException(404, "no such pending approval")
+            if body.decision == "session":
+                raise HTTPException(400, "job approvals cannot be session granted")
+            if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
+                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, body.decision)
+                if refusal or not resolved:
+                    raise HTTPException(409, refusal or "approval stale")
+            elif not job_approvals.resolve(settings, approval_id, body.decision):
+                raise HTTPException(409, "approval stale")
         return {"ok": True}
 
     @app.post("/api/run")
-    def run(body: RunBody, authorization: str | None = Header(default=None)) -> dict:
-        require_auth(authorization)
-        confirm = lambda conf: broker.decide("web", conf)  # noqa: E731
+    def run(body: RunBody) -> dict:
+        selected = manager.reserve(default_id)
         try:
-            reply = runner.run(body.instruction, confirm_detail_fn=confirm, block=False)
-        except AgentBusy:
-            raise HTTPException(status_code=409, detail="another run is in progress")
+            reply = execute(selected, default_id, body.instruction)
+        finally:
+            manager.release(default_id)
         return {"reply": reply}
 
     @app.post("/api/reset")
-    def reset(authorization: str | None = Header(default=None)) -> dict:
-        require_auth(authorization)
-        runner.reset()
+    def reset() -> dict:
+        selected = manager.reserve(default_id)
+        try:
+            if hasattr(selected, "agent"):
+                from ..agent.prompts import build_system_prompt
+                selected.agent.messages = [{"role": "system", "content": build_system_prompt(settings, selected.agent.tools)}]
+                selected.agent._ended = False
+                store.save(default_id, selected.agent.messages)
+            else:
+                selected.reset()
+            broker.clear_session(default_id)
+        finally:
+            manager.release(default_id)
         return {"ok": True}
 
+    from .web_reads import install_read_routes
+    install_read_routes(app, settings)
     return app
 
 
-def run_web(settings: Settings) -> None:
-    problem = check_web(settings)
-    if problem:
-        raise RuntimeError(problem)
+def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = False) -> None:
+    import socket
     import uvicorn
 
-    uvicorn.run(build_app(settings), host=settings.web.host, port=settings.web.port)
+    app = build_app(settings)
+    if rotate_token:
+        app.state.auth.rotate()
+    if print_login:
+        print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+        return
+    family = socket.AF_INET6 if ':' in settings.web.host else socket.AF_INET
+    with socket.socket(family) as sock:
+        sock.bind((settings.web.host, settings.web.port))
+        settings.web.port = sock.getsockname()[1]
+        print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+        server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))
+        server.run(sockets=[sock])

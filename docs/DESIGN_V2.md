@@ -23,14 +23,14 @@ shell/security excluded), A11 (timeout clamp), A13 (mode is `Literal`) are fixed
 | ID | Sev | Finding | Where | Fix (phase) |
 |---|---|---|---|---|
 | R1 | High | Policy-critical files live inside the writable workspace: `scope.txt`, `approvals.log`, `security-log.jsonl`, persona + `MEMORY.md`. `fs_write` (with one approval) can widen scan scope, tamper with the audit log, or plant persistent prompt instructions. | `safety/scope.py`, `approvals.py`, `agent/memory.py` | Move scope + logs to `state_dir`; add workspace control files to an internal "protected" list that file/shell tools can never write (P1) |
-| R2 | High | Web cockpit has no Origin/Host check. Loopback without a token is reachable by any web page via CSRF / DNS rebinding (POST `/api/run`, POST `/api/approvals/{id}`). | `interfaces/web.py:182-260` | Always require a token (auto-generated into keychain on first run), reject bad `Host`, check `Origin` (P3) |
+| R2 | High | Web cockpit has no Origin/Host check. Loopback without a token is reachable by any web page via CSRF / DNS rebinding (POST `/api/run`, POST `/api/approvals/{id}`). | `interfaces/web.py:182-260` | **Implemented P3a:** mandatory generated token/keyring fallback, server-side cookies, exact Host/Origin guards; see `web/API.md` |
 | R3 | Med | Path checks are POSIX-shaped. On Windows/APFS, case, `\\?\`, UNC, 8.3 short names, ADS (`file:stream`) and junctions are unhandled; `_shell_path_targets` only recognises `/`. | `safety/policy.py:39-75,170-181` | `normpath()` helper with `normcase` + rejections; Windows-aware shell tokeniser (P1) |
 | R4 | Med | Shell deny patterns are POSIX-only. | `policy.py:18-33` | Per-platform pattern packs (P1) |
-| R5 | Med | Exfil via URL: approval card truncates args at 300 chars; long query strings hide data. | `approvals.py:25-35` | Approval payload carries full URL + flags `query_has_tainted_text` (P3) |
+| R5 | Med | Exfil via URL: approval card truncates args at 300 chars; long query strings hide data. | `approvals.py:25-35` | **Implemented P3a:** full args, URL breakdown, bounded tool-result taint and `query_has_tainted_text` |
 | R6 | Med | `maintain-memory` writes model output directly into `MEMORY.md` (persistent injection path). | `memory_maintenance.py` | Show diff + require approval; `--dry-run` default for unattended (P2) |
 | R7 | Low | Deny list misses Keychains, Cookies, browser profiles, `~/.netrc`, `~/.docker`, `~/.kube`, `~/.config/gh`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`, and Windows equivalents. | `config.py:22-34` | Per-platform default deny packs (P1) |
 | R8 | Low | `TRASH_DIR = ~/.Trash` and a hand-rolled move — wrong on Windows, loses "Put Back" on macOS. | `tools/files.py:9-22` | `send2trash` (P1) |
-| R9 | Info | A6 (shared runner across concurrent web/Telegram requests) — verify; if still shared, add per-conversation sessions (needed by cockpit v2 anyway). | `interfaces/web.py`, `telegram.py` | Session manager (P3) |
+| R9 | Info | A6 (shared runner across concurrent web/Telegram requests) — verify; if still shared, add per-conversation sessions (needed by cockpit v2 anyway). | `interfaces/web.py`, `telegram.py` | **Implemented P3a:** lazy per-session runners, idle LRU cap, serial runs per session |
 
 ---
 
@@ -315,15 +315,26 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
 
 ### 3.3 Backend changes
 
-- `GET /api/events` (SSE) replaces polling: `message`, `tool_start`, `tool_output`, `tool_end`, `approval`,
-  `approval_resolved`, `done`.
-- Sessions: `POST /api/sessions`, `GET /api/sessions`, `POST /api/sessions/{id}/run` — one agent per session (R9).
-- Skills API: `GET/POST /api/skills`, `POST /api/skills/{name}/test`.
-- Security (R2): token always required; first run generates one into keyring and prints a one-time login URL
-  `http://127.0.0.1:8765/#token=…` (fragment, never sent to server logs); `Host` must be `127.0.0.1:<port>` or
-  `localhost:<port>`; `Origin` must match on every POST and on the SSE request; `SameSite=Strict` cookie after login.
-- Frontend: single-file build is fine, but move it out of the Python string into `src/atlas/interfaces/web_ui/`
-  (Vite + vanilla TS or Preact, built assets committed so `uv run atlas web` needs no Node).
+P3a is implemented; the complete contract and route/guard table are in [web/API.md](web/API.md).
+
+- SSE uses `StreamingResponse`: run/message/tool/skill/approval/done/error events, a 500-event
+  replay ring, bounded subscribers, lag notifications, session filters and 15-second heartbeats.
+  `tool_end` contains final output capped at 16 KiB; incremental shell output remains P4.
+- Session CRUD and asynchronous runs use lazily loaded AgentRunners, with a configurable default
+  cap of four and LRU eviction of idle runners only. Same-session overlap returns 409. The legacy
+  `/api/run` and `/api/reset` operate on a default session.
+- R2: token always required, even on loopback. First run persists a generated token when keyring
+  works; env/.env fallback or an explicitly announced ephemeral token otherwise. Fragment login
+  exchanges it for an HttpOnly, SameSite=Strict, server-side cookie with 12-hour idle expiry.
+  Host and cookie Origin checks cover all routes centrally. No CORS. Security headers cover errors.
+- R5: approvals retain full args and preview, URL components, expiry/session/risk metadata and
+  bounded tool-result taint. Live, job and hash-checked memory approvals share one queue API.
+- Agent-side rotated audit logs record decisions/outcomes and argument shapes, across surfaces;
+  reasons are safe fixed categories because raw policy reasons can contain argument values.
+- Read APIs provide skills/history, a non-executing policy dry run, memory, schedules/results,
+  effective policy and a directory-constrained fieldtest summary. No direct tool/skill-write API.
+- P3a retains `INDEX_HTML`: only fragment/cookie login, full approval text and EventSource updates
+  change. Moving to Preact/build assets is P3b; browser tests are P3c.
 
 ---
 
@@ -335,9 +346,9 @@ Screens: **Chat** (default), **Skills** (list + editor + "Teach" wizard), **Appr
 | **P2 Skills** | §2 + R6 | `skill_use`, `skill_propose`, skill manager with git history, provenance gate, `atlas teach`, `atlas skills …`, steps runner; tests for narrowing, provenance denial, rollback |
 | **P2c Proving Ground + P0 fixes** | `atlas fieldtest` rig (sandboxed packs: unit, redteam with real-shell oracle, realos, skills, perf, soak, model, manual), JSONL/JUnit results, self-hosted runners on our Mac/Windows/Linux machines and VMs, `fieldtest-results` branch + summary; P0 shell fixes (nested interpreters, brace/escape, NTFS streams/8.3, shell writes outside allowed roots), `decide()` < 100 ms, skill-store dirfd writes. See `docs/fieldtest/README.md` (rig) and `docs/fieldtest/RUNNER_SETUP.md` (machines). | `fieldtest run` green on all four labels: redteam 0 fail with 0 allow-that-wrote (101 bases + ~250 seeded variants), unit/realos/skills ≥ 98%, every perf budget passes; 7 clean nightlies on `fieldtest-results` |
 | **P2c.1 Polish** | tilde rule only at word start / after `=`/`:` (so `git diff HEAD~1` is simple); workflow: collect skips cancelled runs and empty results, dispatch inputs validated; decide-5k reports normaliser counts so the Windows timing can be profiled | the brief's tests pass; native/win32/linux match base by name; one manual `fieldtest` dispatch works end to end |
+| **P3 Cockpit v2** (moved before Validation, 2026-11-26) — P3a backend + security (`docs/handoff/P3A_BACKEND_PROMPT.md`), P3b Preact screens, P3c browser tests | §3 + R2, R5, R9 | SSE, sessions, skills screens, Host/Origin checks with tests, approval card shows full URL with taint flag |
 | **Validation** | the four self-hosted runners per `RUNNER_SETUP.md`; nightly `fieldtest` on real macOS, Windows and Linux; day-to-day use plus `atlas fieldtest manual`; a findings list | 7 clean nightlies; every finding triaged into P3 or the enhancements round |
-| **P3 Cockpit v2** | §3 + R2, R5, R9 | SSE, sessions, skills screens, Host/Origin checks with tests, approval card shows full URL with taint flag |
-| **Enhancements** | fixes and improvements from Validation, in small rounds like P2c.1 | findings list closed or deferred with a reason |
+| **Enhancements** | fixes and improvements from Validation, in small rounds like P2c.1. Already queued (2026-11-26): **custom model providers**: a `custom` provider entry with a base URL plus the name of its keyring key, covering OpenAI-compatible services (OpenRouter, Groq, Mistral, DeepSeek, Together, Fireworks, a local vLLM server), with Azure OpenAI's deployment name and API version handled separately; **a model per task**: e.g. a stronger model for research skills, plus a fallback when a provider is down. Proposed, not yet agreed: a ready-made `research` skill (summary, sources, FAQ) and PDF reading for `web_fetch`. See `docs/ENHANCEMENTS.md`. | findings list closed or deferred with a reason |
 | **P2d Installers** (parked until after P3 + Validation, decided 2026-11-26) | macOS signed + notarized `.pkg` (and a Homebrew tap), Windows signed installer (`.msi` via WiX, plus winget manifest), Linux `.deb` + install script; `atlas service install` (launchd / Task Scheduler / systemd user unit) pulled forward from P4; installer tests in fresh VMs | clean install, upgrade and uninstall pass in fresh VMs of each OS; no SmartScreen/Gatekeeper warnings on signed builds |
 | P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
 

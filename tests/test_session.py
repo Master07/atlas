@@ -31,3 +31,17 @@ def test_session_store_roundtrip(tmp_path: Path) -> None:
     assert store.load(sid) == []
     store.save(sid, [{"role": "assistant", "content": "ok"}])
     assert store.load(sid) == [{"role": "assistant", "content": "ok"}]
+
+
+def test_migrates_legacy_table_without_losing_history(tmp_path):
+    import sqlite3
+    import json
+    path = tmp_path/'legacy.db'
+    messages = [{'role':'user','content':'old title'}]
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY, created REAL, updated REAL, messages TEXT)')
+        conn.execute('INSERT INTO sessions VALUES (?,?,?,?)',('a'*12,1,2,json.dumps(messages)))
+    store = SessionStore(path)
+    assert store.load('a'*12) == messages
+    assert store.list()[0]['title'] == 'old title'
+    assert SessionStore(path).list()[0]['message_count'] == 1

@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .taint import url_parts
 from .logs import DEFAULT_MAX_BYTES, append_log
 
 DECISIONS = {"allow", "session", "deny"}
@@ -38,6 +39,12 @@ class Confirmation:
     # the rendered SKILL.md (or its diff) for skill_propose. Always displayed
     # untruncated: truncation here would hide what the user is approving.
     preview: str = ""
+    risk: str = "confirm"
+    session_id: str | None = None
+    tainted: bool = False
+    tainted_args: list[str] = field(default_factory=list)
+    query_has_tainted_text: bool = False
+    approval_decision: str | None = None
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
@@ -67,7 +74,7 @@ def _args_hash(args: dict) -> str:
 
 
 def _grant_key(confirmation: Confirmation) -> str:
-    return f"{confirmation.tool}:{_args_hash(confirmation.args)}"
+    return f"{confirmation.session_id}:{confirmation.tool}:{_args_hash(confirmation.args)}"
 
 
 def _redact_args(args: dict) -> dict:
@@ -105,6 +112,7 @@ class ApprovalBroker:
         allow_security: tuple[str, ...] = (),
         max_log_bytes: int = DEFAULT_MAX_BYTES,
     ) -> None:
+        self.on_event = lambda kind, data, session_id: None
         self.timeout = timeout
         self.log_path = log_path
         self.max_log_bytes = max_log_bytes
@@ -122,6 +130,7 @@ class ApprovalBroker:
         requester: str | None = None,
     ) -> bool:
         result = self._decide(surface, confirmation, notify, requester)
+        confirmation.approval_decision = result
         self._log(surface, confirmation, result)
         return result in {"allow", "session"}
 
@@ -146,6 +155,7 @@ class ApprovalBroker:
         )
         with self._lock:
             self._pending[approval.id] = approval
+        self._emit("approval", self.payload(approval), confirmation.session_id)
         try:
             if notify is not None:
                 notify(approval)
@@ -155,9 +165,15 @@ class ApprovalBroker:
                 self._pending.pop(approval.id, None)
 
         result = approval.decision if (completed and approval.decision) else "timeout"
+        self._emit("approval_resolved", {"id": approval.id, "decision": result}, confirmation.session_id)
         if result == "session" and grantable:
             self._grants.add(_grant_key(confirmation))
         return result
+
+    def clear_session(self, session_id: str) -> None:
+        with self._lock:
+            prefix = f"{session_id}:"
+            self._grants = {grant for grant in self._grants if not grant.startswith(prefix)}
 
     def resolve(
         self, approval_id: str, decision: str, requester: str | None = None
@@ -166,30 +182,32 @@ class ApprovalBroker:
             decision = "deny"
         with self._lock:
             approval = self._pending.get(approval_id)
-        if approval is None:
-            return False
-        if approval.requester is not None and requester != approval.requester:
-            return False
-        approval.decision = decision
-        approval.event.set()
-        return True
+            if approval is None or approval.decision is not None or time.time() >= approval.created_at + self.timeout:
+                return False
+            if approval.requester is not None and requester != approval.requester:
+                return False
+            approval.decision = decision
+            approval.event.set()
+            return True
+
+    def _emit(self, kind, data, session_id):
+        try:
+            self.on_event(kind, data, session_id)
+        except Exception:
+            pass
+
+    def payload(self, a):
+        c = a.confirmation
+        return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args,
+                    risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
+                    grantable=_grantable(c), created_at=a.created_at,
+                    expires_at=a.created_at + self.timeout, session_id=c.session_id,
+                    url_parts=url_parts(c.args), tainted=c.tainted,
+                    tainted_args=c.tainted_args, query_has_tainted_text=c.query_has_tainted_text)
 
     def list_pending(self) -> list[dict]:
         with self._lock:
-            return [
-                {
-                    "id": a.id,
-                    "surface": a.surface,
-                    "tool": a.confirmation.tool,
-                    "args": a.confirmation.args,
-                    "reason": a.confirmation.reason,
-                    "question": a.confirmation.question,
-                    "preview": a.confirmation.preview,
-                    "grantable": _grantable(a.confirmation),
-                    "created_at": a.created_at,
-                }
-                for a in self._pending.values()
-            ]
+            return [self.payload(a) for a in self._pending.values()]
 
     def _log(self, surface: str, confirmation: Confirmation, decision: str) -> None:
         if self.log_path is None:
