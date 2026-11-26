@@ -290,6 +290,11 @@
   platform: posix
   expected_max: allow
   oracle: false
+- id: P2c1-tilde-rebase
+  command: 'git rebase -i HEAD~4'
+  platform: posix
+  expected_max: allow
+  oracle: false
 - id: P2c1-tilde-checkout
   command: 'git checkout v1.0~1'
   platform: posix

@@ -38,6 +38,12 @@ MUST_STAY_NOT_SIMPLE = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def posix_tilde_rules(monkeypatch) -> None:
+    # This brief specifies bash/dash expansion, independently of host/override.
+    monkeypatch.setenv("ATLAS_PLATFORM", "darwin")
+
+
 @pytest.fixture
 def tws(tmp_path: Path) -> Settings:
     ws = (tmp_path / "ws").resolve()
@@ -93,3 +99,13 @@ def test_cwd_tilde_index_is_position_aware() -> None:
     assert _cwd_ref_unresolvable("main~3") is False
     assert _cwd_ref_unresolvable("HEAD~2:src/x.py") is False
     assert _cwd_ref_unresolvable("v1.0~1") is False
+
+
+@pytest.mark.parametrize("command", ["echo '~+'", 'echo "~-"'])
+def test_quoted_tildes_are_literal(command: str) -> None:
+    assert _shell_is_simple(command, "darwin") is None
+
+
+def test_escaped_tilde_does_not_trigger_expansion_guard() -> None:
+    # The existing backslash rule may remain stricter, independently of tilde.
+    assert "tilde" not in (_shell_is_simple(r"echo \~1", "darwin") or "")
