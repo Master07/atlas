@@ -130,10 +130,10 @@ def build_app(
     def get_session(sid: str):
         manager.validate(sid)
         messages = []
-        for m in store.load(sid):
+        for index, m in enumerate(store.load(sid)):
             if m["role"] == "system":
                 continue
-            display = {"role": m["role"], "text": m.get("content") or ""}
+            display = {"role": m["role"], "text": m.get("content") or "", "message_index": index}
             if m.get("tool_calls"):
                 display["tool_calls"] = [{"id": c.id, "tool": c.name, "args": c.arguments} for c in m["tool_calls"]]
             if m.get("tool_call_id"):

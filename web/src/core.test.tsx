@@ -57,12 +57,12 @@ test('chat preserves live chronology, tool outputs and decisions after snapshot 
  let messages:import('./types').Message[]=[{role:'user',text:'Earlier'},{role:'assistant',text:'Earlier reply'}];
  const approval={id:'a',session_id:'s',tool:'fs_write',args:{path:'file'},grantable:true};
  let pending=[approval];
- vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({model:'fake'});vi.spyOn(api,'policy').mockResolvedValue({mode:'normal'});vi.spyOn(api,'approvals').mockImplementation(async()=>({live:pending,jobs:[],memory:[]}));vi.spyOn(api,'session').mockImplementation(async()=>({id:'s',messages}));
+ vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({model:'fake'});vi.spyOn(api,'policy').mockResolvedValue({mode:'normal'});vi.spyOn(api,'approvals').mockImplementation(async()=>({live:pending,jobs:[],memory:[]}));vi.spyOn(api,'session').mockImplementation(async()=>({id:'s',messages:messages.map((m,i)=>({...m,message_index:i+1}))}));
  vi.spyOn(api,'decide').mockImplementation(async()=>{pending=[];return {ok:true}});
  const r=render(<App/>);await waitFor(()=>expect(r.getByText('Earlier reply')).toBeTruthy());
  const emit=(id:number,kind:string,data:Record<string,unknown>)=>act(()=>{Stream.instances[0].dispatchEvent(new MessageEvent(kind,{data:JSON.stringify({id,kind,session_id:'s',data})}))});
  emit(1,'run_started',{});expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true);
- emit(2,'message',{role:'user',text:'Now'});emit(3,'tool_start',{call_id:'c',tool:'fs_read',args:{path:'file'}});emit(4,'tool_end',{call_id:'c',ok:true,output:'Full output',duration_ms:12});emit(5,'message',{role:'assistant',text:'Finished'});
+ emit(2,'message',{role:'user',text:'Now',message_index:3});emit(3,'tool_start',{call_id:'c',tool:'fs_read',args:{path:'file'}});emit(4,'tool_end',{call_id:'c',ok:true,output:'Full output',duration_ms:12});emit(5,'message',{role:'assistant',text:'Finished',message_index:6});
  messages=[...messages,{role:'user',text:'Now'},{role:'assistant',text:'',tool_calls:[{id:'c',tool:'fs_read',args:{path:'file'}}]},{role:'tool',call_id:'c',text:'Full output'},{role:'assistant',text:'Finished'}];emit(6,'done',{reply:'Finished'});
  await waitFor(()=>expect(r.getAllByText('Finished').length).toBe(1));expect(r.getByText('Full output')).toBeTruthy();expect(r.container.textContent!.indexOf('fs_read')).toBeLessThan(r.container.textContent!.indexOf('Finished'));
  fireEvent.click(r.getByRole('button',{name:'Allow once'}));await waitFor(()=>expect(r.getByText('Decision: Allowed once')).toBeTruthy());
@@ -124,4 +124,19 @@ test('sidebar reads independently and retains the last successful sessions on er
  sessions.mockRejectedValue(new Error('sessions unavailable'));
  act(()=>Stream.instances[0].dispatchEvent(new MessageEvent('lagged',{data:JSON.stringify({id:0,kind:'lagged',data:{}})})));
  await waitFor(()=>expect(sessions).toHaveBeenCalledTimes(2));expect(r.getByText('Keep recent session')).toBeTruthy();
+});
+
+test('three identical exchanges retain their distinct saved sequence positions',async()=>{
+ history.replaceState(null,'','#chat/s');Stream.instances=[];vi.stubGlobal('EventSource',Stream);
+ vi.spyOn(api,'sessions').mockResolvedValue({sessions:[]});vi.spyOn(api,'health').mockResolvedValue({});
+ vi.spyOn(api,'policy').mockResolvedValue({});vi.spyOn(api,'approvals').mockResolvedValue({live:[],jobs:[],memory:[]});
+ const messages=[1,2,3,4].map((message_index)=>({role:message_index%2?'user':'assistant',text:message_index%2?'ok':'thanks',message_index}));
+ vi.spyOn(api,'session').mockResolvedValue({id:'s',messages});
+ const r=render(<App/>);await waitFor(()=>expect(r.getAllByText('thanks')).toHaveLength(2));
+ act(()=>{
+  for(const [id,role,text,message_index] of [[1,'user','ok',5],[2,'assistant','thanks',6]]){
+   Stream.instances[0].dispatchEvent(new MessageEvent('message',{data:JSON.stringify({id,kind:'message',session_id:'s',data:{role,text,message_index}})}));
+  }
+ });
+ expect(r.getAllByText('ok')).toHaveLength(3);expect(r.getAllByText('thanks')).toHaveLength(3);
 });

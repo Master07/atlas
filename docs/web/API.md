@@ -185,3 +185,5 @@ code supplies the summary; absent results give an empty summary.
 
 A failed model run reports `error` via SSE. The synchronous compatibility runner retains its
 `ERROR <type>: ...` reply behavior. Consumers must render all text/Markdown/arguments as untrusted.
+
+Session messages and live `message` events include `message_index`: the stable zero-based position in the saved session (including its system message). Clients use it to reconcile live and saved messages without comparing text.

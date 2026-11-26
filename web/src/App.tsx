@@ -97,13 +97,9 @@ function Cockpit({onUnauthorized}:{onUnauthorized:()=>void}){
  // Saved history overlaps the live timeline after a read. Render that suffix once,
  // using the timeline so tool chips and skill markers keep their original positions.
  const events=live.timeline[sid]||[];
- const visible=messages.filter(m=>m.role!=='tool'&&!(m.tool_calls?.length&&!m.text));
- const eventMessages=events.filter(e=>e.kind==='message');
- let overlap=0;
- for(let n=1;n<=Math.min(visible.length,eventMessages.length);n++){
-  if(eventMessages.slice(0,n).every((e,i)=>e.data.role===visible[visible.length-n+i].role&&e.data.text===visible[visible.length-n+i].text))overlap=n;
- }
- const history=overlap?messages.slice(0,messages.indexOf(visible[visible.length-overlap])):messages;
+ const eventIndexes=new Set(events.filter(e=>e.kind==='message').map(e=>e.data.message_index));
+ const firstLive=messages.findIndex(m=>m.message_index!==undefined&&eventIndexes.has(m.message_index));
+ const history=firstLive<0?messages:messages.slice(0,firstLive);
  if(!auth)return <Login onLogin={()=>{setAuth(true);setError('');reload()}}/>;
  return <div class="shell">
   <aside class={`sidebar ${menu?'open':''}`}>

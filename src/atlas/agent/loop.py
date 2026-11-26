@@ -460,7 +460,7 @@ class Agent:
             self.new_session()
 
         self._emit("run_started")
-        self._emit("message", role="user", text=user_text)
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
@@ -482,7 +482,7 @@ class Agent:
             self.new_session()
 
         self._emit("run_started")
-        self._emit("message", role="user", text=user_text)
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
@@ -537,7 +537,7 @@ class Agent:
                 final = response.text or ""
                 self.messages.append({"role": "assistant", "content": final})
                 self.store.save(self.session_id, self.messages)
-                self._emit("message", role="assistant", text=final)
+                self._emit("message", role="assistant", text=final, message_index=len(self.messages) - 1)
                 self._emit("done", reply=final)
                 return final
 
