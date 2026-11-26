@@ -8,3 +8,10 @@ test('source contains no markup injection or persistent credential APIs',()=>{
   for(const banned of ['dangerouslySetInnerHTML','innerHTML','outerHTML','insertAdjacentHTML','document.write','eval(', 'new Function','localStorage.setItem','sessionStorage.setItem'])expect(source,file).not.toContain(banned);
  }
 });
+
+test('production components use readable lines',()=>{
+ for(const file of files('src').filter(f=>/\.(ts|tsx)$/.test(f)&&!f.includes('.test.'))){
+  const lines=readFileSync(file,'utf8').split('\n');
+  expect(Math.max(...lines.map(line=>line.length)),file).toBeLessThan(121);
+ }
+});
