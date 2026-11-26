@@ -102,3 +102,117 @@ def test_login_plain_text_foreign_origin(client):
                           headers={'Origin': 'https://evil.example', 'Content-Type': 'text/plain'})
     assert response.status_code == 403
     assert 'set-cookie' not in response.headers
+
+
+@pytest.fixture(scope="module")
+def real_web_probe(tmp_path_factory):
+    """Exercise the production startup path, not TestClient or a replacement Config."""
+    import os
+    import re
+    import subprocess
+    import sys
+    import time
+    import httpx
+
+    root = tmp_path_factory.mktemp("web-process")
+    env = os.environ.copy()
+    for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "APPDATA", "LOCALAPPDATA"):
+        directory = root / name
+        directory.mkdir()
+        env[name] = str(directory)
+    env.pop("ATLAS_WEB_TOKEN", None)
+    script = r"""
+import atlas.secrets as secrets
+class FakeKeyring:
+    def __init__(self): self.values = {}
+    def get_password(self, service, name): return self.values.get((service, name))
+    def set_password(self, service, name, value): self.values[service, name] = value
+fake = FakeKeyring()
+secrets._keyring = lambda: fake
+from atlas.config import Settings
+from atlas.interfaces.web import run_web
+settings = Settings()
+settings.web.host = '127.0.0.1'
+settings.web.port = 0
+run_web(settings)
+"""
+    stdout, stderr = root / 'stdout', root / 'stderr'
+    with stdout.open('w', encoding='utf-8') as out, stderr.open('w', encoding='utf-8') as err:
+        process = subprocess.Popen([sys.executable, '-u', '-c', script], env=env, stdout=out, stderr=err)
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                match = re.search(r'Login: (http://127\.0\.0\.1:\d+)/#token=(\S+)', stdout.read_text(encoding='utf-8'))
+                if match:
+                    break
+                if process.poll() is not None:
+                    error = stderr.read_text(encoding='utf-8')
+                    if 'PermissionError: [Errno 1] Operation not permitted' in error and 'sock.bind' in error:
+                        pytest.skip('sandbox denies loopback socket binding')
+                    pytest.fail(error)
+                assert time.monotonic() < deadline, 'server did not print login URL'
+                time.sleep(.02)
+            origin, token = match.groups()
+            with httpx.Client(base_url=origin, timeout=2) as client:
+                while True:
+                    try:
+                        client.get('/')
+                        break
+                    except httpx.ConnectError:
+                        assert time.monotonic() < deadline, 'server did not start'
+                        time.sleep(.02)
+                statuses = {}
+                statuses['foreign_origin'] = client.post('/api/login', json={'token': token}, headers={'Origin': 'https://evil.example'}).status_code
+                statuses['same_origin'] = client.post('/api/login', json={'token': token}, headers={'Origin': origin}).status_code
+                client.cookies.clear()
+                statuses['query_token'] = client.get('/api/health', params={'token': token}).status_code
+                statuses['path_token'] = client.get('/api/' + token).status_code
+                statuses['wrong_path_token'] = client.get('/' + token).status_code
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+    return {'token': token, 'console': stdout.read_text(encoding='utf-8') + stderr.read_text(encoding='utf-8'), 'statuses': statuses}
+
+
+def test_real_server_console_redacts_token(real_web_probe):
+    token, console = real_web_probe['token'], real_web_probe['console']
+    lines = [line for line in console.splitlines() if token in line]
+    assert len(lines) == 1 and lines[0].startswith('Login: '), console
+    assert real_web_probe['statuses'] == {
+        'foreign_origin': 403, 'same_origin': 200, 'query_token': 401,
+        'path_token': 401, 'wrong_path_token': 404,
+    }
+
+
+def test_run_web_disables_access_logging(monkeypatch):
+    import logging
+    import socket
+    from types import SimpleNamespace
+    import uvicorn
+    from atlas.interfaces import web
+
+    class Socket:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def bind(self, address): assert address == ('127.0.0.1', 0)
+        def getsockname(self): return ('127.0.0.1', 12345)
+
+    configs = []
+    class Server:
+        def __init__(self, config): configs.append(config)
+        def run(self, sockets): pass
+
+    monkeypatch.setattr(web, 'build_app', lambda settings: SimpleNamespace(state=SimpleNamespace(auth=SimpleNamespace(token='secret'))))
+    monkeypatch.setattr(socket, 'socket', lambda *args: Socket())
+    monkeypatch.setattr(uvicorn, 'Server', Server)
+    settings = Settings()
+    settings.web.port = 0
+    web.run_web(settings)
+    assert len(configs) == 1 and configs[0].access_log is False
+    assert not logging.getLogger('uvicorn.access').handlers
+    assert logging.getLogger('uvicorn.access').propagate is False

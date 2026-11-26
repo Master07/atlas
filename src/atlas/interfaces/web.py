@@ -458,5 +458,5 @@ def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = 
         sock.bind((settings.web.host, settings.web.port))
         settings.web.port = sock.getsockname()[1]
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
-        server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port))
+        server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))
         server.run(sockets=[sock])
