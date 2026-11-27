@@ -123,7 +123,14 @@ Each entry: what happened, the lesson, and how to apply it next time.
     weaker scrubber, and logs printed to the console when no handler was set;
   - a harness check that had silently connected to nothing (an event stream opened before the server was up)
     passed vacuously;
-  - **assert that a check saw data**, not only that it found nothing bad.
+  - **assert that a check saw data**, not only that it found nothing bad;
+  - a harness ran the CLI with a synchronous spawn, which froze its own in-process fake model, so every CLI run
+    hung until it was killed and "passed" on empty output. Run child processes asynchronously when the same
+    process also serves them. A suite that took 40 minutes then took 13 seconds, and found three more real gaps:
+    the CLI never registered the cockpit token, Markdown markers split a token in raw text, and fixed-width
+    wrapped keys had letter-only tails;
+  - **check the PR state before pushing to its branch:** a harness PR had been merged meanwhile, so the new commit
+    landed on a merged branch and needed a follow-up PR.
 
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
