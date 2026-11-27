@@ -384,7 +384,8 @@ def run_telegram(settings: Settings) -> None:
     problem = validate_telegram(settings)
     if problem:
         raise RuntimeError(problem)
-    from ..providers.errors import install_log_redaction
+    from ..providers.errors import install_log_redaction, set_error_log
 
     install_log_redaction()
+    set_error_log(settings.state_dir / "errors.log")
     build_application(settings).run_polling()

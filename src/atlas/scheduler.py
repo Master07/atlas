@@ -286,6 +286,9 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
 
 
 def run_scheduler(settings: Settings) -> None:
+    from .providers.errors import set_error_log
+
+    set_error_log(settings.state_dir / "errors.log")
     scheduler = build_scheduler(settings)
     try:
         scheduler.start()

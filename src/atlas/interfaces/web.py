@@ -388,6 +388,9 @@ def run_web(
     on_listening: Callable[[int], None] | None = None,
 ) -> None:
     """Serve the cockpit. ``on_listening(port)`` fires only after the bind succeeds (F4)."""
+    from ..providers.errors import set_error_log
+
+    set_error_log(settings.state_dir / "errors.log")
     import errno
     import socket
     import uvicorn

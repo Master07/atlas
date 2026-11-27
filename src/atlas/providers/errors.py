@@ -43,19 +43,39 @@ _PROVIDER_INPUT_CAP = 64 * 1024
 GENERIC_ERROR_MESSAGE = "Something failed in Atlas. The details are in the log."
 
 
+_error_log_path = None
+
+
+def set_error_log(path) -> None:
+    """Where report_unexpected() writes: the state folder's errors.log, set by each entry
+    point (CLI, web, Telegram, scheduler). Unset, it uses Python logging instead."""
+    global _error_log_path
+    _error_log_path = path
+
+
+def mask_everything(text: str) -> str:
+    """Every rule at once, uncapped: what sanitize() masks (sensitive fields, key shapes)
+    plus what redact_secrets() masks (registered secrets across layout). For logs that
+    keep full detail, such as a traceback."""
+    if not text:
+        return text
+    return _mask_spans(text, _secret_spans(text) + displayed_secret_spans(text))
+
+
 def report_unexpected(exc: BaseException, where: str) -> str:
     """Log an unexpected error once, with an id, and return the plain message that names it.
 
-    The log line holds the id, the exception type, where it happened, and its text and
-    traceback, all sanitized (keys masked, length capped), so "the details are in the
-    log" is true and the user can match the two. The user only ever sees the id. The
-    same exception reported twice (the loop, then the runner) keeps its first id.
+    The log entry holds the id, the exception type, where it happened, and its text and
+    traceback, all masked by every rule (mask_everything), so "the details are in the
+    log" is true and the user can match the two. It goes to errors.log in the state
+    folder, never to the console: the user only ever sees the id. The same exception
+    reported twice (the loop, then the runner) keeps its first id.
     """
     existing = getattr(exc, "_atlas_error_message", None)
     if existing:
         return existing
-    import logging
     import secrets as _secrets
+    import time as _time
     import traceback
 
     error_id = _secrets.token_hex(4)
@@ -63,15 +83,24 @@ def report_unexpected(exc: BaseException, where: str) -> str:
         trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     except Exception:  # noqa: BLE001
         trace = ""
-    logging.getLogger("atlas").error(
-        "[error id %s] %s in %s: %s\n%s", error_id, type(exc).__name__, where,
-        sanitize(str(exc), limit=2000), redact_secrets(trace)[-8000:])
+    detail = mask_everything(str(exc))[:2000]
+    entry = (f"{_time.strftime('%Y-%m-%dT%H:%M:%S%z')} [error id {error_id}] "
+             f"{type(exc).__name__} in {where}: {detail}\n{mask_everything(trace)[-8000:]}")
+    if _error_log_path is not None:
+        from ..logs import append_log
+
+        append_log(_error_log_path, entry)
+    else:
+        import logging
+
+        logging.getLogger("atlas").error("%s", entry)
     message = f"Something failed in Atlas (error id {error_id}). The details are in the log."
     try:
         exc._atlas_error_message = message
     except Exception:  # noqa: BLE001 - some exceptions refuse attributes
         pass
     return message
+
 
 # ---------------------------------------------------------------------------
 # K1.1: the actually-configured credentials. Every secret Atlas resolves

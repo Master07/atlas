@@ -1415,6 +1415,13 @@ def main() -> None:
 
     _safe_console_streams()
     install_log_redaction()
+    try:
+        from atlas.providers.errors import set_error_log
+
+        # Unexpected errors are logged to the state folder, never printed with a traceback.
+        set_error_log(load_settings().state_dir / "errors.log")
+    except Exception:  # noqa: BLE001 - a broken config is reported by the command itself
+        pass
 
     # Live shell output: held back only while it could still be the start of a secret.
     set_stream_sink(StreamRedactor(lambda line: console.print(line, markup=False, highlight=False)))
