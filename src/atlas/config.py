@@ -45,11 +45,21 @@ def old_workspace_notice(workspace: Path) -> str | None:
     )
 
 
+def _is_atlas_checkout(folder: Path) -> bool:
+    """True when ``folder`` is an Atlas source checkout (it has the package and pyproject)."""
+    try:
+        return (folder / "pyproject.toml").is_file() and (folder / "src" / "atlas").is_dir()
+    except OSError:
+        return False
+
+
 def _default_workspace() -> Path:
-    # ~/CommandCode/atlas/workspace (pre-P1 installs) wins when it exists; else the
-    # platform default, which is never inside the deny list. Not created here.
+    # ~/CommandCode/atlas/workspace (pre-P1 installs) wins when it exists, unless
+    # ~/CommandCode/atlas is the Atlas repo itself: its workspace/ holds tracked
+    # templates, so it always exists, and notes and logs would land in the repo.
+    # Else the platform default, which is never inside the deny list. Not created here.
     legacy = Path.home() / "CommandCode" / "atlas" / "workspace"
-    if legacy.exists():
+    if legacy.exists() and not _is_atlas_checkout(legacy.parent):
         return legacy
     workspace = platform.current().workspace_dir()
     notice = old_workspace_notice(workspace)

@@ -185,6 +185,23 @@ def test_commandcode_legacy_workspace_still_wins(
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
+def test_source_checkout_workspace_does_not_win(
+    tmp_path: Path, monkeypatch, platform: str
+) -> None:
+    # ~/CommandCode/atlas can be the Atlas repo itself. Its workspace/ holds tracked
+    # templates, so it always exists; using it would write the user's notes and logs
+    # into the repo. The platform default wins instead.
+    home = _home(tmp_path, monkeypatch, platform)
+    checkout = home / "CommandCode" / "atlas"
+    (checkout / "workspace").mkdir(parents=True)
+    (checkout / "src" / "atlas").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text('[project]\nname = "atlas"\n', encoding="utf-8")
+    workspace = Settings().workspace
+    assert workspace != checkout / "workspace"
+    assert checkout not in workspace.parents
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
 def test_explicit_workspace_in_config_is_used_as_is(
     tmp_path: Path, monkeypatch, platform: str
 ) -> None:

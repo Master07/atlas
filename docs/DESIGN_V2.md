@@ -134,8 +134,9 @@ def normpath(p: str | Path) -> Path:
   | macOS | `~/Atlas/workspace` |
   | Linux | `$XDG_DATA_HOME/atlas/workspace` (default `~/.local/share/atlas/workspace`) |
 
-  An existing `~/CommandCode/atlas/workspace` (pre-P1) still wins, and an explicit `workspace = …` is used
-  as is. Before this, the default was `<platformdirs.user_data_dir("atlas")>/workspace`, which on Windows
+  An existing `~/CommandCode/atlas/workspace` (pre-P1) still wins, unless `~/CommandCode/atlas` is an Atlas
+  source checkout: its `workspace/` holds tracked templates, so notes and logs would land in the repo. An
+  explicit `workspace = …` is used as is. Before this, the default was `<platformdirs.user_data_dir("atlas")>/workspace`, which on Windows
   and macOS is inside the denied config/state dir. If that old folder still holds files, Atlas prints a
   one-line notice (once per process, and in `atlas doctor`) and does not move anything.
   See `docs/reviews/P1_DEFAULT_WORKSPACE_PROPOSAL.md`.
