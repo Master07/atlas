@@ -102,6 +102,29 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** write a short "secrets and untrusted text" design note before building any feature that shows
   external text, and add a black-box leak suite to the harness at the same time.
 
+### 2.1a What the structural fix looked like, in the end
+- **What happened:** the final review, of the whole range, found the gaps that mattered more than any display edge
+  case:
+  - successful tool output (and shell commands inheriting the environment) handed keys to the model;
+  - stored history and memory notes kept them;
+  - each output boundary had its own, weaker matcher.
+- **What fixed it:**
+  - mask the conversation at the provider boundary (every caller), and storage at write time;
+  - strip the product's own secrets from child-process environments;
+  - one shared layout-aware matcher for every output;
+  - a cache, so re-sending a conversation each turn costs only its new messages;
+  - error ids, with masked details in a log file.
+
+  Most of it was a few dozen lines once the boundaries were clear.
+- **Lesson:** ask "what does the model see, what gets stored, what do child processes inherit?" first. Those are
+  the boundaries that carry real risk. The display ones come after.
+- **Also:**
+  - a real-process sweep caught two of the lead's own regressions in this round: a traceback logged with the
+    weaker scrubber, and logs printed to the console when no handler was set;
+  - a harness check that had silently connected to nothing (an event stream opened before the server was up)
+    passed vacuously;
+  - **assert that a check saw data**, not only that it found nothing bad.
+
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
   the finished terminal text missed secrets that layout had split. Re-rendering on a private console lost the
