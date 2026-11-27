@@ -1,3 +1,4 @@
+from ..providers.errors import redact_payload
 """Thread-safe bounded event fanout and replay."""
 from collections import deque
 import threading
@@ -13,6 +14,7 @@ class EventBus:
         self.subscribers = {}
 
     def publish(self, kind, data, session_id=None):
+        data = redact_payload(data)
         with self.lock:
             self.sequence += 1
             event = {'id': self.sequence, 'kind': kind, 'session_id': session_id, 'data': data}

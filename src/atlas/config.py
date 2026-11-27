@@ -161,7 +161,10 @@ class SurfacesConfig(BaseModel):
 class Settings(BaseModel):
     provider: str = "ollama"
     model: str = "llama3.1"
-    temperature: float = 0.2
+    # Unset by default (F2): every provider accepts a request with no
+    # temperature, but GPT-5/o-series and similar reasoning models reject any
+    # value other than their own default. Set a number to send it.
+    temperature: float | None = None
     max_turns: int = 12
     workspace: Path = Field(default_factory=_default_workspace)
     state_dir: Path = Field(default_factory=default_state_dir)

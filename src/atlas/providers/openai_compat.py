@@ -1,10 +1,24 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
+from .errors import (
+    redact_messages,
+    ModelError,
+    build_message,
+    category_for_status,
+    extract_error_fields,
+    extract_message,
+    mark_temperature_unsupported,
+    sanitize,
+    register_model_name,
+    temperature_rejected,
+    temperature_unsupported,
+)
 
 
 class OpenAICompatClient:
@@ -19,17 +33,25 @@ class OpenAICompatClient:
         model: str,
         base_url: str,
         api_key: str = "",
-        temperature: float = 0.2,
+        temperature: float | None = None,
         timeout: float = 120.0,
         client: httpx.Client | None = None,
+        key_hint: str | None = None,
+        unreachable_hint: str | None = None,
     ) -> None:
+        self.kind = "openai"
         self.model = model
+        register_model_name(model)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self._client = client or httpx.Client(timeout=timeout)
         self._headers = {"Content-Type": "application/json"}
         if api_key:
             self._headers["Authorization"] = f"Bearer {api_key}"
+        # Used only to build a plain-language message (F1): which secret to
+        # point at, and what to suggest when the provider can't be reached.
+        self._key_hint = key_hint
+        self._unreachable_hint = unreachable_hint
 
     def _wire_messages(self, messages: list[dict]) -> list[dict]:
         out: list[dict] = []
@@ -65,12 +87,14 @@ class OpenAICompatClient:
                 out.append({"role": role, "content": m.get("content") or ""})
         return out
 
-    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+    def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
         payload: dict = {
             "model": self.model,
-            "messages": self._wire_messages(messages),
-            "temperature": self.temperature,
+            # Every caller (agent, skills, memory, triage): no registered secret goes out.
+            "messages": self._wire_messages(redact_messages(messages)),
         }
+        if include_temperature and self.temperature is not None:
+            payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = [
                 {
@@ -83,13 +107,84 @@ class OpenAICompatClient:
                 }
                 for t in tools
             ]
+        return payload
 
-        resp = self._client.post(
-            f"{self.base_url}/chat/completions", json=payload, headers=self._headers
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        message = data["choices"][0]["message"]
+    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+        # F2: once this provider+model has rejected temperature, never send
+        # it again for the rest of the process.
+        include_temperature = not temperature_unsupported(self.kind, self.base_url, self.model)
+        payload = self._payload(messages, tools, include_temperature)
+        try:
+            return self._send(payload)
+        except ModelError as exc:
+            if include_temperature and self.temperature is not None and exc.retry_without_temperature:
+                # K7: only the caller that actually flips the flag warns;
+                # concurrent callers still retry (each needs its own
+                # response) but silently.
+                if mark_temperature_unsupported(self.kind, self.base_url, self.model):
+                    print(
+                        f"atlas: {self.model} rejected the temperature setting; retrying without it",
+                        file=sys.stderr,
+                    )
+                return self._send(self._payload(messages, tools, include_temperature=False))
+            raise
+
+    def _send(self, payload: dict) -> LLMResponse:
+        try:
+            resp = self._client.post(
+                f"{self.base_url}/chat/completions", json=payload, headers=self._headers
+            )
+        except httpx.TimeoutException:
+            # K2: never chain the raw transport exception into anything
+            # that might be displayed or logged (`from None`).
+            raise ModelError(
+                "unreachable",
+                build_message("unreachable", "the request timed out", unreachable_hint=self._unreachable_hint),
+            ) from None
+        except httpx.HTTPError as exc:
+            raise ModelError(
+                "unreachable",
+                build_message("unreachable", sanitize(str(exc)), unreachable_hint=self._unreachable_hint),
+            ) from None
+
+        if resp.status_code >= 400:
+            category = category_for_status(resp.status_code)
+            detail = extract_message(resp)
+            fields = extract_error_fields(resp)
+            raise ModelError(
+                category,
+                build_message(
+                    category,
+                    detail,
+                    status=resp.status_code,
+                    key_hint=self._key_hint,
+                    unreachable_hint=self._unreachable_hint,
+                ),
+                detail=sanitize(detail),
+                status=resp.status_code,
+                retry_without_temperature=temperature_rejected(
+                    resp.status_code, detail, fields.get("param"), fields.get("code")
+                ),
+            )
+
+        # K6: a 200 with an empty or non-JSON body must not crash with a raw
+        # JSONDecodeError — turn it into a sanitized, categorized error.
+        try:
+            data = resp.json()
+        except ValueError:
+            raise ModelError(
+                "provider_error",
+                build_message("provider_error", "", status=resp.status_code),
+                status=resp.status_code,
+            ) from None
+        try:
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise ModelError(
+                "provider_error",
+                build_message("provider_error", "", status=resp.status_code),
+                status=resp.status_code,
+            ) from None
 
         calls: list[ToolCall] = []
         for tc in message.get("tool_calls") or []:

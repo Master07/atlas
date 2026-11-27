@@ -18,3 +18,6 @@ workspace/sessions.db
 
 # Cockpit UI (web/): dependencies are installed locally; built assets live in src/atlas/interfaces/web_ui/
 web/node_modules/
+
+# Local browser failure traces
+test-results/

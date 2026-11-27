@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..providers.errors import sanitize
 
 import shutil
 from dataclasses import dataclass, field
@@ -81,6 +82,6 @@ def invoke(tool_obj: Tool, args: dict[str, Any]) -> str:
     try:
         return tool_obj.func(**args)
     except TypeError as exc:
-        return f"ERROR invalid arguments for {tool_obj.name}: {exc}"
+        return f"ERROR invalid arguments for {tool_obj.name}: {sanitize(str(exc))}"
     except Exception as exc:  # noqa: BLE001 - surfaced to the model so it can recover
-        return f"ERROR {type(exc).__name__}: {exc}"
+        return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"

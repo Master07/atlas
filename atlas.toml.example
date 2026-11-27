@@ -5,7 +5,10 @@
 
 provider = "ollama"        # ollama | openai | grok | gemini | anthropic | lmstudio
 model = "llama3.1"
-temperature = 0.2
+# temperature is unset by default: Atlas sends none, which every provider
+# accepts. Set a number (e.g. 0.2) to send it — but GPT-5/o-series and similar
+# reasoning models only accept their own default, and reject anything else.
+# temperature = 0.2
 max_turns = 12
 # Append a short note about each CLI session to workspace/memory/YYYY-MM-DD.md.
 memory_autolog = true

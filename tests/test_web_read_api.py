@@ -8,6 +8,12 @@ def test_policy_no_secrets_and_fieldtest_boundary(client, monkeypatch, tmp_path)
     assert r.status_code == 200
     assert 'PLANTED-PROVIDER-SECRET' not in r.text and 'test-secret' not in r.text
     assert 'protected_paths' in r.json() and 'config_file' in r.json()
+    from atlas.secrets import _known_secret_names
+    settings = client.app.state.auth.settings
+    sources = r.json()['secrets']
+    assert list(sources) == _known_secret_names(settings)
+    assert sources['OPENAI_API_KEY'] == 'env'
+    assert set(sources.values()) <= {'keyring', 'env', 'unset'}
     assert client.get('/api/fieldtest/summary', params={'dir':'/etc'}).status_code == 400
 
 

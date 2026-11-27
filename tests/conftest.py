@@ -34,3 +34,15 @@ def _isolated_home(monkeypatch, tmp_path):
         path = tmp_path / ".atlas-test-env" / name
         path.mkdir(parents=True)
         monkeypatch.setenv(name, str(path))
+
+
+
+@pytest.fixture(autouse=True)
+def _fresh_registered_secrets():
+    """Registered secrets are process-wide; a value one test registers must not mask
+    another test's output."""
+    from atlas.providers.errors import reset_known_secrets
+
+    reset_known_secrets()
+    yield
+    reset_known_secrets()

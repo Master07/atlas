@@ -10,11 +10,16 @@ import { timeline } from './timeline';
 import type { Approval, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
-export function App() {
-  const [auth, setAuth] = useState(true);
+export const loginFailure = "That login link didn't work. Paste the token from your latest login URL.";
+export function App({ loginError = false }: { loginError?: boolean }) {
+  const [auth, setAuth] = useState(!loginError);
+  const [fragmentError, setFragmentError] = useState(loginError);
   const credentialVersion = useRef(0);
   useEffect(() => {
-    const unauthorized = () => { credentialVersion.current++; setAuth(false); };
+    const unauthorized = (event: Event) => {
+      if ((event as CustomEvent).detail?.path !== 'login') credentialVersion.current++;
+      setAuth(false);
+    };
     const credential = () => {
       if (!new URLSearchParams(location.hash.slice(1)).has('token')) {
         return;
@@ -22,10 +27,14 @@ export function App() {
       const login = consumeFragment();
       const version = ++credentialVersion.current;
       setAuth(false);
+      setFragmentError(false);
       void login.then(() => {
         if (version === credentialVersion.current) setAuth(true);
       }).catch(() => {
-        if (version === credentialVersion.current) setAuth(false);
+        if (version === credentialVersion.current) {
+          setFragmentError(true);
+          setAuth(false);
+        }
       });
     };
     window.addEventListener('atlas:unauthorized', unauthorized);
@@ -37,7 +46,10 @@ export function App() {
       window.removeEventListener('popstate', credential);
     };
   }, []);
-  return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login onLogin={() => setAuth(true)} />;
+  return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login
+    initialError={fragmentError ? loginFailure : ''}
+    onLogin={() => setAuth(true)}
+  />;
 }
 function Cockpit({
   onUnauthorized
@@ -184,6 +196,14 @@ function Cockpit({
     ...settled.filter(a => !pending.some(p => p.id === a.id)),
     ...live.completed.filter(a => !pending.some(p => p.id === a.id) && !settled.some(p => p.id === a.id))
   ];
+  const approvalCard = (a: Approval) => <ApprovalCard
+    key={a.id}
+    approval={a}
+    decision={live.decisions[a.id] || a.decision as string | undefined}
+    decide={decide}
+  />;
+  const callApprovals = (callId: string) => chatApprovals
+    .filter(a => a.session_id === sid && a.call_id === callId).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);
@@ -211,12 +231,14 @@ function Cockpit({
         </a>)}
       </nav>
       <h3>Recent sessions</h3>
-      {sessions.slice(0, 8).map(s => <a
+      <div class="recent-list" aria-label="Recent sessions">
+      {sessions.map(s => <a
         class="recent"
         href={'#chat/' + s.id}
       >
         {s.title || 'New session'}
       </a>)}
+      </div>
       <footer>
         <button onClick={() => api.logout().then(onUnauthorized).catch(fail)}>Log out</button>
       </footer>
@@ -261,14 +283,15 @@ function Cockpit({
                 key={e.id}
                 message={e.data as unknown as Message}
                 results={messages}
+                afterTool={callApprovals}
               />;
             }
             if (e.kind === 'tool_start') {
               const t = live.tools[sid]?.find(t => t.call_id === e.data.call_id);
-              return t && <ToolChip
-                key={e.id}
-                tool={t}
-              />;
+              return <div key={e.id} class="tool-call">
+                {t && <ToolChip tool={t} />}
+                {callApprovals(String(e.data.call_id))}
+              </div>;
             }
             if (e.kind === 'skill_start' || e.kind === 'skill_end') {
               return <p
@@ -278,18 +301,24 @@ function Cockpit({
                 {e.kind === 'skill_start' ? 'Started' : 'Finished'} skill · {text(e.data.name)}
               </p>;
             }
+            if (e.kind === 'error') {
+              return <div
+                key={e.id}
+                role="alert"
+                class="message error"
+              >
+                <b>Atlas</b>
+                <p>
+                  {text(e.data.error)}
+                </p>
+              </div>;
+            }
             return null;
           })}
-          {chatApprovals.filter(a => a.session_id === sid).map(a => <ApprovalCard
-            key={a.id}
-            approval={a}
-            decision={live.decisions[a.id] || a.decision as string | undefined}
-            decide={decide}
-          />)}
-          {live.errors[sid] && <p
-            role="alert"
-            class="error"
-          >Run failed: {live.errors[sid]}. Try again.</p>}
+          {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
+            e.kind === 'tool_start' ? e.data.call_id === a.call_id :
+              (e.data as unknown as Message).tool_calls?.some(t => t.id === a.call_id)
+          )).map(approvalCard)}
         </div> : <SecondaryScreen
           view={view}
           queues={{...queues, live: pending}}
@@ -377,12 +406,14 @@ function Cockpit({
   </div>;
 }
 export function Login({
-  onLogin
+  onLogin, initialError = ''
 }: {
+  initialError?: string;
   onLogin: () => void;
 }) {
   const [token, setToken] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
+  useEffect(() => setError(initialError), [initialError]);
   return <main class="login">
     <h1>Atlas</h1>
     <p>Paste the token from your Atlas login URL.</p>
@@ -394,7 +425,7 @@ export function Login({
         await api.login(value);
         onLogin();
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'Login failed');
+        setError(loginFailure);
       }
     }}>
       <label for="token">Login token</label>

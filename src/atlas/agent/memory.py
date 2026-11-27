@@ -41,5 +41,7 @@ def append_note(workspace: Path, text: str) -> Path:
     memory_dir.mkdir(parents=True, exist_ok=True)
     path = memory_dir / f"{date.today().isoformat()}.md"
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(text.rstrip() + "\n")
+        from ..providers.errors import redact_secrets
+
+        fh.write(redact_secrets(text).rstrip() + "\n")
     return path

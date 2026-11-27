@@ -85,6 +85,9 @@ def _visible_text(page) -> str:
     risk="confirm",
 )
 def browser_open(url: str) -> str:
+    from .paths import http_url_error
+    if error := http_url_error(url):
+        return error
     page = _ensure_page()
     page.goto(url, wait_until="domcontentloaded")
     problem = _check_navigation(page.url)

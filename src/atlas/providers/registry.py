@@ -13,6 +13,13 @@ class ProviderError(RuntimeError):
     pass
 
 
+# F1: when a local provider can't be reached, tell the user how to start it
+# instead of a generic "check your network" hint.
+_LOCAL_START_HINT: dict[str, str] = {
+    "ollama": "Start Ollama (`ollama serve`), then try again.",
+    "lmstudio": "Start LM Studio's local server, then try again.",
+}
+
 PROVIDERS: dict[str, dict] = {
     "ollama": {
         "base_url": "http://localhost:11434/v1",
@@ -52,7 +59,7 @@ PROVIDERS: dict[str, dict] = {
 def build_client(
     provider: str,
     model: str,
-    temperature: float = 0.2,
+    temperature: float | None = None,
     client: httpx.Client | None = None,
 ) -> LLMClient:
     if provider not in PROVIDERS:
@@ -77,6 +84,7 @@ def build_client(
             base_url=spec["base_url"],
             temperature=temperature,
             client=client,
+            key_hint=spec.get("api_key_env"),
         )
     return OpenAICompatClient(
         model=model,
@@ -84,4 +92,6 @@ def build_client(
         api_key=api_key,
         temperature=temperature,
         client=client,
+        key_hint=spec.get("api_key_env"),
+        unreachable_hint=_LOCAL_START_HINT.get(provider),
     )

@@ -1,25 +1,28 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Approval, Message, ToolEvent } from './types';
 import { Markdown } from './Markdown';
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 export function MessageView({
   message,
-  results = []
+  results = [],
+  afterTool = () => null
 }: {
   message: Message;
   results?: Message[];
+  afterTool?: (callId: string) => ComponentChildren;
 }) {
   return <article class={'message ' + message.role}>
     <b>
       {message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Atlas' : message.role}
     </b>
     <Markdown text={message.text} />
-    {message.tool_calls?.map(t => <ToolChip tool={{
+    {message.tool_calls?.map(t => <div key={t.id}><ToolChip tool={{
       call_id: t.id,
       tool: t.tool,
       args: t.args,
       output: results.find(m => m.call_id === t.id)?.text
-    }} />)}
+    }} />{afterTool(t.id)}</div>)}
   </article>;
 }
 export function ToolChip({

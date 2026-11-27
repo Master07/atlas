@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .providers.errors import redact_secrets
 
 import hashlib
 import json
@@ -45,13 +46,14 @@ class Confirmation:
     tainted_args: list[str] = field(default_factory=list)
     query_has_tainted_text: bool = False
     approval_decision: str | None = None
+    call_id: str | None = None
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
     """Render a confirmation as text: tool, then each arg, then the reason."""
     lines = [confirmation.tool]
     for key, value in confirmation.args.items():
-        text = str(value)
+        text = redact_secrets(str(value))
         if len(text) > 300:
             text = text[:300] + "…"
         lines.append(f"  {key}: {text}")
@@ -60,7 +62,7 @@ def format_confirmation(confirmation: Confirmation) -> str:
     if confirmation.preview:
         lines.append("preview:")
         lines.append(confirmation.preview)
-    return "\n".join(lines)
+    return redact_secrets("\n".join(lines))
 
 
 def _grantable(confirmation: Confirmation) -> bool:
@@ -198,7 +200,7 @@ class ApprovalBroker:
 
     def payload(self, a):
         c = a.confirmation
-        return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args,
+        return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args, call_id=c.call_id,
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
@@ -212,9 +214,12 @@ class ApprovalBroker:
     def _log(self, surface: str, confirmation: Confirmation, decision: str) -> None:
         if self.log_path is None:
             return
+        from .providers.errors import redact_values
+
+        # Redact the record itself, keys included, before serialising (see audit.write).
         append_log(
             self.log_path,
-            json.dumps(
+            json.dumps(redact_values(
                 {
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "surface": surface,
@@ -223,6 +228,6 @@ class ApprovalBroker:
                     "args": _redact_args(confirmation.args),
                     "args_hash": _args_hash(confirmation.args),
                 }
-            ),
+            )),
             self.max_log_bytes,
         )
