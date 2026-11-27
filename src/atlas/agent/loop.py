@@ -548,10 +548,9 @@ class Agent:
             raise
         except Exception as exc:
             # Anything else unexpected (K2): the user never sees the
-            # exception's own text — it might embed request/response
-            # content — only a fixed, categorical message. Only the
-            # exception's *type* (never its text) goes to stderr, for the
-            # log: simplest way to guarantee nothing from it can leak.
+            # exception's own text (it might embed request/response
+            # content), only a plain message with an error id. The masked
+            # details go to errors.log (report_unexpected).
             self._emit("error", error=report_unexpected(exc, "agent loop"), category="provider_error")
             raise
         finally:

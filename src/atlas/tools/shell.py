@@ -32,13 +32,16 @@ def _child_env() -> dict[str, str]:
     to the model. Other variables, including the user's own tokens for other tools
     (GITHUB_TOKEN for `gh`), are kept.
     """
-    from ..providers.errors import redact_secrets
+    from ..providers.errors import _known_secret_snapshot
     from ..providers.registry import PROVIDERS
 
     names = {spec["api_key_env"] for spec in PROVIDERS.values() if spec.get("api_key_env")}
     names |= {"ATLAS_WEB_TOKEN", "TELEGRAM_BOT_TOKEN"}
+    # Registered values only, not key *shapes*: another tool's token (GITHUB_TOKEN, ghp_…)
+    # isn't Atlas's to withhold.
+    secrets_ = [s for s in _known_secret_snapshot() if len(s) >= 8]
     return {k: v for k, v in os.environ.items()
-            if k not in names and redact_secrets(v) == v}
+            if k not in names and not any(s in v for s in secrets_)}
 
 
 @tool(

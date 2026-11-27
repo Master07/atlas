@@ -277,3 +277,43 @@ def test_unexpected_error_has_an_id_that_matches_the_log(tmp_path):
     log = stream.getvalue()
     assert match.group(1) in log and "RuntimeError" in log and "boom" in log
     _no_window(reply + log)
+
+
+# --- Final review: titles, other tools' tokens, error-log permissions, cache size --------
+
+def test_session_title_never_stores_a_registered_secret(tmp_path):
+    store = SessionStore(tmp_path / "s.db")
+    sid = store.new()
+    store.save(sid, [{"role": "system", "content": "s"}, {"role": "user", "content": f"use {KEY} please"}])
+    titles = [row["title"] for row in store.list()]
+    assert titles and "use " in titles[0]
+    _no_window(" ".join(titles))
+
+
+def test_shell_keeps_other_tools_tokens(monkeypatch, tmp_path):
+    from atlas.tools.shell import _child_env
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + "a1" * 18)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-" + "q" * 40)
+    env = _child_env()
+    assert env.get("GITHUB_TOKEN") == "ghp_" + "a1" * 18
+    assert "OPENAI_API_KEY" not in env
+
+
+def test_error_log_is_private(tmp_path):
+    from atlas.providers.errors import report_unexpected, set_error_log
+    path = tmp_path / "state" / "errors.log"
+    set_error_log(path)
+    try:
+        report_unexpected(RuntimeError("x"), "test")
+    finally:
+        set_error_log(None)
+    assert path.exists() and (path.stat().st_mode & 0o077) == 0
+
+
+def test_large_texts_are_not_cached():
+    from atlas.providers import errors
+    errors._redact_cached.cache_clear()
+    redact_secrets("x" * 200_000)
+    assert errors._redact_cached.cache_info().currsize == 0
+    redact_secrets("short text")
+    assert errors._redact_cached.cache_info().currsize == 1

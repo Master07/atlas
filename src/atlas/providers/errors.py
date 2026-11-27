@@ -90,6 +90,12 @@ def report_unexpected(exc: BaseException, where: str) -> str:
         from ..logs import append_log
 
         append_log(_error_log_path, entry)
+        try:
+            import os as _os
+
+            _os.chmod(_error_log_path, 0o600)  # it holds masked tracebacks: owner only
+        except OSError:
+            pass
     else:
         import logging
 
@@ -409,8 +415,8 @@ def redact_secrets(text: str) -> str:
     re-sent to the model every turn, and its earlier messages haven't changed."""
     if not isinstance(text, str) or not text:
         return text
-    if len(text) > 1_000_000:
-        return _redact_secrets_uncached(text)
+    if len(text) > 65_536:
+        return _redact_secrets_uncached(text)  # only small texts are cached (bounded memory)
     return _redact_cached(text, _secrets_version)
 
 
