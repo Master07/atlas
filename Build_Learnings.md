@@ -186,6 +186,28 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **What happened:** the banner crashed on cp1252 consoles (`UnicodeEncodeError`).
 - **Apply:** set `errors="replace"` on non-UTF-8 console streams at startup, and test with an ASCII-only stream.
 
+### 3.4 Windows CI fails on what macOS and Linux never exercise
+- **What happened:** after a merge-ready PR passed every local check, Windows CI failed 5 tests, all in the tests,
+  not in the product:
+  - a test read a source file with `read_text()`, which on Windows decodes as cp1252, and the file had a curly
+    quote;
+  - a test checked owner-only POSIX permission bits, which Windows doesn't have (it uses ACLs);
+  - Rich assumes a legacy Windows console under test and drops hyperlinks, so a hyperlink test saw none;
+  - speed tests with a 0.2 s budget for 200 KB ran at 0.21–0.27 s: Windows CPU time ticks every 15.6 ms, and the
+    runner is about 3× slower than a laptop. Time still grew linearly.
+
+  It took two pushes, because the first only fixed the CPU-time budget, and the wall-clock check right beside it
+  failed next.
+- **Apply:**
+  - always pass `encoding="utf-8"` when reading or writing text, tests included;
+  - gate POSIX-only assertions (file modes, signals) on the platform, and say why in the test;
+  - pin terminal behaviour in rendering tests (`legacy_windows=False`, `force_terminal`, colour system);
+  - for speed tests, make the growth ratio the main guard, and set absolute budgets from the slowest CI runner,
+    well below the real failure cases (here, seconds);
+  - when one check fails on a slow platform, fix every check of the same kind at once, not just the one that
+    failed;
+  - run the Windows emulation and compare by test name before the PR, and still expect real Windows CI to find more.
+
 ---
 
 ## 4. Shell and policy engineering
@@ -218,6 +240,7 @@ Each entry: what happened, the lesson, and how to apply it next time.
 ## Open items to turn into harness pieces later
 - A **"secrets and untrusted text" design checklist** for briefs (section 2.1).
 - The **black-box secret-leak suite** (planted formats, every output, the model's requests), as a template.
+- **A cross-platform test checklist** (section 3.4): encodings, POSIX-only checks, terminal emulation, speed budgets.
 - **Builder brief boilerplate:** isolation rules, per-item patches, failing test first against the old commit,
   validation commands with summary lines.
 - **Reviewer brief boilerplate:** the commit range, what has been verified, reproduced findings only, and
