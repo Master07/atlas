@@ -10,8 +10,10 @@ export function SkillBody({
   body: string;
   steps: Data[] | null;
 }) {
+  const header = /^(?:\uFEFF)?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(body)?.[0] || '';
   return <>
-    <Markdown text={body} />
+    {header && <pre class="wrapped skill-frontmatter">{header}</pre>}
+    <Markdown text={body.slice(header.length)} />
     {steps && <section>
       <h3>Dry run: nothing was executed</h3>
       {steps.length === 0 && <p>No steps.</p>}

@@ -25,6 +25,11 @@ class WebAuth:
         with self.lock:
             self.token = secrets.token_urlsafe(32)
             self.sessions.clear()
+            # K1.1: remembered even when it never touches the keyring, so the
+            # sanitizer can still redact it if it ever leaks into provider
+            # text or an error message.
+            from ..providers.errors import register_secret
+            register_secret(self.token)
             try:
                 set_secret(self.settings.web.token_env, self.token)
             except Exception:

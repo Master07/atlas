@@ -1,10 +1,11 @@
 from __future__ import annotations
+from ..providers.errors import redact_secrets, redact_payload
 
 import asyncio
 import json
 import queue
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from .events import EventBus
 
 from starlette.requests import Request
@@ -18,6 +19,7 @@ from ..agent.session import SessionStore
 from ..approvals import ApprovalBroker
 from ..config import Settings
 from ..providers import build_client
+from ..providers.errors import report_unexpected
 from ..tools import all_tools
 
 
@@ -31,6 +33,55 @@ class ApprovalBody(BaseModel):
 
 WEB_UI = Path(__file__).with_name("web_ui")
 
+
+
+class RedactJSONResponses:
+    """ASGI middleware: redact secrets in every JSON response body before it leaves.
+
+    One boundary for all routes and error handlers (job instructions in /api/jobs and
+    /api/health, a skill name echoed in a 404, …), so a new route can't forget it.
+    Streams (SSE) and other content types pass through untouched; the event stream is
+    redacted where events are published.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        start = None
+        chunks: list[bytes] = []
+
+        async def wrapped(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                headers = dict((k.lower(), v) for k, v in message.get("headers", []))
+                if headers.get(b"content-type", b"").startswith(b"application/json"):
+                    start = message
+                    return
+                return await send(message)
+            if message["type"] == "http.response.body" and start is not None:
+                chunks.append(message.get("body", b""))
+                if message.get("more_body"):
+                    return
+                body = b"".join(chunks)
+                try:
+                    import json
+
+                    from ..providers.errors import redact_values
+
+                    body = json.dumps(redact_values(json.loads(body)), separators=(",", ":"),
+                                      ensure_ascii=False).encode("utf-8")
+                except ValueError:
+                    pass  # not valid JSON after all: leave it as it is
+                headers = [(k, v) for k, v in start.get("headers", []) if k.lower() != b"content-length"]
+                headers.append((b"content-length", str(len(body)).encode()))
+                await send({**start, "headers": headers})
+                return await send({"type": "http.response.body", "body": body})
+            return await send(message)
+
+        return await self.app(scope, receive, wrapped)
 
 def _default_runner(settings: Settings, session_id: str | None = None) -> AgentRunner:
     client = build_client(settings.provider, settings.model, temperature=settings.temperature)
@@ -75,6 +126,8 @@ def build_app(
         return JSONResponse({"detail": "invalid request"}, status_code=422)
     app.state.auth = auth
     app.add_middleware(WebGuard, auth=auth)
+    # Outermost: every JSON response body, from any route or error handler, is redacted.
+    app.add_middleware(RedactJSONResponses)
     app.state.broker = broker
     bus = EventBus()
     app.state.bus = bus
@@ -118,13 +171,20 @@ def build_app(
     async def busy(request, exc):
         return JSONResponse({"detail": "session busy"}, status_code=409)
 
+    @app.exception_handler(Exception)
+    async def unhandled(request, exc):
+        # K2: every place text leaves Atlas is sanitized/categorical — an
+        # unexpected exception reaching a route handler must never return
+        # its own text (it might embed request/response content).
+        return JSONResponse({"detail": report_unexpected(exc, request.url.path)}, status_code=500)
+
     @app.post("/api/sessions")
     def create_session():
         return {"id": store.new()}
 
     @app.get("/api/sessions")
     def list_sessions(limit: int = 50, offset: int = 0):
-        return {"sessions": store.list(limit, offset)}
+        return redact_payload({"sessions": store.list(limit, offset)})
 
     @app.get("/api/sessions/{sid}")
     def get_session(sid: str):
@@ -141,7 +201,7 @@ def build_app(
             messages.append(display)
         with manager.lock:
             running = bool(manager.runners.get(sid, {}).get("busy"))
-        return {"id": sid, "messages": messages, "running": running}
+        return redact_payload({"id": sid, "messages": messages, "running": running})
 
     @app.delete("/api/sessions/{sid}", status_code=204)
     def delete_session(sid: str):
@@ -262,8 +322,8 @@ def build_app(
         from ..memory_maintenance import MEMORY_PROPOSAL_KIND
         pending = job_approvals.list_pending(settings)
         live = broker.list_pending()
-        return {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
-                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
+        return redact_payload({"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live})
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
@@ -294,7 +354,7 @@ def build_app(
             reply = execute(selected, default_id, body.instruction)
         finally:
             manager.release(default_id)
-        return {"reply": reply}
+        return {"reply": redact_secrets(reply)}
 
     @app.post("/api/reset")
     def reset() -> dict:
@@ -317,7 +377,24 @@ def build_app(
     return app
 
 
-def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = False) -> None:
+class WebPortInUse(RuntimeError):
+    """`atlas web` could not bind its port: something else is already listening there (F3)."""
+
+
+def run_web(
+    settings: Settings,
+    print_login: bool = False,
+    rotate_token: bool = False,
+    on_listening: Callable[[int], None] | None = None,
+) -> None:
+    """Serve the cockpit. ``on_listening(port)`` fires only after the bind succeeds (F4)."""
+    from ..providers.errors import set_error_log
+
+    set_error_log(settings.state_dir / "errors.log")
+    from ..secrets import register_known_secrets
+
+    register_known_secrets(settings)
+    import errno
     import socket
     import uvicorn
 
@@ -328,9 +405,24 @@ def run_web(settings: Settings, print_login: bool = False, rotate_token: bool = 
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
         return
     family = socket.AF_INET6 if ':' in settings.web.host else socket.AF_INET
-    with socket.socket(family) as sock:
+    sock = socket.socket(family)
+    try:
         sock.bind((settings.web.host, settings.web.port))
+    except OSError as exc:
+        sock.close()
+        if exc.errno == errno.EADDRINUSE:
+            raise WebPortInUse(
+                f"Port {settings.web.port} is already in use. Is another `atlas web` running? "
+                f"Stop it, or start this one with `--port {settings.web.port + 1}`."
+            ) from exc
+        raise
+    with sock:
         settings.web.port = sock.getsockname()[1]
         print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+        # The CLI's "ready" banner (and anything else that should only
+        # happen once the socket is actually accepting connections) fires
+        # here — after the bind, before the server starts serving.
+        if on_listening is not None:
+            on_listening(settings.web.port)
         server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))
         server.run(sockets=[sock])

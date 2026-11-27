@@ -56,7 +56,9 @@ class SessionStore:
             if not {"title", "message_count"}.issubset(columns):
                 for sid, payload in conn.execute("SELECT id, messages FROM sessions"):
                     messages = json.loads(payload)
-                    title, count = self._metadata(messages)
+                    from ..providers.errors import redact_messages
+
+                    title, count = self._metadata(redact_messages(messages))
                     conn.execute("UPDATE sessions SET title=?, message_count=? WHERE id=?", (title, count, sid))
 
     @staticmethod
@@ -100,8 +102,13 @@ class SessionStore:
         return sid
 
     def save(self, sid: str, messages: list[dict]) -> None:
-        payload = json.dumps([_msg_to_json(m) for m in messages])
-        title, count = self._metadata(messages)
+        from ..providers.errors import redact_messages
+
+        # Stored history never holds a registered secret: a later run may not have it
+        # registered any more (rotated, or not loaded), and then couldn't mask it.
+        masked = redact_messages(messages)
+        payload = json.dumps([_msg_to_json(m) for m in masked])
+        title, count = self._metadata(masked)
         with self._connect() as conn:
             conn.execute(
                 "UPDATE sessions SET messages=?, updated=?, title=?, message_count=? WHERE id=?",

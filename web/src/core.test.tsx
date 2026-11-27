@@ -455,6 +455,33 @@ test('sidebar reads independently and retains the last successful sessions on er
   await waitFor(() => expect(sessions).toHaveBeenCalledTimes(2));
   expect(r.getByText('Keep recent session')).toBeTruthy();
 });
+test('a failed run shows an Atlas error message in the chat and re-enables the composer', async () => {
+  history.replaceState(null, '', '#chat/s');
+  Stream.instances = [];
+  vi.stubGlobal('EventSource', Stream);
+  vi.spyOn(api, 'sessions').mockResolvedValue({ sessions: [] });
+  vi.spyOn(api, 'health').mockResolvedValue({});
+  vi.spyOn(api, 'policy').mockResolvedValue({});
+  vi.spyOn(api, 'approvals').mockResolvedValue({ live: [], jobs: [], memory: [] });
+  vi.spyOn(api, 'session').mockResolvedValue({ id: 's', messages: [{ role: 'user', text: 'hi' }] });
+  const r = render(<App />);
+  await waitFor(() => expect(r.getByText('hi')).toBeTruthy());
+  const emit = (id: number, kind: string, data: Record<string, unknown>) => act(() => {
+    Stream.instances[0].dispatchEvent(new MessageEvent(kind, {
+      data: JSON.stringify({ id, kind, session_id: 's', data })
+    }));
+  });
+  emit(1, 'run_started', {});
+  expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true);
+  emit(2, 'error', {
+    error: "The model provider rejected the request: the API key is missing or invalid. "
+      + 'Check your API key with `atlas secrets set OPENAI_API_KEY`.',
+    category: 'auth'
+  });
+  await waitFor(() => expect(r.getByRole('alert')).toBeTruthy());
+  expect(r.getByText(/Check your API key with/)).toBeTruthy();
+  expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(false);
+});
 test('three identical exchanges retain their distinct saved sequence positions', async () => {
   history.replaceState(null, '', '#chat/s');
   Stream.instances = [];

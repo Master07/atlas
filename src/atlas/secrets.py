@@ -19,6 +19,21 @@ def _keyring():
         return None
 
 
+def _remember(value: str | None) -> None:
+    """K1.1: every secret Atlas actually resolves is remembered so the
+    sanitizer can redact its exact value wherever it later shows up,
+    regardless of the shape it has. Lazy import avoids a circular import
+    (``providers`` imports this module)."""
+    if not value:
+        return
+    try:
+        from .providers.errors import register_secret
+
+        register_secret(value)
+    except Exception:  # noqa: BLE001 - never let this break a secret lookup
+        pass
+
+
 def get_secret(name: str | None, default: str | None = None) -> str | None:
     if not name:
         return default
@@ -29,8 +44,11 @@ def get_secret(name: str | None, default: str | None = None) -> str | None:
         except Exception:  # noqa: BLE001 - a locked/missing backend must not break callers
             value = None
         if value:
+            _remember(value)
             return value
-    return os.environ.get(name, default)
+    value = os.environ.get(name, default)
+    _remember(value)
+    return value
 
 
 def set_secret(name: str, value: str) -> None:
@@ -70,3 +88,30 @@ def source_of(name: str | None) -> str | None:
     if os.environ.get(name):
         return "env"
     return None
+
+
+def _known_secret_names(settings) -> list[str]:
+    from .providers import PROVIDERS
+
+    names: list[str] = []
+    for spec in PROVIDERS.values():
+        env = spec.get("api_key_env")
+        if env:
+            names.append(env)
+    names.extend([settings.telegram.token_env, settings.web.token_env])
+    ordered: list[str] = []
+    for name in names:
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def register_known_secrets(settings) -> None:
+    """Load (and so register) every secret Atlas knows about, whether or not this process
+    uses it: `atlas run` never reads the web token, but must still mask it if a reply or
+    a file contains it. Missing ones are simply skipped."""
+    for name in _known_secret_names(settings):
+        try:
+            get_secret(name)
+        except Exception:  # noqa: BLE001 - a locked keyring must not stop Atlas
+            pass

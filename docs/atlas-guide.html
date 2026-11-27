@@ -356,7 +356,7 @@ $ curl -s http://127.0.0.1:8765/api/approvals
     <h2 id="config">9. Configuration</h2>
     <pre><span class="cap">~/.config/atlas/config.toml</span>provider = "ollama"          # ollama | lmstudio | openai | grok | gemini | anthropic
 model = "llama3.1"
-temperature = 0.2
+# temperature = 0.2          # unset by default (every provider accepts that); set a number to send one
 max_turns = 12
 memory_autolog = true        # append a memory note per CLI session
 approval_timeout = 300       # seconds before an approval denies

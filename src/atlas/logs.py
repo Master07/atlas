@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .providers.errors import redact_secrets
 
 from pathlib import Path
 
@@ -18,6 +19,6 @@ def append_log(path: Path, line: str, max_bytes: int = DEFAULT_MAX_BYTES) -> Non
                 pass
             path.rename(backup)
         with path.open("a", encoding="utf-8") as fh:
-            fh.write(line.rstrip("\n") + "\n")
+            fh.write(redact_secrets(line).rstrip("\n") + "\n")
     except OSError:
         pass

@@ -1,32 +1,246 @@
 from __future__ import annotations
+from atlas.providers.errors import (
+    _known_secret_snapshot, displayed_secret_spans, install_log_redaction, redact_secrets,
+)
 
+import copy
 import difflib
+import io
 import os
 import shlex
+import threading
+import re
 import subprocess
 import sys
+import logging
 import tempfile
 from pathlib import Path
 
 import httpx
 import typer
 from rich.console import Console
+from rich.segment import Segment
 from rich.markdown import Markdown
 from rich.markup import escape
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
+from rich.panel import Panel as RichPanel
+from rich.table import Table as RichTable
+from rich.text import Text as RichText
 
 import atlas.tools  # noqa: F401  (registers built-in tools)
 from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
-from atlas.providers import PROVIDERS, ProviderError, build_client
-from atlas.secrets import get_secret, set_secret, source_of
+from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
+from atlas.providers.errors import report_unexpected, sanitize
+from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
-console = Console()
+def _safe_display(value):
+    """Inspect supported Rich trees before wrapping can split a credential.
+
+    Copy caller-owned objects; an unsupported renderable must never silently
+    bypass the output boundary.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, RichText):
+        result = value.copy()
+        result.plain = redact_secrets(value.plain)
+        return result
+    if isinstance(value, Markdown):
+        return Markdown(redact_secrets(value.markup), code_theme=value.code_theme,
+                        justify=value.justify, style=value.style,
+                        hyperlinks=value.hyperlinks,
+                        inline_code_lexer=value.inline_code_lexer,
+                        inline_code_theme=value.inline_code_theme)
+    if isinstance(value, RichPanel):
+        result = copy.copy(value)
+        result.renderable = _safe_display(value.renderable)
+        result.title = _safe_display(value.title)
+        result.subtitle = _safe_display(value.subtitle)
+        return result
+    if isinstance(value, RichTable):
+        result = copy.copy(value)
+        result.title = _safe_display(value.title)
+        result.caption = _safe_display(value.caption)
+        result.columns = [copy.copy(column) for column in value.columns]
+        for column in result.columns:
+            column.header = _safe_display(column.header)
+            column.footer = _safe_display(column.footer)
+            column._cells = [_safe_display(cell) for cell in column._cells]
+        return result
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    raise TypeError(f"Uninspected console renderable: {type(value).__name__}")
+
+
+class Text(RichText):
+    def __init__(self, text="", *args, **kwargs):
+        super().__init__(redact_secrets(text), *args, **kwargs)
+
+
+class Panel(RichPanel):
+    def __init__(self, renderable, *args, **kwargs):
+        for name in ("title", "subtitle"):
+            if name in kwargs:
+                kwargs[name] = _safe_display(kwargs[name])
+        super().__init__(_safe_display(renderable), *args, **kwargs)
+
+
+class Table(RichTable):
+    def add_row(self, *cells, **kwargs):
+        return super().add_row(*(_safe_display(cell) for cell in cells), **kwargs)
+
+
+class SecretSafeConsole(Console):
+    """A console that never shows a secret: masking happens inside Rich's own output path.
+
+    Rich renders everything (print, log, prompts, live displays, Typer's panels) into a
+    buffer of segments, already laid out for this console: its width, encoding (ASCII
+    borders on an ASCII stream), theme, styles and settings. Just before that buffer is
+    written, recorded or captured, ``_mask_buffer`` finds every secret in the joined text
+    of the segments (``displayed_secret_spans``: registered secrets across wraps, borders
+    and markup; fragments of them; strong-prefixed keys and JWTs) and in hyperlink
+    targets, and replaces only those characters with ``*``. Output without a secret is
+    exactly what plain Rich prints.
+    """
+
+    def _mask_buffer(self) -> None:
+        buffer = self._buffer
+        if not buffer:
+            return
+        texts = ["" if segment.control else segment.text for segment in buffer]
+        spans = displayed_secret_spans("".join(texts))
+        has_links = any(segment.style is not None and segment.style.link for segment in buffer)
+        if not spans and not has_links:
+            return
+        masked, pos, k = [], 0, 0
+        for segment, text in zip(buffer, texts):
+            start, end = pos, pos + len(text)
+            pos = end
+            value, style = segment.text, segment.style
+            while k < len(spans) and spans[k][1] <= start:
+                k += 1
+            if text and k < len(spans) and spans[k][0] < end:
+                chars, j = list(value), k
+                while j < len(spans) and spans[j][0] < end:
+                    for i in range(max(spans[j][0], start), min(spans[j][1], end)):
+                        chars[i - start] = "*"
+                    j += 1
+                value = "".join(chars)
+            if style is not None and style.link:
+                link = style.link
+                link_spans = displayed_secret_spans(link)
+                safe_link = redact_secrets(link)
+                if link_spans:
+                    chars = list(safe_link)
+                    for a, b in link_spans:
+                        chars[a:b] = "*" * (b - a)
+                    safe_link = "".join(chars)
+                if safe_link != link:
+                    style = style.update_link(safe_link)
+            masked.append(Segment(value, style, segment.control))
+        buffer[:] = masked
+
+    def _write_buffer(self) -> None:
+        if self._buffer_index == 0:
+            self._mask_buffer()
+        super()._write_buffer()
+
+    def end_capture(self) -> str:
+        self._mask_buffer()
+        return super().end_capture()
+
+
+class StreamRedactor:
+    """Live command output, one line at a time, without spelling out a secret.
+
+    Each line goes through the console's own masking, but a secret printed in pieces
+    on separate lines would never be whole inside one print. So lines are held back
+    while the text at the end could still be the start of a secret (a prefix of a
+    registered secret, or a strong key prefix such as ``sk-``) and released, masked
+    together, once it can't. Ordinary lines are never delayed. At most 16 lines are
+    held; ``flush()`` releases the rest when the command ends.
+    """
+
+    MAX_HOLD = 16
+    _KEY_START = re.compile(r"(?:sk-|AIza|xai-|gsk_|hf_|ghp_|gho_|eyJ)[A-Za-z0-9+/_=.-]*$")
+
+    def __init__(self, emit) -> None:
+        self.emit = emit
+        self.pending: list[str] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, line: str) -> None:
+        with self._lock:
+            self.pending.append(line)
+            self._drain(final=False)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._drain(final=True)
+
+    def _could_continue(self, lines: list[str]) -> bool:
+        squashed = "".join("".join(line.split()) for line in lines)
+        if len(squashed) < 3:
+            return False
+        if self._KEY_START.fullmatch(squashed):
+            return True
+        for secret in _known_secret_snapshot():
+            target = "".join(secret.split())
+            if len(target) > len(squashed) and target.startswith(squashed):
+                return True
+        return False
+
+    def _drain(self, final: bool) -> None:
+        if not self.pending:
+            return
+        text = "\n".join(self.pending)
+        chars = list(text)
+        for start, end in displayed_secret_spans(text):
+            for i in range(start, end):
+                chars[i] = "*"
+        masked = "".join(chars).split("\n")
+        hold = 0
+        if not final and len(self.pending) < self.MAX_HOLD:
+            for k in range(len(self.pending), 0, -1):
+                if self._could_continue(self.pending[-k:]):
+                    hold = k
+                    break
+        release = len(self.pending) - hold
+        for line in masked[:release]:
+            self.emit(line)
+        self.pending = self.pending[release:]
+
+
+class _LenientSecretSafeConsole(SecretSafeConsole):
+    """For Typer's own help and error panels (the same buffer masking)."""
+
+
+def _secret_safe_typer_console() -> None:
+    """Typer prints usage errors ("'sk-…' is not a valid integer") on its own console."""
+    import typer.rich_utils as rich_utils
+
+    original = getattr(rich_utils, "_get_rich_console", None)
+    if original is None or getattr(original, "_atlas_safe", False):
+        return
+
+    def safe(stderr: bool = False) -> Console:
+        result = original(stderr=stderr)
+        result.__class__ = _LenientSecretSafeConsole
+        return result
+
+    safe._atlas_safe = True
+    rich_utils._get_rich_console = safe
+
+
+_secret_safe_typer_console()
+
+
+console = SecretSafeConsole()
 approvals_app = typer.Typer(help="Review approvals requested by scheduled jobs.")
 app.add_typer(approvals_app, name="approvals")
 secrets_app = typer.Typer(help="Store provider/Telegram/web secrets in the OS keyring.")
@@ -111,8 +325,18 @@ def chat(
                 reply = agent.run_triggered_skill(user_input, triggered)
             else:
                 reply = agent.run(user_input)
+        except ModelError as exc:
+            # Plain language, not a traceback (F1): the same message the
+            # cockpit shows in the chat for this failure. markup=False (K5):
+            # the provider's own text might contain '[...]', which Rich
+            # would otherwise try to parse as markup and crash on.
+            console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+            continue
         except httpx.HTTPError as exc:
-            console.print(f"[red]request failed: {exc}[/red]")
+            console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+            continue
+        except Exception as exc:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+            console.print(report_unexpected(exc, "chat"), style="red", markup=False, highlight=False)
             continue
         console.print("\n[bold green]atlas ›[/bold green]")
         console.print(Markdown(reply or "(no reply)"))
@@ -144,8 +368,19 @@ def run(
     agent.new_session()
     try:
         reply = agent.run(instruction)
+    except ModelError as exc:
+        # Plain language, not a traceback (F1): the same message the
+        # cockpit shows in the chat for this failure. markup=False (K5):
+        # the provider's own text might contain '[...]', which Rich would
+        # otherwise try to parse as markup and crash on.
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]\n[dim]Is the backend running? Try: atlas doctor[/dim]")
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        console.print("Is the backend running? Try: atlas doctor", style="dim", markup=False, highlight=False)
+        raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+        console.print(report_unexpected(exc, "run"), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -194,7 +429,7 @@ def _edit_text(initial: str) -> str | None:
 
 
 def _skill_diff(old: str, new: str, name: str, version: int) -> str:
-    return "\n".join(
+    return redact_secrets("\n".join(
         difflib.unified_diff(
             old.splitlines(),
             new.splitlines(),
@@ -202,7 +437,7 @@ def _skill_diff(old: str, new: str, name: str, version: int) -> str:
             tofile=f"{name} v{version}",
             lineterm="",
         )
-    )
+    ))
 
 
 @app.command()
@@ -304,9 +539,16 @@ def teach() -> None:
             "Do not call any other tool unless you must read a file to get a "
             f"fact right.\n\nDescription: {description}"
         )
-    except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+    except ModelError as exc:
+        # K6: the providers now raise ModelError, not a bare httpx.HTTPError.
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except httpx.HTTPError as exc:
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
 
@@ -489,9 +731,15 @@ def skills_test(
     agent.new_session()
     try:
         reply = agent.run_triggered_skill(f"test skill {name}", name, values)
-    except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except httpx.HTTPError as exc:
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
 
@@ -668,20 +916,6 @@ def skills_rollback(
     console.print(f"[green]rolled back[/green] {name} to v{version} (now v{saved})")
 
 
-def _known_secret_names(settings) -> list[str]:
-    names: list[str] = []
-    for spec in PROVIDERS.values():
-        env = spec.get("api_key_env")
-        if env:
-            names.append(env)
-    names.extend([settings.telegram.token_env, settings.web.token_env])
-    ordered: list[str] = []
-    for name in names:
-        if name and name not in ordered:
-            ordered.append(name)
-    return ordered
-
-
 @secrets_app.command("set")
 def secrets_set(
     name: str = typer.Argument(..., help="Secret name, e.g. OPENAI_API_KEY."),
@@ -814,13 +1048,21 @@ def web(
         settings.web.port = port
     from atlas.interfaces.web import run_web
 
-    if not print_login:
+    def announce_listening(bound_port: int) -> None:
+        # Only printed once the socket is actually bound (F4): a failed bind
+        # (F3) never shows a banner implying the server is up.
         console.print(
-            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{settings.web.port}  "
+            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{bound_port}  "
             "[dim](Ctrl-C to stop)[/dim]"
         )
+
     try:
-        run_web(settings, print_login=print_login, rotate_token=rotate_token)
+        run_web(
+            settings,
+            print_login=print_login,
+            rotate_token=rotate_token,
+            on_listening=None if print_login else announce_listening,
+        )
     except KeyboardInterrupt:
         console.print("\n[dim]stopped[/dim]")
     except (ProviderError, RuntimeError) as exc:
@@ -853,15 +1095,23 @@ def maintain_memory(
     )
 
     try:
-        client = build_client(settings.provider, settings.model, temperature=0.2)
+        # K6: use the configured setting (unset means unsent, F2's rule),
+        # instead of hard-coding 0.2.
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
         text = distill(client, settings, days)
-    except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except httpx.HTTPError as exc:
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
         raise typer.Exit(0)
@@ -1005,15 +1255,23 @@ def triage(
 
     settings = load_settings()
     try:
-        client = build_client(settings.provider, settings.model, temperature=0.2)
+        # K6: use the configured setting (unset means unsent, F2's rule),
+        # instead of hard-coding 0.2.
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
         result = run_triage(client, text, target)
-    except httpx.HTTPError as exc:
-        console.print(f"[red]request failed: {exc}[/red]")
+    except ModelError as exc:
+        console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
+    except httpx.HTTPError as exc:
+        console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
+    except Exception as exc:  # noqa: BLE001 - categorical output only
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
+        raise typer.Exit(1) from None
     console.print(Markdown(result or "(no output)"))
 
 
@@ -1025,6 +1283,8 @@ def doctor() -> None:
     console.print(f"config file : [cyan]{cfg or '(none — using defaults)'}[/cyan]")
     console.print(f"provider    : [cyan]{settings.provider}[/cyan]")
     console.print(f"model       : [cyan]{settings.model}[/cyan]")
+    temp_display = "default" if settings.temperature is None else str(settings.temperature)
+    console.print(f"temperature : [cyan]{temp_display}[/cyan]")
     console.print(f"workspace   : [cyan]{settings.workspace}[/cyan]")
     from atlas.config import old_workspace_notice
     from atlas.safety.policy import deny_path_containing
@@ -1128,7 +1388,8 @@ def _confirm(question: str) -> bool:
     if not sys.stdin.isatty():
         console.print(f"[yellow]no terminal to confirm — skipping:[/yellow] {question}")
         return False
-    return typer.confirm(question, default=False)
+    # A TTY prompt goes straight to the terminal, past the console's redaction.
+    return typer.confirm(redact_secrets(question), default=False)
 
 
 def _safe_console_streams() -> None:
@@ -1153,8 +1414,22 @@ def main() -> None:
     from atlas.tools.shell import set_stream_sink
 
     _safe_console_streams()
+    install_log_redaction()
+    try:
+        from atlas.providers.errors import set_error_log
 
-    set_stream_sink(lambda line: console.print(line, markup=False, highlight=False))
+        from atlas.secrets import register_known_secrets
+
+        settings = load_settings()
+        # Unexpected errors are logged to the state folder, never printed with a traceback.
+        set_error_log(settings.state_dir / "errors.log")
+        # Every Atlas secret is masked here, even ones this command never uses.
+        register_known_secrets(settings)
+    except Exception:  # noqa: BLE001 - a broken config is reported by the command itself
+        pass
+
+    # Live shell output: held back only while it could still be the start of a secret.
+    set_stream_sink(StreamRedactor(lambda line: console.print(line, markup=False, highlight=False)))
     app()
 
 

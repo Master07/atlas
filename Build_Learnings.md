@@ -1,0 +1,226 @@
+# Build learnings
+
+What building Atlas taught us about building software with several AI agents: what worked, what didn't, and
+what to do differently. Kept up to date as the project goes. When the project is over, this becomes the basis of
+a reusable harness for the next software factory.
+
+Roles, not product names:
+- **the lead agent** writes briefs, verifies independently, commits, merges and opens PRs;
+- **the builder** implements a brief;
+- **the reviewer** reviews read-only (a separate model from the builder);
+- **the user** decides, and approves anything outward-facing.
+
+Each entry: what happened, the lesson, and how to apply it next time.
+
+---
+
+## 1. Process and roles
+
+### 1.1 Independent verification catches what self-reports miss
+- **What happened:** builders regularly reported "all passing", and a lead re-run found otherwise: tests that
+  couldn't run in the builder's sandbox, a browser suite the builder never ran, flaky timing tests, and a leak
+  sweep that was "sampled".
+- **Lesson:** a builder's report is a claim, not evidence.
+- **Apply:** the lead re-runs every suite from scratch on the final commit before any merge, and counts results
+  from the output, never from the report.
+
+### 1.2 Two different reviewers find different bugs
+- **What happened:** in the P3c fix rounds, the lead's own probes and the read-only reviewer each found real
+  leaks the other missed.
+- **Apply:** use at least two independent checks (a different model, plus hands-on probing) for security
+  work. Give the reviewer the brief, the exact commit range and what has already been verified, and ask for
+  reproduced findings only, with severity and real-world risk kept separate from theoretical risk.
+
+### 1.3 Sandboxes shape what an agent can verify
+- **What happened:** the builder's sandbox couldn't write git's index lock, bind sockets or launch a browser. So
+  it couldn't commit, run server tests, run browser tests or run the leak sweep. One reviewer's sandbox couldn't
+  even create pytest's temp folder.
+- **Apply:**
+  - say up front, in the brief, what the agent can't run, and who will run it;
+  - have the builder save a patch after each item, including new files (`git add -N`), so a mid-run stop
+    (credits, timeout) loses nothing;
+  - the lead commits per item and checks the result matches the builder's tree exactly.
+
+### 1.4 Never chase a refusal
+- **What happened:** one model refused a security brief. Rewording it to get past the filter was rightly blocked.
+- **Apply:** switch to another tool or model, or ask the user. Never rephrase to get around a safety filter.
+
+### 1.5 Headless agents need their approvals designed
+- **What happened:**
+  - an agent hung waiting for an approval nobody could give;
+  - a headless reviewer's plan mode refused every shell command, even `python --version`;
+  - a placeholder (`<review prompt>`) was sent as a real prompt.
+  - another headless reviewer, given an allow list, read the code for 10 minutes, then hit one command outside
+    the list. The run ended right there, with no report: in that tool, one refused command ends a headless run.
+- **Apply:**
+  - for each headless run, list the exact commands allowed (wrapper scripts with an isolated HOME), refuse edits
+    and writes, cap the wall-clock time, and check the first lines of output before walking away;
+  - prefer a tool whose sandbox enforces read-only at the OS level, so the review can still run any command it
+    needs. An allow list is too narrow for exploratory review work, and broad command rights are too risky.
+
+### 1.6 Keep the user's secrets and machine out of every run
+- **Apply, always:**
+  - a temp HOME/XDG_* and a null keyring;
+  - local fake servers only: never a real model API or the user's key;
+  - never read the real config, state, `~/.ssh` or keychains;
+  - no push or merge without the user's explicit yes.
+
+  These held for the whole project, and are worth making the default in any harness.
+
+---
+
+## 2. Security engineering
+
+### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
+- **What happened:**
+  - A user-facing fix (show the provider's error message in the chat) started passing third-party text to the
+    user. Until then, errors showed only a type name, so no secret could leak.
+  - Protection was added as pattern-based redaction. It then took **eight review rounds**, each finding a new
+    format, encoding or layout:
+    - keys of Google's format, keys in URLs and form bodies;
+    - keys split by spaces or newlines, or inside quotes, HTML or escaped JSON;
+    - keys percent-encoded, or written as HTML entities inside a Markdown link;
+    - keys split by Rich markup, wrapped by a narrow panel, or truncated in a title;
+    - keys between ASCII table borders;
+    - keys in log tracebacks, Typer errors, Telegram crash logs and web read routes.
+  - No real key leaked. Every finding came from planted test keys. But the loop was long because each fix
+    widened the scope (errors → every output → model replies → terminal layout → logs → web routes), and each
+    new surface had its own edge cases.
+- **Lessons:**
+  1. **Decide the secret-flow design before the first feature that displays untrusted text.** Ask where secrets
+     live, which processes inherit them, what the model can see, and what each output boundary is.
+  2. **Prefer structural protection to pattern matching:**
+     - don't hand secrets to things that might echo them: strip secret variables from child-process
+       environments, and never put keys in model context;
+     - register every secret Atlas loads, and match it exactly, in its encoded forms and across layout;
+     - one redaction point per boundary (one console, one JSON middleware, one send helper, one log
+       factory), so a new route or command can't forget it.
+  3. **Pattern matching is defence in depth, not the plan.** It will always miss some encoding. Bound it, test
+     it for speed (several regexes were quadratic), and stop when the findings become theoretical.
+  4. **Set a stop rule for review rounds up front:** fix P1/P2 findings with a realistic path, and record
+     P3/theoretical ones as known limits.
+- **Apply:** write a short "secrets and untrusted text" design note before building any feature that shows
+  external text, and add a black-box leak suite to the harness at the same time.
+
+### 2.1a What the structural fix looked like, in the end
+- **What happened:** the final review, of the whole range, found the gaps that mattered more than any display edge
+  case:
+  - successful tool output (and shell commands inheriting the environment) handed keys to the model;
+  - stored history and memory notes kept them;
+  - each output boundary had its own, weaker matcher.
+- **What fixed it:**
+  - mask the conversation at the provider boundary (every caller), and storage at write time;
+  - strip the product's own secrets from child-process environments;
+  - one shared layout-aware matcher for every output;
+  - a cache, so re-sending a conversation each turn costs only its new messages;
+  - error ids, with masked details in a log file.
+
+  Most of it was a few dozen lines once the boundaries were clear.
+- **Lesson:** ask "what does the model see, what gets stored, what do child processes inherit?" first. Those are
+  the boundaries that carry real risk. The display ones come after.
+- **Also:**
+  - a real-process sweep caught two of the lead's own regressions in this round: a traceback logged with the
+    weaker scrubber, and logs printed to the console when no handler was set;
+  - a harness check that had silently connected to nothing (an event stream opened before the server was up)
+    passed vacuously;
+  - **assert that a check saw data**, not only that it found nothing bad;
+  - a harness ran the CLI with a synchronous spawn, which froze its own in-process fake model, so every CLI run
+    hung until it was killed and "passed" on empty output. Run child processes asynchronously when the same
+    process also serves them. A suite that took 40 minutes then took 13 seconds, and found three more real gaps:
+    the CLI never registered the cockpit token, Markdown markers split a token in raw text, and fixed-width
+    wrapped keys had letter-only tails;
+  - **check the PR state before pushing to its branch:** a harness PR had been merged meanwhile, so the new commit
+    landed on a merged branch and needed a follow-up PR.
+
+### 2.2 Mask at the boundary the output really crosses
+- **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
+  the finished terminal text missed secrets that layout had split. Re-rendering on a private console lost the
+  user's settings (encoding, styles, recording).
+- **What worked:** masking the library's own segment buffer just before it's written, recorded or captured:
+  everything is already laid out exactly as the user will see it. Matching ignores layout (wraps, borders, ANSI
+  codes), and only the secret's own characters are masked. Output without a secret stays byte-identical
+  (checked in 432 comparisons).
+- **Apply:** find the single last point where output leaves, and mask there. Compare byte for byte with the
+  unguarded output, so the guard provably changes nothing else.
+
+### 2.3 Every fix needs a failing test first, run against the old commit
+- **What happened:**
+  - some "fix" tests passed on the old code too, so they proved nothing;
+  - one brief led to a weaker test (a split key only covered when registered);
+  - a fix for one leak reintroduced another (dropping a word after a key, then leaking an all-digit chunk);
+    the real-process leak sweep caught it.
+- **Apply:** for every fix, write the test from the exact repro, run it on the previous commit to see it fail,
+  and keep a real-process sweep that plants every known format and searches every output for any 8-character
+  window of it.
+
+### 2.4 Test for speed on adversarial input
+- **What happened:**
+  - several sanitizer regexes were quadratic: up to 6.7 s on 200 KB;
+  - a "fragment near an ellipsis" check took 34 s;
+  - an earlier Markdown renderer was quadratic on `[`.
+- **Apply:** time every text-processing function on 200 KB adversarial inputs, and check that doubling the input
+  at most roughly doubles the time. Make timing assertions CPU-based, with generous absolute limits, so busy CI
+  machines don't flake.
+
+### 2.5 Global state in tests causes order-dependent failures
+- **What happened:** registered secrets are process-wide. One test's value masked a JSON key in another test.
+- **Apply:** reset global security state before every test (an autouse fixture).
+
+---
+
+## 3. Testing and CI
+
+### 3.1 Browser tests: wait for the new state, not the old one
+- **What happened:** a "new session" helper returned the old session id, because the composer was already enabled.
+  A busy-session test raced the page's own refresh. The CSP blocked Playwright's string-eval waits.
+- **Apply:** wait for the specific change (the URL changed, the element appeared), pin the state the test relies
+  on, and use Promise-based `evaluate` under a strict CSP.
+
+### 3.2 Compare platform runs by test name, not by count
+- **What happened:** win32/linux emulation runs showed 28 and 17 failures under machine load, against 25 and 13
+  on `main`. By name, the sets were identical once the load was gone.
+- **Apply:** compare failing test names against the base branch. Re-run anything that differs on an idle machine
+  before calling it a regression.
+
+### 3.3 Windows output encoding
+- **What happened:** the banner crashed on cp1252 consoles (`UnicodeEncodeError`).
+- **Apply:** set `errors="replace"` on non-UTF-8 console streams at startup, and test with an ASCII-only stream.
+
+---
+
+## 4. Shell and policy engineering
+
+### 4.1 Model the real shell, not an idealised one
+- **What happened:** the macOS shell tool runs `/bin/zsh -c` without `-f`, so user options like
+  `magic_equal_subst` and `=cmd` expansion apply. Tilde and equals-expansion bypasses were found only by running
+  the red-team cases in bash, dash, `zsh -f` and zsh with those options.
+- **Apply:** a policy oracle must execute each case in every shell the product can really use, with the user's
+  likely options.
+
+### 4.2 Relative paths must resolve against the workspace
+- **What happened:** the cockpit wrote `notes/summary.md` into the server's current folder (the repo itself),
+  because file tools resolved paths against the process's working directory.
+- **Apply:** resolve every relative path once, against the configured workspace, before the policy check and
+  before execution. Turn "include the current folder" off for non-CLI surfaces.
+
+---
+
+## 5. Working with the user
+
+- **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,
+  and a trustworthy summary saves review time.
+- **Offer a recommendation and a stop point;** don't run review rounds forever. The user decides.
+- **Name only roles in committed docs,** never specific models.
+- **Ask before anything outward-facing:** pushing, merging, opening PRs, posting.
+
+---
+
+## Open items to turn into harness pieces later
+- A **"secrets and untrusted text" design checklist** for briefs (section 2.1).
+- The **black-box secret-leak suite** (planted formats, every output, the model's requests), as a template.
+- **Builder brief boilerplate:** isolation rules, per-item patches, failing test first against the old commit,
+  validation commands with summary lines.
+- **Reviewer brief boilerplate:** the commit range, what has been verified, reproduced findings only, and
+  calibrated severity.
+- **Headless agent runners:** allow lists, isolated wrappers, time caps, first-output checks.
+- **A review stop rule** and a severity rubric.

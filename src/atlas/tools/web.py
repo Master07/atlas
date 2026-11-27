@@ -83,6 +83,9 @@ def _allowed(url: str, allow: list[str]) -> bool:
 
 def _fetch(url: str):
     """GET, following redirects manually so each hop is checked against the allow-list."""
+    from .paths import http_url_error
+    if error := http_url_error(url):
+        return None, error
     allow = load_settings().policy.browser_allowlist
     current = url
     for _ in range(MAX_REDIRECTS + 1):

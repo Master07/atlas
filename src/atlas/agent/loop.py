@@ -1,6 +1,8 @@
 from __future__ import annotations
+from ..providers.errors import redact_payload, redact_secrets
 
 import difflib
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -11,6 +13,7 @@ from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
+from ..providers.errors import ModelError, redact_messages, report_unexpected, sanitize
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
@@ -77,7 +80,7 @@ class Agent:
 
     def _emit(self, kind: str, **data) -> None:
         try:
-            self.on_event(kind, data)
+            self.on_event(kind, redact_payload(data))
         except Exception:
             pass
 
@@ -138,7 +141,7 @@ class Agent:
                       verdict="deny", reason="rejected before policy gate", approval=None)
         self._audit_stack.append(record)
         try:
-            result = self._execute_guarded(name, args)
+            result = self._execute_guarded(name, args, call_id)
         finally:
             self._audit_stack.pop()
         record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
@@ -147,13 +150,13 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
-        raw = result.encode("utf-8")
+        raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                    duration_ms=round((time.monotonic() - started) * 1000),
                    output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
         return result
 
-    def _execute_guarded(self, name: str, args: Any) -> str:
+    def _execute_guarded(self, name: str, args: Any, call_id: str | None = None) -> str:
         tool_obj = self._find_tool(name)
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"
@@ -167,12 +170,12 @@ class Agent:
             return "ERROR invalid arguments: expected an object"
 
         try:
-            return self._execute_inner(name, tool_obj, args)
+            return self._execute_inner(name, tool_obj, args, call_id)
         except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
-            return f"ERROR {type(exc).__name__}: {exc}"
+            return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
-    def _execute_inner(self, name: str, tool_obj: Tool, args: dict) -> str:
+    def _execute_inner(self, name: str, tool_obj: Tool, args: dict, call_id: str | None = None) -> str:
         """Gate, confirm and run one tool call; raises to `_execute`'s guard.
 
         Everything between `_find_tool` and `invoke` — the cwd default, the
@@ -253,6 +256,7 @@ class Agent:
             if self.confirm_detail_fn is not None:
                 confirmation = Confirmation(
                         tool=name,
+                        call_id=call_id,
                         question=question,
                         args=args,
                         reason=reason,
@@ -282,7 +286,7 @@ class Agent:
             return invoke(tool_obj, args)
         except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
-            return f"ERROR {type(exc).__name__}: {exc}"
+            return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _run_skill_use(self, args: dict) -> str:
         name = args.get("name")
@@ -501,7 +505,8 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
-                response = self.client.chat(self.messages, tool_specs(self._visible_tools()))
+                # The model sees the conversation with every registered secret masked.
+                response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
 
                 if response.tool_calls:
                     self.messages.append(
@@ -524,7 +529,7 @@ class Agent:
                     self.store.save(self.session_id, self.messages)
                     continue
 
-                final = response.text or ""
+                final = redact_secrets(response.text or "")
                 self.messages.append({"role": "assistant", "content": final})
                 self.store.save(self.session_id, self.messages)
                 self._emit("message", role="assistant", text=final, message_index=len(self.messages) - 1)
@@ -534,8 +539,19 @@ class Agent:
             reply = "Stopped: reached the maximum number of turns without a final answer."
             self._emit("done", reply=reply)
             return reply
+        except ModelError as exc:
+            # Already plain-language and sanitized by ModelError itself
+            # (K2): safe for the SSE event, the console and (via
+            # AgentRunner) the sync CLI reply. sanitize() runs again here
+            # anyway — defense in depth, every place text leaves (K2).
+            self._emit("error", error=sanitize(exc.message), category=exc.category)
+            raise
         except Exception as exc:
-            self._emit("error", error=type(exc).__name__)
+            # Anything else unexpected (K2): the user never sees the
+            # exception's own text (it might embed request/response
+            # content), only a plain message with an error id. The masked
+            # details go to errors.log (report_unexpected).
+            self._emit("error", error=report_unexpected(exc, "agent loop"), category="provider_error")
             raise
         finally:
             # Narrowing never leaks past the user message that activated it.
