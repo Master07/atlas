@@ -109,6 +109,13 @@ def test_shell_commands_do_not_inherit_atlas_secrets(monkeypatch, tmp_path):
     monkeypatch.setenv("ATLAS_WEB_TOKEN", "atlas-web-" + "w" * 30)
     monkeypatch.setenv("SOME_PATH_SETTING", "/opt/ordinary")
     monkeypatch.setenv("CARRIES_A_REGISTERED_KEY", KEY)
+    from atlas.tools.shell import _child_env
+    env = _child_env()  # what every platform's shell is started with
+    assert env.get("SOME_PATH_SETTING") == "/opt/ordinary"
+    assert not {"OPENAI_API_KEY", "ATLAS_WEB_TOKEN", "CARRIES_A_REGISTERED_KEY"} & set(env)
+    from atlas.platform.base import effective_platform
+    if effective_platform() == "win32" and os.name != "nt":
+        return  # win32 emulation on a POSIX host has no Windows shell to run `env` in
     out = shell_run("env", cwd=str(tmp_path))
     assert "SOME_PATH_SETTING=/opt/ordinary" in out
     assert "OPENAI_API_KEY" not in out and "ATLAS_WEB_TOKEN" not in out
