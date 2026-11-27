@@ -471,9 +471,15 @@ def _border_drop(text: str) -> list[bool]:
     return drop
 
 
+# Markdown emphasis and code markers: raw Markdown (what the web API returns and the browser
+# renders) can split a secret with them. Registered secrets are matched with them removed,
+# on both sides, so a secret that itself contains one still matches.
+_MARKUP = frozenset("*_`~")
+
+
 def _layout_view(text: str) -> tuple[str, list[int]]:
     drop = _border_drop(text)
-    keep = [i for i, c in enumerate(text) if not (drop[i] or c.isspace())]
+    keep = [i for i, c in enumerate(text) if not (drop[i] or c.isspace() or c in _MARKUP)]
     return "".join(text[i] for i in keep), keep
 
 
@@ -556,7 +562,8 @@ def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
     found: list[int] = []
     secrets_ = _known_secret_snapshot()
     squashed, keep = _layout_view(text)
-    targets = [t for t in ("".join(c for c in x if not _is_layout(c)) for x in secrets_) if len(t) >= 4]
+    targets = [t for t in ("".join(c for c in x if not (_is_layout(c) or c in _MARKUP)) for x in secrets_)
+               if len(t) >= 4]
     for target in targets:
         at = 0
         while (at := squashed.find(target, at)) >= 0:

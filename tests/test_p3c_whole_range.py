@@ -324,3 +324,12 @@ def test_large_texts_are_not_cached():
     assert errors._redact_cached.cache_info().currsize == 0
     redact_secrets("short text")
     assert errors._redact_cached.cache_info().currsize == 1
+
+
+def test_markdown_markers_inside_a_registered_secret_in_raw_text():
+    # The web API returns the model's raw Markdown; the browser renders it.
+    raw = f"Here: {KEY[:11]}**{KEY[11:]}** and `{KEY[:15]}`{KEY[15:]} and ~~{KEY[:20]}~~{KEY[20:]}"
+    out = redact_secrets(raw)
+    _no_window(out.replace("*", "").replace("`", "").replace("~", ""))
+    assert out.startswith("Here: ")
+    assert redact_secrets("a **bold** and `code` and ~~gone~~") == "a **bold** and `code` and ~~gone~~"
