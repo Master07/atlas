@@ -104,3 +104,14 @@ def _known_secret_names(settings) -> list[str]:
         if name and name not in ordered:
             ordered.append(name)
     return ordered
+
+
+def register_known_secrets(settings) -> None:
+    """Load (and so register) every secret Atlas knows about, whether or not this process
+    uses it: `atlas run` never reads the web token, but must still mask it if a reply or
+    a file contains it. Missing ones are simply skipped."""
+    for name in _known_secret_names(settings):
+        try:
+            get_secret(name)
+        except Exception:  # noqa: BLE001 - a locked keyring must not stop Atlas
+            pass

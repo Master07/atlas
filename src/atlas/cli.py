@@ -1418,8 +1418,13 @@ def main() -> None:
     try:
         from atlas.providers.errors import set_error_log
 
+        from atlas.secrets import register_known_secrets
+
+        settings = load_settings()
         # Unexpected errors are logged to the state folder, never printed with a traceback.
-        set_error_log(load_settings().state_dir / "errors.log")
+        set_error_log(settings.state_dir / "errors.log")
+        # Every Atlas secret is masked here, even ones this command never uses.
+        register_known_secrets(settings)
     except Exception:  # noqa: BLE001 - a broken config is reported by the command itself
         pass
 

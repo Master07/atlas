@@ -333,3 +333,25 @@ def test_markdown_markers_inside_a_registered_secret_in_raw_text():
     _no_window(out.replace("*", "").replace("`", "").replace("~", ""))
     assert out.startswith("Here: ")
     assert redact_secrets("a **bold** and `code` and ~~gone~~") == "a **bold** and `code` and ~~gone~~"
+
+
+def test_every_atlas_secret_is_registered_at_startup(monkeypatch):
+    # The CLI never loads the web token itself, but must still mask it.
+    from atlas.secrets import register_known_secrets
+    token = "atlas-web-QxW3rT9pLmNb7vXcZ2yKjHgF"
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", token)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:AAH" + "x" * 30)
+    register_known_secrets(Settings())
+    assert token not in redact_secrets(f"Here: {token[:11]}**{token[11:]}**")
+    assert "x" * 16 not in redact_secrets("bot 123456789:AAH" + "x" * 30)
+
+
+def test_fixed_width_wrapped_key_with_letter_only_tail():
+    out = sanitize("Invalid credential sk-QxWrTpLm\nNbvXcZyK\nJhgFdsAq\nPoiUytRe for this project")
+    for chunk in ("QxWrTpLm", "NbvXcZyK", "JhgFdsAq", "PoiUytRe"):
+        assert chunk not in out
+    assert out.endswith("for this project")
+    out = sanitize("api_key=QxWrTpLm\nNbvXcZyK\nPoiUytRe for this project")
+    assert "PoiUytRe" not in out and out.endswith("for this project")
+    # Prose after a key is still kept when it doesn't match the chunk width.
+    assert "Please retry" in sanitize("sk-QxWrTpLmNbvXcZyKJh\nPlease retry")

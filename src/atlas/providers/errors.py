@@ -356,8 +356,12 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
     for m in _PREFIX_START.finditer(text):
         if m.start() < consumed:
             continue
-        pos = m.end()
-        while (chunk := _NEXT_CHUNK.match(text, pos)) and _continues_key(text, chunk):
+        pos, width = m.end(), None
+        # A chunk continues the key if it looks like one, or if it has the same width as the
+        # wrapped chunks before it (fixed-width wrapping), even with prose after it.
+        while (chunk := _NEXT_CHUNK.match(text, pos)) and (
+                _continues_key(text, chunk) or (width is not None and width >= 6 and len(chunk[1]) == width)):
+            width = len(chunk[1])
             pos = chunk.end()
         consumed = pos
         combined = text[m.start():pos]
@@ -367,7 +371,7 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
             spans.append((m.start(), pos))
     spans.extend(m.span(1) for m in _USERINFO.finditer(text))
     # Continuation lines are consumed only immediately after a credential.
-    offset, continuing, index = 0, False, 0
+    offset, continuing, index, width = 0, False, 0, None
     seeds = sorted(spans)
     for line in text.splitlines(keepends=True):
         while index < len(seeds) and seeds[index][1] <= offset:
@@ -375,13 +379,17 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         chunk = line.strip()
         if continuing and _WRAPPED_CHUNK.fullmatch(chunk):
             spans.append((offset, offset + len(line.rstrip("\r\n"))))
+            width = len(chunk)
         else:
             # The wrapped value's last line may carry prose after it ("…ijkl9012 for this
-            # project"): redact its leading chunk when that chunk is key-like.
+            # project"): redact its leading chunk when that chunk is key-like, or has the
+            # width of the wrapped chunks before it.
             lead = _LEADING_CHUNK.match(line) if continuing else None
-            if lead and any(c.isalpha() for c in lead[1]) and any(c.isdigit() for c in lead[1]):
+            if lead and ((any(c.isalpha() for c in lead[1]) and any(c.isdigit() for c in lead[1]))
+                         or (width is not None and len(lead[1]) == width)):
                 spans.append((offset + lead.start(1), offset + lead.end(1)))
             continuing = index < len(seeds) and seeds[index][0] < offset + len(line)
+            width = None
         offset += len(line)
     return spans
 

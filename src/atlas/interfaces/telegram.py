@@ -388,4 +388,7 @@ def run_telegram(settings: Settings) -> None:
 
     install_log_redaction()
     set_error_log(settings.state_dir / "errors.log")
+    from ..secrets import register_known_secrets
+
+    register_known_secrets(settings)
     build_application(settings).run_polling()

@@ -391,6 +391,9 @@ def run_web(
     from ..providers.errors import set_error_log
 
     set_error_log(settings.state_dir / "errors.log")
+    from ..secrets import register_known_secrets
+
+    register_known_secrets(settings)
     import errno
     import socket
     import uvicorn
