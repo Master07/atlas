@@ -56,9 +56,11 @@ def test_growth_and_absolute_budget(name, function):
         errors.reset_known_secrets()
     wall_start = perf_counter()
     function(INPUTS[name](200 * 1024))
-    assert perf_counter() - wall_start < .2
-    # CPU time ticks at 15.6 ms on Windows, so allow a little over the wall-clock budget above.
-    assert times[-1] < .3, times
+    # 200 KB takes about 0.1 s on a developer laptop and up to 0.3 s on a slow CI runner.
+    # The quadratic bugs this guards against took 6.7 s and 34 s; the growth check below is
+    # the main guard, so the absolute budget only has to rule out those.
+    assert perf_counter() - wall_start < .5
+    assert times[-1] < .5, times
     assert all(b / a < 3 for a, b in zip(times, times[1:])), times
 
 
