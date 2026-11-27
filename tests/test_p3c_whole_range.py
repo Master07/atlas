@@ -18,6 +18,7 @@ import io
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -314,7 +315,9 @@ def test_error_log_is_private(tmp_path):
         report_unexpected(RuntimeError("x"), "test")
     finally:
         set_error_log(None)
-    assert path.exists() and (path.stat().st_mode & 0o077) == 0
+    assert path.exists()
+    if sys.platform != "win32":  # POSIX mode bits; Windows uses ACLs
+        assert (path.stat().st_mode & 0o077) == 0
 
 
 def test_large_texts_are_not_cached():

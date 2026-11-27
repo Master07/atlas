@@ -34,7 +34,7 @@ def test_pending_redacts_reason(tmp_path, monkeypatch):
 
 
 def test_no_direct_telegram_sends_outside_helper():
-    source = Path(telegram.__file__).read_text()
+    source = Path(telegram.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
     violations = []
     # Walk with the enclosing function, guarding edits as well as new sends.

@@ -57,7 +57,8 @@ def test_growth_and_absolute_budget(name, function):
     wall_start = perf_counter()
     function(INPUTS[name](200 * 1024))
     assert perf_counter() - wall_start < .2
-    assert times[-1] < .2, times
+    # CPU time ticks at 15.6 ms on Windows, so allow a little over the wall-clock budget above.
+    assert times[-1] < .3, times
     assert all(b / a < 3 for a, b in zip(times, times[1:])), times
 
 

@@ -224,7 +224,8 @@ def test_redacted_record_keeps_its_args_shape():
 
 def test_hyperlink_destination_is_masked():
     out = io.StringIO()
-    console = cli.SecretSafeConsole(file=out, force_terminal=True, color_system="standard")
+    # legacy_windows=False: Rich drops hyperlinks on a legacy Windows console, which it assumes on win32.
+    console = cli.SecretSafeConsole(file=out, force_terminal=True, color_system="standard", legacy_windows=False)
     console.print(Markdown("[click](https://example.invalid/?token=sk-" + "&#100;" * 48 + ")"))
     _no_window(out.getvalue())
     assert "click" in out.getvalue() and "\x1b]8;" in out.getvalue()
