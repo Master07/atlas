@@ -20,6 +20,8 @@ Atlas (the SSE event, the CLI print, the HTTP response) runs it through
 from __future__ import annotations
 
 import base64
+import dataclasses
+import functools
 import re
 import threading
 import urllib.parse
@@ -40,19 +42,54 @@ _PROVIDER_INPUT_CAP = 64 * 1024
 # exception's own text, which might embed request/response content.
 GENERIC_ERROR_MESSAGE = "Something failed in Atlas. The details are in the log."
 
+
+def report_unexpected(exc: BaseException, where: str) -> str:
+    """Log an unexpected error once, with an id, and return the plain message that names it.
+
+    The log line holds the id, the exception type, where it happened, and its text and
+    traceback, all sanitized (keys masked, length capped), so "the details are in the
+    log" is true and the user can match the two. The user only ever sees the id. The
+    same exception reported twice (the loop, then the runner) keeps its first id.
+    """
+    existing = getattr(exc, "_atlas_error_message", None)
+    if existing:
+        return existing
+    import logging
+    import secrets as _secrets
+    import traceback
+
+    error_id = _secrets.token_hex(4)
+    try:
+        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    except Exception:  # noqa: BLE001
+        trace = ""
+    logging.getLogger("atlas").error(
+        "[error id %s] %s in %s: %s\n%s", error_id, type(exc).__name__, where,
+        sanitize(str(exc), limit=2000), redact_secrets(trace)[-8000:])
+    message = f"Something failed in Atlas (error id {error_id}). The details are in the log."
+    try:
+        exc._atlas_error_message = message
+    except Exception:  # noqa: BLE001 - some exceptions refuse attributes
+        pass
+    return message
+
 # ---------------------------------------------------------------------------
 # K1.1: the actually-configured credentials. Every secret Atlas resolves
 # (provider keys, the Telegram token, the web token) is registered here —
 # see ``secrets.get_secret`` — so sanitize() redacts its *exact* value (and
 # its URL-encoded and base64 forms) no matter what shape it has.
 # ---------------------------------------------------------------------------
+_MIN_SECRET = 8
+_secrets_version = 0  # bumped whenever the set of secrets changes (cache key)
 _known_secrets: list[str] = []
 _known_secrets_lock = threading.Lock()
 
 
 def register_secret(value: str | None) -> None:
     """Remember a literal, actually-configured secret value for ``sanitize()``."""
-    if not value or len(value) < 4:
+    # Shorter values can't be redacted safely: they collide with ordinary words and
+    # field names ("text"). Credentials are far longer than this.
+    if not value or len(value) < _MIN_SECRET:
         return
     variants = {
         value, urllib.parse.quote_plus(value),
@@ -76,12 +113,16 @@ def register_secret(value: str | None) -> None:
         # Longest first: a shorter variant must never shadow a longer one
         # that contains it.
         _known_secrets.sort(key=len, reverse=True)
+        global _secrets_version
+        _secrets_version += 1
 
 
 def reset_known_secrets() -> None:
     """Test-only: clear the process-wide memory of configured secret values."""
+    global _secrets_version
     with _known_secrets_lock:
         _known_secrets.clear()
+        _secrets_version += 1
 
 
 def _known_secret_snapshot() -> list[str]:
@@ -120,10 +161,11 @@ _NEXT_CHUNK = re.compile(r"\r?\n[ \t]{0,8}([A-Za-z0-9+/_=-]{3,})(?![A-Za-z0-9+/_
 
 # A JWT: three dot-separated base64url parts, header always "eyJ..." (the
 # base64 of '{"').
-_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+_JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{16,}\b")
 
 # Unlabelled key-like runs, with explicit exceptions for model identifiers.
 _CANDIDATE_RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}=*")
+_ID_LABEL = re.compile(r"(?i)(?:request|trace|correlation|span|session|run)[ _-]?id[\"']?\s{0,3}[:=]?\s{0,3}$|\bid[\"']?\s{0,3}[:=]\s{0,3}$")
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _MODEL_ID = re.compile(r"[a-z]{1,12}(?:-[a-z]{1,12})*-\d{1,8}(?:-(?:[a-z]{1,12}|\d{1,8}))*")
 _model_names: set[str] = set()
@@ -147,7 +189,7 @@ _HTML_VALUE = re.compile(
     r"""\bvalue\s{0,8}=\s{0,8}(?:"([^"]*)"|'([^']*)')"""
 )
 _USERINFO = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,20}://([^/\s@]{1,256})@")
-_DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])")
+_DECODE_UNIT = re.compile(r"\\u([0-9a-fA-F]{4})|%([0-9a-fA-F]{2})|([+])|\\([\"\\/])")
 _WRAPPED_CHUNK = re.compile(r"[A-Za-z0-9+/_=-]{8,}")
 _LEADING_CHUNK = re.compile(r"[ \t]{0,8}([A-Za-z0-9+/_=-]{8,})(?=[ \t]|$)")
 
@@ -161,7 +203,8 @@ def _decoded_view(text: str) -> tuple[str, list[tuple[int, int]]]:
             chars.append(text[i])
             spans.append((i, i + 1))
         chars.append(chr(int(match[1], 16)) if match[1] else
-                     chr(int(match[2], 16)) if match[2] else " ")
+                     chr(int(match[2], 16)) if match[2] else
+                     match[4] if match[4] else " ")
         spans.append(match.span())
         pos = match.end()
     for i in range(pos, len(text)):
@@ -219,6 +262,8 @@ def _continues_key(text: str, chunk: re.Match) -> bool:
     would be swallowed.
     """
     after = text[chunk.end():chunk.end() + 1]
+    if re.fullmatch(r"[A-Z][a-z]+", chunk[1]):
+        return False  # a capitalised word starts a sentence, not the rest of a key
     if after in ("", "\n", "\r", '"', "'"):
         return True
     value = chunk[1]
@@ -228,6 +273,11 @@ def _continues_key(text: str, chunk: re.Match) -> bool:
     return (len(value) >= 8 and any(c.isdigit() for c in value)) or len(value) >= 16
 
 
+def _labelled_id(text: str, m: re.Match) -> bool:
+    """A UUID labelled as a request, trace or correlation id is diagnostic, not a key."""
+    return bool(_UUID.fullmatch(m[0]) and _ID_LABEL.search(text[max(0, m.start() - 24):m.start()]))
+
+
 def _secret_spans(text: str) -> list[tuple[int, int]]:
     spans = registered_spans_across_layout(text)
     for secret in _known_secret_snapshot():
@@ -235,9 +285,11 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         while (pos := text.find(secret, pos)) >= 0:
             spans.append((pos, pos + len(secret)))
             pos += len(secret)
-    for pattern in (_PREFIXED_KEY, _JWT, _UUID):
+    for pattern in (_PREFIXED_KEY, _JWT):
         spans.extend(m.span() for m in pattern.finditer(text))
-    spans.extend(m.span() for m in _CANDIDATE_RUN.finditer(text) if _looks_key_like(m[0]))
+    spans.extend(m.span() for m in _UUID.finditer(text) if not _labelled_id(text, m))
+    spans.extend(m.span() for m in _CANDIDATE_RUN.finditer(text)
+                 if _looks_key_like(m[0]) and not _labelled_id(text, m))
     for pattern in (_SENSITIVE_KV, _HTML_VALUE):
         for m in pattern.finditer(text):
             # Last participating capture is the value (the KV first group is its label).
@@ -246,6 +298,11 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
                 if not m[i]:
                     continue
                 # Bare "key" also names ordinary request fields and paths.
+                # A quoted value that reads as prose ("missing field: model") is the
+                # provider's explanation, not a credential.
+                if pattern is _SENSITIVE_KV and i in (2, 3) and re.search(r"\s", m[i]) \
+                        and not any(c.isdigit() for c in m[i]) and len(m[i].split()) >= 2:
+                    continue
                 if pattern is _SENSITIVE_KV and re.match(r"(?i)key\b", m[1]):
                     value = m[i].rstrip(".:")
                     if not (_looks_key_like(value) and len(value) >= 8):
@@ -317,7 +374,23 @@ _STRONG_PREFIX = re.compile(
 
 
 def redact_secrets(text: str) -> str:
-    """Length-preserving, uncapped output redaction; ordinary prose is untouched."""
+    """Length-preserving, uncapped output redaction; ordinary prose is untouched.
+
+    Results are cached per text for the current set of secrets: a conversation is
+    re-sent to the model every turn, and its earlier messages haven't changed."""
+    if not isinstance(text, str) or not text:
+        return text
+    if len(text) > 1_000_000:
+        return _redact_secrets_uncached(text)
+    return _redact_cached(text, _secrets_version)
+
+
+@functools.lru_cache(maxsize=4096)
+def _redact_cached(text: str, version: int) -> str:
+    return _redact_secrets_uncached(text)
+
+
+def _redact_secrets_uncached(text: str) -> str:
     def spans_for(view):
         spans = [m.span() for pattern in (_STRONG_PREFIX, _JWT) for m in pattern.finditer(view)]
         for secret in _known_secret_snapshot():
@@ -326,9 +399,11 @@ def redact_secrets(text: str) -> str:
                 spans.append((pos, pos + len(secret)))
                 pos += len(secret)
         return spans
-    spans = spans_for(text) + registered_spans_across_layout(text)
+    # The same layout-aware matcher as the terminal (wraps, ASCII and Unicode borders,
+    # fragments, keys joined across line breaks), so every output checks the same way.
+    spans = spans_for(text) + displayed_secret_spans(text)
     # Decode only when necessary; the output itself retains its exact encoding.
-    if "%" in text or "\\u" in text or "+" in text:
+    if "%" in text or "\\" in text or "+" in text:
         decoded, mapping = _decoded_view(text)
         for start, end in spans_for(decoded):
             spans.append((mapping[start][0], mapping[end - 1][1]))
@@ -371,7 +446,7 @@ def _is_break(c: str) -> bool:
     return c in "\r\n" or "\u2500" <= c <= "\u257f"
 
 
-_SENTENCE_START = re.compile(r"[A-Z][a-z]+[ .,;:!?]")
+_SENTENCE_START = re.compile(r"[A-Z][a-z]+(?:[ .,;:!?\r\n]|$)")
 
 
 def _line_view(text: str) -> tuple[str, list[int]]:
@@ -381,8 +456,12 @@ def _line_view(text: str) -> tuple[str, list[int]]:
     sentence ("The request failed."), not like the rest of a wrapped key.
     """
     drop = _border_drop(text)
-    for m in re.finditer(r"\n[ \t|]*", text):
-        if _SENTENCE_START.match(text, m.end()):
+    for m in re.finditer(r"\n([^\n]*)", text):
+        # Join across a line break only into a line that is one unbroken token (borders
+        # and padding aside), the shape of a wrapped key. A line with words in it, or one
+        # that starts like a sentence, keeps its break.
+        content = re.sub(r"[\u2500-\u257f]", " ", m[1]).replace(" | ", " ").strip(" \t|")
+        if _SENTENCE_START.match(content) or re.search(r"\s", content):
             drop[m.start()] = False
     for m in re.finditer(r"[ \t]+", text):
         before = m.start() == 0 or (drop[m.start() - 1] and text[m.start() - 1] != "\n") \
@@ -413,6 +492,20 @@ def _fragment_is_evidence(view: str, start: int, end: int, secret: str) -> bool:
     return secret.startswith(piece) and len(piece) >= 16 or secret.endswith(piece) and len(piece) >= 16
 
 
+@functools.lru_cache(maxsize=8)
+def _fragment_tables(targets: tuple[str, ...]) -> tuple[dict[str, str], frozenset[str]]:
+    """12-character windows and 6–12 character pieces of the registered secrets.
+
+    Built once per set of secrets, not on every call (secrets rarely change)."""
+    windows: dict[str, str] = {}
+    for target in targets:
+        for i in range(len(target) - _WINDOW + 1):
+            windows.setdefault(target[i:i + _WINDOW], target)
+    pieces = frozenset(t[i:j] for t in targets for i in range(len(t))
+                       for j in range(i + 6, min(len(t), i + _WINDOW) + 1))
+    return windows, pieces
+
+
 def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
     """Character ranges of ``text`` (already laid out for a terminal) that show a secret.
 
@@ -434,10 +527,7 @@ def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
         while (at := squashed.find(target, at)) >= 0:
             found.extend(keep[at:at + len(target)])
             at += len(target)
-    windows: dict[str, str] = {}
-    for target in targets:
-        for i in range(len(target) - _WINDOW + 1):
-            windows.setdefault(target[i:i + _WINDOW], target)
+    windows, pieces = _fragment_tables(tuple(targets))
     if windows:
         i = 0
         while i <= len(squashed) - _WINDOW:
@@ -452,7 +542,6 @@ def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
                 found.extend(keep[i:end])
             i = end
     # Truncated by Rich ("sk-dddddddd…"): shorter pieces (6+) count right next to an ellipsis.
-    pieces = {t[i:j] for t in targets for i in range(len(t)) for j in range(i + 6, min(len(t), i + _WINDOW) + 1)}
     if pieces and "\u2026" in squashed:
         for e in (i for i, c in enumerate(squashed) if c == "\u2026"):
             if squashed[max(0, e - 6):e] in pieces:
@@ -470,7 +559,7 @@ def displayed_secret_spans(text: str) -> list[tuple[int, int]]:
         for m in pattern.finditer(lined):
             found.extend(keep2[m.start():m.end()])
     # Encoded forms (%64, \u0064, '+' for a space): decode, match, map back.
-    if "%" in text or "\\u" in text or "+" in text:
+    if "%" in text or "\\" in text or "+" in text:
         decoded, mapping = _decoded_view(text)
         hits = [m.span() for pattern in (_STRONG_PREFIX, _JWT) for m in pattern.finditer(decoded)]
         for secret in secrets_:
@@ -530,33 +619,46 @@ def mask_rendered(raw: str) -> str:
     return "".join(chars)
 
 
-def redact_values(value):
-    """Copy a JSON-shaped payload, redacting string values but never dict keys.
+def _redact_key(key):
+    return redact_secrets(key) if isinstance(key, str) else key
 
-    For HTTP responses: keys are the API's structure (written by Atlas's own code), and
-    masking one (a registered short value inside "secrets") would break clients.
-    """
+
+def _redact_number(value):
+    """A number whose digits are a registered secret (a PIN, a numeric token) is masked."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    return "*" * len(text) if redact_secrets(text) != text else value
+
+
+def redact_values(value):
+    """Copy a JSON-shaped payload with every secret masked: string values, dict keys
+    that carry one (dynamic keys such as labels or pack names), and numbers whose
+    digits are a registered secret. Ordinary schema keys are never touched, because
+    values shorter than 8 characters are never registered."""
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        return {k: redact_values(v) for k, v in value.items()}
+        return {_redact_key(k): redact_values(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_values(v) for v in value]
-    return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # A tool call (id, name, arguments): mask its fields the same way.
+        return dataclasses.replace(value, **{f.name: redact_values(getattr(value, f.name))
+                                             for f in dataclasses.fields(value)})
+    return _redact_number(value)
+
+
+def redact_messages(messages: list[dict]) -> list[dict]:
+    """The conversation as the model may see it, or as it may be stored: every
+    registered secret masked in message text, tool results and tool-call arguments.
+    The model never needs a secret's value; tools run with their real arguments."""
+    return [redact_values(dict(m)) if isinstance(m, dict) else m for m in messages]
 
 
 def redact_payload(value):
-    """Copy a JSON-shaped display payload, redacting string leaves."""
-    if isinstance(value, str):
-        return redact_secrets(value)
-    if isinstance(value, dict):
-        return {redact_secrets(k) if isinstance(k, str) else k: redact_payload(v)
-                for k, v in value.items()}
-    if isinstance(value, list):
-        return [redact_payload(v) for v in value]
-    if isinstance(value, tuple):
-        return tuple(redact_payload(v) for v in value)
-    return value
+    """Copy a JSON-shaped display payload with every secret masked (see redact_values)."""
+    return redact_values(value)
 
 
 def sanitize(text: str | None, limit: int = _MESSAGE_CAP) -> str:

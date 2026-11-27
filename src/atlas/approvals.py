@@ -214,9 +214,12 @@ class ApprovalBroker:
     def _log(self, surface: str, confirmation: Confirmation, decision: str) -> None:
         if self.log_path is None:
             return
+        from .providers.errors import redact_values
+
+        # Redact the record itself, keys included, before serialising (see audit.write).
         append_log(
             self.log_path,
-            json.dumps(
+            json.dumps(redact_values(
                 {
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "surface": surface,
@@ -225,6 +228,6 @@ class ApprovalBroker:
                     "args": _redact_args(confirmation.args),
                     "args_hash": _args_hash(confirmation.args),
                 }
-            ),
+            )),
             self.max_log_bytes,
         )

@@ -369,13 +369,13 @@ async def on_error(update, context) -> None:
     """
     import logging
 
-    from ..providers.errors import GENERIC_ERROR_MESSAGE
+    from ..providers.errors import report_unexpected
 
-    logging.getLogger(__name__).error("Telegram handler failed: %s", type(context.error).__name__)
+    text = report_unexpected(context.error, "Telegram handler")
     message = getattr(update, "effective_message", None)
     if message is not None:
         try:
-            await _send(message, GENERIC_ERROR_MESSAGE)
+            await _send(message, text)
         except Exception:  # noqa: BLE001 - the error path must not raise again
             pass
 

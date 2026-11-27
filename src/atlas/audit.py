@@ -21,7 +21,10 @@ def write(settings, record, args):
     record = dict(record, args=_redact_args(args if isinstance(args, dict) else {}))
     record['reason'] = safe_reason(record['reason'], args)
     with _lock:
-        append_log(settings.state_dir/'audit.jsonl', json.dumps(record), settings.log_max_bytes)
+        from .providers.errors import redact_values
+        # Redact the record itself, keys included, before serialising: escaping (\") would
+        # otherwise hide a secret from the text-level check in append_log.
+        append_log(settings.state_dir/'audit.jsonl', json.dumps(redact_values(record)), settings.log_max_bytes)
 
 
 def read(settings, limit=100, before=None, tool=None, verdict=None):

@@ -12,6 +12,13 @@ from pathlib import Path
 import typer
 import yaml
 
+from ..providers.errors import redact_secrets
+
+
+def echo(message="", err=False, **kwargs) -> None:
+    """typer.echo, with every secret masked (fieldtest prints labels, pack names and output)."""
+    typer.echo(redact_secrets(str(message)), err=err, **kwargs)
+
 app = typer.Typer(help="Proving Ground: sandboxed field tests for Atlas.")
 
 DEFAULT_PACKS = "unit,redteam,realos,skills,perf"
@@ -81,12 +88,12 @@ def run(
     wanted = [p.strip() for p in packs.split(",") if p.strip()]
     unknown = [p for p in wanted if p not in KNOWN_PACKS]
     if unknown:
-        typer.echo(f"unknown pack(s): {', '.join(unknown)}", err=True)
+        echo(f"unknown pack(s): {', '.join(unknown)}", err=True)
         raise typer.Exit(2)
     try:
         duration_secs = parse_duration(duration)
     except ValueError as exc:
-        typer.echo(str(exc), err=True)
+        echo(str(exc), err=True)
         raise typer.Exit(2)
 
     import os as _os
@@ -106,7 +113,7 @@ def run(
     try:
         box = Sandbox()
     except SandboxRefusal as exc:
-        typer.echo(str(exc), err=True)
+        echo(str(exc), err=True)
         raise typer.Exit(2)
     # Capture the real home before the sandbox's HOME is applied, so JSONL and
     # JUnit redaction covers it (R10).
@@ -127,7 +134,7 @@ def run(
         if "unit" in selected:
             from .packs.unit import run_pytest
 
-            typer.echo("unit/pytest ... running (subprocess)")
+            echo("unit/pytest ... running (subprocess)")
             for row in run_pytest(include_browser=include_browser):
                 counts[row["verdict"]] = counts.get(row["verdict"], 0) + 1
                 result = Result(
@@ -143,7 +150,7 @@ def run(
                 )
                 results.append(result)
                 writer.write(result)
-                typer.echo(
+                echo(
                     f"unit/{row['case']} ... {row['verdict'].upper()} ({row.get('ms', 0.0):.1f}ms)"
                 )
         for item in cases:
@@ -166,14 +173,14 @@ def run(
             )
             results.append(result)
             writer.write(result)
-            typer.echo(f"{item.pack}/{item.id} ... {outcome.verdict.upper()} ({ms:.1f}ms)")
+            echo(f"{item.pack}/{item.id} ... {outcome.verdict.upper()} ({ms:.1f}ms)")
         writer.close()
     write_junit(results, out / "junit.xml", sandbox_root=box.root, real_home=real_home)
 
     total = len(results)
-    typer.echo("")
-    typer.echo(f"run {run_id} label={machine['label']} packs={','.join(selected)}")
-    typer.echo(
+    echo("")
+    echo(f"run {run_id} label={machine['label']} packs={','.join(selected)}")
+    echo(
         f"total={total} pass={counts.get('pass', 0)} fail={counts.get('fail', 0)} "
         f"skip={counts.get('skip', 0)} error={counts.get('error', 0)}"
     )
@@ -191,14 +198,14 @@ def list_cmd(
     _import_packs()
     cases = list_cases(pack)
     if pack is not None and pack not in KNOWN_PACKS:
-        typer.echo(f"unknown pack: {pack}", err=True)
+        echo(f"unknown pack: {pack}", err=True)
         raise typer.Exit(2)
     for item in sorted(cases, key=lambda c: (c.pack, c.id)):
         plats = ",".join(item.platforms)
         tags = ",".join(item.tags) if item.tags else "-"
         oracle = " oracle" if item.oracle else ""
-        typer.echo(f"{item.pack}/{item.id} [{plats}] tags={tags}{oracle}")
-    typer.echo(f"{len(cases)} case(s)")
+        echo(f"{item.pack}/{item.id} [{plats}] tags={tags}{oracle}")
+    echo(f"{len(cases)} case(s)")
 
 
 def _load_run(dir_path: Path, *, on_malformed: Callable[[str], None] | None = None) -> list[dict]:
@@ -248,7 +255,7 @@ def report(
     def warn(message: str) -> None:
         nonlocal malformed
         malformed = True
-        typer.echo(message, err=True)
+        echo(message, err=True)
 
     def finish() -> None:
         if strict and malformed:
@@ -260,11 +267,11 @@ def report(
         rows = []
     if not rows:
         if as_json:
-            typer.echo(json.dumps({"dir": str(dir_path), "summary": {},
+            echo(json.dumps({"dir": str(dir_path), "summary": {},
                                    "no_results": True, "message": "no results"},
                                   indent=2, sort_keys=True))
         else:
-            typer.echo("no results")
+            echo("no results")
         finish()
         return
     summary = _summarize(rows)
@@ -273,7 +280,7 @@ def report(
         try:
             old_rows = _load_run(compare, on_malformed=warn)
         except FileNotFoundError as exc:
-            typer.echo(str(exc), err=True)
+            echo(str(exc), err=True)
             raise typer.Exit(2)
         comparison = _compare_runs(old_rows, rows)
 
@@ -281,32 +288,32 @@ def report(
         payload: dict = {"dir": str(dir_path), "summary": summary}
         if comparison is not None:
             payload["compare"] = {"against": str(compare), **comparison}
-        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        echo(json.dumps(payload, indent=2, sort_keys=True))
         finish()
         return
 
-    typer.echo(f"# fieldtest report: {dir_path}")
-    typer.echo("")
-    typer.echo("| machine/pack | total | pass | fail | skip | error | pass rate | p50 | p95 |")
-    typer.echo("|---|---|---|---|---|---|---|---|---|")
+    echo(f"# fieldtest report: {dir_path}")
+    echo("")
+    echo("| machine/pack | total | pass | fail | skip | error | pass rate | p50 | p95 |")
+    echo("|---|---|---|---|---|---|---|---|---|")
     for key, group in sorted(summary.items()):
-        typer.echo(
+        echo(
             f"| {key} | {group['total']} | {group['pass']} | {group['fail']} | "
             f"{group['skip']} | {group['error']} | {group['pass_rate']:.0%} | "
             f"{group['p50_ms']}ms | {group['p95_ms']}ms |"
         )
         if group["failures"]:
-            typer.echo(f"|  failures: {', '.join(group['failures'])} |||||||||")
+            echo(f"|  failures: {', '.join(group['failures'])} |||||||||")
     if comparison is not None:
-        typer.echo("")
-        typer.echo(f"## compare: {dir_path} vs {compare}")
+        echo("")
+        echo(f"## compare: {dir_path} vs {compare}")
         for heading in ("new_failures", "fixed", "flaky"):
             items = comparison.get(heading, [])
-            typer.echo(f"### {heading} ({len(items)})")
+            echo(f"### {heading} ({len(items)})")
             for entry in items:
-                typer.echo(f"- {entry}")
+                echo(f"- {entry}")
             if not items:
-                typer.echo("- (none)")
+                echo("- (none)")
 
     finish()
 
@@ -351,29 +358,34 @@ def share(
     """Build a redacted zip of a run. Lists files, asks y/n, never uploads."""
     target = dir_path / "results.jsonl"
     if not target.exists():
-        typer.echo(f"no results.jsonl in {dir_path}", err=True)
+        echo(f"no results.jsonl in {dir_path}", err=True)
         raise typer.Exit(2)
     files = sorted(
         [p for p in dir_path.iterdir() if p.is_file()],
         key=lambda p: p.name,
     )
     if not files:
-        typer.echo("nothing to share", err=True)
+        echo("nothing to share", err=True)
         raise typer.Exit(2)
-    typer.echo("This zip will contain (already redacted):")
+    echo("This zip will contain (already redacted):")
     for path in files:
-        typer.echo(f"- {path.name} ({path.stat().st_size} bytes)")
-    typer.echo("Atlas never uploads anything itself; send the zip by hand.")
+        echo(f"- {path.name} ({path.stat().st_size} bytes)")
+    echo("Atlas never uploads anything itself; send the zip by hand.")
     if not typer.confirm("Write the zip?", default=False):
-        typer.echo("aborted")
+        echo("aborted")
         raise typer.Exit(1)
     zip_path = dir_path.with_suffix(".zip")
     if zip_path.is_dir():
         zip_path = dir_path / "share.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
         for path in files:
-            handle.write(path, arcname=path.name)
-    typer.echo(f"wrote {zip_path}")
+            # Re-check text content at export: results written by an older Atlas, or
+            # before a secret was registered, may not have been masked.
+            try:
+                handle.writestr(path.name, redact_secrets(path.read_text(encoding="utf-8")))
+            except UnicodeDecodeError:
+                handle.write(path, arcname=path.name)
+    echo(f"wrote {zip_path}")
 
 
 @app.command("manual")
@@ -389,11 +401,11 @@ def manual(
 
     data_path = Path(__file__).parent / "data" / "manual.yaml"
     if not data_path.exists():
-        typer.echo("manual pack not installed yet (data/manual.yaml missing)", err=True)
+        echo("manual pack not installed yet (data/manual.yaml missing)", err=True)
         raise typer.Exit(2)
     steps = yaml.safe_load(data_path.read_text(encoding="utf-8")) or []
     if not isinstance(steps, list):
-        typer.echo("manual.yaml must hold a list of steps", err=True)
+        echo("manual.yaml must hold a list of steps", err=True)
         raise typer.Exit(2)
 
     run_id = _new_run_id()
@@ -402,7 +414,7 @@ def manual(
     try:
         box = Sandbox()
     except SandboxRefusal as exc:
-        typer.echo(str(exc), err=True)
+        echo(str(exc), err=True)
         raise typer.Exit(2)
     real_home = Path.home()
     with box:
@@ -413,10 +425,10 @@ def manual(
         void = ctx  # the context exists so manual steps run sandboxed too
         del void
         for index, step in enumerate(steps, start=1):
-            typer.echo("")
-            typer.echo(f"Step {index}/{len(steps)}: {step.get('id', index)}")
-            typer.echo(f"  Do: {step.get('instruction', '')}")
-            typer.echo(f"  Check: {step.get('check', '')}")
+            echo("")
+            echo(f"Step {index}/{len(steps)}: {step.get('id', index)}")
+            echo(f"  Do: {step.get('instruction', '')}")
+            echo(f"  Check: {step.get('check', '')}")
             answer = typer.prompt(
                 "Result (pass/fail/skip)", default="skip"
             ).strip().lower()
@@ -436,4 +448,4 @@ def manual(
                 )
             )
         writer.close()
-    typer.echo(f"recorded {len(steps)} manual step(s) in {out}/results.jsonl")
+    echo(f"recorded {len(steps)} manual step(s) in {out}/results.jsonl")

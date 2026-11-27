@@ -3,8 +3,22 @@ import pytest
 from typer.testing import CliRunner
 from atlas import cli
 from atlas.config import load_settings
-from atlas.providers.errors import GENERIC_ERROR_MESSAGE
 from test_k6_cli_model_errors import _isolate
+
+
+import re as _re
+
+_GENERIC = _re.compile(r"Something failed in Atlas \(error id [0-9a-f]{8}\)\. The details are in the log\.")
+
+
+def _is_generic(text) -> bool:
+    """The plain unexpected-error message, with its error id (and nothing else)."""
+    return bool(_GENERIC.fullmatch(str(text)))
+
+
+def _is_generic_in(text) -> bool:
+    return bool(_GENERIC.search(str(text)))
+
 
 @pytest.mark.parametrize('command', ['teach', 'skills', 'maintain-memory', 'triage'])
 def test_unexpected_cli_failure(command, tmp_path, monkeypatch, caplog):
@@ -29,7 +43,7 @@ def test_unexpected_cli_failure(command, tmp_path, monkeypatch, caplog):
     result = CliRunner().invoke(cli.app, args, input='A test skill\n', env={'COLUMNS': '400'})
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)
-    assert GENERIC_ERROR_MESSAGE in ' '.join(result.output.split())
+    assert _is_generic_in(' '.join(result.output.split()))
     assert 'RuntimeError' in caplog.text
     for i in range(len(secret)-7):
         assert secret[i:i+8] not in result.output + caplog.text

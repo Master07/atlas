@@ -22,7 +22,22 @@ from atlas.agent import Agent, AgentRunner
 from atlas.agent.session import SessionStore
 from atlas.config import Settings
 from atlas.interfaces.web import build_app
-from atlas.providers.errors import GENERIC_ERROR_MESSAGE, ModelError
+from atlas.providers.errors import ModelError
+
+
+import re as _re
+
+_GENERIC = _re.compile(r"Something failed in Atlas \(error id [0-9a-f]{8}\)\. The details are in the log\.")
+
+
+def _is_generic(text) -> bool:
+    """The plain unexpected-error message, with its error id (and nothing else)."""
+    return bool(_GENERIC.fullmatch(str(text)))
+
+
+def _is_generic_in(text) -> bool:
+    return bool(_GENERIC.search(str(text)))
+
 
 PLANTED_MODEL_ERROR_KEY = "sk-" + "b" * 48
 PLANTED_RUNTIME_KEY = "sk-" + "c" * 48
@@ -62,7 +77,7 @@ def test_runner_never_leaks_an_unexpected_exceptions_text(tmp_path: Path) -> Non
     reply = AgentRunner(_agent(tmp_path, exc)).run("hi")
     assert PLANTED_RUNTIME_KEY not in reply
     assert "RuntimeError" not in reply
-    assert reply == GENERIC_ERROR_MESSAGE
+    assert _is_generic(reply)
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +95,7 @@ def test_sse_event_never_leaks_an_unexpected_exceptions_text(tmp_path: Path) -> 
         agent.run("hi")
     assert len(events) == 1
     assert PLANTED_RUNTIME_KEY not in events[0]["error"]
-    assert events[0]["error"] == GENERIC_ERROR_MESSAGE
+    assert _is_generic(events[0]["error"])
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +122,7 @@ def test_api_run_never_leaks_a_runtimeerrors_text(monkeypatch) -> None:
     reply = response.json()["reply"]
     assert PLANTED_RUNTIME_KEY not in reply
     assert "RuntimeError" not in reply
-    assert reply == GENERIC_ERROR_MESSAGE
+    assert _is_generic(reply)
 
 
 def test_api_run_never_leaks_a_modelerrors_raw_key(monkeypatch) -> None:
@@ -136,7 +151,7 @@ def test_sessions_run_sse_never_leaks_a_runtimeerrors_text(monkeypatch) -> None:
     assert history.status_code == 200
     assert PLANTED_RUNTIME_KEY not in history.text
     assert PLANTED_RUNTIME_KEY not in error_events[0]["data"]["error"]
-    assert error_events[0]["data"]["error"] == GENERIC_ERROR_MESSAGE
+    assert _is_generic(error_events[0]["data"]["error"])
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +181,7 @@ def test_cli_run_never_leaks_a_runtimeerrors_text(tmp_path: Path, monkeypatch) -
     assert "Traceback" not in result.output
     assert PLANTED_RUNTIME_KEY not in result.output
     assert "boom" not in result.output
-    assert GENERIC_ERROR_MESSAGE in " ".join(result.output.split())
+    assert _is_generic_in(" ".join(result.output.split()))
 
 
 def test_cli_run_never_leaks_a_modelerrors_raw_key(tmp_path: Path, monkeypatch) -> None:

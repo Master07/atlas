@@ -100,7 +100,11 @@ class SessionStore:
         return sid
 
     def save(self, sid: str, messages: list[dict]) -> None:
-        payload = json.dumps([_msg_to_json(m) for m in messages])
+        from ..providers.errors import redact_messages
+
+        # Stored history never holds a registered secret: a later run may not have it
+        # registered any more (rotated, or not loaded), and then couldn't mask it.
+        payload = json.dumps([_msg_to_json(m) for m in redact_messages(messages)])
         title, count = self._metadata(messages)
         with self._connect() as conn:
             conn.execute(

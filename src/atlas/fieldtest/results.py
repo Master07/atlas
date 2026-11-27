@@ -102,7 +102,9 @@ def redact_text(
         out = out.replace(user, "<user>")
         if user.lower() != user:
             out = out.replace(user.lower(), "<user>")
-    return out
+    from ..providers.errors import redact_secrets
+
+    return redact_secrets(out)
 
 
 class ResultsWriter:

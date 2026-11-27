@@ -7,6 +7,7 @@ import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
 from .errors import (
+    redact_messages,
     ModelError,
     build_message,
     category_for_status,
@@ -89,7 +90,8 @@ class OpenAICompatClient:
     def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
         payload: dict = {
             "model": self.model,
-            "messages": self._wire_messages(messages),
+            # Every caller (agent, skills, memory, triage): no registered secret goes out.
+            "messages": self._wire_messages(redact_messages(messages)),
         }
         if include_temperature and self.temperature is not None:
             payload["temperature"] = self.temperature

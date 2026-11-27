@@ -45,7 +45,9 @@ def measure(function, text):
 
 
 @pytest.mark.parametrize('name', INPUTS)
-@pytest.mark.parametrize('function', [errors.sanitize, errors.redact_secrets])
+# The uncached core: redact_secrets() caches per text, so timing it repeatedly on one
+# input would measure the cache, not the matcher.
+@pytest.mark.parametrize('function', [errors.sanitize, errors._redact_secrets_uncached])
 def test_growth_and_absolute_budget(name, function):
     errors.register_secret('registered-secret-1234')
     try:
@@ -59,7 +61,9 @@ def test_growth_and_absolute_budget(name, function):
     assert all(b / a < 3 for a, b in zip(times, times[1:])), times
 
 
-@pytest.mark.parametrize('function', [errors.sanitize, errors.redact_secrets])
+# The uncached core: redact_secrets() caches per text, so timing it repeatedly on one
+# input would measure the cache, not the matcher.
+@pytest.mark.parametrize('function', [errors.sanitize, errors._redact_secrets_uncached])
 @pytest.mark.parametrize('text', ['a://b:' * 33334, 'eyJ' + 'a-eyJ' * 40000])
 def test_exact_repros(function, text):
     start = perf_counter()

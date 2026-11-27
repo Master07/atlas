@@ -13,7 +13,7 @@ from ..taint import flags
 from ..config import Settings
 from ..platform.base import effective_platform
 from ..providers.base import LLMClient, ToolCall
-from ..providers.errors import GENERIC_ERROR_MESSAGE, ModelError, sanitize
+from ..providers.errors import ModelError, redact_messages, report_unexpected, sanitize
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
@@ -505,7 +505,8 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
-                response = self.client.chat(self.messages, tool_specs(self._visible_tools()))
+                # The model sees the conversation with every registered secret masked.
+                response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
 
                 if response.tool_calls:
                     self.messages.append(
@@ -551,11 +552,7 @@ class Agent:
             # content — only a fixed, categorical message. Only the
             # exception's *type* (never its text) goes to stderr, for the
             # log: simplest way to guarantee nothing from it can leak.
-            print(
-                f"atlas: unexpected error in the agent loop: {type(exc).__name__}",
-                file=sys.stderr,
-            )
-            self._emit("error", error=GENERIC_ERROR_MESSAGE, category="provider_error")
+            self._emit("error", error=report_unexpected(exc, "agent loop"), category="provider_error")
             raise
         finally:
             # Narrowing never leaks past the user message that activated it.

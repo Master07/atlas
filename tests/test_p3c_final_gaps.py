@@ -369,10 +369,13 @@ def test_web_json_responses_are_redacted(tmp_path, monkeypatch):
 
 
 def test_web_redaction_never_masks_json_keys():
+    # Values shorter than 8 characters are never registered, so a schema key such as
+    # "secrets" can't collide with one; a registered value is masked only where it appears.
     from atlas.providers.errors import redact_values
-    register_secret("secret")
-    assert redact_values({"secrets": {"OPENAI_API_KEY": "env"}, "note": "a secret here"}) == {
-        "secrets": {"OPENAI_API_KEY": "env"}, "note": "a ****** here"}
+    register_secret("secret")  # too short: refused
+    register_secret("Zq9pLm3Nx7Rt")
+    assert redact_values({"secrets": {"OPENAI_API_KEY": "env"}, "note": "a secret Zq9pLm3Nx7Rt here"}) == {
+        "secrets": {"OPENAI_API_KEY": "env"}, "note": "a secret ************ here"}
 
 
 # --- Eighth review: ASCII borders, encoded keys, fewer false positives ---------------

@@ -1,11 +1,15 @@
 from __future__ import annotations
-from atlas.providers.errors import displayed_secret_spans, install_log_redaction, redact_secrets
+from atlas.providers.errors import (
+    _known_secret_snapshot, displayed_secret_spans, install_log_redaction, redact_secrets,
+)
 
 import copy
 import difflib
 import io
 import os
 import shlex
+import threading
+import re
 import subprocess
 import sys
 import logging
@@ -27,7 +31,7 @@ from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
 from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
-from atlas.providers.errors import GENERIC_ERROR_MESSAGE, sanitize
+from atlas.providers.errors import report_unexpected, sanitize
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
 
@@ -151,6 +155,67 @@ class SecretSafeConsole(Console):
         return super().end_capture()
 
 
+class StreamRedactor:
+    """Live command output, one line at a time, without spelling out a secret.
+
+    Each line goes through the console's own masking, but a secret printed in pieces
+    on separate lines would never be whole inside one print. So lines are held back
+    while the text at the end could still be the start of a secret (a prefix of a
+    registered secret, or a strong key prefix such as ``sk-``) and released, masked
+    together, once it can't. Ordinary lines are never delayed. At most 16 lines are
+    held; ``flush()`` releases the rest when the command ends.
+    """
+
+    MAX_HOLD = 16
+    _KEY_START = re.compile(r"(?:sk-|AIza|xai-|gsk_|hf_|ghp_|gho_|eyJ)[A-Za-z0-9+/_=.-]*$")
+
+    def __init__(self, emit) -> None:
+        self.emit = emit
+        self.pending: list[str] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, line: str) -> None:
+        with self._lock:
+            self.pending.append(line)
+            self._drain(final=False)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._drain(final=True)
+
+    def _could_continue(self, lines: list[str]) -> bool:
+        squashed = "".join("".join(line.split()) for line in lines)
+        if len(squashed) < 3:
+            return False
+        if self._KEY_START.fullmatch(squashed):
+            return True
+        for secret in _known_secret_snapshot():
+            target = "".join(secret.split())
+            if len(target) > len(squashed) and target.startswith(squashed):
+                return True
+        return False
+
+    def _drain(self, final: bool) -> None:
+        if not self.pending:
+            return
+        text = "\n".join(self.pending)
+        chars = list(text)
+        for start, end in displayed_secret_spans(text):
+            for i in range(start, end):
+                chars[i] = "*"
+        masked = "".join(chars).split("\n")
+        hold = 0
+        if not final and len(self.pending) < self.MAX_HOLD:
+            for k in range(len(self.pending), 0, -1):
+                if self._could_continue(self.pending[-k:]):
+                    hold = k
+                    break
+        release = len(self.pending) - hold
+        for line in masked[:release]:
+            self.emit(line)
+        self.pending = self.pending[release:]
+
+
 class _LenientSecretSafeConsole(SecretSafeConsole):
     """For Typer's own help and error panels (the same buffer masking)."""
 
@@ -270,8 +335,8 @@ def chat(
         except httpx.HTTPError as exc:
             console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
             continue
-        except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
-            console.print(f"[red]{GENERIC_ERROR_MESSAGE}[/red]")
+        except Exception as exc:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+            console.print(report_unexpected(exc, "chat"), style="red", markup=False, highlight=False)
             continue
         console.print("\n[bold green]atlas ›[/bold green]")
         console.print(Markdown(reply or "(no reply)"))
@@ -314,8 +379,8 @@ def run(
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         console.print("Is the backend running? Try: atlas doctor", style="dim", markup=False, highlight=False)
         raise typer.Exit(1)
-    except Exception:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
-        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+    except Exception as exc:  # noqa: BLE001 - K2: never a traceback, never the exception's own text
+        console.print(report_unexpected(exc, "run"), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -482,8 +547,7 @@ def teach() -> None:
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     except Exception as exc:  # noqa: BLE001 - categorical output only
-        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
-        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
         raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -674,8 +738,7 @@ def skills_test(
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     except Exception as exc:  # noqa: BLE001 - categorical output only
-        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
-        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
         raise typer.Exit(1) from None
     agent.end_session()
     console.print(Markdown(reply or "(no reply)"))
@@ -1047,8 +1110,7 @@ def maintain_memory(
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     except Exception as exc:  # noqa: BLE001 - categorical output only
-        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
-        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
         raise typer.Exit(1) from None
     if not text:
         console.print("[yellow]No recent notes to distill.[/yellow]")
@@ -1208,8 +1270,7 @@ def triage(
         console.print(f"request failed: {sanitize(str(exc))}", style="red", markup=False, highlight=False)
         raise typer.Exit(1)
     except Exception as exc:  # noqa: BLE001 - categorical output only
-        logging.getLogger(__name__).error("Model command failed: %s", type(exc).__name__)
-        console.print(GENERIC_ERROR_MESSAGE, style="red", markup=False, highlight=False)
+        console.print(report_unexpected(exc, "model command"), style="red", markup=False, highlight=False)
         raise typer.Exit(1) from None
     console.print(Markdown(result or "(no output)"))
 
@@ -1355,7 +1416,8 @@ def main() -> None:
     _safe_console_streams()
     install_log_redaction()
 
-    set_stream_sink(lambda line: console.print(line, markup=False, highlight=False))
+    # Live shell output: held back only while it could still be the start of a secret.
+    set_stream_sink(StreamRedactor(lambda line: console.print(line, markup=False, highlight=False)))
     app()
 
 

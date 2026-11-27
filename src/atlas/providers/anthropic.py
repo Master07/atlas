@@ -6,6 +6,7 @@ import httpx
 
 from .base import LLMResponse, ToolCall, ToolSpec
 from .errors import (
+    redact_messages,
     ModelError,
     build_message,
     category_for_status,
@@ -92,7 +93,8 @@ class AnthropicClient:
         return system_parts, out
 
     def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
-        system_parts, wire_messages = self._convert(messages)
+        # Every caller (agent, skills, memory, triage): no registered secret goes out.
+        system_parts, wire_messages = self._convert(redact_messages(messages))
         payload: dict = {
             "model": self.model,
             "max_tokens": self.max_tokens,

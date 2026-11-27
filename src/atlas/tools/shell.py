@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 
@@ -20,6 +21,24 @@ def set_stream_sink(sink) -> None:
 
 def _clamp_timeout(timeout: int) -> int:
     return max(1, min(int(timeout), MAX_TIMEOUT))
+
+
+def _child_env() -> dict[str, str]:
+    """The environment a shell command runs with: Atlas's own, minus Atlas's secrets.
+
+    Removed: every provider key variable Atlas knows (OPENAI_API_KEY, …), the Telegram
+    and web token variables, and any variable whose value holds a registered secret
+    (that covers renamed variables too). A command like `env` would otherwise hand them
+    to the model. Other variables, including the user's own tokens for other tools
+    (GITHUB_TOKEN for `gh`), are kept.
+    """
+    from ..providers.errors import redact_secrets
+    from ..providers.registry import PROVIDERS
+
+    names = {spec["api_key_env"] for spec in PROVIDERS.values() if spec.get("api_key_env")}
+    names |= {"ATLAS_WEB_TOKEN", "TELEGRAM_BOT_TOKEN"}
+    return {k: v for k, v in os.environ.items()
+            if k not in names and redact_secrets(v) == v}
 
 
 @tool(
@@ -53,6 +72,7 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     proc = subprocess.Popen(
         current().shell_argv(command),
         cwd=cwd,
+        env=_child_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -92,6 +112,12 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
         timed_out = True
     t_out.join(timeout=5)
     t_err.join(timeout=5)
+    flush = getattr(sink, "flush", None)
+    if flush is not None:
+        try:
+            flush()  # release any output a streaming redactor was still holding
+        except Exception:  # noqa: BLE001 - a bad sink must not kill the tool
+            pass
 
     if timed_out:
         return f"ERROR command timed out after {timeout}s"
