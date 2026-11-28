@@ -241,6 +241,7 @@ def test_a_granted_sites_own_background_requests_are_its_own_business(engine, si
     ("<h1>Your bill</h1><p>Amount due</p>", ""),
 ])
 def test_pages_that_need_a_person_are_noted(engine, sites, html, expected):
+    engine.wait_for_person = 1  # a check page waits for you; nobody comes here
     engine.visit(sites.url("supplier.test", "/bill"))
 
     async def show():
@@ -248,3 +249,58 @@ def test_pages_that_need_a_person_are_noted(engine, sites, html, expected):
 
     engine._call(show)
     assert engine.read()["needs_person"] == expected
+
+
+CHECK_PAGE = "<h1>Our systems have detected unusual traffic</h1><div>I'm not a robot</div>"
+
+
+def _show_check_then(engine, sites, after_seconds: float | None):
+    """A human check appears; if after_seconds is set, 'you' complete it then (the page moves on)."""
+    engine.visit(sites.url("supplier.test", "/bill"))
+
+    async def show():
+        await engine._page.set_content(CHECK_PAGE)
+
+    engine._call(show)
+    states: list[dict] = []
+    engine.on_state = states.append
+    if after_seconds is not None:
+        def you_complete_it():
+            time.sleep(after_seconds)
+
+            async def solved():
+                await engine._page.set_content("<h1>Results</h1><p>Zscaler acquisition</p>")
+
+            engine._call(solved)
+
+        threading.Thread(target=you_complete_it, daemon=True).start()
+    return states
+
+
+def test_atlas_waits_for_you_then_carries_on(engine, sites):
+    states = _show_check_then(engine, sites, 2.0)
+    started = time.monotonic()
+    result = engine.read()
+    assert result["person_wait"] == "done" and result["needs_person"] == ""
+    assert "Zscaler acquisition" in result["snapshot"]
+    assert 1.5 < time.monotonic() - started < 15
+    assert any(s.get("waiting_for_you") for s in states)       # the cockpit said "Your turn"
+    assert states[-1].get("waiting_for_you") is False           # and stopped saying it
+
+
+def test_atlas_gives_up_politely_and_never_touches_the_check(engine, sites):
+    engine.wait_for_person = 2
+    _show_check_then(engine, sites, None)
+    result = engine.read()
+    assert result["person_wait"] == "gave up" and result["needs_person"] == "check"
+    assert engine.state()["waiting_for_you"] is False
+
+
+def test_stop_ends_the_wait(engine, sites):
+    stop = threading.Event()
+    engine.set_run_stop(stop)
+    _show_check_then(engine, sites, None)
+    threading.Timer(1.5, stop.set).start()
+    started = time.monotonic()
+    result = engine.read()
+    assert result["person_wait"] == "gave up" and time.monotonic() - started < 10

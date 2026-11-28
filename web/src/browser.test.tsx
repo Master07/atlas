@@ -156,3 +156,19 @@ test('a search card names DuckDuckGo and the words searched', () => {
   expect(text).toContain('Atlas wants to search DuckDuckGo for "Zscaler acquisition".');
   expect(text).toContain('The search words are sent to DuckDuckGo.');
 });
+
+test('a human check on screen shows "Your turn" in the banner', async () => {
+  history.replaceState(null, '', '#chat/s');
+  Stream.instances = [];
+  vi.stubGlobal('EventSource', Stream);
+  vi.spyOn(api, 'sessions').mockResolvedValue({ sessions: [] });
+  vi.spyOn(api, 'health').mockResolvedValue({});
+  vi.spyOn(api, 'policy').mockResolvedValue({});
+  vi.spyOn(api, 'approvals').mockResolvedValue({ live: [], jobs: [], memory: [] });
+  vi.spyOn(api, 'session').mockResolvedValue({ id: 's', messages: [] });
+  vi.spyOn(api, 'browserState').mockResolvedValue({ open: true, taken_over: false, url: 'https://www.google.com/sorry/',
+    waiting_for_you: true });
+  const r = render(<App />);
+  await waitFor(() => expect(r.container.querySelector('.browser-banner')?.textContent)
+    .toContain("Your turn: complete the check in Atlas's window. Atlas carries on by itself."));
+});

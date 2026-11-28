@@ -322,7 +322,9 @@ function Cockpit({
         title="Live updates unavailable"
       >Reconnecting…</p>}
       {browser?.open && <div class="browser-banner" role="status">
-        {browser.taken_over ? <>
+        {browser.waiting_for_you ? <>
+          <span><strong>Your turn:</strong> complete the check in Atlas's window. Atlas carries on by itself.</span>
+        </> : browser.taken_over ? <>
           <span>You're using Atlas's browser. Atlas waits until you hand it back.</span>
           <button onClick={() => browserCall(api.handBack)}>Hand back</button>
         </> : <>
