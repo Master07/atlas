@@ -70,6 +70,9 @@ def build_triage_prompt(report: str, target: str | None = None) -> list[dict]:
     ]
 
 
-def triage(client: LLMClient, report: str, target: str | None = None) -> str:
+def triage(client: LLMClient, report: str, target: str | None = None, settings=None) -> str:
     response = client.chat(build_triage_prompt(report, target), [])
+    if settings is not None:
+        from .usage import record
+        record(settings, client, response, source="triage")
     return (response.text or "").strip()

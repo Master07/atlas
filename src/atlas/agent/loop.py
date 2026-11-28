@@ -22,6 +22,7 @@ from ..skills.record import build_from_session
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
+from ..usage import record as record_usage
 from .memory import append_note
 from .prompts import build_system_prompt
 from .session import SessionStore
@@ -507,6 +508,7 @@ class Agent:
             for _ in range(self.max_turns):
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
 
                 if response.tool_calls:
                     self.messages.append(

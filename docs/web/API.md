@@ -67,6 +67,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
 | `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"}` → `{ok}` |
 | `/api/audit` | GET | Auth | no | `{records}` |
+| `/api/usage` | GET | Auth | no | `?days=1..366` (default 30) → `{days,total,by_day,models,sources,sessions}` token counts and estimated cost |
 | `/api/skills` | GET | Auth | no | `{skills}` |
 | `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
 | `/api/skills/{name}/versions/{version}` | GET | Auth | no | `{rendered,version}` |

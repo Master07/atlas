@@ -5,7 +5,7 @@ import sys
 
 import httpx
 
-from .base import LLMResponse, ToolCall, ToolSpec
+from .base import openai_usage, LLMResponse, ToolCall, ToolSpec
 from .errors import (
     redact_messages,
     ModelError,
@@ -207,4 +207,4 @@ class OpenAICompatClient:
                 )
             )
 
-        return LLMResponse(text=message.get("content"), tool_calls=calls, raw=data)
+        return LLMResponse(text=message.get("content"), tool_calls=calls, raw=data, usage=openai_usage(data))

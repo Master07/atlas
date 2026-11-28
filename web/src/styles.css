@@ -933,3 +933,17 @@ dd pre {
 .audit-table th, .audit-table td {
   white-space: nowrap;
 }
+
+.usage .row {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.usage h3 {
+  margin: 0;
+}
+
+.usage-total strong {
+  font-size: 1.25em;
+  color: var(--accent);
+}

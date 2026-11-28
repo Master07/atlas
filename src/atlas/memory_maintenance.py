@@ -69,6 +69,8 @@ def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
     if not notes.strip():
         return None
     response = client.chat(build_prompt(settings, notes), [])
+    from .usage import record
+    record(settings, client, response, source="memory")
     text = (response.text or "").strip()
     return text or None
 

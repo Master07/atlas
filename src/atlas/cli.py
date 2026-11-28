@@ -386,6 +386,43 @@ def run(
     console.print(Markdown(reply or "(no reply)"))
 
 
+def _money(value) -> str:
+    if value is None:
+        return "unknown"
+    return f"${value:,.4f}" if value < 1 else f"${value:,.2f}"
+
+
+@app.command()
+def usage(
+    days: int = typer.Option(30, "--days", min=1, max=3660, help="How many days back to count."),
+) -> None:
+    """Show token usage and estimated cost (counts only; no content is recorded)."""
+    from rich.table import Table
+
+    from .usage import summary
+
+    settings = load_settings()
+    data = summary(settings, days=days)
+    total = data["total"]
+    if not total["calls"]:
+        console.print(f"No model calls recorded in the last {days} days.")
+        return
+    table = Table(title=f"Token usage, last {days} days")
+    for column in ("Model", "Calls", "Input", "Cached input", "Output", "of which reasoning", "Estimated cost"):
+        table.add_column(column, justify="left" if column == "Model" else "right")
+    for m in data["models"]:
+        name = m["model"] + (" (local)" if m["local"] else "")
+        cost = _money(m["cost_usd"]) if m["priced"] else "no price set"
+        table.add_row(name, f"{m['calls']:,}", f"{m['input']:,}", f"{m['cached']:,}", f"{m['output']:,}",
+                      f"{m['reasoning']:,}", cost)
+    table.add_row("Total", f"{total['calls']:,}", f"{total['input']:,}", f"{total['cached']:,}",
+                  f"{total['output']:,}", f"{total['reasoning']:,}", _money(total["cost_usd"]), style="bold")
+    console.print(table)
+    if not total["cost_complete"]:
+        console.print("Some models have no price, so the total is incomplete. "
+                      'Set one under [usage.prices."<model>"] in config.toml (US dollars per million tokens).')
+
+
 @app.command()
 def tools(
     include_all: bool = typer.Option(
@@ -1262,7 +1299,7 @@ def triage(
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     try:
-        result = run_triage(client, text, target)
+        result = run_triage(client, text, target, settings=settings)
     except ModelError as exc:
         console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
