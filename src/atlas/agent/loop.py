@@ -384,12 +384,13 @@ class Agent:
                         content_truncated = runner_flags.get('content_truncated') is True
                         label = ('Folder' if operation == 'list a folder' else
                                  'File' if operation in {'read a file', 'write a file'} else
-                                 'Program' if operation == 'run a program' else 'Host')
+                                 'Program' if operation == 'run a program' else 'Address')
                         question = f"Your {display_name} tool wants to {operation}\n{label}: {target}"
                         if in_workspace:
                             question += " (in your workspace)"
-                        if operation == 'write a file':
-                            question += "\nWhat it would write\n" + content
+                        if operation in {'write a file', 'send data'}:
+                            question += ("\nWhat it would write\n" if operation == 'write a file'
+                                         else "\nWhat it would send\n") + content
                             if content_truncated:
                                 question += "\nOnly the first 2,000 characters are shown."
                         if taint['tainted']:

@@ -152,10 +152,12 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
                 except ValueError:
                     target = str(resolved)
             elif name == 'web_fetch':
-                target = urlsplit(url_args['url']).hostname or ''
+                # The full address: a path or query can carry data, so the user must see all of it.
+                target = url_args['url']
             else:
                 target = url_args['command']
-            content = url_args.get('content', '')
+            # What a write would store, or what a POST would send.
+            content = url_args.get('content', '') or url_args.get('data', '')
             # This is an internal transport, not display text. Do not mask the
             # absolute parent before deriving the workspace-relative target.
             preview = json.dumps({'tool': name, 'args': url_args, 'reason': reason,

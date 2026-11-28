@@ -16,7 +16,8 @@ export function Permissions({manifest}: {manifest?: Manifest}) {
 export function SandboxState({sandbox}: {sandbox?: Sandbox}) {
   return <p>{sandbox?.state === 'on' ? 'Extra protection: on. '
     + (sandbox.reason.toLowerCase().includes('macos') ? 'macOS' : 'This computer')
-    + ' keeps this tool away from the network and from files outside its own folder.'
+    + ' keeps the tool itself off the network and away from your files. It reaches only the places listed'
+    + ' above, and only through Atlas.'
     : "Extra protection: not available on this computer. Atlas's own checks still apply."}</p>;
 }
 export function ToolDetail({detail, children}: {detail: SkillDetail; children?: ComponentChildren}) {

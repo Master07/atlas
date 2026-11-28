@@ -146,10 +146,11 @@ export function ApprovalCard({
     </div>
     {operation ? <>
       <p>{a.operation === 'list a folder' ? 'Folder' : a.operation === 'run a program' ? 'Program'
-        : ['read a file', 'write a file'].includes(a.operation || '') ? 'File' : 'Host'}: {a.target}
+        : ['read a file', 'write a file'].includes(a.operation || '') ? 'File' : 'Address'}: {a.target}
         {a.in_workspace ? ' (in your workspace)' : ''}</p>
-      {a.operation === 'write a file' && <>
-        <h4>What it would write</h4><pre class="wrapped">{a.content}</pre>
+      {(a.operation === 'write a file' || a.operation === 'send data') && <>
+        <h4>{a.operation === 'send data' ? 'What it would send' : 'What it would write'}</h4>
+        <pre class="wrapped">{a.content}</pre>
         {a.content_truncated && <p>Only the first 2,000 characters are shown.</p>}
       </>}
     </> : toolCard ? <>

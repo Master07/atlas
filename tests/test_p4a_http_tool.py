@@ -56,3 +56,24 @@ def test_a_network_tool_passes_the_checker_and_runs(tmp_path, device):
     assert result == "now at 30"
     assert state["brightness"] == 30
     assert json.loads((tmp_path / "ws" / "reports" / "lights.txt").read_text())["brightness"] == 30
+
+
+@pytest.mark.runner_os
+def test_a_network_request_card_shows_the_full_address_and_the_data(tmp_path, device):
+    # Found in the lead's demo: the card showed only the host, so the user approved sending data blind.
+    port, state = device
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state", memory_autolog=False)
+    (tmp_path / "ws").mkdir()
+    code = ('import json\n\ndef run(ctx, brightness: int):\n'
+            f'    return ctx.http.post("http://127.0.0.1:{port}/lights/1?room=living", '
+            'json.dumps({"brightness": brightness}))\n')
+    tool = build_tool("lights", "Dim the light.", {"brightness": {"type": "number"}}, code,
+                      '[permissions]\nhosts = ["127.0.0.1"]\n', "When asked to dim.")
+    previews = []
+    run_tool(settings, tool, {"brightness": 30}, confirm=lambda q: previews.append(json.loads(q)) or True,
+             session_id="t")
+    assert previews, "the request should have asked for approval"
+    p = previews[0]
+    assert p["operation"] == "send data"
+    assert p["target"] == f"http://127.0.0.1:{port}/lights/1?room=living"
+    assert '"brightness": 30' in p["content"]
