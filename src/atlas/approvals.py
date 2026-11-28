@@ -52,11 +52,17 @@ class Confirmation:
     os_sandbox: dict = field(default_factory=dict)
     description: str = ""
     code: str = ""
+    display_name: str = ""
+    operation: str = ""
+    target: str = ""
+    in_workspace: bool = False
+    content: str = ""
+    content_truncated: bool = False
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
     """Render a confirmation as text: tool, then each arg, then the reason."""
-    if confirmation.kind in {"tool_propose", "learned_call"}:
+    if confirmation.kind in {"tool_propose", "learned_call", "tool_operation"}:
         return redact_secrets(confirmation.question)
     lines = [confirmation.tool]
     for key, value in confirmation.args.items():
@@ -211,6 +217,8 @@ class ApprovalBroker:
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
                     kind=c.kind, manifest=c.manifest, os_sandbox=c.os_sandbox,
                     description=c.description, code=c.code,
+                    display_name=c.display_name, operation=c.operation, target=c.target,
+                    in_workspace=c.in_workspace, content=c.content, content_truncated=c.content_truncated,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
                     url_parts=url_parts(c.args), tainted=c.tainted,

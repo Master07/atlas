@@ -89,3 +89,22 @@ test.each([false, true])('approval stays at its tool before the reply (saved: %s
   expect(card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(r.container.querySelectorAll('.approval')).toHaveLength(1);
 });
+
+test('operation follows the answered tool approval and is the last card', async () => {
+  setup();
+  const common = {call_id: 'call', session_id: 's', tool: 'learned_spending'};
+  vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: [
+    {role: 'assistant', text: '', tool_calls: [{id: 'call', tool: 'learned_spending', args: {}}]}
+  ]});
+  vi.mocked(api.approvals).mockResolvedValue({live: [{...common, id: 'use', kind: 'learned_call'}],
+    jobs: [], memory: []});
+  vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
+  const r = render(<App />);
+  fireEvent.click(await r.findByRole('button', {name: 'Allow this time'}));
+  await r.findByText('Decision: Allowed this time');
+  act(() => void Stream.current.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
+    id: 20, kind: 'approval', session_id: 's', data: {...common, id: 'operation', kind: 'tool_operation'}
+  })})));
+  await waitFor(() => expect(r.container.querySelectorAll('article.approval')).toHaveLength(2));
+  expect(r.container.querySelectorAll('article.approval')[1].classList.contains('resolved')).toBe(false);
+});

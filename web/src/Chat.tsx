@@ -107,7 +107,8 @@ export function ApprovalCard({
   const percent = expires && expires > created
     ? Math.max(0, Math.min(100, (expires - now) / (expires - created) * 100))
     : 100;
-  const toolCard = a.kind === 'tool_propose' || a.kind === 'learned_call';
+  const operation = a.kind === 'tool_operation';
+  const toolCard = operation || a.kind === 'tool_propose' || a.kind === 'learned_call';
   const proposing = a.kind === 'tool_propose';
   const riskClass = a.risk === 'deny' ? 'deny' : a.risk === 'safe' ? 'allow' : 'ask';
   return <article
@@ -129,7 +130,7 @@ export function ApprovalCard({
     <div class="approval-heading">
       <div>
         {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
-        <h3>{toolCard ? proposing ? 'Add a new tool: ' + String(a.args?.name || '')
+        <h3>{operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing ? 'Add a new tool: ' + String(a.args?.name || '')
           : 'Use your ' + (a.tool || '').replace(/^learned_/, '').replaceAll('_', '-') + ' tool'
           : approvalTitle(a)}</h3>
       </div>
@@ -138,7 +139,15 @@ export function ApprovalCard({
         percent={percent}
       />}
     </div>
-    {toolCard ? <>
+    {operation ? <>
+      <p>{a.operation === 'list a folder' ? 'Folder' : a.operation === 'run a program' ? 'Program'
+        : ['read a file', 'write a file'].includes(a.operation || '') ? 'File' : 'Host'}: {a.target}
+        {a.in_workspace ? ' (in your workspace)' : ''}</p>
+      {a.operation === 'write a file' && <>
+        <h4>What it would write</h4><pre class="wrapped">{a.content}</pre>
+        {a.content_truncated && <p>Only the first 2,000 characters are shown.</p>}
+      </>}
+    </> : toolCard ? <>
       {!proposing && <><h4>Arguments</h4><pre class="wrapped">{json(a.args)}</pre></>}
       <Permissions manifest={a.manifest} />
       {proposing ? <>

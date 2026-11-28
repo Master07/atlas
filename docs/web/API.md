@@ -220,3 +220,10 @@ Live `Confirmation` payloads also contain `kind` (empty, `tool_propose`, or `lea
 empty for proposals). `description` and `code` carry the complete masked plain text used
 by the tool cards. Cards use these fields rather than extracting permissions from the
 question. The full `question` and `preview` remain available to CLI and Telegram clients.
+
+Tool operation approvals use `kind: tool_operation`. They include `display_name`,
+`operation` (plain words), `target`, `in_workspace`, `content` (first 2,000 characters),
+and `content_truncated`, alongside the existing taint flags. File targets are derived
+from the resolved path, relative to the workspace when inside it. CLI and Telegram
+receive the same review in plain lines. Content is secret-masked; deriving a relative
+path happens before masking so a secret-like workspace parent cannot hide the target.

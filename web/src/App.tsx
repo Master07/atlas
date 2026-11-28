@@ -213,7 +213,9 @@ function Cockpit({
     decide={decide}
   />;
   const callApprovals = (callId: string) => chatApprovals
-    .filter(a => a.session_id === sid && a.call_id === callId).map(approvalCard);
+    .filter(a => a.session_id === sid && a.call_id === callId)
+    .sort((a, b) => Number(a.kind === 'tool_operation') - Number(b.kind === 'tool_operation')
+      || (a.created_at || 0) - (b.created_at || 0)).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);

@@ -140,8 +140,29 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
         taint = flags(url_args, record)
         # Match model-call confirmation semantics; tainted safe calls also require review.
         if decision == 'ask' or taint['tainted']:
-            preview = _cap(json.dumps({'tool': name, 'args': url_args, 'reason': reason,
-                                      'session_id': session_id, **taint}))
+            operations = {'fs.read': 'read a file', 'fs.write': 'write a file',
+                          'fs.list': 'list a folder', 'http.get': 'fetch a page',
+                          'http.post': 'send data', 'shell.run': 'run a program'}
+            in_workspace = False
+            if name.startswith('fs_'):
+                resolved = Path(url_args['path']).expanduser().resolve()
+                try:
+                    target = str(resolved.relative_to(settings.workspace.resolve()))
+                    in_workspace = True
+                except ValueError:
+                    target = str(resolved)
+            elif name == 'web_fetch':
+                target = urlsplit(url_args['url']).netloc
+            else:
+                target = url_args['command']
+            content = url_args.get('content', '')
+            # This is an internal transport, not display text. Do not mask the
+            # absolute parent before deriving the workspace-relative target.
+            preview = json.dumps({'tool': name, 'args': url_args, 'reason': reason,
+                                  'operation': operations[op], 'target': target,
+                                  'in_workspace': in_workspace, 'content': mask_everything(content)[:2000],
+                                  'content_truncated': len(content) > 2000,
+                                  'session_id': session_id, **taint})
             if not confirm(preview):
                 return 'Tool not approved (declined or blocked by policy).'
         if time.monotonic() >= deadline:

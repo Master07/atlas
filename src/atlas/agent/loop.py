@@ -363,12 +363,33 @@ class Agent:
                         if isinstance(inner_names, list):
                             taint['tainted_args'] = sorted(set(taint['tainted_args']) | {
                                 'ctx_args.' + key for key in inner_names if isinstance(key, str)})
-                        question = redact_secrets(question + "\n\n" + preview)
+                        display_name = skill_name.replace('-', ' ')
+                        operation = runner_flags.get('operation', 'perform an operation')
+                        target = redact_secrets(str(runner_flags.get('target', 'Not supplied')))
+                        in_workspace = runner_flags.get('in_workspace') is True
+                        from ..providers.errors import mask_everything
+                        content = mask_everything(str(runner_flags.get('content', '')))
+                        content_truncated = runner_flags.get('content_truncated') is True
+                        label = ('Folder' if operation == 'list a folder' else
+                                 'File' if operation in {'read a file', 'write a file'} else
+                                 'Program' if operation == 'run a program' else 'Host')
+                        question = f"Your {display_name} tool wants to {operation}\n{label}: {target}"
+                        if in_workspace:
+                            question += " (in your workspace)"
+                        if operation == 'write a file':
+                            question += "\nWhat it would write\n" + content
+                            if content_truncated:
+                                question += "\nOnly the first 2,000 characters are shown."
+                        if taint['tainted']:
+                            question += "\nPart of this came from a file or tool result, not from you."
                         if self.confirm_detail_fn is None:
                             return self.confirm_fn(question)
                         return self.confirm_detail_fn(Confirmation(
                             tool=name, call_id=call_id, question=question, args=review_args,
-                            reason="tool ctx operation requires confirmation", preview=question,
+                            kind="tool_operation", display_name=display_name, operation=operation,
+                            target=target, in_workspace=in_workspace, content=content,
+                            content_truncated=content_truncated,
+                            reason="This tool operation needs your approval", preview=question,
                             session_id=self.session_id, risk="confirm", **taint))
                     return run_enabled_tool(
                         self.settings.for_surface(self.surface if self.interactive else "job"),

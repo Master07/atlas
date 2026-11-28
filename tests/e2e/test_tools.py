@@ -81,8 +81,13 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     expect(approval).to_contain_text('OS sandbox:')
     approval.get_by_role('button', name='Allow this time', exact=True).click()
     # The tool's own file write asks too: every ctx operation goes through decide().
-    inner = page.locator('article.approval').filter(has_text='fs_write').last
+    inner = page.locator('article.approval:not(.resolved)').last
+    expect(inner).to_contain_text('Your spending tool wants to write a file')
+    expect(inner).to_contain_text('File: reports/spending.txt (in your workspace)')
+    expect(inner).to_contain_text('What it would write')
     expect(inner).to_contain_text('Total: 42.50')
+    expect(page.locator('article.approval').last).to_have_text(inner.inner_text())
+    expect(inner.get_by_role('button')).to_have_count(2)
     inner.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Your total is 42.50.')
     assert (cockpit.workspace / 'reports/spending.txt').read_text() == 'Total: 42.50'
