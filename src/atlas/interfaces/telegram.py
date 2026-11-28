@@ -169,6 +169,25 @@ def _build_agent(settings: Settings) -> Agent:
     )
 
 
+def skills_command(store: SkillStore, args: list[str]) -> str:
+    """Computer review is required to enable generated tools."""
+    from ..skills.model import SkillError
+    if len(args) != 2 or args[0] not in {'enable', 'disable'}:
+        return 'Use /skills enable <name> or /skills disable <name>'
+    action, name = args
+    try:
+        version = None
+        if action == 'enable':
+            skill = store.load(name)
+            if skill.kind == 'tool':
+                return 'Turn tools on from the computer'
+            version = skill.version
+        store.set_enabled(name, action == 'enable', version=version)
+    except SkillError as exc:
+        return str(exc)
+    return f"{'enabled' if action == 'enable' else 'disabled'} {name}"
+
+
 def build_application(settings: Settings):
     # Lazy import so the rest of the CLI works without the telegram package.
     from telegram.ext import (
@@ -341,7 +360,14 @@ def build_application(settings: Settings):
             except Exception:  # noqa: BLE001 - editing may fail if unchanged
                 pass
 
+    async def on_skills(update, context):
+        if not await _authorized(update):
+            return
+        text = await asyncio.to_thread(skills_command, skill_store, context.args)
+        await _send(update.effective_message, text)
+
     app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("skills", on_skills))
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("reset", on_reset))
     app.add_handler(CommandHandler("tools", on_tools))

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Body
 
 from .. import __version__, job_approvals
 from ..config import find_config_file, default_config_dir
@@ -45,8 +46,19 @@ def install_read_routes(app, settings):
         return {'rendered': render(store.load_version(name, version)), 'version': version}
 
     @app.post('/api/skills/{name}/enable')
-    def enable(name: str):
-        store.set_enabled(name, True)
+    def enable(name: str, body: Any = Body(default=None)):
+        skill = store.load(name)
+        version = skill.version
+        if skill.kind == 'tool':
+            if not isinstance(body, dict) or body.get('confirm') is not True:
+                raise HTTPException(409, 'Tool enabling requires confirm: true after code review')
+            version = body.get('version')
+            if type(version) is not int or version != skill.version:
+                raise HTTPException(409, 'Tool version changed or is missing; review the current version')
+        try:
+            store.set_enabled(name, True, version=version)
+        except SkillError as exc:
+            raise HTTPException(409, str(exc)) from None
         return {'ok': True}
 
     @app.post('/api/skills/{name}/disable')

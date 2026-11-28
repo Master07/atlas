@@ -709,10 +709,19 @@ class SkillStore:
         except FileNotFoundError:
             pass  # removed under us; nothing left to quarantine
 
-    def set_enabled(self, name: str, enabled: bool) -> None:
+    def set_enabled(self, name: str, enabled: bool, *, version: int | None = None) -> None:
         if not self.skill_path(name).is_file():
             raise SkillNotFound(f"no such skill: {name!r}")
-        self._set_enabled_state(name, enabled)
+        if enabled:
+            # Serialize the version check and activation with source publication.
+            # A save disables its new version while holding this same lock.
+            with exclusive_lock(self.skills_dir / ".lock"):
+                skill = self.load(name)  # re-runs S1 checks on stored source and manifest
+                if version is not None and (type(version) is not int or skill.version != version):
+                    raise SkillError("tool changed since review; review the current version")
+                self._set_enabled_state(name, True)
+            return
+        self._set_enabled_state(name, False)
 
     def _set_enabled_state(self, name: str, enabled: bool) -> None:
         with exclusive_lock(self.state_path.with_suffix(".lock")):
