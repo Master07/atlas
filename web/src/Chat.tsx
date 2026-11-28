@@ -31,24 +31,33 @@ export function MessageView({
     </div>
   </article>;
 }
+// A call's inputs in a line. Browser element references (e13) mean nothing to you, so they're
+// left out; a site's level is said in words.
+function chipArgs(t: ToolEvent) {
+  const browser = t.tool.startsWith('browser_');
+  return Object.entries(t.args).filter(([key]) => !(browser && key === 'ref'))
+    .map(([key, v]) => t.tool === 'browser_allow_site' && key === 'level'
+      ? (v === 'act' ? 'Read and act' : 'Read') : words(key) + ': ' + englishValue(v))
+    .join(' · ').slice(0, 90);
+}
 export function ToolChip({
   tool: t
 }: {
   tool: ToolEvent;
 }) {
   const proposal = t.tool === 'tool_propose';
-  // You stopped it: say so, rather than calling it an error.
+  // You stopped it, or the policy didn't allow it: say so, rather than calling it an error.
   const stopped = t.ok === false && (t.output || '').startsWith('STOPPED');
+  const refused = t.ok === false && /^(DENIED|Tool not approved)/.test(t.output || '');
   return <details class="tool">
     <summary>
       <code>
         {toolName(t.tool)}
       </code> · <span>
-        {proposal ? words(String(t.args.name || '')) : Object.entries(t.args)
-          .map(([key, v]) => words(key) + ': ' + englishValue(v)).join(' · ').slice(0, 90)}
+        {proposal ? words(String(t.args.name || '')) : chipArgs(t)}
       </span> <span class={'badge ' + (t.ok === undefined || stopped ? 'ask' : t.ok ? 'allow' : 'deny')}>
         {t.ok === undefined ? t.output === undefined ? 'Running' : 'Recorded'
-          : t.ok ? 'Complete' : stopped ? 'Stopped' : 'Error'}
+          : t.ok ? 'Complete' : stopped ? 'Stopped' : refused ? 'Not allowed' : 'Error'}
       </span> {t.duration_ms !== undefined && `${t.duration_ms} ms`}
     </summary>
     {proposal ? <p>Review the permissions and code in the approval.</p>

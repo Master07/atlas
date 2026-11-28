@@ -92,6 +92,7 @@ class Agent:
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
         self._tool_result_record = ""
+        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
@@ -206,6 +207,8 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
+        if not result.startswith(NOT_OK):
+            self._outside_text = (self._outside_text + "\n" + result)[-65536:]
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(NOT_OK),
                    duration_ms=round((time.monotonic() - started) * 1000),
@@ -377,11 +380,14 @@ class Agent:
                     ))
                 taint = flags(args, self._tool_result_record)
                 if name == "browser_allow_site" and browser_review is not None:
-                    # Site names are short, so the 12-character overlap check can't see them: a site
-                    # named in page text shown to the model marks the request as coming from a page.
-                    from ..browser.engine import engine_for
-                    if engine_for(self.settings).page_mentions(browser_review.site):
-                        taint = dict(taint, tainted=True, tainted_args=sorted({*taint["tainted_args"], "site"}))
+                    # Site names are short, so the 12-character overlap check misses them, and it also
+                    # counts Atlas's own "not allowed to use <site>" message. A site counts as coming from
+                    # outside when a page, file or command output (not Atlas's own refusal) named it.
+                    site = browser_review.site.lower()
+                    outside = self._outside_text.lower()
+                    from_outside = site in outside or (site.startswith("www.") and site[4:] in outside)
+                    taint = dict(tainted=from_outside, tainted_args=["site"] if from_outside else [],
+                                 query_has_tainted_text=False)
                 confirmation = Confirmation(
                         **review_fields,
                         tool=name,
@@ -686,6 +692,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
+        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -708,6 +715,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
+        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None

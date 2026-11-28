@@ -79,7 +79,6 @@ _FIELDS_JS = """() => {
 #: own line, never across the page's text.
 GLOBAL_HIDE_MIN = 4
 _FIELD_ROLES = ("textbox", "searchbox", "combobox", "spinbutton")
-SEEN_LIMIT = 65_536
 _HIGHLIGHT_JS = """(b) => {
   const d = document.createElement('div');
   d.setAttribute('data-atlas-highlight', '');
@@ -118,7 +117,6 @@ class BrowserEngine:
         self._run_stop: threading.Event | None = None
         self._op = threading.Lock()  # sessions share one tab: operations take turns
         self.prepared: dict[str, tuple] = {}  # reference → what you approved (its fingerprint)
-        self.seen = ""  # page text recently shown to the model (for the "came from a page" warning)
 
     # --- the thread -----------------------------------------------------------------------------------
 
@@ -360,7 +358,6 @@ class BrowserEngine:
         except Exception:  # noqa: BLE001
             hidden = []
         snapshot = hide_values(snapshot, [v for v in hidden if len(v) >= GLOBAL_HIDE_MIN])
-        self.seen = (self.seen + "\n" + snapshot)[-SEEN_LIMIT:]
         if len(snapshot) > SNAPSHOT_LIMIT:
             snapshot = snapshot[:SNAPSHOT_LIMIT] + "\n…[the rest of the page was cut]"
         title = ""
@@ -414,8 +411,17 @@ class BrowserEngine:
             await locator.scroll_into_view_if_needed(timeout=5000)
             box = await locator.bounding_box()
             marker = await page.evaluate_handle(_HIGHLIGHT_JS, box) if box else None
+            clip = None
+            if box:
+                # The area around the element, so it's readable on a card even in a big window.
+                width, height = await page.evaluate("() => [window.innerWidth, window.innerHeight]")
+                left, top = max(0, box["x"] - 360), max(0, box["y"] - 200)
+                right = min(width, box["x"] + box["width"] + 360)
+                bottom = min(height, box["y"] + box["height"] + 200)
+                if right > left and bottom > top:
+                    clip = {"x": left, "y": top, "width": right - left, "height": bottom - top}
             try:
-                await page.screenshot(path=str(shot), type="jpeg", quality=70)
+                await page.screenshot(path=str(shot), type="jpeg", quality=75, clip=clip)
             finally:
                 if marker is not None:
                     await marker.evaluate("d => d.remove()")
@@ -497,12 +503,6 @@ class BrowserEngine:
         with self._op:
             self._check_usable()
             return self._call(self._screenshot, Path(path))
-
-    def page_mentions(self, site: str) -> bool:
-        """Whether page text shown to the model named this site (so a request to grant it may come from a page)."""
-        text = self.seen.lower()
-        site = site.lower()
-        return bool(site) and (site in text or (site.startswith("www.") and site[4:] in text))
 
     def current_url(self) -> str | None:
         page = self._page

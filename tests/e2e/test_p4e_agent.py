@@ -59,6 +59,17 @@ class Model:
         return LLMResponse(text="", tool_calls=step if isinstance(step, list) else [step])
 
 
+def jpeg_size(data: bytes) -> tuple[int, int]:
+    """Width and height from a JPEG's frame header."""
+    i = 2
+    while i < len(data):
+        marker, length = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+        if marker in (0xC0, 0xC1, 0xC2):
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + length
+    raise AssertionError("not a JPEG")
+
+
 def ref_of(text: str, role: str, name: str) -> str:
     match = re.search(rf'{role} "{re.escape(name)}" \[ref=(e\d+)\]', text)
     assert match, f"no {role} {name!r} in:\n{text[:2000]}"
@@ -94,11 +105,16 @@ def test_ask_for_the_site_read_the_bill_and_click_with_a_card(settings, sites):
     assert sites.clicks == ["POST /mark-read "]
     site_card, click_card = cards
     assert site_card.kind == "browser_site" and "read and act on supplier.test" in site_card.preview
+    # Atlas's own "not allowed to use supplier.test" message named the site; no page did (found in the demo).
+    assert site_card.tainted is False
     assert click_card.kind == "browser_action"
     assert click_card.target == 'the button "Mark as read"'
     assert click_card.always_ask == "This sends a form."
     assert click_card.browser_url.endswith("/bill")
-    assert (settings.browser_dir / "shots" / click_card.screenshot).stat().st_size > 1000
+    shot = settings.browser_dir / "shots" / click_card.screenshot
+    assert shot.stat().st_size > 1000
+    width, height = jpeg_size(shot.read_bytes())
+    assert width < 1280 and height < 800, (width, height)  # cropped around the element, readable on a card
     assert "Click the button \"Mark as read\" on supplier.test." in click_card.preview
 
 

@@ -131,3 +131,20 @@ test('the banner offers Take over and Close, then Hand back', async () => {
   fireEvent.click(r.getByText('Hand back'));
   expect(handBack).toHaveBeenCalledTimes(1);
 });
+
+test('activity chips say Not allowed, hide element references, and name the level in words', async () => {
+  const { ToolChip } = await import('./Chat');
+  const denied = render(<ToolChip tool={{ call_id: 'a', tool: 'browser_open', args: { url: 'https://x.test/' },
+    ok: false, output: "DENIED by policy: Atlas hasn't been allowed to use x.test in its browser." }} />);
+  expect(denied.container.querySelector('.badge')?.textContent?.trim()).toBe('Not allowed');
+  cleanup();
+  const clicked = render(<ToolChip tool={{ call_id: 'b', tool: 'browser_click', args: { ref: 'e13' } }} />);
+  expect(clicked.container.querySelector('summary')?.textContent).not.toContain('e13');
+  cleanup();
+  const site = render(<ToolChip tool={{ call_id: 'c', tool: 'browser_allow_site',
+    args: { site: 'supplier.test', level: 'act' } }} />);
+  const summary = site.container.querySelector('summary')?.textContent || '';
+  expect(summary).toContain('supplier.test');
+  expect(summary).toContain('Read and act');
+  expect(summary).not.toContain('level: act');
+});
