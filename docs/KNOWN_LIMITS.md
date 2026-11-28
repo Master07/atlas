@@ -64,6 +64,8 @@ Last updated 2026-11-29.
 - **A Python one-liner naming the browser folder asks rather than being refused,** the same as one naming
   `~/.ssh`: the shell scanner can't fully read scripts inside a command. The card shows the path. Closing this is
   the OS-sandbox follow-up for `shell_run`.
+- **A hostile page can make Atlas's click do nothing:** a navigation the page starts at the same moment cancels
+  the click's own, then the guard stops the page's. Atlas's next read shows the page unchanged; nothing leaks.
 - **Long pages are cut** at 12,000 characters of snapshot.
 - **Not run on Windows or Linux desktops yet.** It's built on Playwright's Chromium, which runs on all three, but
   only macOS has been tested.
@@ -71,6 +73,8 @@ Last updated 2026-11-29.
   need macOS's Accessibility permission and are planned separately (P4f).
 
 ## Cockpit
+- **Restarting `atlas web` straight after stopping it can say the port is in use** for up to about 30 seconds on
+  macOS, while old connections close. Wait, or use `--port`.
 - **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
