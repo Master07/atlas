@@ -63,9 +63,9 @@ def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
     assert stats["fs"] > 0
     assert stats["fs_ms"] >= 0.0
     if sys.platform == "darwin":
-        assert stats["norm"] == 45  # audit log and its rotated backup are protected
+        assert stats["norm"] == 46  # audit log and its rotated backup are protected; +1 for the browser folder (P4e)
         assert stats["hits"] == 3
-        assert stats["fs"] == 58
+        assert stats["fs"] == 59  # +1: the browser folder (P4e)
 
 
 @pytest.mark.parametrize(

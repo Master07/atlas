@@ -89,7 +89,7 @@ class PolicyConfig(BaseModel):
     shell_allowlist: list[str] = Field(default_factory=list)  # empty = allow any (still confirmed)
     allow_browser: bool = True  # network tools (browser_*, web_*); set false to disable them
     security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
-    browser_allowlist: list[str] = Field(default_factory=list)  # domains for browser_open/web_fetch; empty = any
+    browser_allowlist: list[str] = Field(default_factory=list)  # domains for web_fetch; empty = any. Atlas's own browser uses site grants (P4e)
     app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
 
     def effective_deny_paths(self) -> list[Path]:
@@ -221,6 +221,22 @@ class Settings(BaseModel):
     @property
     def db_path(self) -> Path:
         return self.state_dir / "sessions.db"
+
+    @property
+    def browser_dir(self) -> Path:
+        """Atlas's own browser: its profile (cookies, sign-ins), site grants and screenshots (P4e)."""
+        return self.state_dir / "browser"
+
+    def deny_roots(self) -> list[Path]:
+        """Places no tool may read or write: the deny list, plus Atlas's own browser folder.
+
+        The browser folder holds the sign-ins of every site the user granted, so it is
+        denied outright (reads included), like ``~/.ssh``.
+        """
+        roots = self.policy.effective_deny_paths()
+        if self.browser_dir not in roots:
+            roots.append(self.browser_dir)
+        return roots
 
     def for_surface(self, surface: str) -> "Settings":
         """Do not inherit the launch directory outside interactive CLI sessions."""
