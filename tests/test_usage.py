@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 
@@ -224,3 +226,131 @@ def test_reasoning_tokens_are_recorded_and_totalled(tmp_path):
     s = usage.summary(settings, days=1)
     assert s["total"]["output"] == 500 and s["total"]["reasoning"] == 300
     assert s["models"][0]["reasoning"] == 300
+
+
+@pytest.mark.parametrize("bad", [
+    {"ts": 1e20}, {"ts": float("inf")}, {"ts": float("-inf")},
+    {"ts": float("nan")}, {"ts": "not a timestamp"}, {"ts": "1793491200"},
+    {"ts": 1577836799}, {"ts": 1793664001}, {"ts": True},
+    {"input": -1}, {"cached": 1.5}, {"output": "2"}, {"input": True},
+    {"input": float("inf")}, {"ts": 10**400}, {"input": 10**400},
+], ids=["huge-ts", "infinity", "negative-infinity", "nan", "string-ts", "numeric-string-ts",
+        "before-2020", "future", "boolean-ts", "negative-count", "fractional-count",
+        "string-count", "boolean-count", "infinite-count", "overflow-ts", "overflow-count"])
+def test_summary_skips_invalid_rows(tmp_path, monkeypatch, bad):
+    now = 1793577600.0  # 2026-11-02 UTC
+    monkeypatch.setattr(usage.time, "time", lambda: now)
+    settings = _settings(tmp_path)
+    good = {"ts": now, "model": "gpt-5-mini", "input": 3, "cached": 5, "output": 7}
+    folder = settings.state_dir / "usage"
+    folder.mkdir(parents=True)
+    path = folder / (time.strftime("%Y-%m", time.localtime(now)) + ".jsonl")
+    path.write_text(json.dumps(good) + "\n", encoding="utf-8")
+    expected = usage.summary(settings, days=3000)
+    path.write_text(json.dumps({**good, **bad}) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
+    assert usage.summary(settings, days=3000) == expected
+
+
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
+@pytest.mark.parametrize("local_first", [True, False], ids=["local-first", "remote-first"])
+def test_summary_separates_local_and_remote_same_model(tmp_path, priced, local_first):
+    settings = _settings(tmp_path)
+    if priced:
+        settings.usage.prices["llama3.1"] = ModelPrice(input=2, cached_input=1, output=3)
+
+    class Local:
+        model = "llama3.1"
+        base_url = "http://localhost:11434/v1"
+
+    class Remote:
+        model = "llama3.1"
+        base_url = "https://example.invalid/v1"
+
+    clients = [Local(), Remote()] if local_first else [Remote(), Local()]
+    for client in clients:
+        usage.record(settings, client, LLMResponse(text="", usage=Usage(1_000_000, 1_000_000, 1_000_000)), source="chat")
+    result = usage.summary(settings, days=1)
+    assert len(result["models"]) == 2
+    by_local = {row["local"]: row for row in result["models"]}
+    assert by_local[True]["cost_usd"] == 0
+    assert by_local[True]["priced"] is True
+    assert by_local[True]["cost_complete"] is True
+    assert by_local[False]["cost_usd"] == (6 if priced else None)
+    assert by_local[False]["priced"] is priced
+    assert by_local[False]["cost_complete"] is priced
+    for row in result["models"]:
+        assert row["model"] == "llama3.1" and row["calls"] == 1
+        assert (row["input"], row["cached"], row["output"]) == (1_000_000,) * 3
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Requires time.tzset; unavailable on Windows")
+@pytest.mark.parametrize("year, month, filename", [(2026, 11, "2026-10.jsonl"), (2027, 1, "2026-12.jsonl")])
+def test_summary_reads_previous_month_after_timezone_change(tmp_path, monkeypatch, year, month, filename):
+    settings = _settings(tmp_path)
+    original_tz = os.environ.get("TZ")
+    # November: 23:00 October 31 in New York is 03:00 November 1 UTC.
+    # January also exercises the scan's year rollover.
+    recorded = datetime(year, month, 1, 4 if month == 1 else 3, tzinfo=timezone.utc).timestamp()
+    try:
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        monkeypatch.setattr(usage.time, "time", lambda: recorded)
+        usage.record(settings, _Client(), LLMResponse(text="", usage=Usage(3, 5, 7)), source="chat")
+        # Same local file, but outside the eventual one-day window.
+        monkeypatch.setattr(usage.time, "time", lambda: recorded - 3 * 3600)
+        usage.record(settings, _Client(), LLMResponse(text="", usage=Usage(100, 0, 0)), source="chat")
+        assert (settings.state_dir / "usage" / filename).is_file()
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        monkeypatch.setattr(usage.time, "time", lambda: recorded + 23 * 3600)
+        result = usage.summary(settings, days=1)
+        assert result["total"]["calls"] == 1
+        assert (result["total"]["input"], result["total"]["cached"], result["total"]["output"]) == (3, 5, 7)
+    finally:
+        if original_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_tz
+        time.tzset()
+
+
+def test_summary_sorts_models_by_all_tokens_including_cached(tmp_path):
+    settings = _settings(tmp_path)
+
+    class Cached:
+        model = "cached-model"
+        base_url = "https://example.invalid/v1"
+
+    class Uncached:
+        model = "uncached-model"
+        base_url = "https://example.invalid/v1"
+
+    usage.record(settings, Uncached(), LLMResponse(text="", usage=Usage(50, 0, 50)), source="chat", session_id="uncached")
+    usage.record(settings, Cached(), LLMResponse(text="", usage=Usage(1, 1000, 1)), source="chat", session_id="cached")
+    result = usage.summary(settings, days=1)
+    assert [row["session_id"] for row in result["sessions"]] == ["cached", "uncached"]
+    assert [row["model"] for row in result["models"]] == ["cached-model", "uncached-model"]
+
+
+def test_record_with_invalid_settings_writes_nothing(tmp_path, monkeypatch):
+    appended = []
+    monkeypatch.setattr(usage, "_append", lambda *args, **kwargs: appended.append(args))
+    monkeypatch.chdir(tmp_path)
+    usage.record(None, _Client(), LLMResponse(text="", usage=Usage(1, 2, 3)), source="chat")
+    assert appended == []
+    assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def test_record_with_broken_usage_property_writes_nothing(tmp_path, monkeypatch):
+    class BrokenResponse:
+        @property
+        def usage(self):
+            raise ValueError("malformed response")
+
+    settings = _settings(tmp_path)
+    usage.record(settings, _Client(), BrokenResponse(), source="chat")
+    assert not list((settings.state_dir / "usage").glob("*.jsonl"))
+
+
+def test_is_local_malformed_url_returns_false():
+    assert usage.is_local("http://[::1") is False

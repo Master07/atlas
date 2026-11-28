@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -32,12 +33,12 @@ def _folder(settings: Settings) -> Path:
 
 
 def is_local(base_url: str | None) -> bool:
-    host = (urlsplit(base_url or "").hostname or "").lower()
-    if host in _LOCAL_HOSTS or host.endswith(".localhost"):
-        return True
     try:
+        host = (urlsplit(base_url or "").hostname or "").lower()
+        if host in _LOCAL_HOSTS or host.endswith(".localhost"):
+            return True
         return ipaddress.ip_address(host).is_loopback
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
@@ -53,10 +54,10 @@ def _append(settings: Settings, row: dict) -> None:
 
 def record(settings: Settings, client: Any, response: Any, *, source: str, session_id: str | None = None) -> None:
     """Record one model call's token counts. Never raises: usage must not break a chat."""
-    counts = getattr(response, "usage", None)
-    if counts is None or not settings.usage.enabled:
-        return
     try:
+        counts = getattr(response, "usage", None)
+        if counts is None or not settings.usage.enabled:
+            return
         _append(settings, {
             "ts": time.time(),
             "source": source,
@@ -89,7 +90,11 @@ def _rows(settings: Settings, since: float):
     folder = _folder(settings)
     if not folder.is_dir():
         return
-    first_month = time.strftime("%Y-%m", time.localtime(since))
+    # A timezone change can put an in-window call in the previous local month.
+    start = time.localtime(since)
+    year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
+    first_month = f"{year:04d}-{month:02d}"
+    latest = time.time() + 86400
     for path in sorted(folder.glob("*.jsonl")):
         if path.stem < first_month:
             continue
@@ -100,11 +105,17 @@ def _rows(settings: Settings, since: float):
         for line in lines:
             try:
                 row = json.loads(line)
-                ts = float(row["ts"])
-                counts = [int(row[k]) for k in ("input", "cached", "output")]
-            except (ValueError, KeyError, TypeError):
+                ts = row["ts"]
+                if type(ts) not in (int, float) or not math.isfinite(ts) or not 1577836800 <= ts <= latest:
+                    continue
+                counts = [row[k] for k in ("input", "cached", "output")]
+                # Reject coercible strings, fractions and booleans too. Unrepresentable
+                # counts cannot be used in floating-point cost estimates.
+                if any(type(n) is not int or n < 0 or not math.isfinite(n) for n in counts):
+                    continue
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 continue
-            if ts >= since and min(counts) >= 0:
+            if ts >= since:
                 yield row, ts, counts
 
 
@@ -136,7 +147,7 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
         reasoning = min(r, counts[2]) if isinstance(r, int) and not isinstance(r, bool) and r > 0 else 0
         _add(total, counts, cost, reasoning)
         _add(by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(ts)), _bucket()), counts, cost, reasoning)
-        m = by_model.setdefault(model, dict(_bucket(), model=model, local=local, priced=local or price_for(settings, model) is not None))
+        m = by_model.setdefault((model, local), dict(_bucket(), model=model, local=local, priced=local or price_for(settings, model) is not None))
         _add(m, counts, cost, reasoning)
         _add(by_source.setdefault(str(row.get("source") or "chat"), _bucket()), counts, cost, reasoning)
         sid = row.get("session_id")
@@ -157,7 +168,7 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
         "days": days,
         "total": finish(total),
         "by_day": [dict(finish(b), day=d) for d, b in sorted(by_day.items())],
-        "models": [finish(m) for m in sorted(by_model.values(), key=lambda m: m["input"] + m["output"], reverse=True)],
+        "models": [finish(m) for m in sorted(by_model.values(), key=lambda m: m["input"] + m["cached"] + m["output"], reverse=True)],
         "sources": [dict(finish(b), source=s) for s, b in sorted(by_source.items())],
         "sessions": [finish(s) for s in sessions[:top_sessions]],
     }
