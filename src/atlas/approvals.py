@@ -59,6 +59,10 @@ class Confirmation:
     in_workspace: bool = False
     content: str = ""
     content_truncated: bool = False
+    # Atlas's own browser (P4e): the page, the outlined screenshot, and why it needs care.
+    browser_url: str = ""
+    screenshot: str = ""
+    always_ask: str = ""
 
 
 def input_lines(args: dict, descriptions: dict | None = None) -> str:
@@ -110,7 +114,8 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 def _grantable(confirmation: Confirmation) -> bool:
     """Only non-security, non-shell, non-skill calls may be granted for a session."""
-    return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation"} and (
+    return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation", "browser_action",
+                                     "browser_site"} and (
         is_session_grantable(confirmation.tool))
 
 
@@ -274,7 +279,8 @@ class ApprovalBroker:
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
                     url_parts=url_parts(c.args), tainted=c.tainted,
-                    tainted_args=c.tainted_args, query_has_tainted_text=c.query_has_tainted_text)
+                    tainted_args=c.tainted_args, query_has_tainted_text=c.query_has_tainted_text,
+                    browser_url=c.browser_url, screenshot=c.screenshot, always_ask=c.always_ask)
 
     def list_pending(self) -> list[dict]:
         with self._lock:

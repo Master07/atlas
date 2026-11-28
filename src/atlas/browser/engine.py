@@ -17,14 +17,66 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import re
 import threading
+import time
+import uuid
 
 from pathlib import Path
 from typing import Any, Callable
 
-from .sites import READ, SiteGrants
+from .review import ElementInfo, never_type_reason
+from .sites import ACT, READ, SiteGrants
 
 SNAPSHOT_LIMIT = 12_000
+SHOT_LIFETIME = 24 * 3600
+_REF = re.compile(r"e\d{1,7}")
+# What the card and the checks need to know about an element. Never its current value:
+# a password typed by you must not reach the card, the log or the model.
+_ELEMENT_JS = """(el) => {
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const labels = [];
+  if (el.labels) for (const l of el.labels) labels.push(l.innerText || '');
+  const aria = el.getAttribute('aria-label'); if (aria) labels.push(aria);
+  const by = el.getAttribute('aria-labelledby');
+  if (by) for (const id of by.split(/\\s+/)) { const n = document.getElementById(id); if (n) labels.push(n.innerText || ''); }
+  const field = tag === 'input' || tag === 'textarea' || tag === 'select';
+  const form = el.form || el.closest('form');
+  return {
+    tag, type, role: el.getAttribute('role') || '', label: labels.join(' '),
+    text: field ? '' : (el.innerText || '').slice(0, 300),
+    name: el.getAttribute('name') || '', id: el.id || '', placeholder: el.getAttribute('placeholder') || '',
+    autocomplete: el.getAttribute('autocomplete') || '', href: el.getAttribute('href') ? el.href : '',
+    download: el.hasAttribute('download'), formAction: form && form.getAttribute('action') ? form.action : '',
+    isSubmit: !!form && ((tag === 'button' && (type === '' || type === 'submit'))
+                         || (tag === 'input' && (type === 'submit' || type === 'image'))),
+    editable: !!el.isContentEditable,
+    options: tag === 'select' ? Array.from(el.options).map(o => o.text) : [],
+  };
+}"""
+# Every filled-in field with what the never-type rules need: the snapshot shows typed values
+# (a password you typed yourself included), so these values are hidden before it leaves.
+_FIELDS_JS = """() => Array.from(document.querySelectorAll('input, textarea')).map(el => {
+  const labels = [];
+  if (el.labels) for (const l of el.labels) labels.push(l.innerText || '');
+  const aria = el.getAttribute('aria-label'); if (aria) labels.push(aria);
+  return {tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
+          name: el.getAttribute('name') || '', id: el.id || '', label: labels.join(' '),
+          placeholder: el.getAttribute('placeholder') || '', autocomplete: el.getAttribute('autocomplete') || '',
+          value: (el.value || '').slice(0, 1024)};
+}).filter(f => f.value)"""
+SEEN_LIMIT = 65_536
+_HIGHLIGHT_JS = """(b) => {
+  const d = document.createElement('div');
+  d.setAttribute('data-atlas-highlight', '');
+  Object.assign(d.style, {position: 'fixed', left: (b.x - 4) + 'px', top: (b.y - 4) + 'px',
+    width: (b.width + 8) + 'px', height: (b.height + 8) + 'px', border: '3px solid #d0021b',
+    borderRadius: '6px', zIndex: '2147483647', pointerEvents: 'none',
+    boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.18)'});
+  document.documentElement.appendChild(d);
+  return d;
+}"""
 
 
 class BrowserUnavailable(RuntimeError):
@@ -52,6 +104,8 @@ class BrowserEngine:
         self._closed_by_user = False
         self._run_stop: threading.Event | None = None
         self._op = threading.Lock()  # sessions share one tab: operations take turns
+        self.prepared: dict[str, tuple] = {}  # reference → what you approved (its fingerprint)
+        self.seen = ""  # page text recently shown to the model (for the "came from a page" warning)
 
     # --- the thread -----------------------------------------------------------------------------------
 
@@ -244,11 +298,30 @@ class BrowserEngine:
                 raise BrowserUnavailable(f"The page didn't open ({type(exc).__name__}).") from exc
         return await self._describe(page)
 
+    async def _hidden_values(self, page) -> list[str]:
+        """Values in password, code, card and bank fields, in every frame Atlas can reach."""
+        values: list[str] = []
+        for frame in page.frames:
+            try:
+                fields = await frame.evaluate(_FIELDS_JS)
+            except Exception:  # noqa: BLE001 - a frame that went away or refuses scripts
+                continue
+            for item in fields:
+                if never_type_reason(ElementInfo.from_page(item)):
+                    values.append(str(item.get("value") or ""))
+        return [v for v in values if v]
+
     async def _describe(self, page) -> dict:
         try:
             snapshot = await page.locator("body").aria_snapshot(mode="ai")
         except Exception:  # noqa: BLE001 - an empty or still-loading page
             snapshot = ""
+        try:
+            hidden = await self._hidden_values(page)
+        except Exception:  # noqa: BLE001
+            hidden = []
+        snapshot = hide_values(snapshot, hidden)
+        self.seen = (self.seen + "\n" + snapshot)[-SEEN_LIMIT:]
         if len(snapshot) > SNAPSHOT_LIMIT:
             snapshot = snapshot[:SNAPSHOT_LIMIT] + "\n…[the rest of the page was cut]"
         title = ""
@@ -262,7 +335,7 @@ class BrowserEngine:
         page = await self._ensure_page()
         return await self._describe(page)
 
-    def open(self, url: str) -> dict:
+    def visit(self, url: str) -> dict:
         from urllib.parse import urlsplit
 
         if urlsplit(url).scheme.lower() not in ("http", "https"):
@@ -283,6 +356,114 @@ class BrowserEngine:
         if not self.navigation_allowed(result["url"]):
             raise BrowserUnavailable("The page in Atlas's browser isn't on a site you allowed.")
         return result
+
+    # --- acting (after a card) -------------------------------------------------------------------------
+
+    async def _inspect(self, ref: str):
+        if not isinstance(ref, str) or not _REF.fullmatch(ref):
+            raise BrowserUnavailable("That isn't an element reference (they look like e7, from browser_read).")
+        page = await self._ensure_page()
+        locator = page.locator(f"aria-ref={ref}")
+        if await locator.count() != 1:
+            raise BrowserUnavailable("That element isn't on the page any more (the page changed). Read the page again.")
+        info = ElementInfo.from_page(await locator.evaluate(_ELEMENT_JS))
+        return page, locator, info
+
+    async def _prepare(self, ref: str, shot: Path):
+        page, locator, info = await self._inspect(ref)
+        try:
+            await locator.scroll_into_view_if_needed(timeout=5000)
+            box = await locator.bounding_box()
+            marker = await page.evaluate_handle(_HIGHLIGHT_JS, box) if box else None
+            try:
+                await page.screenshot(path=str(shot), type="jpeg", quality=70)
+            finally:
+                if marker is not None:
+                    await marker.evaluate("d => d.remove()")
+        except Exception:  # noqa: BLE001 - the card still works without a picture
+            pass
+        return page.url, info
+
+    async def _act(self, kind: str, ref: str, expected: tuple, text: str | None, submit: bool,
+                   option: str | None) -> dict:
+        page, locator, info = await self._inspect(ref)
+        if info.fingerprint() != expected:
+            raise BrowserUnavailable("The page changed after you approved this, so nothing was done. "
+                                     "Read the page again.")
+        if not self.grants.allows(page.url, ACT):
+            raise BrowserUnavailable("This page isn't on a site where Atlas may act.")
+        if kind == "click":
+            await locator.click()
+        elif kind == "type":
+            await locator.fill(text or "")
+            if submit:
+                await locator.press("Enter")
+        elif kind == "select":
+            try:
+                await locator.select_option(label=option)
+            except Exception:  # noqa: BLE001 - fall back to the option's value
+                await locator.select_option(value=option)
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10_000)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.3)
+        return await self._describe(page)
+
+    def _new_shot(self) -> Path:
+        folder = self.folder / "shots"
+        folder.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - SHOT_LIFETIME
+        for old in folder.glob("*.jpg"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+        return folder / f"{uuid.uuid4().hex}.jpg"
+
+    def prepare(self, ref: str) -> tuple[str, ElementInfo, Path | None]:
+        """Find the element, outline it in a screenshot, and remember it for the check after you approve."""
+        with self._op:
+            self._check_usable()
+            shot = self._new_shot()
+            url, info = self._call(self._prepare, ref, shot)
+            self.prepared[ref] = info.fingerprint()
+        return url, info, (shot if shot.exists() else None)
+
+    def forget(self, ref: str) -> None:
+        self.prepared.pop(ref, None)
+
+    def act(self, kind: str, ref: str, *, text: str | None = None, submit: bool = False,
+            option: str | None = None) -> dict:
+        with self._op:
+            self._check_usable()
+            expected = self.prepared.pop(ref, None)
+            if expected is None:
+                raise BrowserUnavailable("Atlas shows you every action first; this one wasn't shown.")
+            result = self._call(self._act, kind, ref, expected, text, submit, option)
+            result["blocked"] = self.take_blocked()
+        self._emit_state()
+        return result
+
+    async def _screenshot(self, path: Path) -> str:
+        page = await self._ensure_page()
+        if not self.navigation_allowed(page.url):
+            raise BrowserUnavailable("The page in Atlas's browser isn't on a site you allowed.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(path))
+        return page.url
+
+    def screenshot(self, path: Path) -> str:
+        with self._op:
+            self._check_usable()
+            return self._call(self._screenshot, Path(path))
+
+    def page_mentions(self, site: str) -> bool:
+        """Whether page text shown to the model named this site (so a request to grant it may come from a page)."""
+        text = self.seen.lower()
+        site = site.lower()
+        return bool(site) and (site in text or (site.startswith("www.") and site[4:] in text))
 
     def current_url(self) -> str | None:
         page = self._page
@@ -310,6 +491,20 @@ class BrowserEngine:
                 self.on_state(self.state())
             except Exception:  # noqa: BLE001
                 pass
+
+
+def hide_values(snapshot: str, values: list[str]) -> str:
+    """Replace every appearance of the given field values in the snapshot, plain or quoted."""
+    import json
+
+    forms: set[str] = set()
+    for value in values:
+        forms.add(value)
+        forms.add(json.dumps(value)[1:-1])  # the snapshot quotes values with special characters
+    for form in sorted(forms, key=len, reverse=True):
+        if form:
+            snapshot = snapshot.replace(form, "(hidden)")
+    return snapshot
 
 
 _engines: dict[Path, BrowserEngine] = {}

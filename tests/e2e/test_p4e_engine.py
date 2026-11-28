@@ -40,7 +40,7 @@ def settle(engine: BrowserEngine, seconds: float = 0.8) -> None:
 
 
 def test_a_granted_page_opens_with_element_references(engine, sites):
-    result = engine.open(sites.url("supplier.test", "/bill"))
+    result = engine.visit(sites.url("supplier.test", "/bill"))
     assert result["title"] == "Supplier · Your bill"
     assert "Amount due: £42.10" in result["snapshot"]
     assert "[ref=e" in result["snapshot"]
@@ -48,27 +48,27 @@ def test_a_granted_page_opens_with_element_references(engine, sites):
 
 
 def test_an_ungranted_site_gets_nothing(engine, sites):
-    result = engine.open(sites.url("evil.test", "/?account=12345678"))
+    result = engine.visit(sites.url("evil.test", "/?account=12345678"))
     assert sites.got("evil.test") == []
     assert any("evil.test" in url for url in result["blocked"])
 
 
 @pytest.mark.parametrize("path", ["/redirect", "/redirect-chain"])
 def test_redirects_to_an_ungranted_site_are_stopped_before_they_leave(engine, sites, path):
-    result = engine.open(sites.url("supplier.test", path))
+    result = engine.visit(sites.url("supplier.test", path))
     assert sites.got("evil.test") == []
     assert any("evil.test" in url for url in result["blocked"])
 
 
 def test_a_granted_redirect_lands(engine, sites):
-    result = engine.open(sites.url("supplier.test", "/redirect-home"))
+    result = engine.visit(sites.url("supplier.test", "/redirect-home"))
     assert result["url"].endswith("/bill")
 
 
 @pytest.mark.parametrize("selector", ["#post", "#js", "#meta", "#blank", "#pop"])
 def test_page_driven_escapes_are_stopped(engine, sites, selector):
     """Form post answered with 303, script navigation, meta refresh, target=_blank, window.open + redirect."""
-    engine.open(sites.url("supplier.test", "/bill"))
+    engine.visit(sites.url("supplier.test", "/bill"))
     sites.received.clear()
 
     async def click():
@@ -85,14 +85,14 @@ def test_page_driven_escapes_are_stopped(engine, sites, selector):
 
 
 def test_third_party_embeds_still_load(engine, sites):
-    engine.open(sites.url("supplier.test", "/frame"))
+    engine.visit(sites.url("supplier.test", "/frame"))
     settle(engine)
     assert ("evil.test", "GET", "/embedded") in sites.received
 
 
 @pytest.mark.parametrize("url", ["file:///etc/hosts", "chrome://settings"])
 def test_other_kinds_of_address_are_blocked_by_the_guard(engine, sites, url):
-    engine.open(sites.url("supplier.test", "/bill"))
+    engine.visit(sites.url("supplier.test", "/bill"))
 
     async def go():
         try:
@@ -108,11 +108,11 @@ def test_other_kinds_of_address_are_blocked_by_the_guard(engine, sites, url):
 def test_atlas_never_opens_non_web_addresses(engine, url):
     """data: and javascript: aren't network requests, so the guard can't see them: open() refuses them."""
     with pytest.raises(BrowserUnavailable, match="web pages only"):
-        engine.open(url)
+        engine.visit(url)
 
 
 def test_taking_over_lifts_the_limits_and_atlas_waits(engine, sites):
-    engine.open(sites.url("supplier.test", "/bill"))
+    engine.visit(sites.url("supplier.test", "/bill"))
     engine.take_over()
     with pytest.raises(BrowserUnavailable, match="Hand it back"):
         engine.read()
@@ -130,7 +130,7 @@ def test_taking_over_lifts_the_limits_and_atlas_waits(engine, sites):
 def test_closing_atlas_tab_stops_the_run_and_the_next_use_starts_fresh(engine, sites):
     stop = threading.Event()
     engine.set_run_stop(stop)
-    engine.open(sites.url("supplier.test", "/bill"))
+    engine.visit(sites.url("supplier.test", "/bill"))
 
     async def close_tab():
         await engine._page.close()
@@ -138,12 +138,12 @@ def test_closing_atlas_tab_stops_the_run_and_the_next_use_starts_fresh(engine, s
     engine._call(close_tab)
     assert stop.wait(5)
     assert engine.state()["closed_by_you"] is True
-    result = engine.open(sites.url("supplier.test", "/bill"))
+    result = engine.visit(sites.url("supplier.test", "/bill"))
     assert result["title"] == "Supplier · Your bill"
 
 
 def test_downloads_are_refused(engine, sites, tmp_path):
-    engine.open(sites.url("supplier.test", "/bill"))
+    engine.visit(sites.url("supplier.test", "/bill"))
 
     async def click():
         await engine._page.click("#pdf")
@@ -161,7 +161,7 @@ def test_two_sessions_can_use_it_from_their_own_threads(engine, sites):
 
     def use():
         try:
-            results.append(engine.open(sites.url("supplier.test", "/bill"))["title"])
+            results.append(engine.visit(sites.url("supplier.test", "/bill"))["title"])
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
