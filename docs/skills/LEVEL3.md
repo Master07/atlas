@@ -74,3 +74,24 @@ bubblewrap's. Native Windows execution still requires independent verification.
 status for the future S4 adapter and the parent log. The returned string also
 carries `os_sandbox` and `os_sandbox_reason` attributes. A configured sandbox that
 fails to start fails closed; the runner never retries without it.
+
+## Known limits (recorded after the S3 review, 2026-11-28)
+Each was reproduced and rated P3, meaning hardening, not a realistic path to files, network, processes or
+secrets. Under the stop rule, they are recorded rather than fixed:
+- **macOS: folder names above the runtime.** Python reads its own parent folders as it starts, so the sandbox
+  profile allows those folders themselves (not their contents). At the OS level, the *names* in them, the home
+  folder included, can be listed. The audit hook still refuses `os.listdir`.
+- **Unaudited dunder access.** `object.__getattribute__(…, '__subclasses__')` raises no audit event, so a tool can
+  enumerate classes. Probes found no route from there to files or processes: every effect still hits an audited
+  event, the OS sandbox and the empty environment.
+- **A tool can forge its own result line** by writing to the pipe. That gives it nothing beyond `return …`: the
+  tool's author chooses its result anyway, and the child is killed once a result is accepted. Hardening later:
+  keep the pipe handles off `ctx`, and use a dedicated descriptor.
+- **`runner_fetch` keeps POST on a 303 redirect.** The manifest and policy are still re-checked at every hop.
+  Switching to GET on a 303 is a correctness fix for later.
+- **Result text can contain partly masked install paths** (for example a module's `__file__`). Secrets are masked,
+  but path structure can remain.
+- **Linux: the `bwrap` sandbox is not yet tested on a real host.** The CI container image has no `bwrap`, so only
+  the argument shape is tested there.
+- **Windows: no file sandbox.** The Job object limits memory, CPU and lifetime; the audit hook and the empty
+  environment are the file and network boundary there.

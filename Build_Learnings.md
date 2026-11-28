@@ -165,6 +165,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
   hook that refuses file, network, process and import events, a minimal builtins table, and an OS sandbox where
   the platform has one. Keep the checker as defence in depth, with a stop rule for adding to its lists.
 
+### 2.1c Re-rate a reviewer's severity by what the finding adds
+- **What happened:** the S3 reviewer rated "a tool can forge its own result line" P2, and asked to block the next
+  section on it. It reproduced. But the tool's author chooses the result anyway (`return …`), and the child is
+  killed once a result is accepted. So it added no capability, and the lead re-rated it P3.
+- **Apply:** for each finding, ask "what can an attacker do with this that the legitimate interface doesn't
+  already allow?" Rate it by that difference. Reproduce first, then re-rate, and say so in the report.
+
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
   the finished terminal text missed secrets that layout had split. Re-rendering on a private console lost the
