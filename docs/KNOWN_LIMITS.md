@@ -48,6 +48,16 @@ Last updated 2026-11-29.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
+## Secrets in command output
+Registered secrets (your API keys and tokens Atlas knows) are masked everywhere, even when printed in pieces. Two
+gaps remain for **unregistered** values that merely look like keys (`sk-…`, `ghp_…`). Both affect the final output
+Atlas has always shown, which the model also receives, and P4b's live output shows the same text, no more. Found by
+the P4b review (2026-11-29); closes with a fix in the shared masker (`providers/errors.py`):
+- **A key printed half on the error output and half on normal output** isn't recognised: each half is checked
+  on its own (`echo sk-proj-AbCd… 1>&2; echo IjKl…`).
+- **A key glued to letters or digits before it** (`xxxxsk-proj-…` on one line) isn't recognised: the rule needs
+  a word boundary before the prefix, so that words like "risk-" or "task-" aren't masked as keys.
+
 ## Live output and Stop (P4b)
 - **Some programs hold their output until they finish** when it isn't going to a screen, so it arrives in bursts.
   Python programs are handled (Atlas sets `PYTHONUNBUFFERED=1` unless you set it yourself); others, such as some
