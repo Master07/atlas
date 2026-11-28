@@ -75,9 +75,13 @@ def test_propose_never_session_granted(tmp_path):
                 break
             time.sleep(0.005)
         assert pending and not pending[0]['grantable']
-        broker.resolve(pending[0]['id'], decision)
+        if decision == 'session':
+            with pytest.raises(ValueError, match='every time'):
+                broker.resolve(pending[0]['id'], decision)
+            assert broker.list_pending()
+        broker.resolve(pending[0]['id'], 'deny')
         thread.join(timeout=3)
-        assert results == [decision == 'session']
+        assert results == [False]
 
 
 @pytest.mark.parametrize('tool_name', ['web_fetch', 'fs_read'])

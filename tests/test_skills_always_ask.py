@@ -72,7 +72,7 @@ def _wait_pending(broker: ApprovalBroker) -> list[dict]:
 
 
 @pytest.mark.parametrize("tool_name", ["skill_propose", "skill_forget"])
-def test_session_grant_is_ignored_for_skill_tools(tool_name: str) -> None:
+def test_session_grant_is_refused_for_skill_tools(tool_name: str) -> None:
     broker = ApprovalBroker(timeout=5)
     conf = Confirmation(tool=tool_name, question="q", args={"name": "demo"}, reason="r")
     first: dict = {}
@@ -82,9 +82,12 @@ def test_session_grant_is_ignored_for_skill_tools(tool_name: str) -> None:
     thread.start()
     pending = _wait_pending(broker)
     assert pending
-    broker.resolve(pending[0]["id"], "session")
+    with pytest.raises(ValueError, match="every time"):
+        broker.resolve(pending[0]["id"], "session")
+    assert broker.list_pending() and not conf.approval_decision
+    broker.resolve(pending[0]["id"], "allow")
     thread.join(timeout=5)
-    assert first["ok"] is True  # this one approval is still honoured
+    assert first["ok"] is True  # the explicit one-time approval is honoured
 
     # ... but nothing is granted: the next identical call prompts again.
     second: dict = {}

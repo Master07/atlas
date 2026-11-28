@@ -107,7 +107,7 @@ async def _send(target, text: str, *, chat_id=None, limit=MAX_TELEGRAM_CHARS,
 async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
     """Deliver one approval: a single message, or ordered chunks + a button card."""
     text = redact_secrets(f"Approval needed:\n\n{format_confirmation(confirmation)}")
-    markup = approval_keyboard(confirmation.tool, approval_id)
+    markup = approval_keyboard(confirmation.tool, approval_id, kind=confirmation.kind)
     if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
         await _send(bot, text, chat_id=chat_id, limit=None, reply_markup=markup)
         return
@@ -116,7 +116,7 @@ async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_
     await _send(bot, approval_short_card(confirmation), chat_id=chat_id, reply_markup=markup)
 
 
-def approval_keyboard(tool_name: str, approval_id: str = "pending"):
+def approval_keyboard(tool_name: str, approval_id: str = "pending", *, kind: str = ""):
     """The Allow/Deny buttons for an approval, plus "Allow session" when grantable."""
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -124,6 +124,13 @@ def approval_keyboard(tool_name: str, approval_id: str = "pending"):
         InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval_id}:a"),
         InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval_id}:d"),
     ]
+    if kind in {"tool_propose", "learned_call", "tool_operation"}:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("Don't save" if kind == "tool_propose" else "Don't allow",
+                                 callback_data=f"ap:{approval_id}:d"),
+            InlineKeyboardButton("Save this tool" if kind == "tool_propose" else "Allow this time",
+                                 callback_data=f"ap:{approval_id}:a"),
+        ]])
     if is_session_grantable(tool_name):
         buttons.insert(
             1,
@@ -342,7 +349,12 @@ def build_application(settings: Settings):
         decision = {"a": "allow", "s": "session", "d": "deny"}.get(parts[2], "deny")
         chat = update.effective_chat
         requester = str(chat.id) if chat is not None else None
-        if not broker.resolve(parts[1], decision, requester=requester):
+        try:
+            resolved = broker.resolve(parts[1], decision, requester=requester)
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        if not resolved:
             await query.answer("Not allowed for this approval.", show_alert=True)
             return
         await query.answer(

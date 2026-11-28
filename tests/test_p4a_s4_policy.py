@@ -44,7 +44,9 @@ def test_never_session_grantable(tmp_path):
     broker = ApprovalBroker(timeout=.01)
     conf = Confirmation(tool='learned_spending', question='q', session_id='s')
     for _ in range(2):
-        assert broker.decide('web', conf, notify=lambda p: broker.resolve(p.id, 'session'))
+        with pytest.raises(ValueError, match='every time'):
+            broker.decide('web', conf, notify=lambda p: broker.resolve(p.id, 'session'))
+        assert not broker.list_pending()
         assert not broker._grants
 
 

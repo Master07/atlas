@@ -227,3 +227,8 @@ and `content_truncated`, alongside the existing taint flags. File targets are de
 from the resolved path, relative to the workspace when inside it. CLI and Telegram
 receive the same review in plain lines. Content is secret-masked; deriving a relative
 path happens before masking so a secret-like workspace parent cannot hide the target.
+
+A `session` decision for an action that asks every time returns HTTP 400 with a
+plain explanation, leaving the approval pending. The broker enforces this for
+all surfaces, including Telegram callbacks; tool operation kinds cannot receive
+conversation grants even if their underlying operation normally can.

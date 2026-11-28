@@ -80,7 +80,8 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 def _grantable(confirmation: Confirmation) -> bool:
     """Only non-security, non-shell, non-skill calls may be granted for a session."""
-    return is_session_grantable(confirmation.tool)
+    return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation"} and (
+        is_session_grantable(confirmation.tool))
 
 
 def _args_hash(args: dict) -> str:
@@ -201,6 +202,8 @@ class ApprovalBroker:
                 return False
             if approval.requester is not None and requester != approval.requester:
                 return False
+            if decision == "session" and not _grantable(approval.confirmation):
+                raise ValueError("This action asks every time. Choose Allow this time or Don't allow.")
             approval.decision = decision
             approval.event.set()
             return True
