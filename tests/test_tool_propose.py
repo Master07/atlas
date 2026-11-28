@@ -29,7 +29,7 @@ def agent_at(tmp_path, seen, *, interactive=True, script=()):
     return agent
 
 
-@pytest.mark.parametrize('mode', ['normal', 'readonly', 'full-auto'])
+@pytest.mark.parametrize('mode', ['normal', 'full-auto'])
 def test_propose_always_asks(tmp_path, mode):
     seen = []
     agent = agent_at(tmp_path, seen)
@@ -38,6 +38,17 @@ def test_propose_always_asks(tmp_path, mode):
     assert decide(get_tool('tool_propose'), ARGS, agent.settings)[0] == 'ask'
     assert agent._execute('tool_propose', dict(ARGS)) == 'saved spending v1'
     assert len(seen) == 1
+
+
+def test_propose_denied_in_readonly(tmp_path):
+    seen = []
+    agent = agent_at(tmp_path, seen)
+    agent.settings.policy.mode = 'readonly'
+    agent.settings.policy.auto_approve = ['tool_propose']
+    assert decide(get_tool('tool_propose'), ARGS, agent.settings)[0] == 'deny'
+    assert 'DENIED' in agent._execute('tool_propose', dict(ARGS))
+    assert seen == []
+    assert not (agent.settings.workspace / 'skills').exists()
 
 
 def test_propose_denied_for_job(tmp_path):
