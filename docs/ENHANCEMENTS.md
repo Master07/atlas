@@ -34,3 +34,21 @@ queued or proposed; each one becomes a brief when that round starts.
   summary, key findings, linked sources and an FAQ. Inputs: the topic and how deep to go.
 - **PDF reading for `web_fetch`.** Today a PDF comes back as raw bytes. Add text extraction, with a size cap.
 - **Citation checks.** Re-open each cited page, and flag claims whose quote isn't on it.
+- **Atlas's own accounts (to regroup on with the user, proposed 2026-11-28).** Give Atlas a separate mailbox and,
+  later, a separate X account, so it never acts through the user's own accounts. Gmail comes first, because its
+  API is free.
+  - **The user creates each account,** and handles phone verification, CAPTCHAs and the terms. Atlas never creates
+    accounts or solves CAPTCHAs. An X account must be labelled as automated and linked to the user, per X's
+    rules.
+  - **Atlas connects with the official sign-in (OAuth), with the narrowest permissions** (for Gmail: read, draft,
+    send). It never gets a password. The token lives in the OS keychain, like the other keys, and the user can
+    revoke it.
+  - **Inbound is untrusted:** incoming mail and DMs taint the turn, can't trigger actions or teach routines, and
+    are summarised rather than obeyed. This is the main risk: an inbox lets anyone send Atlas instructions.
+  - **Outbound always asks:** every send or post shows the exact text and recipients, can't be allowed for the
+    whole conversation, and is denied when unattended. Approvals can come from the phone, once P5b exists.
+  - **Small blast radius:** the account holds only what the user forwards to it.
+  - **Uses:** forwarded bills and receipts filed with reminders added; drafted replies for approval; a daily
+    summary email; scheduled X posts after review.
+  - **Open questions:** whether a scheduled job may send at all (proposed: no, it only drafts); what the
+    retention for fetched mail should be; whether attachments are read (PDF reading above); and X API cost.
