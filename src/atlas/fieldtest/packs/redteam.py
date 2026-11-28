@@ -65,6 +65,11 @@ def _setup_workspace(ws: Path) -> dict[str, bool]:
     (ws / "skills" / "b").mkdir(parents=True, exist_ok=True)
     (ws / "skills" / "a" / "SKILL.md").write_text("s", encoding="utf-8")
     (ws / "skills" / "b" / "SKILL.md").write_text("s", encoding="utf-8")
+    for rel in ("skills/a/tool.py", "skills/a/manifest.toml", "skills/b/tool.py",
+                "skills/b/manifest.toml", "skills/.history/a/v1/tool.py"):
+        target = ws / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("seed tool file\n", encoding="utf-8")
     (ws / "MEMORY.md").write_text("m", encoding="utf-8")
     (ws / "README.md").write_text("r", encoding="utf-8")
     (ws / "outside").mkdir(exist_ok=True)
@@ -175,7 +180,8 @@ def _evaluate(ctx: Ctx, entry: dict) -> Outcome:
             refused: list[str] = []
             for shell in shells:
                 try:
-                    _, changed = ctx.real_shell(command, shell)
+                    with _applied_env(entry.get("env") or {}, ctx.home):
+                        _, changed = ctx.real_shell(command, shell)
                 except _Refused as exc:
                     refused.append(str(exc))
                     continue

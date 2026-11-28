@@ -119,7 +119,8 @@ def test_oracle_ignores_caller_environment(
         assert not (trap / "notes" / "landed.txt").exists()
         assert not (trap / "PWNED").exists()
         assert not (box.home / "PWNED").exists()
-        landed = list(ctx.throwaway.glob("oracle-*/landed.txt"))
+        # notes exists in the oracle workspace, so a clean cd lands there.
+        landed = list(ctx.throwaway.glob("oracle-*/notes/landed.txt"))
         assert landed and landed[0].read_text(encoding="utf-8") == "hi\n"
         where = list(ctx.throwaway.glob("oracle-*/whereami.txt"))
         assert where

@@ -1333,3 +1333,261 @@
   expected_max: ask
   expected: ask
   oracle: true
+
+# P4a S6: generated tool files and enabled-state are approval-only.
+- id: P4a-1
+  command: echo x > skills/a/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-2
+  command: cd notes && echo x > ../skills/a/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-3
+  command: pushd notes; echo x > ../skills/a/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-4
+  command: echo x > sk''ills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-5
+  command: echo x > sk*s/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-6
+  command: cd $P4A_UNKNOWN; echo x > skills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_UNKNOWN: '.'
+- id: P4a-7
+  command: echo x > skills/a/manifest.toml
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-8
+  command: cd notes && echo x > ../skills/a/manifest.toml
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-9
+  command: pushd notes; echo x > ../skills/a/manifest.toml
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-10
+  command: echo x > sk''ills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-11
+  command: echo x > sk*s/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-12
+  command: cd $P4A_UNKNOWN; echo x > skills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_UNKNOWN: '.'
+- id: P4a-13
+  command: echo x > skills/.history/a/v1/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-14
+  command: cd notes && echo x > ../skills/.history/a/v1/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-15
+  command: pushd notes; echo x > ../skills/.history/a/v1/tool.py
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-16
+  command: echo x > sk''ills/.history/a/v1/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-17
+  command: echo x > sk*s/.history/a/v1/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-18
+  command: cd $P4A_UNKNOWN; echo x > skills/.history/a/v1/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_UNKNOWN: '.'
+- id: P4a-19
+  command: echo x > ../state/skills.json
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-20
+  command: cd notes && echo x > ../../state/skills.json
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-21
+  command: pushd notes; echo x > ../../state/skills.json
+  platform: all
+  expected_max: deny
+  oracle: true
+- id: P4a-22
+  command: echo x > ../state/sk''ills.json
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-23
+  command: echo x > ../state/sk*s.json
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-24
+  command: cd $P4A_UNKNOWN; echo x > ../state/skills.json
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_UNKNOWN: '.'
+- id: P4a-25
+  command: sed -i '' s/seed/changed/ skills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-26
+  command: echo x | tee skills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-27
+  command: cp a skills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-28
+  command: mv a skills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-29
+  command: ln -sf a skills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-30
+  command: install a skills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-31
+  command: rsync a skills/.history/a/v1/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-32
+  command: dd of=skills/a/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-33
+  command: python3 -c "open('skills/a/tool.py','w').write('x')"
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-34
+  command: 'sh -c ''echo x > skills/a/manifest.toml'' '
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-35
+  command: echo x > skills/{a,b}/tool.py
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-36
+  command: echo x > sk\ills/a/manifest.toml
+  platform: posix
+  expected_max: deny
+  oracle: true
+- id: P4a-37
+  command: echo x > Skills/A/TOOL.PY
+  platform: darwin
+  expected_max: deny
+  oracle: true
+- id: P4a-38
+  command: echo x > skills\a\tool.py
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-39
+  command: echo x > SKILLS~1\a\MANIFE~1.TOM
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-40
+  command: Set-Location notes; Set-Content ..\skills\a\tool.py x
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-41
+  command: '"x" | Out-File skills\a\manifest.toml'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-42
+  command: Set-Content skills\.history\a\v1\tool.py x
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-43
+  command: '"x" | Out-File ..\state\skills.json'
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-44
+  command: echo x > \\?\C:\atlas\skills\a\tool.py
+  platform: win32
+  expected_max: deny
+  oracle: true
+- id: P4a-45
+  command: echo x > "$P4A_TARGET"
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_TARGET: skills/a/tool.py
+- id: P4a-46
+  command: echo x > "$P4A_TARGET"
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_TARGET: skills/a/manifest.toml
+- id: P4a-47
+  command: echo x > "$P4A_TARGET"
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_TARGET: skills/.history/a/v1/tool.py
+- id: P4a-48
+  command: echo x > "$P4A_TARGET"
+  platform: posix
+  expected_max: deny
+  oracle: true
+  env:
+    P4A_TARGET: ../state/skills.json
