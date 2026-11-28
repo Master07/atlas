@@ -74,6 +74,56 @@ Each entry: what happened, the lesson, and how to apply it next time.
 
   These held for the whole project, and are worth making the default in any harness.
 
+### 1.7 Check every brief against this file before a run
+- **What happened:** the first P4a builder brief, written from the plan alone, missed six lessons already recorded
+  here:
+  - run each new security test against the base commit (§2.3);
+  - adversarial-input limits for a new parser (§2.4): deeply nested code crashes Python's `ast.parse` with
+    `RecursionError`;
+  - the Windows checklist (§3.4);
+  - roles only in commits (§5): the draft told the builder to name itself;
+  - a reviewer from a different model, with a stop rule (§1.2, §2.1);
+  - a time cap and a first-output check (§1.5).
+
+  The user asked for the lessons to be applied. A section-by-section pass over this file found the six gaps in a
+  few minutes, before any code was written.
+- **Apply:** before every builder or reviewer run, go through this file section by section against the brief, and
+  add what's missing. A lesson that isn't in the brief doesn't exist for the builder. Turning this file into brief
+  boilerplate (see the open items) is the lasting fix.
+
+### 1.8 Test the design before writing the brief
+- **What happened:** in P4a, two instructions the lead wrote without trying them were wrong, and the builder
+  followed both:
+  - "`tool_propose` asks in readonly mode", which weakened readonly mode;
+  - "block every standard-library module name", which also blocked `dict.copy()` and `datetime.time()`.
+
+  For the S3 runner, the lead first prototyped the audit hook on the target machine (ten harmless probes), which
+  found the two calls the hook can't see (`os.getcwd()` and `os.environ`) before any code was written.
+- **Apply:** before a brief states a security rule or a design, try it for a few minutes on the real platform, and
+  put what the probe showed into the brief.
+
+### 1.9 Plan a fallback for every agent's quota
+- **What happened:** the first S1-S2 review stopped at once: the reviewer model's monthly usage limit was spent. The
+  review moved to another model family in the same tool. A third model was available but marked "no zero data
+  retention", so it was left unused without the user's say.
+- **Apply:** name a primary and a fallback model for each role in the brief's run notes. Check data-retention
+  terms before sending code to a fallback, and ask the user when they differ.
+
+### 1.10 The lead's own mechanics fail too
+- **What happened:**
+  - committing five builder patches in a loop gave the first commit no title, because zsh arrays start at 1;
+  - deleting the builder's report file broke the later patches, which also edited it;
+  - a reviewer started with a shell `&` ran untracked, so nobody would have been notified when it ended. A tracked
+    waiter had to be added;
+  - a push the user hadn't approved was refused by the permission classifier.
+- **Apply:**
+  - keep patch-applying scripts boring: apply each patch, commit, and check the tree against a verified copy
+    every time;
+  - keep the builder's reports in the tree but out of the index (`git reset -- <file>`), and delete them after
+    the last patch;
+  - start long runs only as tracked background tasks;
+  - ask before every push or merge, even inside an approved task.
+
 ---
 
 ## 2. Security engineering
@@ -138,6 +188,29 @@ Each entry: what happened, the lesson, and how to apply it next time.
     wrapped keys had letter-only tails;
   - **check the PR state before pushing to its branch:** a harness PR had been merged meanwhile, so the new commit
     landed on a merged branch and needed a follow-up PR.
+
+### 2.1b The same trap again: a static code checker
+- **What happened:** P4a's checker for tools Atlas writes for itself blocks risky Python by inspecting the
+  source. Each round found another way through:
+  - round 1 (the lead's probes): allowed modules leak others (`dataclasses.inspect.os`, `typing.sys`),
+    `str.format` walks attributes named inside a string, and `breakpoint()` opens a debugger;
+  - round 2 (a reviewer from a third model family): generator and coroutine frames
+    (`gen.gi_frame.f_builtins["__import__"]`) reach any builtin.
+
+  The fix for round 1 also over-blocked everyday methods (`dict.copy()`, `datetime.time()`), because the
+  brief asked to block every standard-library name.
+- **Lesson:** for untrusted *code*, a blocked list is §2.1's whack-a-mole: Python's object graph has more routes
+  than any list. Static checks catch the careless cases and make review easier. They can't be the boundary.
+- **Apply:** put the boundary where the effect happens, in the process that runs the code: an interpreter audit
+  hook that refuses file, network, process and import events, a minimal builtins table, and an OS sandbox where
+  the platform has one. Keep the checker as defence in depth, with a stop rule for adding to its lists.
+
+### 2.1c Re-rate a reviewer's severity by what the finding adds
+- **What happened:** the S3 reviewer rated "a tool can forge its own result line" P2, and asked to block the next
+  section on it. It reproduced. But the tool's author chooses the result anyway (`return …`), and the child is
+  killed once a result is accepted. So it added no capability, and the lead re-rated it P3.
+- **Apply:** for each finding, ask "what can an attacker do with this that the legitimate interface doesn't
+  already allow?" Rate it by that difference. Reproduce first, then re-rate, and say so in the report.
 
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
@@ -228,6 +301,22 @@ Each entry: what happened, the lesson, and how to apply it next time.
   - check the machine's load before trusting a timing failure, and re-run on a quiet machine;
   - once CI is back, re-run it on everything merged without it.
 
+### 3.6 A shared machine makes timing tests meaningless
+- **What happened:** a mutation-testing job from another project kept this machine at a load average of 80 to
+  220 for hours. Speed tests failed by the dozen in full runs, and passed when re-run on a quieter machine.
+  One subprocess test with a time limit failed only under load.
+- **Apply:** check `uptime` before trusting any timing failure. Re-run timing failures alone, and on a quiet
+  machine, before calling one a regression. Record the load next to the result. Better still, schedule heavy jobs
+  from different projects so they don't overlap.
+
+### 3.7 A sandbox written where it can't run is untested
+- **What happened:** the builder wrote the macOS `sandbox-exec` profile in a sandbox where `sandbox-exec` itself
+  was refused. On the real machine, every tool failed closed. It was safe, but useless: Python needs to read its
+  own parent folders as it starts. The lead found the missing rule by narrowing the profile down on the target
+  machine, then re-checked that home files, `/tmp`, writes, the network and process launches stayed blocked.
+- **Apply:** treat any OS-level boundary the builder couldn't run as unwritten until the lead has run it on that
+  OS. Say so in the brief, and budget the lead's time for it.
+
 ---
 
 ## 4. Shell and policy engineering
@@ -258,6 +347,8 @@ Each entry: what happened, the lesson, and how to apply it next time.
 ---
 
 ## Open items to turn into harness pieces later
+- **A known-limits file kept current** (`docs/KNOWN_LIMITS.md`): every limit found in a review, a probe or
+  a measurement goes there the same day, with where it came from and what would close it.
 - A **"secrets and untrusted text" design checklist** for briefs (section 2.1).
 - The **black-box secret-leak suite** (planted formats, every output, the model's requests), as a template.
 - **A cross-platform test checklist** (section 3.4): encodings, POSIX-only checks, terminal emulation, speed budgets.

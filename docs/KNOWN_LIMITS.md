@@ -1,0 +1,60 @@
+# Known limits
+
+What Atlas doesn't do yet, does weakly, or hasn't been verified on. Each entry says where it came from and what
+would close it. Lessons about *how* Atlas was built live in `Build_Learnings.md`; this file is about the product.
+Last updated 2026-11-28.
+
+## Verification gaps
+- **Merged without hosted CI.** GitHub Actions minutes ran out on 2026-11-28 and return on 2026-12-04. #13 to #17
+  were merged on local checks (`scripts/local_ci.sh`: macOS, Linux in Docker, browser and frontend tests).
+  **Windows hasn't run them.** Closes when: CI re-runs on `main` after 2026-12-04.
+- **The security harness** (the separate `corbet-security` repo) **hasn't been run against #13 to #17.** That
+  covers the redesigned cockpit, the new `/api/usage` route and the `atlas usage` command. Closes when: its
+  Atlas suites run against `main`.
+- **No Validation runners yet.** The nightly field test on real macOS, Windows and Linux machines needs
+  self-hosted runners, and none are registered.
+- **Timing tests are unreliable on a loaded machine.** A load average above about 50 fails the redaction and
+  Markdown speed tests. They pass when re-run on a quiet machine. See `Build_Learnings.md` §3.6.
+
+## Cost and tokens (measured 2026-11-28; see the token-saving plan in the roadmap)
+- **The tool list is sent twice on every model call:** once as tool definitions, and again inside the system
+  prompt. That's about 1,000 tokens.
+- **All 40 tools are sent every time**, including rarely used groups such as iMessage, Things, Sonos, screen
+  capture, security and voice. Those groups alone are about 1,100 tokens.
+- **Old tool output stays in the conversation:** up to 20,000 characters per command or page, re-sent on every
+  later call.
+- **No prompt-cache marker for Anthropic models**, so Claude calls get no caching. OpenAI caches automatically.
+- **The reasoning effort is never set**, so reasoning models think at their default level on every call. That
+  hidden reasoning is billed as output. `atlas usage` now shows how much it is.
+- **Memory and persona files** can add up to about 34,000 characters to every call: `MEMORY.md` 8,000, two days of
+  notes 4,000 each, and three persona files 6,000 each.
+
+## Usage tracking
+- **Costs are estimates,** from a price table you can edit (`[usage.prices]`). Only gpt-5-mini has a built-in
+  price, checked 2026-11-28. Any other model shows "no price set" until you add one.
+- **Only calls whose provider reports usage are counted.** "Local" means the model's address is on this machine
+  (loopback). A model served from another machine on your network counts as remote.
+
+## Browser and web
+- **`browser_allowlist` empty means any site.** When the list is set, it's checked before `browser_open` and on
+  the final address after loading. By then, a redirect or form post has already reached the other site. Fixed
+  properly by P4e's request interception (`docs/handoff/P4_PLAN.md`).
+- **The browser has none of your logins** (a hidden, empty Chromium). That's by design until P4e.
+- **PDFs come back as raw bytes from `web_fetch`.** Proposed fix: text extraction (`docs/ENHANCEMENTS.md`).
+- **Search scrapes DuckDuckGo's HTML page,** which can change without notice.
+
+## Cockpit
+- **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
+- **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
+  to allow, Esc to deny) still work, and are tested.
+
+## Tools Atlas writes for itself (P4a, in progress)
+P4a's own limits are listed in `docs/skills/LEVEL3.md` on the P4a branch, and land on `main` with it. In short:
+- **macOS:** names in the interpreter's parent folders (the home folder included) can be listed at the OS
+  level. The audit hook still refuses `os.listdir`.
+- **Unaudited `object.__getattribute__` dunder access** (class enumeration). No route from it to files or
+  processes was found.
+- **A tool can forge its own result line.** That adds nothing beyond `return`.
+- **`runner_fetch` keeps POST on a 303 redirect,** with permissions re-checked at every hop.
+- **Linux:** the `bwrap` sandbox hasn't been tested on a real host.
+- **Windows:** no file sandbox; the Job object only sets limits.
