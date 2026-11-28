@@ -208,6 +208,19 @@ Each entry: what happened, the lesson, and how to apply it next time.
     failed;
   - run the Windows emulation and compare by test name before the PR, and still expect real Windows CI to find more.
 
+### 3.5 Keep a local stand-in for CI
+- **What happened:** the hosted CI minutes ran out mid-month, with 6 days until they reset. Work carried on, with
+  `scripts/local_ci.sh` as the merge gate. The script runs the CI test matrix it can reach: Python tests on this
+  machine, Python tests on Linux in a throwaway Docker container (fed the working tree, so uncommitted work is
+  tested too), the browser tests, the frontend tests, and a rebuild that must reproduce the committed bundle. It
+  prints a summary to paste into the PR. On its first run, an unrelated mutation-testing job on the same machine
+  pushed the load average to about 180, and the frontend's timing tests failed while the code was fine.
+- **Apply:**
+  - give every project a one-command local gate that mirrors CI, before the minutes run out;
+  - mark what it can't cover as NOT RUN in the summary (here: Windows), never as passed;
+  - check the machine's load before trusting a timing failure, and re-run on a quiet machine;
+  - once CI is back, re-run it on everything merged without it.
+
 ---
 
 ## 4. Shell and policy engineering
