@@ -1,7 +1,7 @@
 # P4: Atlas writes its own tools (and the rest of P4)
 
 P4 has four parts. **P4a, level-3 tools, comes first**, and is written up below in enough detail to hand to the
-builder model as its brief. P4b–P4d are outlines; each gets its own brief when its turn comes.
+builder model as its brief. P4b is built; P4c and P4d are outlines; each gets its own brief when its turn comes.
 
 | Part | What | Why it matters |
 |---|---|---|
@@ -196,11 +196,12 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
 ---
 
 # P4b–P4d outlines (briefs later)
-- **P4b, live shell output:**
+- **P4b, live shell output** (built 2026-11-29 on `feat/p4b-live-output`; brief: `docs/handoff/P4B_PROMPT.md`):
   - `tool_output` events stream stdout and stderr in chunks while the command runs, with the same 16 KB total cap
     and redaction;
   - the chat shows a live, collapsible output pane;
-  - cancelling a run stops the process.
+  - cancelling a run stops the process: `POST /api/sessions/{id}/stop` kills the command's whole process group,
+    declines a waiting approval and ends the run. Limits: `docs/KNOWN_LIMITS.md`.
 - **P4c, voice, notifications and service:**
   - `platform.speak`/`record_audio`/`notify` per OS;
   - local speech-to-text (`faster-whisper`);

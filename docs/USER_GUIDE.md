@@ -66,6 +66,14 @@ web card, or as Telegram buttons). Unattended runs decline `confirm` tools unles
 |---|---|---|
 | `shell_run` | confirm | Run a command; output streams live. Dangerous patterns and deny paths are blocked. |
 
+**Watching a command, and stopping it.** In the cockpit, a running command's card shows its output
+as it arrives, with how long it has been running. The newest 16 KB stay on screen, secrets are
+hidden as everywhere else, and lines from the command's error output are red. **Hide output**
+folds the pane away. **Stop** (on the card, or next to Send) stops the command together with
+everything it started, declines anything still waiting for your OK, and ends the run with
+"Stopped at your request." The next message carries on in the same conversation. In the terminal
+(`atlas chat`, `atlas run`), output prints as it arrives and Ctrl-C stops the command.
+
 ### Browser & web
 | Tool | Risk | Purpose |
 |---|---|---|
