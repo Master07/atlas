@@ -72,7 +72,8 @@ hidden as everywhere else, and lines from the command's error output are red. **
 folds the pane away. **Stop** (on the card, or next to Send) stops the command together with
 everything it started, declines anything still waiting for your OK, and ends the run with
 "Stopped at your request." The next message carries on in the same conversation. In the terminal
-(`atlas chat`, `atlas run`), output prints as it arrives and Ctrl-C stops the command.
+(`atlas chat`, `atlas run`), output prints as it arrives; Ctrl-C stops the command and leaves the chat, as
+before.
 
 ### Browser & web
 | Tool | Risk | Purpose |
