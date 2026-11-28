@@ -372,7 +372,9 @@ class SkillStore:
         validate(skill)
         if skill.kind == "tool":
             from .tool import validate_tool
+            from .manifest import parse_manifest, validate_manifest_paths
             validate_tool(skill)
+            validate_manifest_paths(parse_manifest(skill.manifest.encode('utf-8')), self.settings)
         self._check_trigger_conflicts(skill)
 
     # --- writes ----------------------------------------------------------
