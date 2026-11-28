@@ -44,7 +44,7 @@ def test_approval_queues_memory_integrity(page, cockpit, login, tamper, expected
         assert settings.memory_file.read_text() == 'Original memory\n'
     else:
         assert response.value.status == 200
-        expect(panel).to_contain_text('Allowed once')
+        expect(panel).to_contain_text('Allowed this time')
         assert settings.memory_file.read_text() == 'Updated memory\n'
 
 
@@ -112,7 +112,9 @@ def test_skills_toggle_detail_dry_run_and_teach(page, cockpit, login, monkeypatc
     for spy in spies:
         spy.assert_not_called()
     assert not (cockpit.workspace / 'output.txt').exists()
-    page.locator('main').get_by_role('button', name='Teach a skill', exact=True).click()
+    page.locator('main').get_by_role(
+        'button', name='Teach Atlas a routine', exact=True
+    ).click()
     expect(page.get_by_label('Ask Atlas')).to_have_value('Teach me a skill: ')
     expect(page).to_have_url(re.compile(r'#chat/[a-f0-9]{12}$'))
 
@@ -136,7 +138,10 @@ def test_memory_markdown_render_under_two_seconds(page, cockpit, login, text):
         }
       };
       const observer = new MutationObserver(done);
-      const timer = setTimeout(() => { observer.disconnect(); reject(new Error('not rendered within 2000 ms')); }, 2000);
+      const timer = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error('not rendered within 2000 ms'));
+      }, 2000);
       observer.observe(document.body, {subtree: true, childList: true, characterData: true});
       location.hash = 'memory';
     })""")

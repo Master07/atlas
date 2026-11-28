@@ -78,7 +78,7 @@ test('taint is advisory, grants conditional, full query highlighted', () => {
   />);
   expect(container.textContent).toContain('Part of this came from a file or tool result, not from you');
   expect(container.querySelector('mark')?.textContent).toContain(payload);
-  expect(container.textContent).toContain('Allow for this session');
+  expect(container.textContent).toContain('Allow for this conversation');
   rerender(<ApprovalCard
     approval={{
       id: 'a',
@@ -89,7 +89,7 @@ test('taint is advisory, grants conditional, full query highlighted', () => {
   />);
   expect(container.textContent?.toLowerCase()).not.toContain('safe');
   expect(container.querySelector('mark')).toBeNull();
-  expect(container.textContent).not.toContain('Allow for this session');
+  expect(container.textContent).not.toContain('Allow for this conversation');
 });
 test('countdown, initial focus and keyboard choices', async () => {
   vi.useFakeTimers();
@@ -155,7 +155,7 @@ test('approval expiry disables decisions and reports resolved choice', async () 
     decision="deny"
     decide={decide}
   />);
-  expect(container.textContent).toContain('Decision: Denied');
+  expect(container.textContent).toContain('Decision: Not allowed');
 });
 test('decided approval stops its timer, dims the card and preserves the choice', async () => {
   vi.useFakeTimers();
@@ -180,6 +180,8 @@ test('decided approval stops its timer, dims the card and preserves the choice',
     decide={async () => {}}
   />);
   expect(r.container.querySelector('.approval')?.classList.contains('resolved')).toBe(true);
+  expect(r.container.querySelector('.approval-kicker')).toBeNull();
+  expect(r.container.querySelector('.countdown')).toBeNull();
   expect(clear).toHaveBeenCalledWith(interval.mock.results.at(-1)!.value);
   const before = r.container.textContent;
   const {
@@ -189,7 +191,7 @@ test('decided approval stops its timer, dims the card and preserves the choice',
     await vi.advanceTimersByTimeAsync(20000);
   });
   expect(r.container.textContent).toBe(before);
-  expect(r.getByText('Decision: Allowed once')).toBeTruthy();
+  expect(r.getByText('Decision: Allowed this time')).toBeTruthy();
 });
 test('Markdown nests indented lists once and separates ordered from bulleted lists', () => {
   const r = render(<Markdown text={'- first\n  - nested\n    - deeper\n- second\n1. numbered\n2. again'} />);

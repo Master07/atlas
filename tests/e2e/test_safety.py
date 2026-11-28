@@ -17,7 +17,17 @@ def test_every_screen_dom_safety(page, cockpit, login, screen):
     sid = new_session(page, 'External link sample')
     expect(page.locator('.message.assistant a')).to_be_visible()
     page.goto(cockpit.base + ('/#chat/' + sid if screen == 'chat' else '/#' + screen))
-    title = 'Audit log' if screen == 'audit' else screen.capitalize()
+    titles = {
+        'chat': 'External link sample',
+        'approvals': 'Waiting for you',
+        'history': 'Past conversations',
+        'skills': 'Routines',
+        'schedules': 'Scheduled tasks',
+        'memory': 'What Atlas remembers',
+        'audit': 'Activity',
+        'settings': 'Settings',
+    }
+    title = titles[screen]
     expect(page.get_by_role('heading', name=title, exact=True)).to_be_visible()
     # No Preact style props currently exist: the exception list is deliberately empty.
     assert page.locator('script:not([src]), [style], style').count() == 0

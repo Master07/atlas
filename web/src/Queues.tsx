@@ -71,11 +71,11 @@ export function History({
     >
       {error}
     </p>}
-    {sessions.length === 0 && <p>No sessions yet.</p>}
+    {sessions.length === 0 && <p>No conversations yet.</p>}
     {sessions.map(s => <article class="card">
       <div class="row">
         <a href={'#chat/' + s.id}>
-          {s.title || 'New session'}
+          {s.title || 'New conversation'}
         </a>
         <span>
           {s.message_count} messages</span>

@@ -46,9 +46,11 @@ test('a successful approval cannot return while the next queue read is stale', a
   vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: []});
   vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
   const r = render(<App />);
-  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
-  await r.findByText('Decision: Allowed once');
-  expect(r.container.querySelector('.inspector')!.textContent).toContain('0 waiting');
+  const allow = await r.findByRole('button', {name: 'Allow this time'});
+  expect(r.container.querySelector('.inspector')!.textContent).toContain('1 request needs your decision.');
+  fireEvent.click(allow);
+  await r.findByText('Decision: Allowed this time');
+  expect(r.container.querySelector('.inspector')!.textContent).toContain('Nothing needs your attention.');
 });
 
 test('opening a session already running disables its composer', async () => {
@@ -80,8 +82,8 @@ test.each([false, true])('approval stays at its tool before the reply (saved: %s
       })})));
     }
   }
-  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
-  await r.findByText('Decision: Allowed once');
+  fireEvent.click(await r.findByRole('button', {name: 'Allow this time'}));
+  await r.findByText('Decision: Allowed this time');
   const card = r.container.querySelector('.approval')!;
   const reply = r.getByText('Final reply');
   expect(card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

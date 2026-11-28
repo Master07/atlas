@@ -24,7 +24,7 @@ def test_login_fragment_and_storage(page, cockpit, login):
 def test_pasted_token_and_history(page, cockpit, login):
     login(page)
     page.goto(cockpit.base + '/#history')
-    expect(page.get_by_role('heading', name='History', exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name='Past conversations', exact=True)).to_be_visible()
     page.goto(cockpit.base + '/#token=' + cockpit.token)
     expect(page.get_by_role('navigation', name='Main')).to_be_visible()
     expect(page).not_to_have_url(re.compile('token='))
@@ -90,7 +90,7 @@ def test_rotated_token_clears_session(page, cockpit, login, expected_http_errors
     # Any request after the rotation gets 401, and the first one sends the page to the login
     # screen. A background refresh may win that race before the click, so the button can
     # already be gone: both orders are correct, and both must end on the login screen.
-    new_session_button = page.get_by_role('button', name='+ New session', exact=True)
+    new_session_button = page.get_by_role('button', name='＋ New conversation', exact=True)
     try:
         new_session_button.click(timeout=2000)
     except PlaywrightTimeoutError:

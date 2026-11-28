@@ -40,7 +40,7 @@ test('session title and queued preview are literal; memory has no session grant'
   }));
   expect(container.querySelector('img,script')).toBeNull();
   expect(container.textContent).toContain(payload);
-  expect(container.textContent).not.toContain('Allow for this session');
+  expect(container.textContent).not.toContain('Allow for this conversation');
   expect(getByRole('button', {
     name: 'Allow'
   })).toBeTruthy();

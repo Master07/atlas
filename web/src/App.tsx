@@ -10,6 +10,16 @@ import { timeline } from './timeline';
 import type { Approval, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
+const navigation: Record<string, { icon: string; label: string }> = {
+  chat: { icon: '✦', label: 'Ask Atlas' },
+  approvals: { icon: '◷', label: 'Waiting for you' },
+  history: { icon: '◴', label: 'Past conversations' },
+  skills: { icon: '↻', label: 'Routines' },
+  schedules: { icon: '▣', label: 'Scheduled tasks' },
+  memory: { icon: '◇', label: 'What Atlas remembers' },
+  audit: { icon: '≡', label: 'Activity' },
+  settings: { icon: '⚙', label: 'Settings' }
+};
 export const loginFailure = "That login link didn't work. Paste the token from your latest login URL.";
 export function App({ loginError = false }: { loginError?: boolean }) {
   const [auth, setAuth] = useState(!loginError);
@@ -207,36 +217,38 @@ function Cockpit({
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);
+  const current = sessions.find(s => s.id === sid);
+  const sessionPending = pending.filter(a => a.session_id === sid).length;
   return <div class="shell">
     <aside class={`sidebar ${menu ? 'open' : ''}`}>
-      <div class="brand">◉ Atlas <small>COCKPIT</small>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">A</span><span>Atlas</span>
       </div>
-      <p class="muted">
-        {text(health.provider)} · {text(health.model)}
+      <p class="companion-status">
+        <span class="status-dot" aria-hidden="true" /> Local companion
       </p>
       <button
-        class="primary"
+        class="primary new-conversation"
         onClick={() => newSession()}
-      >+ New session</button>
+      >＋ New conversation</button>
       <nav aria-label="Main">
         {views.map(v => <a
           aria-current={view === v ? 'page' : undefined}
           href={'#' + v}
           onClick={() => setMenu(false)}
         >
-          {v === 'audit' ? 'Audit log' : v[0].toUpperCase() + v.slice(1)}
+          <span><span class="nav-icon" aria-hidden="true">{navigation[v].icon}</span>{navigation[v].label}</span>
           {v === 'approvals' && <span class="badge">
             {queues.live.length + queues.jobs.length + queues.memory.length}
           </span>}
         </a>)}
       </nav>
-      <h3>Recent sessions</h3>
+      <h3>Recent conversations</h3>
       <div class="recent-list" aria-label="Recent sessions">
       {sessions.map(s => <a
         class="recent"
         href={'#chat/' + s.id}
       >
-        {s.title || 'New session'}
+        {s.title || 'New conversation'}
       </a>)}
       </div>
       <footer>
@@ -250,14 +262,15 @@ function Cockpit({
           onClick={() => setMenu(!menu)}
           aria-expanded={menu}
         >Menu</button>
-        <h1>
-          {screenTitle(view)}
-        </h1>
+        <div class="screen-heading">
+          <h1>{view === 'chat' && current ? current.title || 'New conversation' : screenTitle(view)}</h1>
+          <p>{screenSubtitle(view, Boolean(sid), Boolean(running), sessionPending)}</p>
+        </div>
         <button
           class="panel-toggle"
           onClick={() => setPanel(!panel)}
           aria-expanded={panel}
-        >Inspector</button>
+        >Details</button>
       </header>
       {error && <p
         role="alert"
@@ -273,9 +286,17 @@ function Cockpit({
       <section class="content">
         {view === 'chat' ? <div aria-live="polite">
           {!sid && <div class="empty">
-            <h2>What shall we work on?</h2>
-            <p>Start a session to talk with Atlas.</p>
-            <button onClick={() => newSession()}>Start a conversation</button>
+            <div class="empty-mark" aria-hidden="true">A</div>
+            <p class="eyebrow">YOUR LOCAL COMPANION</p>
+            <h2>What would you like help with?</h2>
+            <p>
+              Ask Atlas to work with your files, organise a task, or teach it a routine.
+              Atlas explains its actions and asks whenever your approval is required.
+            </p>
+            <div class="empty-actions">
+              <button class="primary" onClick={() => newSession()}>Start a conversation</button>
+              <button onClick={() => newSession(true)}>Teach Atlas a routine</button>
+            </div>
           </div>}
           {events.map(e => {
             if (e.kind === 'saved' || e.kind === 'message') {
@@ -386,8 +407,9 @@ function Cockpit({
     </main>
     <aside class={`inspector ${panel ? 'open' : ''}`}>
       <h3>Pending approvals</h3>
-      <p>
-        {pending.filter(a => a.session_id === sid).length} waiting</p>
+      <p>{sessionPending
+        ? `${sessionPending} ${sessionPending === 1 ? 'request needs' : 'requests need'} your decision.`
+        : 'Nothing needs your attention.'}</p>
       {pending.filter(a => a.session_id === sid).map(a => <a href={'#chat/' + sid}>
         {a.tool} · Confirm</a>)}
       <h3>Live activity</h3>
@@ -401,7 +423,7 @@ function Cockpit({
       </p>
       <p>Platform: {text(policy.platform)}
       </p>
-      <button onClick={() => newSession(true)}>Teach a skill</button>
+      <button onClick={() => newSession(true)}>Teach Atlas a routine</button>
     </aside>
   </div>;
 }
@@ -491,8 +513,23 @@ function SecondaryScreen({
   }
 }
 function screenTitle(view: string) {
-  if (view === 'audit') {
-    return 'Audit log';
+  return navigation[view]?.label || 'Screen not found';
+}
+function screenSubtitle(view: string, hasSession: boolean, running: boolean, pending: number) {
+  if (view === 'chat') {
+    if (!hasSession) return 'Local workspace. Clear about every action.';
+    if (pending) return 'Atlas is waiting for your decision';
+    if (running) return 'Atlas is working on it…';
+    return 'Ready when you are';
   }
-  return views.includes(view) ? view[0].toUpperCase() + view.slice(1) : 'Screen not found';
+  const subtitles: Record<string, string> = {
+    approvals: 'Review requests before Atlas continues',
+    history: 'Return to an earlier conversation',
+    skills: 'Reusable things Atlas has learned from you',
+    schedules: 'Tasks Atlas can run at the right time',
+    memory: 'Review the information Atlas keeps for later',
+    audit: 'A clear record of what Atlas did',
+    settings: 'Control how Atlas works on this computer'
+  };
+  return subtitles[view] || '';
 }

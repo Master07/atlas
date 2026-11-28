@@ -85,11 +85,11 @@ export function Skills({
   const active = skills.find(s => s.name === selected);
   return <>
     <div class="row">
-      <p class="muted">Reusable skills, reviewed by you.</p>
+      <p class="muted">Reusable routines, reviewed by you.</p>
       <button
         class="primary"
         onClick={teach}
-      >Teach a skill</button>
+      >Teach Atlas a routine</button>
     </div>
     {error && <p
       role="alert"
@@ -98,7 +98,7 @@ export function Skills({
       {error}
     </p>}
     {!selected ? <div class="cards">
-      {skills.length === 0 && <p>No skills yet. Teach Atlas a repeated task in chat.</p>}
+      {skills.length === 0 && <p>No routines yet. Teach Atlas a repeated task in chat.</p>}
       {skills.map(s => <article class="card">
         <div class="row">
           <button onClick={() => open(s.name)}>

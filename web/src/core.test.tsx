@@ -271,9 +271,9 @@ test('chat preserves live chronology, tool outputs and decisions after snapshot 
   expect(r.getByText('Full output')).toBeTruthy();
   expect(r.container.textContent!.indexOf('fs_read')).toBeLessThan(r.container.textContent!.indexOf('Finished'));
   fireEvent.click(r.getByRole('button', {
-    name: 'Allow once'
+    name: 'Allow this time'
   }));
-  await waitFor(() => expect(r.getByText('Decision: Allowed once')).toBeTruthy());
+  await waitFor(() => expect(r.getByText('Decision: Allowed this time')).toBeTruthy());
 });
 test('409 composer says session busy and keeps the draft', async () => {
   history.replaceState(null, '', '#chat/s');
