@@ -86,6 +86,7 @@ export function Skills({
       await api.toggle(s.name, !s.enabled, reviewed?.version);
       if (id !== requestId.current) return;
       setConfirmation(null);
+      setSkills(old => old.map(item => item.name === s.name ? {...item, enabled: !s.enabled} : item));
       await refresh();
     } catch (e) {
       if (id !== requestId.current) return;

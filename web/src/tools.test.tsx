@@ -4,14 +4,14 @@ import { Skills } from './Skills';
 import { api } from './api';
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const injection = '<img src=x onerror=window.__pwned=1> [link](https://evil.test)';
-const manifest = {hosts: [], programs: [], read_paths: ['statements'], write_paths: ['reports']};
+const manifest = {hosts: [], programs: [], read_paths: ['statements', injection], write_paths: ['reports']};
 const row = {name: 'spending', description: injection, kind: 'tool' as const, version: 2,
   enabled: false, ever_enabled: false, available: true, reason: '', triggers: [], allowed_tools: []};
 const detail = { ...row, rendered: injection, versions: [1, 2], date: '2026-11-28',
   code: 'def run(ctx):\n return "' + injection + '"\n# last line', manifest,
   os_sandbox: {state: 'on' as const, reason: 'Native sandbox'}};
-function setup() {
-  vi.spyOn(api, 'skills').mockResolvedValue({skills: [row]});
+function setup(enabled = false) {
+  vi.spyOn(api, 'skills').mockResolvedValue({skills: [{...row, enabled}]});
   vi.spyOn(api, 'skill').mockResolvedValue(detail);
   vi.spyOn(api, 'version').mockResolvedValue({...detail, version: 1, code: '# old code'});
   return render(<Skills teach={() => {}} />);
@@ -27,6 +27,7 @@ test('tool list marks new tools off and tool detail is plain, complete and read-
     expect(r.getByText(text, {exact: false})).toBeTruthy();
   }
   expect(r.getAllByText('None')).toHaveLength(2);
+  expect(r.getAllByText(injection)).toHaveLength(2);
   expect(r.getByText("When it runs: asks you every time. Can't be allowed for a whole conversation.")).toBeTruthy();
   expect(r.getByText("Atlas's own summary, not the permissions")).toBeTruthy();
   expect(r.container.querySelector('pre.tool-code')?.textContent).toBe(detail.code);
@@ -72,4 +73,33 @@ test('enable request includes explicit confirmation and reviewed version', async
   const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
   await api.toggle('spending', true, 2);
   expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({confirm: true, version: 2});
+});
+for (const feature of ['identity', 'summary', 'manifest', 'approval rule', 'sandbox', 'versions', 'code', 'read only']) {
+  test('tool review independently requires ' + feature, async () => {
+    const r = setup();
+    fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+    await r.findByRole('button', {name: 'Turn on'});
+    if (feature === 'identity') expect(r.getByText('A tool Atlas wrote')).toBeTruthy();
+    if (feature === 'summary') expect(r.getByText("Atlas's own summary, not the permissions")).toBeTruthy();
+    if (feature === 'manifest') {
+      for (const label of ['Websites and devices', 'Files it can read', 'Files it can write', 'Programs']) {
+        expect(r.getByText(label)).toBeTruthy();
+      }
+    }
+    if (feature === 'approval rule') expect(r.getByText(/When it runs: asks you every time/)).toBeTruthy();
+    if (feature === 'sandbox') expect(r.getByText(/OS sandbox: on/)).toBeTruthy();
+    if (feature === 'versions') expect(r.getByRole('link', {name: 'View code v1'})).toBeTruthy();
+    if (feature === 'code') expect(r.container.querySelector('pre.tool-code')?.textContent).toBe(detail.code);
+    if (feature === 'read only') expect(r.container.querySelector('textarea, input')).toBeNull();
+  });
+}
+
+test('off appears after server confirmation even while the list refresh is pending', async () => {
+  const r = setup(true);
+  vi.spyOn(api, 'toggle').mockResolvedValue({});
+  fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+  await r.findByRole('button', {name: 'Turn off'});
+  vi.mocked(api.skills).mockImplementation(() => new Promise(() => {}));
+  fireEvent.click(r.getByRole('button', {name: 'Turn off'}));
+  await r.findByText('Off');
 });

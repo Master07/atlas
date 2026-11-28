@@ -36,3 +36,25 @@ def test_steps_kind(client):
     SkillStore(client.app.state.auth.settings).save(build_skill('routine', 'Routine', 'Body'))
     client.headers['Authorization'] = 'Bearer test-secret'
     assert client.get('/api/skills').json()['skills'][0]['kind'] == 'steps'
+
+
+@pytest.mark.parametrize('field', ['kind', 'version', 'enabled', 'manifest', 'code', 'os_sandbox'])
+def test_each_current_review_field(client, field):
+    store = SkillStore(client.app.state.auth.settings)
+    store.save(build_tool('review', 'Review', {}, 'def run(ctx):\n return "ok"', '[permissions]', 'Use'))
+    client.headers['Authorization'] = 'Bearer test-secret'
+    data = client.get('/api/skills/review').json()
+    assert field in data
+
+
+def test_sandbox_reason_is_masked(client, monkeypatch):
+    from atlas.providers.errors import register_secret
+    secret = 'PLANTED-SANDBOX-REASON-SECRET'
+    register_secret(secret)
+    monkeypatch.setattr('atlas.skills.runner.sandbox_command', lambda command, cwd: (command, 'off', secret))
+    SkillStore(client.app.state.auth.settings).save(
+        build_tool('review', 'Review', {}, 'def run(ctx):\n return "ok"', '[permissions]', 'Use'))
+    client.headers['Authorization'] = 'Bearer test-secret'
+    response = client.get('/api/skills/review')
+    assert 'os_sandbox' in response.json()
+    assert secret not in response.text
