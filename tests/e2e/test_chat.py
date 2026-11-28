@@ -31,8 +31,9 @@ def test_live_write_workspace_title_and_audit(page, cockpit, login):
     new_session(page, 'Write my e2e note')
     approval = card(page)
     assert 200 in responses, f'EventSource statuses: {responses}'
-    expect(approval.locator('pre').first).to_contain_text(str(cockpit.workspace / 'notes/e2e.md'))
-    expect(approval.locator('pre').first).to_contain_text('private-e2e-file-content')
+    # The full resolved path and the content are shown as labelled lines (plain-English rule), in full.
+    expect(approval.locator('.tool-inputs').first).to_contain_text(str(cockpit.workspace / 'notes/e2e.md'))
+    expect(approval.locator('.tool-inputs').first).to_contain_text('private-e2e-file-content')
     expect(approval.locator('.countdown')).to_be_visible()
     expect(approval.get_by_role(
         'button', name='Allow for this conversation', exact=True
@@ -186,7 +187,7 @@ def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     login(page)
     new_session(page, 'Open www.example.com')
     approval = card(page, 'browser_open')
-    expect(approval.locator('pre').first).to_contain_text('https://www.example.com')
+    expect(approval.locator('.tool-inputs').first).to_contain_text('https://www.example.com')
     approval.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')
     assert seen == ['https://www.example.com']

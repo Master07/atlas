@@ -1,4 +1,4 @@
-import type { Data, Session, Message, Queues, Skill, UsageSummary } from './types';
+import type { Data, Session, Message, Queues, Skill, SkillDetail, UsageSummary } from './types';
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -81,15 +81,11 @@ export const api = {
   skills: () => request<{
     skills: Skill[];
   }>('skills'),
-  skill: (s: string) => request<{
-    rendered: string;
-    versions: number[];
-  }>('skills/' + name(s)),
-  version: (s: string, v: string) => request<{
-    rendered: string;
-  }>('skills/' + name(s) + '/versions/' + name(v)),
-  toggle: (s: string, enabled: boolean) =>
-    request('skills/' + name(s) + '/' + (enabled ? 'enable' : 'disable'), 'POST'),
+  skill: (s: string) => request<SkillDetail>('skills/' + name(s)),
+  version: (s: string, v: string) => request<SkillDetail>('skills/' + name(s) + '/versions/' + name(v)),
+  toggle: (s: string, enabled: boolean, version?: number) =>
+    request('skills/' + name(s) + '/' + (enabled ? 'enable' : 'disable'), 'POST',
+      enabled && version !== undefined ? {confirm: true, version} : undefined),
   test: (s: string, inputs: Data) => request<{
     dry_run: boolean;
     steps: Data[];

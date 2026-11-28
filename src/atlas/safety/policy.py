@@ -350,7 +350,7 @@ def _decode_ansi_c(body: str) -> str:
     return "".join(out)
 
 
-def _tokenize(command: str) -> list[str]:
+def _tokenize(command: str, *, stdin_bodies: list[str] | None = None) -> list[str]:
     """Split a shell command into tokens, keeping Windows backslashes.
 
     - Quotes are stripped; quoted content stays one token.
@@ -424,6 +424,9 @@ def _tokenize(command: str) -> list[str]:
                 j = end
             if found is None:
                 return pos  # unclosed: keep the rest so nothing is missed
+            if stdin_bodies is not None:
+                body = command[pos:j]
+                stdin_bodies.append("\n".join(line.lstrip("\t") for line in body.split("\n")) if strip else body)
             heredocs.pop(0)
             pos = found
         return pos
@@ -1094,7 +1097,7 @@ def _effective_cwd(args: dict, settings: Settings) -> Path:
     if cwd_arg:
         run_cwd = Path(os.path.expanduser(str(cwd_arg)))
         if not run_cwd.is_absolute():
-            run_cwd = Path.cwd() / run_cwd
+            run_cwd = Path(settings.workspace) / run_cwd
         return _normalizer_fs(run_cwd.resolve)
     return _normalizer_fs(Path(settings.workspace).resolve)
 
@@ -2602,6 +2605,56 @@ def _matches_protected_name(
     return win32 and _win83_protected_hit(token, names) is not None
 
 
+def _dynamic_execution_scripts(command: str) -> list[tuple[str, str, bool]]:
+    """Expose text consumed as shell code, and retain an unresolved envelope.
+
+    Never execute expansions or read source files to discover code. An unresolved
+    envelope is checked for protected names and caps auto-approval at ask. Literal
+    eval arguments and stdin data also go through the ordinary nested path scan.
+    Heredocs remain data for commands which do not execute their input.
+    """
+    bodies: list[str] = []
+    segments = _segments(_tokenize(command, stdin_bodies=bodies))
+    scripts: list[tuple[str, str, bool]] = []
+    for segment in segments:
+        idx = _program_index(segment)
+        if idx is None:
+            continue
+        token = segment[idx]
+        program = _program_name(token)
+        args = segment[idx + 1:]
+        is_source = program in {"source", "."}
+        is_eval = program == "eval"
+        # Shells without -c may execute stdin (-s, /dev/stdin, redirects or a
+        # pipe). Script-file invocations also have unresolved executable text.
+        is_shell = program in _POSIX_SHELLS and not any(
+            _inline_flag_info(program, arg) is not None for arg in args
+        )
+        substitution_command = token.startswith(("$(", "`"))
+        if not (is_source or is_eval or is_shell or substitution_command):
+            continue
+        scripts.append((token, command, True))
+        if is_eval:
+            scripts.append((token, " ".join(_strip_redirects(args)), False))
+        if is_source or is_shell:
+            scripts.extend((token, body, False) for body in bodies)
+            # The tokenizer represents <<< as << followed by <. Its operand
+            # is a string, not a filename or a heredoc delimiter.
+            for pos in range(len(args) - 2):
+                if args[pos:pos + 2] == ["<<", "<"]:
+                    scripts.append((token, args[pos + 2], False))
+            # A literal echo/printf producer is readable, including process
+            # substitution. Keep unresolved producers in the envelope above.
+            for producer in segments:
+                for pos, word in enumerate(producer):
+                    if word in {"echo", "(echo", "printf", "(printf"}:
+                        payload = " ".join(producer[pos + 1:])
+                        if word.startswith("(") and payload.endswith(")"):
+                            payload = payload[:-1]
+                        scripts.append((token, payload, False))
+    return scripts
+
+
 def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
     """``(program, script, undecodable)`` for each nested inline program.
 
@@ -2609,7 +2662,7 @@ def _nested_inline_scripts(command: str) -> list[tuple[str, str, bool]]:
     next argument after its flag. ``-EncodedCommand`` and a missing script
     argument cannot be decoded, so they are flagged undecodable (B1).
     """
-    scripts: list[tuple[str, str, bool]] = []
+    scripts = _dynamic_execution_scripts(command)
     for segment in _segments(_tokenize(command)):
         for index, token in enumerate(segment):
             if _is_operator(token) or _is_redirect(token) or not token:
@@ -2689,12 +2742,14 @@ def _nested_script_hits(
     unknown = False
     names = {p.name for p in protected}
     for program, script, undecodable in _nested_inline_scripts(command):
-        if undecodable or not script:
-            unknown = True
-            continue
+        # Unresolved execution still carries the command text: a protected
+        # name in that envelope must deny before approval can run hidden code.
         sub = _protected_substring(script, fold_case)
         if sub is not None:
             return f"protected file in nested script ({program}): {sub}", False
+        if undecodable or not script:
+            unknown = True
+            continue
         targets, unknown_tokens = _scan_shell_paths(script, cwd)
         for target in targets:
             if _is_within(target, deny_roots):
@@ -3021,9 +3076,11 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     # Teaching or forgetting a skill always needs a human decision: never
     # auto-approved (folder auto, full-auto, auto_approve), never session-
     # granted (see approvals._grantable), denied outright in readonly mode.
-    if tool.name in ALWAYS_ASK_TOOLS:
+    if tool.name in ALWAYS_ASK_TOOLS or tool.name.startswith("learned_"):
         if mode == "readonly":
             return "deny", "policy mode is read-only"
+        if tool.name.startswith("learned_"):
+            return "ask", "learned tools always need confirmation"
         return "ask", "skill changes always need confirmation"
 
     # N3: tokens seen while the shell cwd is unknown (`cd` with an

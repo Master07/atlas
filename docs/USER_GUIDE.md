@@ -112,6 +112,20 @@ Only list assets you are authorized to test. Every run is appended to
 | `voice_transcribe` | confirm | Whisper STT on an audio file. |
 | `voice_speak` | confirm | Speak text (`say`, or `sag`/ElevenLabs). |
 
+### Tools Atlas writes for itself
+Teach Atlas something no built-in tool covers ("teach yourself to sum up my monthly spending from statements/
+into reports/"), and it proposes a small tool.
+1. **Review it.** The card shows what the tool may touch (the websites, programs, and folders it may read and
+   write), then its full code. Choose **Save this tool** or **Don't save**. It's saved switched off.
+2. **Turn it on** from **Routines → the tool → Turn on**, which shows what it may touch once more. You can also
+   run `atlas skills enable <name>` in a terminal. Telegram can't turn tools on.
+3. **Use it.** Ask as usual. Every use asks first, with **Allow this time** only. When the tool itself reads or
+   writes a file or contacts a site, that asks too.
+
+Tools run locked away in a separate process. They can only reach what you approved, with time and memory limits,
+and on macOS (and Linux with `bwrap`) under the operating system's sandbox. Turn a tool off at any time from
+Routines. The full reference, including what is weaker on Windows, is `docs/skills/LEVEL3.md`.
+
 ---
 
 ## 4. Safety model

@@ -17,6 +17,18 @@ export interface Session {
   message_count: number;
 }
 export interface Approval {
+  kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation';
+  input_descriptions?: Record<string, string>;
+  display_name?: string;
+  operation?: string;
+  target?: string;
+  in_workspace?: boolean;
+  content?: string;
+  content_truncated?: boolean;
+  manifest?: Manifest;
+  os_sandbox?: Sandbox;
+  description?: string;
+  code?: string;
   id: string;
   tool?: string;
   args?: Data;
@@ -45,7 +57,29 @@ export interface Queues {
   jobs: Approval[];
   memory: Approval[];
 }
+export interface Manifest {
+  hosts: string[];
+  programs: string[];
+  read_paths: string[];
+  write_paths: string[];
+}
+export interface Sandbox { state: 'on' | 'off' | 'unavailable'; reason: string; }
+export interface SkillDetail {
+  rendered: string;
+  versions?: number[];
+  kind?: 'steps' | 'tool';
+  name?: string;
+  description?: string;
+  version?: number;
+  date?: string;
+  enabled?: boolean;
+  manifest?: Manifest;
+  code?: string;
+  os_sandbox?: Sandbox;
+}
 export interface Skill {
+  kind?: 'steps' | 'tool';
+  ever_enabled?: boolean;
   name: string;
   description: string;
   version: number | null;

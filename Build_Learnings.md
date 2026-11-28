@@ -74,6 +74,49 @@ Each entry: what happened, the lesson, and how to apply it next time.
 
   These held for the whole project, and are worth making the default in any harness.
 
+### 1.7 Check every brief against this file before a run
+- **What happened:** the first P4a builder brief, written from the plan alone, missed six lessons already recorded
+  here:
+  - run each new security test against the base commit (§2.3);
+  - adversarial-input limits for a new parser (§2.4): deeply nested code crashes Python's `ast.parse` with
+    `RecursionError`;
+  - the Windows checklist (§3.4);
+  - roles only in commits (§5): the draft told the builder to name itself;
+  - a reviewer from a different model, with a stop rule (§1.2, §2.1);
+  - a time cap and a first-output check (§1.5).
+
+  The user asked for the lessons to be applied. A section-by-section pass over this file found the six gaps in a
+  few minutes, before any code was written.
+- **Apply:** before every builder or reviewer run, go through this file section by section against the brief, and
+  add what's missing. A lesson that isn't in the brief doesn't exist for the builder. Turning this file into brief
+  boilerplate (see the open items) is the lasting fix.
+
+### 1.11 Credits run out mid-run: plan for it like any other stop
+- **What happened:** the builder's account ran out of credits twice in P4a: once partway through S5, and once
+  during its final checks for the S6 fixes. Both times, saving a patch after each item (§1.3) meant nothing was
+  lost. The lead saved the working tree as a patch, verified it, and either resumed the builder after the user
+  added credits or finished the verification itself.
+- **Apply:** treat credits like model quotas (§1.9). Ask the user about remaining credit before a long run. Keep
+  per-item patches. When a run stops, save the tree first, then decide who finishes.
+
+### 1.12 A presentation rule must never rewrite data
+- **What happened:** the user asked for plain English everywhere in the tool screens, with no raw fields. The
+  builder's pass also reworded every `word_word` into `word word`, in **all tool output** and in error text, so
+  the chat would have misreported values (`my_file.txt` shown as `my file.txt`, code and JSON reformatted). The
+  lead caught it while verifying, wrote failing tests first, and narrowed the rule to Atlas's own wording.
+- **Apply:** a style rule applies to the product's own words and labels. The user's data (tool output, file names,
+  values in arguments, code) is always shown verbatim. Say so in the brief whenever you give a wording rule, and
+  test that a value containing the rewritten pattern survives unchanged.
+
+### 1.13 Test every capability's happy path through the real gate
+- **What happened:** after four review rounds and 3,500 passing tests, the lead's own demo found that **no tool
+  could use the network**: the checker rejected `ctx.http`, because "http" was on the dangerous-module list the
+  lead had written in F3. Every security test bypassed the checker on purpose (the runner is the boundary), and
+  the browser tests used only files, so nothing ever sent a network tool through the real checker.
+- **Apply:** for every capability a feature offers (here `ctx.http`, `ctx.fs`, `ctx.shell`, `ctx.log`), keep one
+  test that goes through the **whole real path**, from proposal check to runner to effect. Run a real demo of the
+  feature before calling it done: it is cheap, and it finds what the tests were designed not to look at.
+
 ---
 
 ## 2. Security engineering
@@ -138,6 +181,29 @@ Each entry: what happened, the lesson, and how to apply it next time.
     wrapped keys had letter-only tails;
   - **check the PR state before pushing to its branch:** a harness PR had been merged meanwhile, so the new commit
     landed on a merged branch and needed a follow-up PR.
+
+### 2.1b The same trap again: a static code checker
+- **What happened:** P4a's checker for tools Atlas writes for itself blocks risky Python by inspecting the
+  source. Each round found another way through:
+  - round 1 (the lead's probes): allowed modules leak others (`dataclasses.inspect.os`, `typing.sys`),
+    `str.format` walks attributes named inside a string, and `breakpoint()` opens a debugger;
+  - round 2 (a reviewer from a third model family): generator and coroutine frames
+    (`gen.gi_frame.f_builtins["__import__"]`) reach any builtin.
+
+  The fix for round 1 also over-blocked everyday methods (`dict.copy()`, `datetime.time()`), because the
+  brief asked to block every standard-library name.
+- **Lesson:** for untrusted *code*, a blocked list is §2.1's whack-a-mole: Python's object graph has more routes
+  than any list. Static checks catch the careless cases and make review easier. They can't be the boundary.
+- **Apply:** put the boundary where the effect happens, in the process that runs the code: an interpreter audit
+  hook that refuses file, network, process and import events, a minimal builtins table, and an OS sandbox where
+  the platform has one. Keep the checker as defence in depth, with a stop rule for adding to its lists.
+
+### 2.1c Re-rate a reviewer's severity by what the finding adds
+- **What happened:** the S3 reviewer rated "a tool can forge its own result line" P2, and asked to block the next
+  section on it. It reproduced. But the tool's author chooses the result anyway (`return …`), and the child is
+  killed once a result is accepted. So it added no capability, and the lead re-rated it P3.
+- **Apply:** for each finding, ask "what can an attacker do with this that the legitimate interface doesn't
+  already allow?" Rate it by that difference. Reproduce first, then re-rate, and say so in the report.
 
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking

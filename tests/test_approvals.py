@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import threading
 import time
 from pathlib import Path
@@ -101,7 +102,12 @@ def test_session_grant_is_args_scoped() -> None:
 def test_shell_run_is_never_session_granted() -> None:
     broker = ApprovalBroker(timeout=5)
     shell = _conf_args("shell_run", {"command": "echo hi"})
-    assert _decide_session(broker, "web", shell) is True
+    def answer(approval):
+        with pytest.raises(ValueError, match="every time"):
+            broker.resolve(approval.id, "session")
+        assert approval.decision is None and not approval.event.is_set()
+        broker.resolve(approval.id, "allow")
+    assert broker.decide("web", shell, notify=answer) is True
     result: dict = {}
     thread = threading.Thread(target=lambda: result.update(ok=broker.decide("web", shell)))
     thread.start()
@@ -174,7 +180,10 @@ def test_security_is_never_session_granted() -> None:
     )
     t1.start()
     pending = _wait_pending(broker)
-    broker.resolve(pending[0]["id"], "session")
+    with pytest.raises(ValueError, match="every time"):
+        broker.resolve(pending[0]["id"], "session")
+    assert broker.list_pending()
+    broker.resolve(pending[0]["id"], "allow")
     t1.join(timeout=5)
     assert first["ok"] is True
 

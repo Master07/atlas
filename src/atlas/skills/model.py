@@ -19,6 +19,7 @@ INPUT_TYPES = frozenset({"string", "number", "boolean"})
 TOP_LEVEL_KEYS = frozenset(
     {
         "name",
+        "kind",
         "description",
         "version",
         "platforms",
@@ -83,8 +84,8 @@ _StrictLoader.add_constructor(
 
 #: Tools a skill must never smuggle in: it can neither teach nor forget
 #: skills (P2a brief §1), and steps cannot nest skills via ``skill_use``.
-FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget"})
-FORBIDDEN_STEP_TOOLS = frozenset({"skill_propose", "skill_forget", "skill_use"})
+FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose"})
+FORBIDDEN_STEP_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose", "skill_use"})
 
 
 def _normalized_tool_name(name: object) -> str:
@@ -105,6 +106,7 @@ class SkillInput:
     type: str  # "string" | "number" | "boolean"
     default: Any = None  # None means "no default" (the input is required)
     description: str = ""
+    required: bool | None = None  # None preserves the existing default-based schema
 
 
 @dataclass
@@ -125,6 +127,9 @@ class Skill:
     inputs: dict[str, SkillInput] = field(default_factory=dict)
     steps: list[SkillStep] = field(default_factory=list)
     triggers: list[str] = field(default_factory=list)
+    kind: str = "steps"
+    code: str = ""
+    manifest: str = ""
 
 
 def _registry_names() -> set[str]:
@@ -159,6 +164,10 @@ def _invisible_error(what: str, value: str, char: str) -> SkillError:
 
 def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
     """Reject an invalid skill, raising :class:`SkillError`."""
+    if skill.kind not in ("steps", "tool"):
+        raise SkillError("unknown skill kind: expected steps or tool")
+    if skill.kind == "tool" and skill.steps:
+        raise SkillError("tool skills must not have steps")
     if isinstance(skill.name, str):
         bad_name = _invisible_char(skill.name)
         if bad_name is not None:
@@ -199,6 +208,11 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 )
 
     names = known_tools if known_tools is not None else _registry_names()
+    if skill.name.replace('-', '_') in _registry_names():
+        raise SkillError("skill name collides with a built-in tool")
+    def learned(name):
+        return bool(re.fullmatch(r"learned_[a-z0-9][a-z0-9_]{0,40}", name))
+
     if skill.allowed_tools is not None:
         if not isinstance(skill.allowed_tools, list) or any(
             not isinstance(t, str) for t in skill.allowed_tools
@@ -218,7 +232,7 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                     f"skill {skill.name!r} must not list {forbidden} "
                     f"in allowed_tools: {why}"
                 )
-            if tool_name not in names:
+            if tool_name not in names and not learned(tool_name):
                 raise SkillError(
                     f"skill {skill.name!r} allows unknown tool {tool_name!r}"
                 )
@@ -235,7 +249,11 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 f"skill {skill.name!r} input {input_name!r} must be a mapping "
                 "with a type"
             )
-        if spec.type not in INPUT_TYPES:
+        if spec.required is not None and not isinstance(spec.required, bool):
+            raise SkillError("input required must be a boolean")
+        if not isinstance(spec.description, str):
+            raise SkillError("input description must be text")
+        if not isinstance(spec.type, str) or spec.type not in INPUT_TYPES:
             raise SkillError(
                 f"skill {skill.name!r} input {input_name!r} has unknown type "
                 f"{spec.type!r} (expected one of {sorted(INPUT_TYPES)})"
@@ -260,9 +278,12 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 "skill_propose": "a skill can never teach skills",
                 "skill_forget": "a skill can never forget skills",
                 "skill_use": "skills cannot nest",
+                "tool_propose": "a skill can never teach tools",
             }[forbidden]
             raise SkillError(f"{where} must not call {forbidden}: {why}")
-        if step.tool not in names:
+        if learned(step.tool) and (skill.allowed_tools is None or step.tool not in skill.allowed_tools):
+            raise SkillError(f"{where} needs an explicit learned tool in allowed_tools")
+        if step.tool not in names and not learned(step.tool):
             raise SkillError(f"{where} calls unknown tool {step.tool!r}")
         if skill.allowed_tools is not None and step.tool not in skill.allowed_tools:
             raise SkillError(
@@ -334,6 +355,7 @@ def _parse_inputs_block(
             type=spec.get("type", ""),
             default=spec.get("default"),
             description=spec.get("description", "") or "",
+            required=spec.get("required"),
         )
     return out
 
@@ -398,6 +420,8 @@ def parse(text: str) -> Skill:
         mapping_error="SKILL.md inputs must be a mapping",
         entry_error=lambda name: f"SKILL.md input {name!r} must be a mapping",
     )
+    if data.get("kind") == "tool" and "steps" in data:
+        raise SkillError("tool skills must not declare steps")
     steps = _parse_steps_block(
         data.get("steps", []),
         list_error="SKILL.md steps must be a list",
@@ -405,6 +429,7 @@ def parse(text: str) -> Skill:
     )
 
     skill = Skill(
+        kind=data.get("kind", "steps"),
         name=data.get("name", ""),
         description=data.get("description", ""),
         body=body,
@@ -487,6 +512,8 @@ def _render_unchecked(skill: Skill) -> str:
         "description": skill.description,
         "version": skill.version,
     }
+    if skill.kind != "steps":
+        front["kind"] = skill.kind
     if skill.platforms is not None:
         front["platforms"] = list(skill.platforms)
     if skill.allowed_tools is not None:
@@ -497,10 +524,12 @@ def _render_unchecked(skill: Skill) -> str:
                 key: value
                 for key, value in (
                     ("type", spec.type),
+                    ("required", spec.required),
                     ("default", spec.default),
                     ("description", spec.description),
                 )
                 if key == "type"
+                or (key == "required" and value is not None)
                 or (key == "default" and value is not None)
                 or (key == "description" and value)
             }

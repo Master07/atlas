@@ -18,14 +18,14 @@ DECISIONS = {"allow", "session", "deny"}
 #: never be auto-approved (not even in full-auto mode or via auto_approve) and
 #: can never be session-granted ("always allow"). Enforced in
 #: :func:`atlas.safety.policy.decide` so every surface inherits it.
-ALWAYS_ASK_TOOLS = frozenset({"skill_propose", "skill_forget"})
+ALWAYS_ASK_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose"})
 
 
 def is_session_grantable(tool_name: str) -> bool:
     """Whether the "Allow session" option may be offered for a tool."""
     return (
         tool_name not in ALWAYS_ASK_TOOLS
-        and not tool_name.startswith("security_")
+        and not tool_name.startswith(("security_", "learned_"))
         and tool_name != "shell_run"
     )
 
@@ -47,10 +47,53 @@ class Confirmation:
     query_has_tainted_text: bool = False
     approval_decision: str | None = None
     call_id: str | None = None
+    kind: str = ""
+    manifest: dict = field(default_factory=dict)
+    os_sandbox: dict = field(default_factory=dict)
+    description: str = ""
+    code: str = ""
+    input_descriptions: dict = field(default_factory=dict)
+    display_name: str = ""
+    operation: str = ""
+    target: str = ""
+    in_workspace: bool = False
+    content: str = ""
+    content_truncated: bool = False
+
+
+def input_lines(args: dict, descriptions: dict | None = None) -> str:
+    """Plain labelled inputs shared by local and remote text surfaces."""
+    def value_text(value):
+        if value is None:
+            return "Not supplied"
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        if isinstance(value, list):
+            return ", ".join(value_text(v) for v in value) or "None"
+        if isinstance(value, dict):
+            return input_lines(value)
+        return str(value)
+    lines = []
+    for key, value in args.items():
+        label = key.replace('_', ' ').replace('-', ' ')
+        lines.append(f"{label[:1].upper() + label[1:]}: {value_text(value)}")
+        if (descriptions or {}).get(key):
+            lines.append(descriptions[key])
+    return "\n".join(lines) or "No inputs"
+
+
+def protection_text(state: str, reason: str) -> str:
+    if state != "on":
+        return "Extra protection: not available on this computer. Atlas's own checks still apply."
+    computer = "macOS" if "macos" in reason.lower() else "This computer"
+    return (f"Extra protection: on. {computer} keeps this tool away from the network "
+            "and from files outside its own folder.")
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
     """Render a confirmation as text: tool, then each arg, then the reason."""
+    if confirmation.kind in {"tool_propose", "learned_call", "tool_operation"}:
+        return redact_secrets(confirmation.question)
     lines = [confirmation.tool]
     for key, value in confirmation.args.items():
         text = redact_secrets(str(value))
@@ -67,7 +110,8 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 def _grantable(confirmation: Confirmation) -> bool:
     """Only non-security, non-shell, non-skill calls may be granted for a session."""
-    return is_session_grantable(confirmation.tool)
+    return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation"} and (
+        is_session_grantable(confirmation.tool))
 
 
 def _args_hash(args: dict) -> str:
@@ -188,6 +232,8 @@ class ApprovalBroker:
                 return False
             if approval.requester is not None and requester != approval.requester:
                 return False
+            if decision == "session" and not _grantable(approval.confirmation):
+                raise ValueError("This action asks every time. Choose Allow this time or Don't allow.")
             approval.decision = decision
             approval.event.set()
             return True
@@ -202,6 +248,11 @@ class ApprovalBroker:
         c = a.confirmation
         return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args, call_id=c.call_id,
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
+                    kind=c.kind, manifest=c.manifest, os_sandbox=c.os_sandbox,
+                    description=c.description, code=c.code,
+                    input_descriptions=c.input_descriptions, display_name=c.display_name,
+                    operation=c.operation, target=c.target,
+                    in_workspace=c.in_workspace, content=c.content, content_truncated=c.content_truncated,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
                     url_parts=url_parts(c.args), tainted=c.tainted,

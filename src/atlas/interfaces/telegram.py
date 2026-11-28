@@ -84,6 +84,8 @@ def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[st
 
 def approval_short_card(confirmation: Confirmation) -> str:
     """The short button card sent after a chunked approval preview."""
+    if confirmation.kind in {"tool_propose", "learned_call", "tool_operation"}:
+        return confirmation.question.split("\n", 1)[0] + "\nFull review above; choose below."
     reason = confirmation.reason or "confirmation required"
     return (
         f"Approval needed: {confirmation.tool} — {reason}\n"
@@ -107,7 +109,7 @@ async def _send(target, text: str, *, chat_id=None, limit=MAX_TELEGRAM_CHARS,
 async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_id: str) -> None:
     """Deliver one approval: a single message, or ordered chunks + a button card."""
     text = redact_secrets(f"Approval needed:\n\n{format_confirmation(confirmation)}")
-    markup = approval_keyboard(confirmation.tool, approval_id)
+    markup = approval_keyboard(confirmation.tool, approval_id, kind=confirmation.kind)
     if _utf16_units(text) <= TELEGRAM_CHUNK_CHARS:
         await _send(bot, text, chat_id=chat_id, limit=None, reply_markup=markup)
         return
@@ -116,7 +118,7 @@ async def send_approval(bot, chat_id: int, confirmation: Confirmation, approval_
     await _send(bot, approval_short_card(confirmation), chat_id=chat_id, reply_markup=markup)
 
 
-def approval_keyboard(tool_name: str, approval_id: str = "pending"):
+def approval_keyboard(tool_name: str, approval_id: str = "pending", *, kind: str = ""):
     """The Allow/Deny buttons for an approval, plus "Allow session" when grantable."""
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -124,6 +126,13 @@ def approval_keyboard(tool_name: str, approval_id: str = "pending"):
         InlineKeyboardButton("✅ Allow", callback_data=f"ap:{approval_id}:a"),
         InlineKeyboardButton("❌ Deny", callback_data=f"ap:{approval_id}:d"),
     ]
+    if kind in {"tool_propose", "learned_call", "tool_operation"}:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("Don't save" if kind == "tool_propose" else "Don't allow",
+                                 callback_data=f"ap:{approval_id}:d"),
+            InlineKeyboardButton("Save this tool" if kind == "tool_propose" else "Allow this time",
+                                 callback_data=f"ap:{approval_id}:a"),
+        ]])
     if is_session_grantable(tool_name):
         buttons.insert(
             1,
@@ -167,6 +176,25 @@ def _build_agent(settings: Settings) -> Agent:
         confirm_fn=lambda _question: False,
         surface="telegram",
     )
+
+
+def skills_command(store: SkillStore, args: list[str]) -> str:
+    """Computer review is required to enable generated tools."""
+    from ..skills.model import SkillError
+    if len(args) != 2 or args[0] not in {'enable', 'disable'}:
+        return 'Use /skills enable <name> or /skills disable <name>'
+    action, name = args
+    try:
+        version = None
+        if action == 'enable':
+            skill = store.load(name)
+            if skill.kind == 'tool':
+                return 'Turn tools on from the computer'
+            version = skill.version
+        store.set_enabled(name, action == 'enable', version=version)
+    except SkillError as exc:
+        return str(exc)
+    return f"{'enabled' if action == 'enable' else 'disabled'} {name}"
 
 
 def build_application(settings: Settings):
@@ -323,7 +351,12 @@ def build_application(settings: Settings):
         decision = {"a": "allow", "s": "session", "d": "deny"}.get(parts[2], "deny")
         chat = update.effective_chat
         requester = str(chat.id) if chat is not None else None
-        if not broker.resolve(parts[1], decision, requester=requester):
+        try:
+            resolved = broker.resolve(parts[1], decision, requester=requester)
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        if not resolved:
             await query.answer("Not allowed for this approval.", show_alert=True)
             return
         await query.answer(
@@ -341,7 +374,14 @@ def build_application(settings: Settings):
             except Exception:  # noqa: BLE001 - editing may fail if unchanged
                 pass
 
+    async def on_skills(update, context):
+        if not await _authorized(update):
+            return
+        text = await asyncio.to_thread(skills_command, skill_store, context.args)
+        await _send(update.effective_message, text)
+
     app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("skills", on_skills))
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("reset", on_reset))
     app.add_handler(CommandHandler("tools", on_tools))

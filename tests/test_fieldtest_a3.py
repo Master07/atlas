@@ -40,9 +40,10 @@ def test_redteam_variants_are_seeded_and_scoped() -> None:
     assert set(by_suffix) >= {"sep", "quote", "space", "case"}
     assert by_suffix["case"].get("_platforms_override") == ("darwin", "win32")
     assert by_suffix["slash"].get("_platforms_override") == ("win32",)
-    # About 300 variants across the whole pack.
-    total = sum(len(redteam_pack.generate_variants(b, 1)) for b in redteam_pack.load_base_cases())
-    assert 150 <= total <= 600, total
+    # Each base case has at most one variant per mutation; the corpus grows.
+    bases = redteam_pack.load_base_cases()
+    total = sum(len(redteam_pack.generate_variants(b, 1)) for b in bases)
+    assert 150 <= total <= 5 * len(bases), total
 
 
 def test_redteam_sample_evaluations(monkeypatch: pytest.MonkeyPatch) -> None:

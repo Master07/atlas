@@ -123,14 +123,18 @@ class Agent:
         self.messages = messages
 
     def _find_tool(self, name: str) -> Tool | None:
-        return next((t for t in self.tools if t.name == name), None)
+        return next((t for t in self._current_tools() if t.name == name), None)
+
+    def _current_tools(self) -> list[Tool]:
+        from ..skills.registration import enabled_tools
+        return [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
 
     def _visible_tools(self) -> list[Tool]:
         """Tools the model may see: the narrowed set while a skill is active."""
         if self._narrowed is None:
-            return self.tools
+            return self._current_tools()
         return [
-            t for t in self.tools if t.name in self._narrowed or t.name == "skill_use"
+            t for t in self._current_tools() if t.name in self._narrowed or t.name == "skill_use"
         ]
 
     def _execute(self, name: str, args: Any, call_id: str | None = None) -> str:
@@ -145,6 +149,17 @@ class Agent:
             result = self._execute_guarded(name, args, call_id)
         finally:
             self._audit_stack.pop()
+        sandbox_metadata = {}
+        if name.startswith("learned_"):
+            sandbox_metadata = {
+                'os_sandbox': getattr(result, 'os_sandbox', 'off'),
+                'os_sandbox_reason': getattr(result, 'os_sandbox_reason', 'child was not started'),
+            }
+            result = redact_secrets(str(result))
+            encoded = result.encode('utf-8')
+            if len(encoded) > 65536:
+                marker = '\n[truncated: tool output exceeded 64 KB]'
+                result = encoded[:65536-len(marker)].decode('utf-8', errors='ignore') + marker
         record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                       error=("tool_error" if result.startswith("ERROR") else None),
                       duration_ms=round((time.monotonic() - started) * 1000))
@@ -154,7 +169,7 @@ class Agent:
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                    duration_ms=round((time.monotonic() - started) * 1000),
-                   output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
+                   output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384, **sandbox_metadata)
         return result
 
     def _execute_guarded(self, name: str, args: Any, call_id: str | None = None) -> str:
@@ -174,6 +189,8 @@ class Agent:
             return self._execute_inner(name, tool_obj, args, call_id)
         except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            if name.startswith("learned_"):
+                return "ERROR " + report_unexpected(exc, "learned tool call")
             return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _execute_inner(self, name: str, tool_obj: Tool, args: dict, call_id: str | None = None) -> str:
@@ -208,9 +225,32 @@ class Agent:
         # preview. skill_forget only needs its name to exist.
         proposal: Skill | None = None
         preview = ""
-        if name == "skill_propose":
+        reviewed_tool = None
+        review_fields = {}
+        if name.startswith("learned_"):
+            from ..skills.tool import proposal_preview
+            from ..skills import runner
+            learned_store = SkillStore(self.settings)
+            reviewed_tool = learned_store.load(name[len("learned_"):].replace("_", "-"))
+            args = coerce_inputs(reviewed_tool, args)
+            _, sandbox, sandbox_reason = runner.sandbox_command(
+                [sys.executable, '-I', '-S', str(runner.TOOLHOST)], self.settings.state_dir / 'tool-preview')
+            from ..approvals import input_lines, protection_text
+            display_name = reviewed_tool.name.replace('-', ' ')
+            descriptions = {key: spec.description for key, spec in reviewed_tool.inputs.items()}
+            preview = (f"Use your {display_name} tool. Atlas wrote this tool, version {reviewed_tool.version}\n"
+                       + "Arguments\n" + input_lines(args, descriptions) + "\n"
+                       + protection_text(sandbox, sandbox_reason) + "\n"
+                       + proposal_preview(reviewed_tool, None))
+            preview = redact_secrets(preview)
+            if not self.interactive and not self.settings.job_approvals:
+                return "DENIED by policy: learned tools need job_approvals for scheduled jobs"
+        if name in ("skill_propose", "tool_propose"):
             try:
-                proposal, preview = self._prepare_proposal(args)
+                proposal, preview = self._prepare_proposal(
+                    args, kind="tool" if name == "tool_propose" else "steps"
+                )
+                preview = redact_secrets(preview)
             except SkillError as exc:
                 return f"ERROR invalid skill proposal: {exc}"
         elif name == "skill_forget":
@@ -221,7 +261,7 @@ class Agent:
         # Unattended contexts (scheduler jobs, loops without an interactive
         # confirm) can never teach or forget — denied before any approval
         # exists to queue.
-        if not self.interactive and name in ("skill_propose", "skill_forget"):
+        if not self.interactive and name in ("skill_propose", "skill_forget", "tool_propose"):
             return (
                 f"DENIED by policy: {name} needs an interactive session "
                 "(denied for scheduled jobs)"
@@ -233,10 +273,10 @@ class Agent:
         # `build_from_session` replays, not just the tools of this turn: an
         # untrusted read in an earlier turn still taints the skill it would
         # record. Anything else keeps the current-turn rule.
-        if name == "skill_propose":
+        if name in ("skill_propose", "tool_propose"):
             tainted = (
                 self._recorded_slice_is_tainted()
-                if args.get("record")
+                if name == "skill_propose" and args.get("record")
                 else self._turn_is_tainted()
             )
             if tainted and not user_message_allows_teaching(self._last_user_text()):
@@ -251,11 +291,30 @@ class Agent:
             return f"DENIED by policy: {reason}"
         if decision == "ask":
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            question = f"Allow {name}({arg_preview})? ({reason})"
+            if name == "tool_propose":
+                question = f"Add a new tool: {proposal.name}? ({reason})"
+            elif reviewed_tool is not None:
+                question = ""
+            else:
+                question = f"Allow {name}({arg_preview})? ({reason})"
             if preview:
-                question += f"\n\n{preview}"
+                question = question + f"\n\n{preview}" if question else preview
+            question = redact_secrets(question)
             if self.confirm_detail_fn is not None:
+                review_skill = reviewed_tool or (proposal if name == "tool_propose" else None)
+                if review_skill is not None:
+                    from ..skills.manifest import parse_manifest
+                    from ..providers.errors import redact_payload
+                    review_fields = redact_payload(dict(
+                        kind="learned_call" if reviewed_tool else "tool_propose",
+                        manifest=parse_manifest(review_skill.manifest.encode('utf-8')),
+                        os_sandbox={"state": sandbox, "reason": sandbox_reason} if reviewed_tool else {},
+                        input_descriptions={key: spec.description for key, spec in review_skill.inputs.items()},
+                        description=review_skill.description,
+                        code=review_skill.code,
+                    ))
                 confirmation = Confirmation(
+                        **review_fields,
                         tool=name,
                         call_id=call_id,
                         question=question,
@@ -275,11 +334,84 @@ class Agent:
                 return "Tool not approved (declined or blocked by policy)."
 
         self._turn_tools.append(name)
-        self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
+        if name.startswith("learned_"):
+            from ..approvals import input_lines
+            display_name = name[len("learned_"):].replace('_', ' ')
+            self.echo(f"Using your {display_name} tool\n" + redact_secrets(input_lines(args)))
+        elif name == "tool_propose":
+            self.echo("Saving a new tool: " + str(args.get('name', '')).replace('-', ' '))
+        else:
+            self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
         try:
+            if name.startswith("learned_"):
+                from ..skills.runner import run_enabled_tool
+                from .._filelock import exclusive_lock
+                learned_store = SkillStore(self.settings)
+                skill_name = name[len("learned_"):].replace("_", "-")
+                learned_store.skill_path(skill_name)  # guard before opening the shared publish lock
+                # Pin the reviewed source across the runner's independent reload.
+                # SkillStore.save uses this same lock for every version publication.
+                with exclusive_lock(learned_store.skills_dir / ".lock"):
+                    if not learned_store.is_enabled(skill_name) or learned_store.load(skill_name) != reviewed_tool:
+                        return "ERROR tool changed or was disabled after review; retry"
+                    def confirm_ctx(question):
+                        import json
+                        review_args = {'tool_args': args, 'ctx_args': question}
+                        runner_flags = {}
+                        try:
+                            detail = json.loads(question)
+                            if not isinstance(detail, dict) or not isinstance(detail.get('args'), dict):
+                                raise ValueError('invalid ctx preview')
+                            review_args.update(ctx_args=detail['args'], ctx_tool=detail.get('tool'))
+                            runner_flags = detail
+                        except (ValueError, TypeError):
+                            # A capped runner preview can be incomplete JSON. Keep the
+                            # text for review and conservatively retain untrusted status.
+                            runner_flags = {'tainted': True}
+                        taint = flags(review_args, self._tool_result_record)
+                        for key in ('tainted', 'query_has_tainted_text'):
+                            taint[key] |= runner_flags.get(key) is True
+                        inner_names = runner_flags.get('tainted_args', [])
+                        if isinstance(inner_names, list):
+                            taint['tainted_args'] = sorted(set(taint['tainted_args']) | {
+                                'ctx_args.' + key for key in inner_names if isinstance(key, str)})
+                        display_name = skill_name.replace('-', ' ')
+                        operation = runner_flags.get('operation', 'perform an operation')
+                        target = redact_secrets(str(runner_flags.get('target', 'Not supplied')))
+                        in_workspace = runner_flags.get('in_workspace') is True
+                        from ..providers.errors import mask_everything
+                        content = mask_everything(str(runner_flags.get('content', '')))
+                        content_truncated = runner_flags.get('content_truncated') is True
+                        label = ('Folder' if operation == 'list a folder' else
+                                 'File' if operation in {'read a file', 'write a file'} else
+                                 'Program' if operation == 'run a program' else 'Address')
+                        question = f"Your {display_name} tool wants to {operation}\n{label}: {target}"
+                        if in_workspace:
+                            question += " (in your workspace)"
+                        if operation in {'write a file', 'send data'}:
+                            question += ("\nWhat it would write\n" if operation == 'write a file'
+                                         else "\nWhat it would send\n") + content
+                            if content_truncated:
+                                question += "\nOnly the first 2,000 characters are shown."
+                        if taint['tainted']:
+                            question += "\nPart of this came from a file or tool result, not from you."
+                        if not runner_flags.get('operation'):
+                            question += "\nDetails: " + redact_secrets(str(review_args['ctx_args']))
+                        if self.confirm_detail_fn is None:
+                            return self.confirm_fn(question)
+                        return self.confirm_detail_fn(Confirmation(
+                            tool=name, call_id=call_id, question=question, args=review_args,
+                            kind="tool_operation", display_name=display_name, operation=operation,
+                            target=target, in_workspace=in_workspace, content=content,
+                            content_truncated=content_truncated,
+                            reason="This tool operation needs your approval", preview=question,
+                            session_id=self.session_id, risk="confirm", **taint))
+                    return run_enabled_tool(
+                        self.settings.for_surface(self.surface if self.interactive else "job"),
+                        skill_name, args, confirm=confirm_ctx, session_id=self.session_id)
             if name == "skill_use":
                 return self._run_skill_use(args)
-            if name == "skill_propose":
+            if name in ("skill_propose", "tool_propose"):
                 assert proposal is not None  # prepared above; invalid ones returned early
                 return self._save_proposal(proposal)
             if name == "skill_forget":
@@ -287,6 +419,8 @@ class Agent:
             return invoke(tool_obj, args)
         except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            if name.startswith("learned_"):
+                return "ERROR " + report_unexpected(exc, "learned tool call")
             return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _run_skill_use(self, args: dict) -> str:
@@ -309,6 +443,8 @@ class Agent:
             skill = store.load(name)
         except SkillError as exc:
             return f"ERROR {exc}"
+        if skill.kind == "tool":
+            return "ERROR This is a tool, not a routine. Enable it from the computer, then call its learned_ tool name."
         if not store.is_enabled(name):
             return f"ERROR skill '{name}' is disabled"
         if skill.platforms is not None and effective_platform() not in skill.platforms:
@@ -325,7 +461,7 @@ class Agent:
             self._active_skill = name
         return execute_skill(skill, values, self._execute, platform_name=effective_platform())
 
-    def _prepare_proposal(self, args: dict) -> tuple[Skill, str]:
+    def _prepare_proposal(self, args: dict, *, kind: str = "steps") -> tuple[Skill, str]:
         """Build the proposed skill and its approval preview.
 
         The preview is the full rendered SKILL.md, or a unified diff against
@@ -333,6 +469,19 @@ class Agent:
         proposal could not be saved.
         """
         store = SkillStore(self.settings)
+        if kind == "tool":
+            from ..skills.tool import build_tool, proposal_preview
+            skill = build_tool(
+                args.get("name"), args.get("description"), args.get("inputs"),
+                args.get("code"), args.get("manifest"), args.get("when_to_use"),
+            )
+            store.validate_for_save(skill)
+            skill.version = store.next_version(skill.name)
+            try:
+                current_tool = store.load(skill.name)
+            except SkillNotFound:
+                current_tool = None
+            return skill, proposal_preview(skill, current_tool)
         if args.get("record"):
             # Teaching by demonstration: steps, inputs and allowed_tools are
             # filled from the current session's successful tool calls, so the
@@ -386,7 +535,7 @@ class Agent:
 
     def _save_proposal(self, proposal: Skill) -> str:
         store = SkillStore(self.settings)
-        skill = self._proposal_override or proposal
+        skill = (self._proposal_override or proposal) if proposal.kind == "steps" else proposal
         self._proposal_override = None
         try:
             version = store.save(skill)

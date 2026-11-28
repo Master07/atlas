@@ -901,7 +901,24 @@ def _set_skill_enabled(name: str, enabled: bool) -> None:
     if not exists:
         console.print(f"[red]no such skill: {name}[/red]")
         raise typer.Exit(1)
-    store.set_enabled(name, enabled)
+    try:
+        version = None
+        if enabled:
+            skill = store.load(name)
+            version = skill.version
+            if skill.kind == 'tool':
+                from atlas.skills.tool import proposal_preview
+                if not sys.stdin.isatty():
+                    console.print("A terminal is required to review and enable tools.")
+                    raise typer.Exit(1)
+                console.print(Text(proposal_preview(skill, None)))
+                if not typer.confirm("Enable this tool? Calls will still ask every time.", default=False):
+                    return
+                version = skill.version
+        store.set_enabled(name, enabled, version=version)
+    except SkillError as exc:
+        console.print(Text(str(exc)))
+        raise typer.Exit(1)
     console.print(f"[green]{'enabled' if enabled else 'disabled'}[/green] {name}")
 
 
