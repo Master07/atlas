@@ -398,5 +398,21 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
 
 
 def run_enabled_tool(settings, name, args, *, confirm, session_id):
-    # Added by R4; no model registration belongs in the runner.
-    raise NotImplementedError
+    from .store import SkillStore
+    from .model import SkillError
+    from .runtime import coerce_inputs
+    from ..platform import effective_platform
+
+    store = SkillStore(settings)
+    try:
+        skill = store.load(name)  # re-runs the S1 checker on current disk contents
+        if skill.kind != 'tool':
+            return 'ERROR requested skill is not a level-3 tool'
+        if not store.is_enabled(name):
+            return 'ERROR tool is disabled'
+        if skill.platforms is not None and effective_platform() not in skill.platforms:
+            return 'ERROR tool is not available on this platform'
+        values = coerce_inputs(skill, args)
+    except (SkillError, OSError) as exc:
+        return 'ERROR ' + report_unexpected(exc, 'load enabled tool')
+    return run_tool(settings, skill, values, confirm=confirm, session_id=session_id)

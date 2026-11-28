@@ -211,6 +211,17 @@ def test_macos_sandbox_open_escape(settings, monkeypatch):
     assert metadata[-1]['os_sandbox'] == 'on'
 
 
+def test_enabled_wiring(settings, monkeypatch):
+    from atlas.skills.store import SkillStore
+    from atlas.skills.tool import build_tool
+    store = SkillStore(settings)
+    skill = build_tool('example', 'example tool', {}, 'def run(ctx):\n    return "ok"', '[permissions]', 'When asked')
+    store.save(skill)
+    assert 'disabled' in run_enabled_tool(settings, 'example', {}, confirm=lambda q: True, session_id='test')
+    store.set_enabled('example', True)
+    assert run_enabled_tool(settings, 'example', {}, confirm=lambda q: True, session_id='test') == 'ok'
+    (settings.workspace / 'skills/example/tool.py').write_text('import os\ndef run(ctx): return "bad"', encoding='utf-8')
+    assert run_enabled_tool(settings, 'example', {}, confirm=lambda q: True, session_id='test').startswith('ERROR')
 
 
 def test_spawn_isolated_and_empty_folder(settings, monkeypatch):
