@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -90,6 +91,7 @@ def _rows(settings: Settings, since: float):
     if not folder.is_dir():
         return
     first_month = time.strftime("%Y-%m", time.localtime(since))
+    latest = time.time() + 86400
     for path in sorted(folder.glob("*.jsonl")):
         if path.stem < first_month:
             continue
@@ -100,11 +102,17 @@ def _rows(settings: Settings, since: float):
         for line in lines:
             try:
                 row = json.loads(line)
-                ts = float(row["ts"])
-                counts = [int(row[k]) for k in ("input", "cached", "output")]
-            except (ValueError, KeyError, TypeError):
+                ts = row["ts"]
+                if type(ts) not in (int, float) or not math.isfinite(ts) or not 1577836800 <= ts <= latest:
+                    continue
+                counts = [row[k] for k in ("input", "cached", "output")]
+                # Reject coercible strings, fractions and booleans too. Unrepresentable
+                # counts cannot be used in floating-point cost estimates.
+                if any(type(n) is not int or n < 0 or not math.isfinite(n) for n in counts):
+                    continue
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 continue
-            if ts >= since and min(counts) >= 0:
+            if ts >= since:
                 yield row, ts, counts
 
 

@@ -224,3 +224,26 @@ def test_reasoning_tokens_are_recorded_and_totalled(tmp_path):
     s = usage.summary(settings, days=1)
     assert s["total"]["output"] == 500 and s["total"]["reasoning"] == 300
     assert s["models"][0]["reasoning"] == 300
+
+
+@pytest.mark.parametrize("bad", [
+    {"ts": 1e20}, {"ts": float("inf")}, {"ts": float("-inf")},
+    {"ts": float("nan")}, {"ts": "not a timestamp"}, {"ts": "1793491200"},
+    {"ts": 1577836799}, {"ts": 1793664001}, {"ts": True},
+    {"input": -1}, {"cached": 1.5}, {"output": "2"}, {"input": True},
+    {"input": float("inf")}, {"ts": 10**400}, {"input": 10**400},
+], ids=["huge-ts", "infinity", "negative-infinity", "nan", "string-ts", "numeric-string-ts",
+        "before-2020", "future", "boolean-ts", "negative-count", "fractional-count",
+        "string-count", "boolean-count", "infinite-count", "overflow-ts", "overflow-count"])
+def test_summary_skips_invalid_rows(tmp_path, monkeypatch, bad):
+    now = 1793577600.0  # 2026-11-02 UTC
+    monkeypatch.setattr(usage.time, "time", lambda: now)
+    settings = _settings(tmp_path)
+    good = {"ts": now, "model": "gpt-5-mini", "input": 3, "cached": 5, "output": 7}
+    folder = settings.state_dir / "usage"
+    folder.mkdir(parents=True)
+    path = folder / (time.strftime("%Y-%m", time.localtime(now)) + ".jsonl")
+    path.write_text(json.dumps(good) + "\n", encoding="utf-8")
+    expected = usage.summary(settings, days=3000)
+    path.write_text(json.dumps({**good, **bad}) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
+    assert usage.summary(settings, days=3000) == expected
