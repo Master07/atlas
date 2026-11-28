@@ -24,6 +24,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** the lead re-runs every suite from scratch on the final commit before any merge, and counts results
   from the output, never from the report.
 
+### 1.1a The lead's own last change needs the full run too
+- **What happened:** the lead added one line of text to the usage panel just before opening its PR. It then re-ran
+  only that screen's test file, and the PR merged with a frontend test failing: a source-line limit of 120
+  characters, against a 131-character line. It was found later, when the frontend suite ran for another section.
+- **Apply:** after the last change before a PR, however small, run the whole local gate (`scripts/local_ci.sh`)
+  again, not just the tests next to the change. §1.1 applies to the lead as much as to the builder.
+
 ### 1.2 Two different reviewers find different bugs
 - **What happened:** in the P3c fix rounds, the lead's own probes and the read-only reviewer each found real
   leaks the other missed.
