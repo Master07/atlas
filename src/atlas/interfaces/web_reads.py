@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from datetime import datetime, timezone
+import sys
 from typing import Any
 
 from fastapi import HTTPException, Body
@@ -31,19 +33,41 @@ def install_read_routes(app, settings):
         for summary in store.list_skills():
             item = asdict(summary)
             try:
-                item['allowed_tools'] = store.load(summary.name).allowed_tools
+                loaded = store.load(summary.name)
+                item['allowed_tools'] = loaded.allowed_tools
+                item['kind'] = loaded.kind
+                item['ever_enabled'] = store.has_been_enabled(summary.name)
             except SkillError:
                 item['allowed_tools'] = []
+                item['kind'] = 'steps'
             out.append(item)
         return {'skills': out}
 
+    def review_fields(loaded, path):
+        from ..skills.manifest import parse_manifest
+        from ..skills.runner import sandbox_command, TOOLHOST
+        data = {'kind': loaded.kind, 'version': loaded.version}
+        if loaded.kind == 'tool':
+            _, state, reason = sandbox_command(
+                [sys.executable, '-I', '-S', str(TOOLHOST)], settings.state_dir / 'tool-preview')
+            data.update(name=loaded.name, description=loaded.description,
+                        enabled=store.is_enabled(loaded.name), ever_enabled=store.has_been_enabled(loaded.name),
+                        manifest=parse_manifest(loaded.manifest.encode('utf-8')), code=loaded.code,
+                        os_sandbox={'state': state, 'reason': reason},
+                        date=datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat())
+        return data
+
     @app.get('/api/skills/{name}')
     def skill(name: str):
-        return {'rendered': render(store.load(name)), 'versions': store.history(name)}
+        loaded = store.load(name)
+        return dict(rendered=render(loaded), versions=store.history(name),
+                    **review_fields(loaded, store.skill_path(name)))
 
     @app.get('/api/skills/{name}/versions/{version}')
     def skill_version(name: str, version: int):
-        return {'rendered': render(store.load_version(name, version)), 'version': version}
+        loaded = store.load_version(name, version)
+        path = store.history_dir / name / f'v{version}' / 'SKILL.md'
+        return dict(rendered=render(loaded), **review_fields(loaded, path))
 
     @app.post('/api/skills/{name}/enable')
     def enable(name: str, body: Any = Body(default=None)):

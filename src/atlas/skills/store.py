@@ -677,6 +677,14 @@ class SkillStore:
         with exclusive_lock(self.state_path.with_suffix(".lock")):
             return self._load_state()[1]
 
+    def has_been_enabled(self, name: str) -> bool:
+        with exclusive_lock(self.state_path.with_suffix(".lock")):
+            state, error = self._load_state()
+        if error:
+            return False
+        seen = state.get("ever_enabled", [])
+        return (isinstance(seen, list) and name in seen) or self.is_enabled(name)
+
     def is_enabled(self, name: str) -> bool:
         """Skills are enabled once approved, so unknown names default to enabled.
 
@@ -734,6 +742,8 @@ class SkillStore:
                 disabled = {}
             if enabled:
                 disabled.pop(name, None)
+                seen = state.get("ever_enabled", [])
+                state["ever_enabled"] = sorted(set(seen if isinstance(seen, list) else []) | {name})
             else:
                 disabled[name] = True
             state["disabled"] = disabled

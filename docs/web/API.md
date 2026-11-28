@@ -200,3 +200,17 @@ and `atlas chat` print the identical plain message instead of a traceback for th
 Consumers must render all text/Markdown/arguments as untrusted.
 
 Session messages and live `message` events include `message_index`: the stable zero-based position in the saved session (including its system message). Clients use it to reconcile live and saved messages without comparing text.
+
+### Tool review fields (P4a S5)
+
+Skill list rows include `kind` (`steps` or `tool`) and `ever_enabled`.
+Current and historical tool detail responses retain `rendered` for compatibility and add
+`kind`, `name`, `description`, `version`, `enabled`, `ever_enabled`, `date` (source file
+modification time, UTC ISO timestamp), `code` (full tool.py text), `manifest` (object with
+`hosts`, `programs`, `read_paths`, `write_paths`, each a list of strings), and `os_sandbox`
+(`{state: "on"|"off"|"unavailable", reason: string}`). Historical `enabled` and
+`ever_enabled` describe the tool's current activation, not a historical grant.
+Sandbox status is what the runner would select now; it does not guarantee startup.
+All fields pass through the common response masker. Render tool content as plain text.
+`ever_enabled` persists across disable and source updates; older state without this flag
+can only establish prior activation while a tool is currently enabled.
