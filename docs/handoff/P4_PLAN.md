@@ -58,8 +58,10 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
 ```
 
 ## Decisions already made (don't reopen)
-- **The human code review is the real gate.** Everything below is defence in depth, not a sandbox. Say that in
-  the docs and on the card.
+- **The human code review is the main gate, and the runner is the boundary** (decided 2026-11-28, after three
+  rounds of checker bypasses; see `Build_Learnings.md` §2.1b). The static checker is defence in depth only: it
+  catches careless code and makes review easier. What a tool *can* do is decided where it runs, by the runner
+  below. Say this in the docs and on the card.
 - **The tool can act only through `ctx`:**
   - `ctx.http.get/post(url, …)`;
   - `ctx.fs.read/write/list(path)`;
@@ -76,7 +78,20 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
     and output caps;
   - the child talks to the parent over a pipe (JSON lines);
   - the **parent** runs `decide()` and performs each `ctx` operation; the child never opens files or sockets
-    itself.
+    itself;
+  - **the child enforces that itself, structurally,** before any tool code runs: a fixed bootstrap (Atlas's own
+    code, not the tool's) imports the allowed modules, builds the `ctx` proxy on the already-open pipe, then
+    installs an **interpreter audit hook** (`sys.addaudithook`) that **allows only a short list of audit events
+    and refuses everything else**: opening files, sockets, processes, `os.*` calls, imports of anything not
+    already loaded and allowed, `compile`/`exec`, `ctypes`, tracing hooks, further audit hooks. Then it runs the
+    tool with a minimal builtins table (no `open`, `__import__`, `eval`, `exec`, `compile`, `breakpoint`,
+    `input`, `help`);
+  - **an OS sandbox on top, where the platform has one:** `sandbox-exec` on macOS (no network, no file reads
+    outside the Python runtime, writes only in its temp folder), `bwrap` on Linux when it's installed (no
+    network, read-only system, empty home), and a Job object on Windows (memory, CPU and kill-on-close; Windows
+    has no file sandbox here, so say so). The card says whether the OS sandbox is on;
+  - **resource limits:** memory, CPU time and open files (`setrlimit` on macOS and Linux, the Job object on
+    Windows), plus the 30 s wall clock, which kills the whole process tree.
 - **Static checks when a tool is saved and when it's loaded,** by walking the AST:
   - **An allowlist of imports**, not a denylist: the standard library's pure modules (`json`, `re`, `math`,
     `datetime`, `dataclasses`, `typing`, `itertools`, `functools`, `collections`, `string`, `textwrap`,
