@@ -1,22 +1,51 @@
 from __future__ import annotations
 
+import atexit
 import os
+import signal
 import subprocess
 import threading
+import time
 
 from ..platform import current
+from . import streaming
 from .base import tool
 
 MAX_OUTPUT = 20_000
 MAX_TIMEOUT = 300
+#: Output kept per stream while a command runs. The result shows at most MAX_OUTPUT
+#: characters, so this only bounds memory for a command that prints without end.
+KEEP_PER_STREAM = 1_000_000
+#: How long a stopped command gets to exit after SIGTERM before the group is killed.
+STOP_GRACE = 2.0
 
-_stream_sink = None
+# Commands running right now. Each has its own process group, so a Ctrl-C on Atlas's
+# terminal no longer reaches them: Atlas stops them itself when it exits.
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
 
 
-def set_stream_sink(sink) -> None:
-    """Register a callable that receives each stdout line as it arrives (or None)."""
-    global _stream_sink
-    _stream_sink = sink
+def _stop_running_commands() -> None:
+    """At exit: SIGTERM to every running command's group, a shared grace, then SIGKILL."""
+    with _running_lock:
+        procs = list(_running)
+    if not procs:
+        return
+    if os.name == "nt":
+        for proc in procs:
+            _kill_tree(proc)
+        return
+    alive = [p for p in procs if _signal_group(p, signal.SIGTERM)]
+    give_up = time.monotonic() + STOP_GRACE
+    while alive and time.monotonic() < give_up:
+        alive = [p for p in alive if _signal_group(p, 0)]
+        if alive:
+            time.sleep(0.05)
+    for proc in alive:
+        _signal_group(proc, signal.SIGKILL)
+
+
+atexit.register(_stop_running_commands)
 
 
 def _clamp_timeout(timeout: int) -> int:
@@ -71,62 +100,156 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     # use the gate, the approval card and execution share one value — without a
     # config + .env re-read on every shell call.
     timeout = _clamp_timeout(timeout)
-    sink = _stream_sink
+    # The current call's stream, read here in the calling thread: the reader threads
+    # below don't inherit context variables.
+    stream = streaming.current()
+    env = _child_env()
+    # Python programs hold their output until exit when it goes to a pipe; ask them
+    # not to, so it arrives as it's printed. A value the user set is kept.
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    started = time.monotonic()
     proc = subprocess.Popen(
         current().shell_argv(command),
         cwd=cwd,
-        env=_child_env(),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
+        **_own_group(),
     )
+    with _running_lock:
+        _running.add(proc)
+    try:
+        return _supervise(proc, stream, started, timeout)
+    finally:
+        with _running_lock:
+            _running.discard(proc)
+
+
+def _supervise(proc: subprocess.Popen, stream, started: float, timeout: int) -> str:
+    """Collect the command's output, stream it, and enforce the time limit and Stop."""
     out_parts: list[str] = []
     err_parts: list[str] = []
 
-    def read_stdout() -> None:
-        if proc.stdout is None:
+    def reader(pipe, parts: list[str], name: str) -> None:
+        if pipe is None:
             return
-        for line in proc.stdout:
-            out_parts.append(line)
-            if sink is not None:
-                try:
-                    sink(line.rstrip("\n"))
-                except Exception:  # noqa: BLE001 - a bad sink must not kill the tool
-                    pass
+        kept = 0
+        for line in pipe:
+            if kept < KEEP_PER_STREAM:
+                parts.append(line)
+                kept += len(line)
+            if stream is not None:
+                stream.line(name, line.rstrip("\n"))
 
-    def read_stderr() -> None:
-        if proc.stderr is None:
-            return
-        for line in proc.stderr:
-            err_parts.append(line)
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, out_parts, "stdout"), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, err_parts, "stderr"), daemon=True),
+    ]
+    for t in threads:
+        t.start()
 
-    t_out = threading.Thread(target=read_stdout, daemon=True)
-    t_err = threading.Thread(target=read_stderr, daemon=True)
-    t_out.start()
-    t_err.start()
-
-    timed_out = False
+    ended = None  # None: the command finished; else "timeout" or "stop"
+    deadline = started + timeout
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        timed_out = True
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
-    flush = getattr(sink, "flush", None)
-    if flush is not None:
-        try:
-            flush()  # release any output a streaming redactor was still holding
-        except Exception:  # noqa: BLE001 - a bad sink must not kill the tool
-            pass
+        while True:
+            try:
+                proc.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                if stream is not None and stream.stopped():
+                    ended = "stop"
+                    break
+                if time.monotonic() >= deadline:
+                    ended = "timeout"
+                    break
+    except BaseException:
+        # Ctrl-C (or anything else) while waiting: the command has its own process
+        # group, so the terminal's Ctrl-C never reached it. Stop it, then go on.
+        _kill_tree(proc)
+        raise
+    if ended is not None:
+        _kill_tree(proc)
+    # One shared limit: a background child the command left behind can hold both pipes
+    # open, and waiting 5 s for each reader made that 10 s.
+    give_up = time.monotonic() + 5
+    for t in threads:
+        t.join(timeout=max(0.0, give_up - time.monotonic()))
 
-    if timed_out:
+    if ended == "timeout":
         return f"ERROR command timed out after {timeout}s"
-
     out = "".join(out_parts).strip()
     err = "".join(err_parts).strip()
     if err:
         out += ("\n[stderr]\n" if out else "[stderr]\n") + err
+    if ended == "stop":
+        seconds = max(1, round(time.monotonic() - started))
+        return f"STOPPED by you after {seconds} s. Output so far:\n{out}"[:MAX_OUTPUT]
     return f"exit={proc.returncode}\n{out}"[:MAX_OUTPUT]
+
+
+def _own_group() -> dict:
+    """Start the command in its own process group, so it can be stopped as a whole."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Stop the command and everything it started: SIGTERM, a short grace, then SIGKILL.
+
+    Children that deliberately leave the group (``setsid``) aren't reached; see
+    docs/KNOWN_LIMITS.md.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _kill_leader(proc)
+        return
+    if not _signal_group(proc, signal.SIGTERM):
+        return
+    give_up = time.monotonic() + STOP_GRACE
+    while time.monotonic() < give_up:
+        if not _signal_group(proc, 0):
+            return
+        time.sleep(0.05)
+    _signal_group(proc, signal.SIGKILL)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> bool:
+    """Signal the command's group. False when nothing is left to signal."""
+    # Reap a finished leader first: macOS refuses to signal a group whose only member
+    # is an exited, unreaped leader (PermissionError), which would hide live children.
+    proc.poll()
+    try:
+        os.killpg(proc.pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # An embedding sandbox can refuse killpg even for our own group.
+        _kill_leader(proc)
+        return False
+
+
+def _kill_leader(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass

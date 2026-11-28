@@ -5,6 +5,7 @@ import { Memory, Schedules, Audit, Settings } from './ReadScreens';
 import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
+import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
@@ -89,6 +90,7 @@ function Cockpit({
     messages: []
   });
   const [sending, setSending] = useState<Record<string, boolean>>({});
+  const [stopping, setStopping] = useState<Record<string, boolean>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [unavailable, setUnavailable] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -187,6 +189,21 @@ function Cockpit({
       fail(e);
     }
   }
+  async function stop(target: string) {
+    if (stopping[target]) {
+      return;
+    }
+    setStopping(old => ({...old, [target]: true}));
+    try {
+      const result = await api.stop(target);
+      if (!result.stopped) {
+        setStopping(old => ({...old, [target]: false}));
+      }
+    } catch (e) {
+      setStopping(old => ({...old, [target]: false}));
+      fail(e);
+    }
+  }
   async function decide(id: string, decision: string) {
     await api.decide(id, decision);
     const a = queues.live.find(a => a.id === id) || live.approvals.find(a => a.id === id);
@@ -218,6 +235,17 @@ function Cockpit({
     .sort((a, b) => Number(a.kind === 'tool_operation') - Number(b.kind === 'tool_operation')
       || (a.created_at || 0) - (b.created_at || 0)).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
+  useEffect(() => {
+    if (!running && stopping[sid]) {
+      setStopping(old => ({...old, [sid]: false}));
+    }
+  }, [running, sid]);
+  const stopButton = Boolean(stopping[sid]);
+  const liveOutput = live.output[sid] || {};
+  // Output for a call this page has no card for: it started before a reload.
+  const unseenOutput = running
+    ? Object.entries(liveOutput).filter(([call]) => !live.tools[sid]?.some(t => t.call_id === call))
+    : [];
   const messages = snapshot.sid === sid ? snapshot.messages : [];
   const events = timeline(messages, live.timeline[sid] || []);
   const current = sessions.find(s => s.id === sid);
@@ -312,9 +340,19 @@ function Cockpit({
             }
             if (e.kind === 'tool_start') {
               const t = live.tools[sid]?.find(t => t.call_id === e.data.call_id);
+              const out = liveOutput[String(e.data.call_id)];
+              const shell = t?.tool === 'shell_run';
               return <div key={e.id} class="tool-call">
                 {t && <ToolChip tool={t} />}
                 {callApprovals(String(e.data.call_id))}
+                {/* After its approval, in the order things happened, so it stays near the bottom. */}
+                {t && running && t.ok === undefined && (shell || out) && <LivePane
+                  command={shell ? String(t.args.command ?? '') : undefined}
+                  output={out}
+                  startedAt={t.seen_at}
+                  stopping={stopButton}
+                  onStop={() => stop(sid)}
+                />}
               </div>;
             }
             if (e.kind === 'skill_start' || e.kind === 'skill_end') {
@@ -339,6 +377,13 @@ function Cockpit({
             }
             return null;
           })}
+          {unseenOutput.map(([call, out]) => <LivePane
+            key={call}
+            output={out}
+            afterReload
+            stopping={stopButton}
+            onStop={() => stop(sid)}
+          />)}
           {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
             e.kind === 'tool_start' ? e.data.call_id === a.call_id :
               (e.data as unknown as Message).tool_calls?.some(t => t.id === a.call_id)
@@ -402,6 +447,13 @@ function Cockpit({
           title="Voice comes later"
           aria-label="Voice comes later"
         >🎙</button>
+        {running && <button
+          type="button"
+          class="danger"
+          aria-label="Stop this run"
+          disabled={stopButton}
+          onClick={() => stop(sid)}
+        >{stopButton ? 'Stopping…' : 'Stop'}</button>}
         <button
           class="primary"
           disabled={!draft.trim() || sending[sid] || running}

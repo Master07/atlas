@@ -2,7 +2,8 @@
 
 The Preact cockpit is served at `/` from committed Vite build files. Browser tests follow in P3c.
 No endpoint invokes a tool directly or saves a skill. Runs, triggers and skill steps use the
-agent loop and `decide()`. Shell output arrives once, in `tool_end`; incremental output is P4.
+agent loop and `decide()`. Shell output streams while a command runs (`tool_output`, P4b), and the
+final output arrives in `tool_end`.
 
 ## Authentication and boundary
 
@@ -62,6 +63,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/sessions/{id}` | GET | Auth | no | `{id,messages}` |
 | `/api/sessions/{id}` | DELETE | Auth | yes | 204 |
 | `/api/sessions/{id}/run` | POST | Auth | yes | `{text}` → 202 `{run_id}` |
+| `/api/sessions/{id}/stop` | POST | Auth | yes | → `{stopped}`: true when a run was going. Kills a running command with its process group, declines a waiting approval, drops a model reply still on its way; the run ends with `done` (`stopped: true`) |
 | `/api/run` | POST | Auth | yes | `{instruction}` → `{reply}`, synchronous compatibility |
 | `/api/reset` | POST | Auth | yes | `{ok}`, clears default session history |
 | `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
@@ -103,6 +105,8 @@ Envelope: `{id,kind,session_id,data}`. IDs increase across sessions within one s
 A connection comment arrives immediately, and heartbeat comments every 15 seconds.
 `?session=<id>` filters events; omission includes every session. `Last-Event-ID` replays events
 after that ID from a 500-event ring. Older cursors receive `lagged` before available history.
+`tool_output` is live-only: it reaches current subscribers but is never kept for replay, so a
+long command can't push approvals and messages out of the ring (its ids never cause `lagged`).
 Each subscriber has a bounded queue; overflow drops oldest entries and keeps a single lag marker
 and the newest events. On `lagged`, reload session/history/approvals via their read APIs.
 Disconnecting releases the subscriber. Callback failures never escape into the agent.
@@ -112,11 +116,12 @@ Disconnecting releases the subscriber. Callback failures never escape into the a
 | `run_started` | `{}` |
 | `message` | `{role,text}` for user and final assistant |
 | `tool_start` | `{call_id,tool,args}` |
+| `tool_output` | `{call_id,stream,text,seq,skipped_bytes}`: `stream` is `stdout` or `stderr`; `text` is at most 4 KiB of newline-joined lines (the newest), already held back and masked; `seq` counts up per call; `skipped_bytes` is what was left out. At most one per stream every 250 ms; all sent before `tool_end` |
 | `tool_end` | `{call_id,ok,duration_ms,output,truncated}`; output ≤16 KiB UTF-8 |
 | `skill_start`, `skill_end` | `{name}` |
 | `approval` | full live approval payload |
 | `approval_resolved` | `{id,decision}` |
-| `done` | `{reply}` |
+| `done` | `{reply}`, plus `stopped: true` when the user stopped the run |
 | `error` | `{error,category}`: a plain-language message (what to do next included) and one of `unreachable`, `auth`, `not_found`, `invalid_request`, `rate_limit`, `provider_error` |
 | `lagged` | `{}` |
 

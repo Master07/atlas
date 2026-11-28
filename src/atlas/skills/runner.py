@@ -1,6 +1,7 @@
 """Parent-side capability boundary for reviewed level-3 tools; no registration."""
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ if os.name != 'nt':
 from ..providers.errors import mask_everything, report_unexpected
 from ..safety.policy import decide, _is_within
 from ..taint import flags
+from ..tools import streaming
 from ..tools.base import get_tool, invoke
 from ..tools.paths import workspace_args, http_url_error
 from .manifest import parse_manifest
@@ -57,6 +59,23 @@ def _limits(memory_ceiling=MEMORY_BYTES):
     resource.setrlimit(resource.RLIMIT_AS, (memory_ceiling, memory_ceiling))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+STOPPED = 'STOPPED by you.'
+
+
+def _get_or_stop(replies, deadline, user_stop):
+    """A reply from the ctx worker, ('stopped', None) on Stop, or queue.Empty at the deadline."""
+    while True:
+        if user_stop is not None and user_stop.is_set():
+            return 'stopped', None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise queue.Empty
+        try:
+            return replies.get(timeout=max(.01, min(remaining, .1)))
+        except queue.Empty:
+            continue
 
 
 def _stop(proc):
@@ -225,6 +244,8 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
         stderr = bytearray()
         threads = []
         deadline = time.monotonic() + WALL_SECONDS
+        call = streaming.current()
+        user_stop = call.stop if call is not None else None
         events = queue.Queue(maxsize=8)
         stop = threading.Event()
         overflow = threading.Event()
@@ -321,6 +342,8 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
                 thread.start()
             count, record = 0, ''
             while True:
+                if user_stop is not None and user_stop.is_set():
+                    return STOPPED  # the cleanup below kills the child's process group
                 if memory_exceeded.is_set():
                     return 'ERROR memory limit exceeded (512 MB)'
                 remaining = deadline - time.monotonic()
@@ -372,12 +395,16 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
                     except Exception as exc:
                         replies.put(('error', 'ERROR invalid ctx request: ' + report_unexpected(exc, 'tool RPC')))
 
-                worker = threading.Thread(target=serve, daemon=True)
+                # A copy of this context: a ctx.shell call streams to this tool call's live
+                # output, and sees its Stop, like any other command.
+                worker = threading.Thread(target=contextvars.copy_context().run, args=(serve,), daemon=True)
                 worker.start()
                 try:
-                    status, result = replies.get(timeout=max(.01, deadline - time.monotonic()))
+                    status, result = _get_or_stop(replies, deadline, user_stop)
                 except queue.Empty:
                     return 'ERROR wall clock limit exceeded (30 s)'
+                if status == 'stopped':
+                    return STOPPED
                 if status == 'error':
                     return result
                 if message.get('op') in ('http.get', 'http.post', 'fs.read', 'fs.list', 'shell.run'):

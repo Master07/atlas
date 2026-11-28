@@ -3,6 +3,7 @@ from ..providers.errors import redact_payload, redact_secrets
 
 import difflib
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -22,10 +23,18 @@ from ..skills.record import build_from_session
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
 from ..tools.base import Tool, invoke, tool_specs
+from ..tools.streaming import CallStream, LiveOutput, call_stream
 from ..usage import record as record_usage
 from .memory import append_note
 from .prompts import build_system_prompt
 from .session import SessionStore
+
+#: Result prefixes that mean a tool call didn't do its job.
+NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
+#: The result of a call that Stop kept from starting.
+STOPPED_BEFORE = "STOPPED by you before this ran."
+#: The reply that ends a run the user stopped.
+STOPPED_REPLY = "Stopped at your request."
 
 
 class Agent:
@@ -44,8 +53,13 @@ class Agent:
         interactive: bool = True,
         on_event: Callable[[str, dict], None] | None = None,
         surface: str = "cli",
+        stream_output: Callable[[str, str], None] | None = None,
     ) -> None:
         self.on_event = on_event or (lambda kind, data: None)
+        # Live command output for a terminal: (stream, line), already held back and masked.
+        self.stream_output = stream_output
+        # Set by the cockpit's session manager for each run; Stop sets it.
+        self.stop_event: threading.Event | None = None
         self.surface = surface
         self.client = client
         self.settings = settings
@@ -78,6 +92,17 @@ class Agent:
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
         self._audit_stack = []
+
+    def _stopped(self) -> bool:
+        return self.stop_event is not None and self.stop_event.is_set()
+
+    def _finish_stopped(self) -> str:
+        """End a run the user stopped. The history stays valid: every tool call has a result."""
+        self.messages.append({"role": "assistant", "content": STOPPED_REPLY})
+        self.store.save(self.session_id, self.messages)
+        self._emit("message", role="assistant", text=STOPPED_REPLY, message_index=len(self.messages) - 1)
+        self._emit("done", reply=STOPPED_REPLY, stopped=True)
+        return STOPPED_REPLY
 
     def _emit(self, kind: str, **data) -> None:
         try:
@@ -145,9 +170,20 @@ class Agent:
                       tool=name if self._find_tool(name) else "<unknown>",
                       verdict="deny", reason="rejected before policy gate", approval=None)
         self._audit_stack.append(record)
+        # This call's own live output and stop signal (P4b), seen by shell_run and the
+        # tool runner through a context variable, so concurrent sessions never mix.
+        live = LiveOutput(call_id, lambda data: self._emit("tool_output", **data), echo=self.stream_output)
+        stream = CallStream(on_line=live.line, stop=self.stop_event or threading.Event())
         try:
-            result = self._execute_guarded(name, args, call_id)
+            with call_stream(stream):
+                if stream.stopped():
+                    # Stop was pressed: nothing new starts, skill steps included.
+                    record.update(reason="stopped by the user before it ran")
+                    result = STOPPED_BEFORE
+                else:
+                    result = self._execute_guarded(name, args, call_id)
         finally:
+            live.close()  # everything streamed is sent before tool_end
             self._audit_stack.pop()
         sandbox_metadata = {}
         if name.startswith("learned_"):
@@ -160,14 +196,14 @@ class Agent:
             if len(encoded) > 65536:
                 marker = '\n[truncated: tool output exceeded 64 KB]'
                 result = encoded[:65536-len(marker)].decode('utf-8', errors='ignore') + marker
-        record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
+        record.update(ok=not result.startswith(NOT_OK),
                       error=("tool_error" if result.startswith("ERROR") else None),
                       duration_ms=round((time.monotonic() - started) * 1000))
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
         raw = redact_secrets(result).encode("utf-8")
-        self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
+        self._emit("tool_end", call_id=call_id, ok=not result.startswith(NOT_OK),
                    duration_ms=round((time.monotonic() - started) * 1000),
                    output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384, **sandbox_metadata)
         return result
@@ -331,6 +367,8 @@ class Agent:
                 approved = self.confirm_fn(question)
                 self._audit_stack[-1]["approval"] = "allow" if approved else "deny"
             if not approved:
+                if self._stopped():
+                    return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
 
         self._turn_tools.append(name)
@@ -655,9 +693,14 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
+                if self._stopped():
+                    return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
                 record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                if self._stopped():
+                    # A model call can't be interrupted; its reply is dropped, and no tool runs.
+                    return self._finish_stopped()
 
                 if response.tool_calls:
                     self.messages.append(

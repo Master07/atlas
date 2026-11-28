@@ -62,6 +62,9 @@ export const api = {
   }>('sessions/' + name(id) + '/run', 'POST', {
     text
   }),
+  stop: (id: string) => request<{
+    stopped: boolean;
+  }>('sessions/' + name(id) + '/stop', 'POST'),
   legacyRun: (instruction: string) => request<{
     reply: string;
   }>('run', 'POST', {

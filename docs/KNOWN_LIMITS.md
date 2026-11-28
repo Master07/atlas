@@ -2,7 +2,7 @@
 
 What Atlas doesn't do yet, does weakly, or hasn't been verified on. Each entry says where it came from and what
 would close it. Lessons about *how* Atlas was built live in `Build_Learnings.md`; this file is about the product.
-Last updated 2026-11-28.
+Last updated 2026-11-29.
 
 ## Verification gaps
 - **Merged without hosted CI.** GitHub Actions minutes ran out on 2026-11-28 and return on 2026-12-04. #13 to #17
@@ -47,6 +47,32 @@ Last updated 2026-11-28.
 - **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
+
+## Secrets in command output
+Registered secrets (your API keys and tokens Atlas knows) are masked everywhere, even when printed in pieces. Two
+gaps remain for **unregistered** values that merely look like keys (`sk-…`, `ghp_…`). Both affect the final output
+Atlas has always shown, which the model also receives, and P4b's live output shows the same text, no more. Found by
+the P4b review (2026-11-29); closes with a fix in the shared masker (`providers/errors.py`):
+- **A key printed half on the error output and half on normal output** isn't recognised: each half is checked
+  on its own (`echo sk-proj-AbCd… 1>&2; echo IjKl…`).
+- **A key glued to letters or digits before it** (`xxxxsk-proj-…` on one line) isn't recognised: the rule needs
+  a word boundary before the prefix, so that words like "risk-" or "task-" aren't masked as keys.
+
+## Live output and Stop (P4b)
+- **Some programs hold their output until they finish** when it isn't going to a screen, so it arrives in bursts.
+  Python programs are handled (Atlas sets `PYTHONUNBUFFERED=1` unless you set it yourself); others, such as some
+  build tools, may still wait.
+- **Progress bars that redraw one line** (with a carriage return) show only when the line ends.
+- **After a reload, earlier live output isn't shown.** New output appears in its own pane, and the full result
+  shows when the command ends. Live output is never kept for replay, so it can't push approvals out.
+- **A model's answer that is already being written can't be interrupted.** Stop drops it when it arrives, and
+  nothing it asked for runs.
+- **A program that deliberately detaches itself** (`setsid`, `nohup` with its own session, a daemon) leaves the
+  command's process group, so Stop and the time limit don't reach it.
+- **If Atlas is killed outright** (`kill -9`, a crash), a command it was running keeps going until it ends on its
+  own. A normal stop (Ctrl-C, `kill`, closing its terminal) stops running commands first.
+- **Windows:** stopping a command tree (`taskkill /T`) is written but hasn't run on Windows yet.
+- **Telegram and scheduled jobs have no Stop.** In the terminal, Ctrl-C stops the command.
 
 ## Tools Atlas writes for itself (P4a, merged in #19)
 The full list, with background, is in `docs/skills/LEVEL3.md`. In short:

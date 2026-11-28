@@ -1,6 +1,6 @@
 from __future__ import annotations
 from atlas.providers.errors import (
-    _known_secret_snapshot, displayed_secret_spans, install_log_redaction, redact_secrets,
+    displayed_secret_spans, install_log_redaction, redact_secrets,
 )
 
 import copy
@@ -8,7 +8,6 @@ import difflib
 import io
 import os
 import shlex
-import threading
 import re
 import subprocess
 import sys
@@ -27,6 +26,7 @@ from rich.table import Table as RichTable
 from rich.text import Text as RichText
 
 import atlas.tools  # noqa: F401  (registers built-in tools)
+from atlas.tools.streaming import StreamRedactor  # noqa: F401  (moved; kept importable here)
 from atlas.agent import Agent
 from atlas.agent.session import SessionStore
 from atlas.config import default_config_dir, find_config_file, load_settings
@@ -155,65 +155,13 @@ class SecretSafeConsole(Console):
         return super().end_capture()
 
 
-class StreamRedactor:
-    """Live command output, one line at a time, without spelling out a secret.
+def _print_live(stream: str, line: str) -> None:
+    """A command's output as it runs, for the interactive commands.
 
-    Each line goes through the console's own masking, but a secret printed in pieces
-    on separate lines would never be whole inside one print. So lines are held back
-    while the text at the end could still be the start of a secret (a prefix of a
-    registered secret, or a strong key prefix such as ``sk-``) and released, masked
-    together, once it can't. Ordinary lines are never delayed. At most 16 lines are
-    held; ``flush()`` releases the rest when the command ends.
+    Each line was already held back while it could be the start of a secret, and masked
+    (``LiveOutput``); the console masks once more as it prints.
     """
-
-    MAX_HOLD = 16
-    _KEY_START = re.compile(r"(?:sk-|AIza|xai-|gsk_|hf_|ghp_|gho_|eyJ)[A-Za-z0-9+/_=.-]*$")
-
-    def __init__(self, emit) -> None:
-        self.emit = emit
-        self.pending: list[str] = []
-        self._lock = threading.Lock()
-
-    def __call__(self, line: str) -> None:
-        with self._lock:
-            self.pending.append(line)
-            self._drain(final=False)
-
-    def flush(self) -> None:
-        with self._lock:
-            self._drain(final=True)
-
-    def _could_continue(self, lines: list[str]) -> bool:
-        squashed = "".join("".join(line.split()) for line in lines)
-        if len(squashed) < 3:
-            return False
-        if self._KEY_START.fullmatch(squashed):
-            return True
-        for secret in _known_secret_snapshot():
-            target = "".join(secret.split())
-            if len(target) > len(squashed) and target.startswith(squashed):
-                return True
-        return False
-
-    def _drain(self, final: bool) -> None:
-        if not self.pending:
-            return
-        text = "\n".join(self.pending)
-        chars = list(text)
-        for start, end in displayed_secret_spans(text):
-            for i in range(start, end):
-                chars[i] = "*"
-        masked = "".join(chars).split("\n")
-        hold = 0
-        if not final and len(self.pending) < self.MAX_HOLD:
-            for k in range(len(self.pending), 0, -1):
-                if self._could_continue(self.pending[-k:]):
-                    hold = k
-                    break
-        release = len(self.pending) - hold
-        for line in masked[:release]:
-            self.emit(line)
-        self.pending = self.pending[release:]
+    console.print(line, markup=False, highlight=False)
 
 
 class _LenientSecretSafeConsole(SecretSafeConsole):
@@ -285,6 +233,7 @@ def chat(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{s}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     if session:
         agent.resume(session)
@@ -364,6 +313,7 @@ def run(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{s}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
     try:
@@ -501,6 +451,7 @@ def teach() -> None:
         all_tools(),
         echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
 
@@ -764,6 +715,7 @@ def skills_test(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
     try:
@@ -1464,9 +1416,21 @@ def _safe_console_streams() -> None:
             pass
 
 
-def main() -> None:
-    from atlas.tools.shell import set_stream_sink
+def _hangup_acts_like_ctrl_c() -> None:
+    """Closing Atlas's terminal stops it the way Ctrl-C does, so it stops its commands too.
 
+    Commands run in their own process group (to stop them as a whole), so the terminal's
+    hangup no longer reaches them directly. Started with ``nohup`` (hangups ignored), the
+    choice is kept.
+    """
+    import signal
+
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
+
+
+def main() -> None:
+    _hangup_acts_like_ctrl_c()
     _safe_console_streams()
     install_log_redaction()
     try:
@@ -1482,8 +1446,6 @@ def main() -> None:
     except Exception:  # noqa: BLE001 - a broken config is reported by the command itself
         pass
 
-    # Live shell output: held back only while it could still be the start of a secret.
-    set_stream_sink(StreamRedactor(lambda line: console.print(line, markup=False, highlight=False)))
     app()
 
 

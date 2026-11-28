@@ -174,14 +174,16 @@ class ApprovalBroker:
         confirmation: Confirmation,
         notify=None,
         requester: str | None = None,
+        stop: threading.Event | None = None,
     ) -> bool:
-        result = self._decide(surface, confirmation, notify, requester)
+        result = self._decide(surface, confirmation, notify, requester, stop)
         confirmation.approval_decision = result
         self._log(surface, confirmation, result)
         return result in {"allow", "session"}
 
     def _decide(
-        self, surface: str, confirmation: Confirmation, notify, requester: str | None
+        self, surface: str, confirmation: Confirmation, notify, requester: str | None,
+        stop: threading.Event | None = None,
     ) -> str:
         is_security = confirmation.tool.startswith("security_")
         grantable = _grantable(confirmation)
@@ -205,7 +207,7 @@ class ApprovalBroker:
         try:
             if notify is not None:
                 notify(approval)
-            completed = approval.event.wait(self.timeout)
+            completed = self._wait(approval, stop)
         finally:
             with self._lock:
                 self._pending.pop(approval.id, None)
@@ -215,6 +217,22 @@ class ApprovalBroker:
         if result == "session" and grantable:
             self._grants.add(_grant_key(confirmation))
         return result
+
+    def _wait(self, approval: Approval, stop: threading.Event | None) -> bool:
+        """Wait for a decision; a Stop on the run declines the approval at once."""
+        if stop is None:
+            return approval.event.wait(self.timeout)
+        give_up = time.monotonic() + self.timeout
+        while not approval.event.wait(max(0.0, min(0.1, give_up - time.monotonic()))):
+            if stop.is_set():
+                with self._lock:
+                    if approval.decision is None:
+                        approval.decision = "deny"
+                        approval.event.set()
+                return True
+            if time.monotonic() >= give_up:
+                return False
+        return True
 
     def clear_session(self, session_id: str) -> None:
         with self._lock:

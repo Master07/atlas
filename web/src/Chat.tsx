@@ -37,6 +37,8 @@ export function ToolChip({
   tool: ToolEvent;
 }) {
   const proposal = t.tool === 'tool_propose';
+  // You stopped it: say so, rather than calling it an error.
+  const stopped = t.ok === false && (t.output || '').startsWith('STOPPED');
   return <details class="tool">
     <summary>
       <code>
@@ -44,8 +46,9 @@ export function ToolChip({
       </code> · <span>
         {proposal ? words(String(t.args.name || '')) : Object.entries(t.args)
           .map(([key, v]) => words(key) + ': ' + englishValue(v)).join(' · ').slice(0, 90)}
-      </span> <span class={'badge ' + (t.ok === undefined ? 'ask' : t.ok ? 'allow' : 'deny')}>
-        {t.ok === undefined ? t.output === undefined ? 'Running' : 'Recorded' : t.ok ? 'Complete' : 'Error'}
+      </span> <span class={'badge ' + (t.ok === undefined || stopped ? 'ask' : t.ok ? 'allow' : 'deny')}>
+        {t.ok === undefined ? t.output === undefined ? 'Running' : 'Recorded'
+          : t.ok ? 'Complete' : stopped ? 'Stopped' : 'Error'}
       </span> {t.duration_ms !== undefined && `${t.duration_ms} ms`}
     </summary>
     {proposal ? <p>Review the permissions and code in the approval.</p>

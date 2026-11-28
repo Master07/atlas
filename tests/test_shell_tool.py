@@ -26,13 +26,12 @@ def test_shell_run_captures_output() -> None:
     assert "hi" in out
 
 
-def test_shell_run_streams_to_sink() -> None:
+def test_shell_run_streams_to_the_current_call() -> None:
+    from atlas.tools.streaming import CallStream, call_stream
+
     seen: list[str] = []
-    shell.set_stream_sink(seen.append)
-    try:
+    with call_stream(CallStream(on_line=lambda stream, line: seen.append(line))):
         out = shell.shell_run("printf 'a\\nb\\n'")
-    finally:
-        shell.set_stream_sink(None)
     assert seen == ["a", "b"]
     assert "a" in out and "b" in out
 
