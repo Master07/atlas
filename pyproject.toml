@@ -39,5 +39,6 @@ packages = ["src/atlas"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
+    "runner_os: needs native sandbox or permission to bind a local listener",
     "browser: needs a Playwright browser install (skipped in CI via -m 'not browser')",
 ]

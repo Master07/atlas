@@ -149,3 +149,42 @@ def web_search(query: str, max_results: int = 8) -> str:
     parser.feed(resp.text)
     lines = [f"- {title} — {href}" for title, href in parser.results[: int(max_results)]]
     return "\n".join(lines) if lines else "no results"
+
+
+def runner_fetch(url, *, method, data, authorize, timeout):
+    """Bounded stdlib transport for runner RPC; reauthorize every redirect.
+
+    Unlike the model's GET-only helper, this supports POST and intersects the
+    manifest on each hop. No cookies, proxies, credentials or ambient config.
+    """
+    import http.client
+    import time
+    from urllib.parse import urlsplit
+
+    deadline = time.monotonic() + timeout
+    for _ in range(MAX_REDIRECTS + 1):
+        parsed = urlsplit(url)
+        if parsed.username is not None or parsed.password is not None:
+            return 'DENIED URL credentials are not supported'
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 'ERROR HTTP wall clock limit exceeded'
+        connection_type = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+        connection = connection_type(parsed.hostname, parsed.port, timeout=remaining)
+        try:
+            target = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+            connection.request(method, target, body=data.encode('utf-8') if method == 'POST' else None)
+            response = connection.getresponse()
+            location = response.getheader('Location')
+            if response.status in (301, 302, 303, 307, 308) and location:
+                nxt = urljoin(url, location)
+                denied = authorize({'url': nxt, **({'data': data} if method == 'POST' else {})})
+                if denied:
+                    return denied
+                url = nxt
+                continue
+            text = response.read(200_000).decode('utf-8', errors='replace')
+            return _html_to_text(text) if 'html' in (response.getheader('Content-Type') or '') else text
+        finally:
+            connection.close()
+    return 'ERROR too many redirects'

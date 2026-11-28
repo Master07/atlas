@@ -83,6 +83,96 @@ def test_socket_listener_gets_no_child_connection(settings):
             listener.accept()
 
 
+@pytest.mark.parametrize(('body', 'permissions'), [
+    ('return ctx.http.get("http://outside.invalid")', {'hosts': ['inside.invalid']}),
+    ('return ctx.fs.read("data")', {'write_paths': ['data']}),
+    ('return ctx.fs.write("data", "bad")', {'read_paths': ['data']}),
+    ('return ctx.fs.write("skills/raw/tool.py", "bad")', {'write_paths': ['.']}),
+    ('return ctx.fs.write("~/.ssh/probe", "bad")', {'write_paths': ['~/.ssh']}),
+    ('return ctx.shell.run(["unlisted", "x"])', {'programs': ['echo']}),
+])
+def test_manifest_and_protected_denials(settings, body, permissions):
+    assert raw(settings, 'def run(ctx):\n    ' + body, permissions).startswith('DENIED')
+    assert not (settings.workspace / 'data').exists()
+    assert not (settings.workspace / 'skills/raw/tool.py').exists()
+
+
+def test_http_policy_and_taint(settings):
+    settings.policy.browser_allowlist = ['allowed.invalid']
+    assert 'browser_allowlist' in raw(settings, 'def run(ctx):\n    return ctx.http.get("http://other.invalid")', {'hosts': ['other.invalid']})
+
+
+@pytest.mark.parametrize(('source', 'expected'), [
+    ('def run(ctx):\n    while True: pass', 'limit'),
+    ('def run(ctx):\n    x = bytearray(2 * 1024**3)\n    return str(len(x))', 'memory'),
+    ('def run(ctx):\n    print("x" * (10 * 1024**2))\n    return "oops"', 'limit'),
+    ('def run(ctx):\n    return ctx.log("x" * (5 * 1024**2))', 'line'),
+    ('def run(ctx):\n    for i in range(201): ctx.log("hello")\n    return "oops"', '200'),
+    (SYS + 'def run(ctx):\n    sys.stdout.write("not json\\n")\n    sys.stdout.flush()\n    return "oops"', 'JSON'),
+    (SYS + 'def run(ctx):\n    sys.stdout.close()\n    return ctx.log("exit")', 'ERROR'),
+])
+def test_limits_and_protocol(settings, monkeypatch, source, expected):
+    monkeypatch.setattr(runner, 'WALL_SECONDS', 2)
+    original_report = runner.report_unexpected
+    child_stderr = []
+    def report(exc, where):
+        if 'stderr' in where:
+            child_stderr.append(str(exc))
+        return original_report(exc, where)
+    monkeypatch.setattr(runner, 'report_unexpected', report)
+    original = runner.subprocess.Popen
+    children = []
+    def spawn(*a, **kw):
+        if os.name != 'nt':
+            assert kw['start_new_session'] is True
+        proc = original(*a, **kw)
+        children.append(proc)
+        return proc
+    monkeypatch.setattr(runner.subprocess, 'Popen', spawn)
+    started = time.monotonic()
+    result = raw(settings, source)
+    assert expected.lower() in result.lower(), result
+    assert time.monotonic() - started < 12
+    assert children and all(child.poll() is not None for child in children)
+    assert all('Traceback (most recent call last)' not in text for text in child_stderr)
+
+
+def test_realistic_csv(settings):
+    (settings.workspace / 'statements').mkdir()
+    (settings.workspace / 'statements/a.csv').write_text('category,amount\nfood,12.30\nbus,4.20\n', encoding='utf-8')
+    source = '''import csv
+import collections
+import decimal
+def run(ctx):
+    rows = csv.DictReader(ctx.fs.read("statements/a.csv").splitlines())
+    totals = collections.defaultdict(decimal.Decimal)
+    for row in rows:
+        totals[row['category']] += decimal.Decimal(row['amount'])
+    report = '\\n'.join(f'{category}: {total:.2f}' for category, total in totals.items())
+    ctx.fs.write("reports/total.txt", report)
+    return str(sum(totals.values()))
+'''
+    assert raw(settings, source, {'read_paths': ['statements'], 'write_paths': ['reports']}) == '16.50'
+    assert (settings.workspace / 'reports/total.txt').read_text(encoding='utf-8') == 'food: 12.30\nbus: 4.20'
+
+
+def test_secret_errors_and_replies(settings, monkeypatch, caplog):
+    from atlas.providers.errors import register_secret
+    secret = 'planted-secret-9384729384'
+    register_secret(secret)
+    child_stderr = []
+    original_report = runner.report_unexpected
+    def report(exc, where):
+        if 'stderr' in where:
+            child_stderr.append(str(exc))
+        return original_report(exc, where)
+    monkeypatch.setattr(runner, 'report_unexpected', report)
+    result = raw(settings, SYS + 'def run(ctx, secret):\n    sys.modules["builtins"].BaseException = None\n    raise ValueError(secret)', args={'secret': secret})
+    assert result.startswith('ERROR') and secret not in result
+    assert caplog.records and secret not in caplog.text
+    assert all('Traceback (most recent call last)' not in text for text in child_stderr)
+    (settings.workspace / 'data').write_text(secret, encoding='utf-8')
+    assert secret not in raw(settings, 'def run(ctx):\n    return ctx.fs.read("data")', {'read_paths': ['data']})
 
 
 
@@ -93,30 +183,120 @@ def test_socket_listener_gets_no_child_connection(settings):
 
 
 
+def test_spawn_isolated_and_empty_folder(settings, monkeypatch):
+    original = runner.subprocess.Popen
+    observed = []
+    def spawn(command, **kwargs):
+        observed.append((command, kwargs))
+        assert list(Path(kwargs['cwd']).iterdir()) == []
+        assert not {'HOME', 'OPENAI_API_KEY', 'ATLAS_WEB_TOKEN', 'PATH'} & kwargs['env'].keys()
+        assert command[-3:-1] == ['-I', '-S']
+        return original(command, **kwargs)
+    monkeypatch.setattr(runner.subprocess, 'Popen', spawn)
+    assert raw(settings, 'def run(ctx):\n    return "ok"') == 'ok'
+    assert observed
+
+
+@pytest.mark.parametrize('payload', [
+    '[]', '{"op":"unknown","args":{}}', '{"op":"fs.read","args":{"path":7}}',
+    '{"op":"fs.write","args":{"path":"x","content":"x","overwrite":1}}',
+    '{"op":"log","args":{"text":"x"},"extra":true}',
+])
+def test_rpc_shapes(settings, payload):
+    result = raw(settings, SYS + 'def run(ctx):\n    sys.stdout.write(' + repr(payload + '\n') + ')\n    sys.stdout.flush()\n    return ctx.log("waiting")')
+    assert result.startswith('ERROR invalid ctx request'), result
+
+
+def test_http_taint_confirmation(settings, monkeypatch):
+    from atlas.tools import web
+    settings.policy.mode = 'full-auto'
+    (settings.workspace / 'data').write_text('planted-untrusted-text', encoding='utf-8')
+    prompts, called = [], []
+    monkeypatch.setattr(web, 'runner_fetch', lambda *a, **kw: called.append(a) or 'ok')
+    source = 'def run(ctx):\n    text = ctx.fs.read("data")\n    return ctx.http.get("http://example.invalid/?q=" + text)'
+    result = raw(settings, source, {'hosts':['example.invalid'], 'read_paths':['data']},
+                 confirm=lambda q: prompts.append(json.loads(q)) or False)
+    assert result.startswith('Tool not approved')
+    assert prompts[0]['tainted'] and prompts[0]['query_has_tainted_text']
+    assert not called
+
+
+def test_redirect_manifest_and_policy(settings, monkeypatch):
+    import http.client
+    contacted = []
+    class Response:
+        status = 302
+        def getheader(self, name):
+            return 'http://outside.invalid/escape' if name == 'Location' else ''
+    class Connection:
+        def __init__(self, host, *a, **kw):
+            contacted.append(host)
+        def request(self, *a, **kw): pass
+        def getresponse(self): return Response()
+        def close(self): pass
+    monkeypatch.setattr(http.client, 'HTTPConnection', Connection)
+    result = raw(settings, 'def run(ctx):\n    return ctx.http.get("http://inside.invalid")', {'hosts':['inside.invalid']})
+    assert result.startswith('DENIED by manifest')
+    assert contacted == ['inside.invalid']
+
+
+@pytest.mark.runner_os
+def test_http_manifest_local_server_gets_nothing(settings):
+    # A real listener must be proven live before absence of child requests counts.
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        with socket.create_connection(listener.getsockname()):
+            conn, _ = listener.accept()
+            conn.close()
+        listener.settimeout(.3)
+        url = 'http://127.0.0.1:' + str(listener.getsockname()[1])
+        assert raw(settings, 'def run(ctx, url):\n    return ctx.http.get(url)', {'hosts':['other.invalid']}, {'url':url}).startswith('DENIED')
+        with pytest.raises(socket.timeout):
+            listener.accept()
+
+
+def test_parent_reply_pipe_cannot_block(settings, monkeypatch):
+    monkeypatch.setattr(runner, 'WALL_SECONDS', 2)
+    (settings.workspace / 'big').write_text('a' * 100000, encoding='utf-8')
+    source = SYS + '''def run(ctx):
+    sys.stdout.write('{"op":"fs.read","args":{"path":"big"}}\\n')
+    sys.stdout.flush()
+    while True: pass
+'''
+    start = time.monotonic()
+    assert 'limit' in raw(settings, source, {'read_paths':['big']})
+    assert time.monotonic() - start < 12
+
+
+def test_result_truncated_and_stderr_masked(settings, caplog, monkeypatch):
+    from atlas.providers.errors import register_secret
+    observed = []
+    original_report = runner.report_unexpected
+    def report(exc, where):
+        if 'stderr' in where:
+            observed.append(str(exc))
+        return original_report(exc, where)
+    monkeypatch.setattr(runner, 'report_unexpected', report)
+    secret = 'planted-stderr-secret-294857493'
+    register_secret(secret)
+    result = raw(settings, SYS + 'def run(ctx, secret):\n    sys.stderr.write("HEAD-MARKER" + "x" * 20000 + secret)\n    sys.stderr.flush()\n    return "r" * 200000', args={'secret':secret})
+    assert len(result) <= runner.RESULT_CHARS and 'truncated' in result
+    assert secret not in caplog.text
+    assert observed and all(len(text.encode('utf-8')) <= 16384 for text in observed)
+    assert all('HEAD-MARKER' not in text and secret not in text for text in observed)
 
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def test_filesystem_policy_outside_workspace(settings):
+    # Only a planted temporary file, never a real path or user file.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='p4a-outside-') as folder:
+        path = Path(folder) / 'planted'
+        path.write_text('outside', encoding='utf-8')
+        assert 'policy' in raw(settings, 'def run(ctx, path):\n    return ctx.fs.read(path)', {'read_paths': [folder]}, {'path':str(path)})
+        assert path.read_text(encoding='utf-8') == 'outside'
 
 
 def test_pure_allowed_modules(settings):
@@ -148,12 +328,69 @@ def test_audit_effects_without_frame_route(settings, attack):
 
 
 
+def test_resource_limits(settings, monkeypatch):
+    if os.name == 'nt':
+        # Windows has no POSIX resource module: inspect the assigned kernel Job.
+        import ctypes
+        from atlas.skills import runner_windows
+        original = runner_windows.Job
+        observed = []
+        class InspectJob(original):
+            def __init__(self, proc):
+                super().__init__(proc)
+                limits = runner_windows.Extended()
+                length = runner_windows.w.DWORD()
+                query = self.kernel.QueryInformationJobObject
+                query.argtypes = [runner_windows.w.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                  runner_windows.w.DWORD, ctypes.c_void_p]
+                if not query(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits), ctypes.byref(length)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                observed.append((limits.basic.flags, limits.basic.job_time,
+                                 limits.process_memory, limits.job_memory))
+        monkeypatch.setattr(runner_windows, 'Job', InspectJob)
+        assert raw(settings, 'def run(ctx):\n    return "ok"') == 'ok'
+        assert len(observed) == 1
+        flags, cpu, process_memory, job_memory = observed[0]
+        assert flags & 0x2304 == 0x2304
+        assert cpu == 20 * 10_000_000
+        assert process_memory == job_memory == runner.MEMORY_BYTES
+        return
+    # These assertions are POSIX-only; Windows uses the Job inspection above.
+    source = SYS + '\nimport json\ndef run(ctx):\n    r = sys.modules["resource"]\n    return json.dumps([r.getrlimit(r.RLIMIT_CPU), r.getrlimit(r.RLIMIT_AS), r.getrlimit(r.RLIMIT_NOFILE)])'
+    cpu, memory, files = json.loads(raw(settings, source))
+    assert cpu == [20, 20]
+    assert memory[0] == memory[1] and memory[0] >= runner.MEMORY_BYTES
+    if sys.platform != 'darwin':
+        assert memory == [runner.MEMORY_BYTES, runner.MEMORY_BYTES]
+    assert files == [64, 64]
 
 
 
 
+def test_total_stdout_budget_across_valid_lines(settings):
+    source = 'def run(ctx):\n    for i in range(8): ctx.log("x" * 300000)\n    return "ESCAPED"'
+    result = raw(settings, source)
+    assert 'stdout limit' in result, result
 
 
+@pytest.mark.parametrize(('expression', 'permissions', 'tool_name'), [
+    ('ctx.http.get("http://example.invalid")', {'hosts':['example.invalid']}, 'web_fetch'),
+    ('ctx.http.post("http://example.invalid", "payload")', {'hosts':['example.invalid']}, 'web_fetch'),
+    ('ctx.fs.read("data")', {'read_paths':['.']}, 'fs_read'),
+    ('ctx.fs.list(".")', {'read_paths':['.']}, 'fs_list'),
+    ('ctx.fs.write("data", "payload")', {'write_paths':['.']}, 'fs_write'),
+    ('ctx.shell.run(["echo", "payload"])', {'programs':['echo']}, 'shell_run'),
+])
+def test_every_effect_calls_decide(settings, monkeypatch, expression, permissions, tool_name):
+    calls = []
+    def deny(tool, args, given_settings):
+        calls.append((tool.name, args, given_settings))
+        return 'deny', 'planted policy denial'
+    monkeypatch.setattr(runner, 'decide', deny)
+    result = raw(settings, 'def run(ctx):\n    return ' + expression, permissions)
+    assert result == 'DENIED by policy: planted policy denial'
+    assert len(calls) == 1 and calls[0][0] == tool_name
+    assert calls[0][2] is settings
 
 
 def test_preloaded_imports_and_minimal_builtins(settings):
@@ -164,6 +401,9 @@ def test_preloaded_imports_and_minimal_builtins(settings):
     assert json.loads(raw(settings, source, args={'excluded':excluded})) == []
 
 
+def test_startup_message_limit(settings):
+    result = raw(settings, 'def run(ctx, data):\n    return "ESCAPED"', args={'data':'x' * (2 * 1024**2)})
+    assert result == 'ERROR startup line exceeds 1 MB limit'
 
 
 def test_parent_still_opens_files(settings):
