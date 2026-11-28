@@ -29,8 +29,10 @@ export function ActivityLine({tool, pending, ok}: {tool?: string; pending?: bool
     ? 'in progress' : ok ? 'complete' : 'could not finish'}</>;
 }
 export function toolError(value: string) {
-  return value.replace(/learned_([a-z0-9_]+)/gi, (_, name: string) => 'your ' + words(name) + ' tool')
-    .replaceAll('tool_propose', 'saving a new tool').replace(/[a-z]+(?:_[a-z]+)+/gi, words);
+  // Translate only Atlas's own internal names. Never reword other text: it can carry the user's
+  // values (file names, variables, URLs), and changing those would misreport what happened.
+  return value.replace(/\blearned_([a-z0-9_]+)\b/gi, (_, name: string) => 'your ' + words(name) + ' tool')
+    .replace(/\btool_propose\b/g, 'saving a new tool');
 }
 export function savedDate(value?: string) {
   const date = new Date(value || '');

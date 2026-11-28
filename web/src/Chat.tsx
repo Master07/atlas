@@ -4,8 +4,9 @@ import type { Approval, Message, ToolEvent } from './types';
 import { Permissions, SandboxState, safetyReview, summaryLabel } from './ToolReview';
 import { Inputs, toolName, words, toolError, englishValue } from './ToolLanguage';
 import { Markdown } from './Markdown';
+// A tool's output is the user's data: show it exactly as returned, never reworded.
 function outputText(value: string) {
-  try { return englishValue(JSON.parse(value)); } catch { return toolError(value); }
+  return value;
 }
 export function MessageView({
   message,

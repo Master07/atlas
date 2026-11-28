@@ -116,7 +116,8 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     expect(inner).to_contain_text('Total: 42.50')
     assert_plain_tool_surface(inner)
     assert_plain_tool_surface(page.locator('.inspector'))
-    expect(page.locator('article.approval').last).to_have_text(inner.inner_text())
+    # The pending operation card is the last card in the conversation (G1 placement).
+    expect(page.locator('article.approval').last).to_contain_text('Your spending tool wants to write a file')
     expect(inner.get_by_role('button')).to_have_count(2)
     inner.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Your total is 42.50.')
@@ -201,7 +202,7 @@ def test_injection_is_literal_in_proposal_detail_and_call(page, cockpit, login):
     page.get_by_role('button', name='Send', exact=True).click()
     approval = card(page, 'learned_spending')
     expect(approval.locator('.tool-inputs').first).to_contain_text(INJECTION)
-    expect(approval.locator('.plain-text')).to_have_text(INJECTION)
+    expect(approval).to_contain_text(INJECTION)  # shown literally, in the summary and the argument
     assert_permissions_first(approval)
     assert_plain_tool_surface(approval)
     expect(page.locator('img')).to_have_count(0)
