@@ -171,3 +171,36 @@ def test_two_sessions_can_use_it_from_their_own_threads(engine, sites):
     for t in threads:
         t.join(60)
     assert errors == [] and results == ["Supplier · Your bill"] * 3
+
+
+def _fill_and_read(engine, sites, html: str, fills: list[tuple[str, str]]) -> str:
+    engine.visit(sites.url("supplier.test", "/bill"))
+
+    async def setup():
+        page = engine._page
+        await page.set_content(html)
+        for selector, value in fills:
+            await page.locator(selector).fill(value)
+
+    engine._call(setup)
+    return engine.read()["snapshot"]
+
+
+def test_a_password_inside_a_web_component_is_hidden(engine, sites):
+    html = """<div id=host></div><script>
+      const root = document.getElementById('host').attachShadow({mode: 'open'});
+      root.innerHTML = '<label>Password <input type=password id=pw></label><label>Name <input id=nm></label>';
+    </script>"""
+    snapshot = _fill_and_read(engine, sites, html, [("#host >> #pw", "hunter2-SHADOW"), ("#host >> #nm", "Navneet")])
+    assert "hunter2-SHADOW" not in snapshot
+    assert "Navneet" in snapshot
+
+
+def test_a_short_code_is_hidden_without_mangling_the_page(engine, sites):
+    html = "<p>Order 12 of 12</p><label>PIN <input id=pin name=pin></label><label>Qty <input id=q></label>"
+    snapshot = _fill_and_read(engine, sites, html, [("#pin", "12"), ("#q", "3")])
+    assert "Order 12 of 12" in snapshot        # the page's own text is untouched
+    assert 'textbox "PIN"' in snapshot and "(hidden)" in snapshot
+    pin_line = next(line for line in snapshot.splitlines() if 'textbox "PIN"' in line)
+    assert pin_line.rstrip().endswith(": (hidden)")
+    assert '"3"' in snapshot or ": 3" in snapshot  # an ordinary field keeps its value

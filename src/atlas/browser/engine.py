@@ -57,7 +57,15 @@ _ELEMENT_JS = """(el) => {
 }"""
 # Every filled-in field with what the never-type rules need: the snapshot shows typed values
 # (a password you typed yourself included), so these values are hidden before it leaves.
-_FIELDS_JS = """() => Array.from(document.querySelectorAll('input, textarea')).map(el => {
+_FIELDS_JS = """() => {
+  // Every input and textarea, inside open web-component (shadow) roots too.
+  const found = [];
+  const walk = root => {
+    for (const el of root.querySelectorAll('input, textarea')) found.push(el);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  return found.map(el => {
   const labels = [];
   if (el.labels) for (const l of el.labels) labels.push(l.innerText || '');
   const aria = el.getAttribute('aria-label'); if (aria) labels.push(aria);
@@ -65,7 +73,12 @@ _FIELDS_JS = """() => Array.from(document.querySelectorAll('input, textarea')).m
           name: el.getAttribute('name') || '', id: el.id || '', label: labels.join(' '),
           placeholder: el.getAttribute('placeholder') || '', autocomplete: el.getAttribute('autocomplete') || '',
           value: (el.value || '').slice(0, 1024)};
-}).filter(f => f.value)"""
+  }).filter(f => f.value);
+}"""
+#: The page-wide backstop replaces only values this long: a short code ("12") is hidden on its
+#: own line, never across the page's text.
+GLOBAL_HIDE_MIN = 4
+_FIELD_ROLES = ("textbox", "searchbox", "combobox", "spinbutton")
 SEEN_LIMIT = 65_536
 _HIGHLIGHT_JS = """(b) => {
   const d = document.createElement('div');
@@ -311,16 +324,42 @@ class BrowserEngine:
                     values.append(str(item.get("value") or ""))
         return [v for v in values if v]
 
+    async def _hide_field_lines(self, page, snapshot: str) -> str:
+        """Hide the value on each secret field's own line: that exact element, checked by its reference.
+
+        A field Atlas can't inspect has its value hidden too (fail closed).
+        """
+        lines = snapshot.split("\n")
+        for index, line in enumerate(lines):
+            stripped = line.lstrip()
+            if not stripped.startswith("- ") or not stripped[2:].startswith(_FIELD_ROLES):
+                continue
+            at = line.find("[ref=")
+            end = line.find("]", at)
+            cut = line.find(": ", end)
+            if at < 0 or end < 0 or cut < 0:
+                continue
+            ref = line[at + 5:end]
+            try:
+                data = await page.locator(f"aria-ref={ref}").evaluate(_ELEMENT_JS)
+                secret = never_type_reason(ElementInfo.from_page(data)) is not None
+            except Exception:  # noqa: BLE001
+                secret = True
+            if secret:
+                lines[index] = line[:cut] + ": (hidden)"
+        return "\n".join(lines)
+
     async def _describe(self, page) -> dict:
         try:
             snapshot = await page.locator("body").aria_snapshot(mode="ai")
         except Exception:  # noqa: BLE001 - an empty or still-loading page
             snapshot = ""
+        snapshot = await self._hide_field_lines(page, snapshot)
         try:
             hidden = await self._hidden_values(page)
         except Exception:  # noqa: BLE001
             hidden = []
-        snapshot = hide_values(snapshot, hidden)
+        snapshot = hide_values(snapshot, [v for v in hidden if len(v) >= GLOBAL_HIDE_MIN])
         self.seen = (self.seen + "\n" + snapshot)[-SEEN_LIMIT:]
         if len(snapshot) > SNAPSHOT_LIMIT:
             snapshot = snapshot[:SNAPSHOT_LIMIT] + "\n…[the rest of the page was cut]"
