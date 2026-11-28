@@ -27,6 +27,10 @@ This round is **S3 only**. Don't register tools for the model (that's S4) or tou
 - **A failing test first for every rule.** Run it against the base commit (`27cf021`, where no runner exists, so
   write the test against the runner's public function and let it fail to import), and record that it failed
   (§2.3).
+- **Never install an audit hook in the test process, or in Atlas's own process** (§2.5). It can't be removed,
+  and would break every later test. It is installed only inside the child, by `toolhost.py`. Add a test that
+  asserts the pytest process has no audit hook after the runner tests, for example by checking that
+  `open()` still works in the parent.
 - **Cross-platform** (§3.4): `encoding="utf-8"` everywhere; JSON lines with `\n` only; no `fork` (use
   `subprocess`); POSIX-only checks gated on the platform, with the reason written in the test; Windows paths
   through the existing path helpers.
