@@ -500,6 +500,48 @@ input[type="checkbox"] {
   color: var(--muted);
 }
 
+.browser-shot {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 8px 0;
+}
+
+.browser-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid var(--line);
+  background: var(--accent-soft);
+  border-radius: 10px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.browser-banner > span {
+  flex: 1;
+  min-width: 12rem;
+}
+
+.site-list {
+  list-style: none;
+  padding: 0;
+}
+
+.site-list li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+
 .live-output {
   border: 1px solid var(--line);
   background: var(--surface);

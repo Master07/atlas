@@ -486,9 +486,10 @@ class BrowserEngine:
                 "closed_by_you": self._closed_by_user}
 
     def _emit_state(self) -> None:
-        if self.on_state is not None:
+        listener = self.on_state or _listeners.get(self.folder.parent.resolve())
+        if listener is not None:
             try:
-                self.on_state(self.state())
+                listener(self.state())
             except Exception:  # noqa: BLE001
                 pass
 
@@ -509,6 +510,18 @@ def hide_values(snapshot: str, values: list[str]) -> str:
 
 _engines: dict[Path, BrowserEngine] = {}
 _engines_lock = threading.Lock()
+_listeners: dict[Path, Callable[[dict], None]] = {}
+
+
+def listen(settings, callback: Callable[[dict], None]) -> None:
+    """Hear about the browser for this state folder: open, closed, taken over (the cockpit's banner)."""
+    _listeners[Path(settings.state_dir).resolve()] = callback
+
+
+def existing_engine(settings) -> BrowserEngine | None:
+    """The browser for this state folder if it was ever started, without starting one."""
+    with _engines_lock:
+        return _engines.get(Path(settings.state_dir).resolve())
 
 
 def engine_for(settings) -> BrowserEngine:

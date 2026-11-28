@@ -1,4 +1,4 @@
-import type { Envelope, Message, ToolEvent, Approval, LiveOutput } from './types';
+import type { Envelope, Message, ToolEvent, Approval, LiveOutput, BrowserState } from './types';
 export interface Live {
   completed: Approval[];
   timeline: Record<string, Envelope[]>;
@@ -12,6 +12,8 @@ export interface Live {
   running: Record<string, boolean>;
   // Per session, per running call: the output that has arrived so far.
   output: Record<string, Record<string, LiveOutput>>;
+  // Atlas's own browser (P4e): open, closed, or in your hands. Null until an event says.
+  browser: BrowserState | null;
 }
 // How much live output a card keeps: the newest 16 KB.
 export const LIVE_LIMIT = 16384;
@@ -59,7 +61,8 @@ export const initial: Live = {
   approvals: [],
   decisions: {},
   running: {},
-  output: {}
+  output: {},
+  browser: null
 };
 export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'reconnected') {
@@ -106,6 +109,9 @@ export function reduce(s: Live, e: Envelope): Live {
       ...s.tools,
       [id]: [...(s.tools[id] || []), { ...d, seen_at: Date.now() } as unknown as ToolEvent]
     };
+  }
+  if (e.kind === 'browser_state') {
+    n.browser = d as unknown as BrowserState;
   }
   if (e.kind === 'tool_output') {
     const call = String(d.call_id);
@@ -185,7 +191,7 @@ export function connect(
       delay = 1000;
     };
     const kinds = [
-      'run_started', 'message', 'tool_start', 'tool_output', 'tool_end', 'skill_start', 'skill_end',
+      'run_started', 'message', 'tool_start', 'tool_output', 'tool_end', 'skill_start', 'skill_end', 'browser_state',
       'approval', 'approval_resolved', 'done', 'error', 'lagged'
     ];
     for (const kind of kinds) source.addEventListener(kind, event => {

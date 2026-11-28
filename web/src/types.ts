@@ -17,7 +17,11 @@ export interface Session {
   message_count: number;
 }
 export interface Approval {
-  kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation';
+  kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation' | 'browser_action' | 'browser_site';
+  // Atlas's own browser (P4e): the page, the outlined screenshot's name, and why it needs care.
+  browser_url?: string;
+  screenshot?: string;
+  always_ask?: string;
   input_descriptions?: Record<string, string>;
   display_name?: string;
   operation?: string;
@@ -51,6 +55,16 @@ export interface Approval {
     query: [string, string][];
   }>;
   [key: string]: unknown;
+}
+export interface BrowserState {
+  open: boolean;
+  taken_over: boolean;
+  url: string | null;
+  closed_by_you?: boolean;
+}
+export interface BrowserSite {
+  site: string;
+  level: 'read' | 'act';
 }
 export interface Queues {
   live: Approval[];

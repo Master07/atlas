@@ -115,6 +115,8 @@ export function ApprovalCard({
     ? Math.max(0, Math.min(100, (expires - now) / (expires - created) * 100))
     : 100;
   const operation = a.kind === 'tool_operation';
+  const browserAction = a.kind === 'browser_action';
+  const browserSite = a.kind === 'browser_site';
   const toolCard = operation || a.kind === 'tool_propose' || a.kind === 'learned_call';
   const proposing = a.kind === 'tool_propose';
   const riskClass = a.risk === 'deny' ? 'deny' : a.risk === 'safe' ? 'allow' : 'ask';
@@ -137,7 +139,8 @@ export function ApprovalCard({
     <div class="approval-heading">
       <div>
         {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
-        <h3>{operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing
+        <h3>{browserAction ? browserTitle(a) : browserSite ? 'Atlas wants to use a website'
+          : operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing
           ? 'Add a new tool: ' + words(String(a.args?.name || a.display_name || ''))
           : 'Use your ' + words((a.tool || '').replace(/^learned_/, '')) + ' tool'
           : approvalTitle(a)}</h3>
@@ -147,7 +150,9 @@ export function ApprovalCard({
         percent={percent}
       />}
     </div>
-    {operation ? <>
+    {browserAction ? <BrowserActionBody approval={a} /> : browserSite ? <>
+      <pre class="wrapped plain-text">{a.preview}</pre>
+    </> : operation ? <>
       <p>{a.operation === 'list a folder' ? 'Folder' : a.operation === 'run a program' ? 'Program'
         : ['read a file', 'write a file'].includes(a.operation || '') ? 'File' : 'Address'}: {a.target}
         {a.in_workspace ? ' (in your workspace)' : ''}</p>
@@ -301,6 +306,29 @@ function ApprovalUrls({
     </section>)}
   </>;
 }
+// The page, the element outlined in a screenshot, and what would be typed or chosen. Element
+// names, the address and typed text are the page's and your data: shown exactly as they are.
+function BrowserActionBody({ approval: a }: { approval: Approval }) {
+  const label = a.operation === 'type into' ? 'Where it will type'
+    : a.operation === 'choose in' ? 'Where it will choose' : 'What it will click';
+  return <>
+    {a.screenshot && <img
+      class="browser-shot"
+      src={'/api/browser/shots/' + encodeURIComponent(a.screenshot)}
+      alt={'The page in Atlas\'s browser, with ' + (a.target || 'the element') + ' outlined'}
+    />}
+    <p><strong>{label}:</strong> {a.target}</p>
+    {a.operation === 'type into' && <><h4>What it will type</h4><pre class="wrapped">{a.content}</pre></>}
+    {a.operation === 'choose in' && <p><strong>Option:</strong> {a.content}</p>}
+    <p><strong>Page:</strong> <span class="plain-text">{a.browser_url}</span></p>
+    {a.always_ask && <p class="warning">{a.always_ask}</p>}
+    <p class="muted">Atlas asks before every action in its browser.</p>
+  </>;
+}
+function browserTitle(a: Approval) {
+  const verb = a.operation === 'type into' ? 'type' : a.operation === 'choose in' ? 'choose an option' : 'click';
+  return `Atlas wants to ${verb} on ${(a.display_name || '').replace(/^Use /, '') || 'a website'}`;
+}
 function decisionLabel(value: string) {
   if (value === 'session') {
     return 'Allowed for this conversation';
@@ -314,8 +342,12 @@ function friendlyTool(tool?: string) {
     fs_list: 'List files',
     shell_run: 'Run a command',
     browser_open: 'Open a website',
-    browser_click: 'Use a website',
-    browser_type: 'Enter text on a website',
+    browser_read: 'Read a website',
+    browser_click: 'Click on a website',
+    browser_type: 'Type on a website',
+    browser_select: 'Choose on a website',
+    browser_screenshot: 'Save a picture of a website',
+    browser_allow_site: 'Let Atlas use a website',
     web_fetch: 'Contact a website',
     web_search: 'Search the web',
     skill_propose: 'Save a routine',

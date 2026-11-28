@@ -7,7 +7,10 @@ export function toolName(value = '') {
   if (value.startsWith('learned_')) return capital(words(value.slice(8))) + ' tool';
   const labels: Record<string, string> = {tool_propose: 'Saving a new tool', fs_write: 'Saving a file',
     fs_read: 'Reading a file', fs_list: 'Listing a folder', shell_run: 'Running a program',
-    web_fetch: 'Contacting a website'};
+    web_fetch: 'Contacting a website', browser_open: 'Opening a website', browser_read: 'Reading a website',
+    browser_click: 'Clicking on a website', browser_type: 'Typing on a website',
+    browser_select: 'Choosing on a website', browser_screenshot: 'Saving a picture of a website',
+    browser_allow_site: 'Asking to use a website'};
   return labels[value] || capital(words(value)) || 'Review a proposal';
 }
 export function toolTitle(value: string) { return capital(words(value.replace(/^learned_/, ''))) + ' tool'; }

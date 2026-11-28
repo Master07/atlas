@@ -4,6 +4,7 @@ from ..providers.errors import redact_secrets, redact_payload
 import asyncio
 import json
 import queue
+import re
 from pathlib import Path
 from typing import Any, Callable
 from .events import EventBus
@@ -224,6 +225,62 @@ def build_app(
         # Kills a running command (its whole process group), declines a waiting approval,
         # and ends the run with a plain "Stopped" reply; `done` follows on the event stream.
         return {"stopped": manager.stop(sid)}
+
+    # --- Atlas's own browser (P4e) -----------------------------------------------------------------
+    from ..browser import engine as browser_engine
+    from ..browser.sites import SiteGrants
+
+    browser_engine.listen(settings, lambda state: bus.publish("browser_state", state))
+    closed_state = {"open": False, "taken_over": False, "url": None, "closed_by_you": False}
+
+    @app.get("/api/browser/state")
+    def browser_state():
+        engine = browser_engine.existing_engine(settings)
+        return engine.state() if engine is not None else dict(closed_state)
+
+    @app.post("/api/browser/takeover")
+    def browser_take_over():
+        engine = browser_engine.existing_engine(settings)
+        if engine is None:
+            return dict(closed_state)
+        engine.take_over()
+        return engine.state()
+
+    @app.post("/api/browser/handback")
+    def browser_hand_back():
+        engine = browser_engine.existing_engine(settings)
+        if engine is None:
+            return dict(closed_state)
+        engine.hand_back()
+        return engine.state()
+
+    @app.post("/api/browser/close")
+    def browser_close():
+        engine = browser_engine.existing_engine(settings)
+        if engine is not None:
+            engine.close()
+        return dict(closed_state)
+
+    @app.get("/api/browser/sites")
+    def browser_sites():
+        grants = SiteGrants(settings.state_dir).all()
+        return {"sites": [{"site": site, "level": level} for site, level in grants.items()]}
+
+    @app.delete("/api/browser/sites/{site}", status_code=204)
+    def browser_remove_site(site: str):
+        if not SiteGrants(settings.state_dir).revoke(site):
+            raise HTTPException(404, "not found")
+        return Response(status_code=204)
+
+    @app.get("/api/browser/shots/{shot}")
+    def browser_shot(shot: str):
+        # Only the file names Atlas makes (32 hex characters): nothing else in the folder is reachable.
+        if not re.fullmatch(r"[a-f0-9]{32}\.jpg", shot):
+            raise HTTPException(404, "not found")
+        path = settings.browser_dir / "shots" / shot
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/login")
     async def login(request: Request):

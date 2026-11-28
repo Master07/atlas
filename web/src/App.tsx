@@ -9,7 +9,7 @@ import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
-import type { Approval, Data, Session, Queues, Message } from './types';
+import type { Approval, BrowserState, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
 const navigation: Record<string, { icon: string; label: string }> = {
@@ -91,6 +91,7 @@ function Cockpit({
   });
   const [sending, setSending] = useState<Record<string, boolean>>({});
   const [stopping, setStopping] = useState<Record<string, boolean>>({});
+  const [browserAtLoad, setBrowserAtLoad] = useState<BrowserState | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [unavailable, setUnavailable] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -147,6 +148,8 @@ function Cockpit({
     read(api.approvals(), setQueues);
     read(api.health(), setHealth);
     read(api.policy(), setPolicy);
+    // The banner is extra: if the browser's state can't be read, there's simply no banner.
+    void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
     return () => {
       active = false;
     };
@@ -235,6 +238,10 @@ function Cockpit({
     .sort((a, b) => Number(a.kind === 'tool_operation') - Number(b.kind === 'tool_operation')
       || (a.created_at || 0) - (b.created_at || 0)).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
+  const browser = live.browser ?? browserAtLoad;
+  const browserCall = (call: () => Promise<BrowserState>) => {
+    void call().then(setBrowserAtLoad).catch(fail);
+  };
   useEffect(() => {
     if (!running && stopping[sid]) {
       setStopping(old => ({...old, [sid]: false}));
@@ -314,6 +321,16 @@ function Cockpit({
         class="warning"
         title="Live updates unavailable"
       >Reconnecting…</p>}
+      {browser?.open && <div class="browser-banner" role="status">
+        {browser.taken_over ? <>
+          <span>You're using Atlas's browser. Atlas waits until you hand it back.</span>
+          <button onClick={() => browserCall(api.handBack)}>Hand back</button>
+        </> : <>
+          <span>Atlas's browser is open{browser.url && <> · <span class="plain-text">{browser.url}</span></>}</span>
+          <button onClick={() => browserCall(api.takeOver)}>Take over</button>
+          <button class="danger" onClick={() => browserCall(api.closeBrowser)}>Close</button>
+        </>}
+      </div>}
       <section class="content">
         {view === 'chat' ? <div aria-live="polite">
           {!sid && <div class="empty">
