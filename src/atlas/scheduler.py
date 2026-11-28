@@ -229,6 +229,9 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         confirmation.reason,
         settings.approval_timeout,
         confirmation.preview,
+        extra={"kind": confirmation.kind, "manifest": confirmation.manifest,
+               "os_sandbox": confirmation.os_sandbox, "description": confirmation.description,
+               "code": confirmation.code, "question": confirmation.question},
     )
     _log_line(
         settings.state_dir / "approvals.log",

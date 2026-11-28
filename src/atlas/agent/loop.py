@@ -226,6 +226,7 @@ class Agent:
         proposal: Skill | None = None
         preview = ""
         reviewed_tool = None
+        review_fields = {}
         if name.startswith("learned_"):
             from ..skills.tool import proposal_preview
             from ..skills import runner
@@ -286,12 +287,29 @@ class Agent:
             return f"DENIED by policy: {reason}"
         if decision == "ask":
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            question = f"Allow {name}({arg_preview})? ({reason})"
+            if name == "tool_propose":
+                question = f"Add a new tool: {proposal.name}? ({reason})"
+            else:
+                question = f"Allow {name}({arg_preview})? ({reason})"
             if preview:
                 question += f"\n\n{preview}"
+            if name == "tool_propose":
+                question += f"\n\nFull proposal arguments: {args!r}"
             question = redact_secrets(question)
             if self.confirm_detail_fn is not None:
+                review_skill = reviewed_tool or (proposal if name == "tool_propose" else None)
+                if review_skill is not None:
+                    from ..skills.manifest import parse_manifest
+                    from ..providers.errors import redact_payload
+                    review_fields = redact_payload(dict(
+                        kind="learned_call" if reviewed_tool else "tool_propose",
+                        manifest=parse_manifest(review_skill.manifest.encode('utf-8')),
+                        os_sandbox={"state": sandbox, "reason": sandbox_reason} if reviewed_tool else {},
+                        description=review_skill.description,
+                        code=review_skill.code,
+                    ))
                 confirmation = Confirmation(
+                        **review_fields,
                         tool=name,
                         call_id=call_id,
                         question=question,

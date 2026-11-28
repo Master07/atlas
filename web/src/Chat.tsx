@@ -1,6 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Approval, Message, ToolEvent } from './types';
+import { Permissions, SandboxState, safetyReview, summaryLabel } from './ToolReview';
 import { Markdown } from './Markdown';
 const json = (v: unknown) => JSON.stringify(v, null, 2);
 export function MessageView({
@@ -106,6 +107,8 @@ export function ApprovalCard({
   const percent = expires && expires > created
     ? Math.max(0, Math.min(100, (expires - now) / (expires - created) * 100))
     : 100;
+  const toolCard = a.kind === 'tool_propose' || a.kind === 'learned_call';
+  const proposing = a.kind === 'tool_propose';
   const riskClass = a.risk === 'deny' ? 'deny' : a.risk === 'safe' ? 'allow' : 'ask';
   return <article
     ref={ref}
@@ -126,13 +129,27 @@ export function ApprovalCard({
     <div class="approval-heading">
       <div>
         {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
-        <h3>{approvalTitle(a)}</h3>
+        <h3>{toolCard ? proposing ? 'Add a new tool: ' + String(a.args?.name || '')
+          : 'Use your ' + (a.tool || '').replace(/^learned_/, '').replaceAll('_', '-') + ' tool'
+          : approvalTitle(a)}</h3>
       </div>
       {!resolved && remaining !== null && <ApprovalCountdown
         remaining={remaining}
         percent={percent}
       />}
     </div>
+    {toolCard ? <>
+      {!proposing && <><h4>Arguments</h4><pre class="wrapped">{json(a.args)}</pre></>}
+      <Permissions manifest={a.manifest} />
+      {proposing ? <>
+        <p>{safetyReview}</p>
+        <h4>Code</h4><pre class="tool-code" tabIndex={0}>{a.code}</pre>
+      </> : <>
+        <SandboxState sandbox={a.os_sandbox} />
+        <p>Tools Atlas wrote ask every time.</p>
+      </>}
+      <h4>{summaryLabel}</h4><p class="plain-text">{a.description}</p>
+    </> : <>
     {a.reason && <p><strong>Why Atlas is asking:</strong> {a.reason}</p>}
     {a.question && <p>{a.question}</p>}
     <div class="approval-impact"><strong>What could change:</strong> {approvalImpact(a)}</div>
@@ -140,6 +157,7 @@ export function ApprovalCard({
       <h4>Review the proposed change</h4>
       <pre class="wrapped">{a.preview}</pre>
     </section>}
+    </>}
     {a.tainted && <p class="warning">Part of this came from a file or tool result, not from you</p>}
     <details class="approval-details">
       <summary>Show technical details</summary>
@@ -170,8 +188,8 @@ export function ApprovalCard({
         class="danger"
         disabled={busy}
         onClick={() => choose('deny')}
-      >Don't allow</button>
-      {!queue && a.grantable && <button
+      >{proposing ? "Don't save" : "Don't allow"}</button>
+      {!toolCard && !queue && a.grantable && <button
         disabled={busy}
         onClick={() => choose('session')}
       >Allow for this conversation</button>}
@@ -180,7 +198,7 @@ export function ApprovalCard({
         disabled={busy}
         onClick={() => choose('allow')}
       >
-        {queue ? 'Allow' : 'Allow this time'}
+        {proposing ? 'Save this tool' : toolCard ? 'Allow this time' : queue ? 'Allow' : 'Allow this time'}
       </button>
     </div>}
   </article>;

@@ -3024,6 +3024,8 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     if tool.name in ALWAYS_ASK_TOOLS or tool.name.startswith("learned_"):
         if mode == "readonly":
             return "deny", "policy mode is read-only"
+        if tool.name.startswith("learned_"):
+            return "ask", "learned tools always need confirmation"
         return "ask", "skill changes always need confirmation"
 
     # N3: tokens seen while the shell cwd is unknown (`cd` with an

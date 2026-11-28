@@ -41,8 +41,10 @@ def proposal_preview(skill: Skill, current: Skill | None) -> str:
     import difflib
 
     permissions = parse_manifest(skill.manifest.encode('utf-8'))
-    lines = [skill.description]
-    for key, label in [('hosts', 'Websites and devices'), ('read_paths', 'Files it can read'), ('write_paths', 'Files it can write'), ('programs', 'Programs')]:
+    lines = []
+    labels = [('hosts', 'Websites and devices'), ('read_paths', 'Files it can read'),
+              ('write_paths', 'Files it can write'), ('programs', 'Programs')]
+    for key, label in labels:
         lines.append(f"{label}: {', '.join(permissions[key]) or 'none'}")
     lines.append(SAFETY_REVIEW)
     code = normalize_source(skill.code)
@@ -53,4 +55,6 @@ def proposal_preview(skill: Skill, current: Skill | None) -> str:
             tofile=f'{skill.name}/tool.py v{skill.version}', lineterm='',
         )) or code
     lines.append(code)
+    lines.append("Atlas's summary (written by the model, not the permissions)")
+    lines.append(skill.description)
     return '\n\n'.join(lines)

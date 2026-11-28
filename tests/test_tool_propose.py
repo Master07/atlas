@@ -122,7 +122,9 @@ def test_propose_preview_disabled_history_and_diff(tmp_path, monkeypatch):
     assert len(writes) == 6
     assert {p.name for p in (store.history_dir / 'spending' / 'v1').iterdir()} == {'SKILL.md', 'tool.py', 'manifest.toml'}
     preview = seen[-1].preview
-    assert preview.index('Summarise spending.') < preview.index('Websites and devices: none') < preview.index('You are the safety check.') < preview.index('def run')
+    assert (preview.index('Websites and devices: none') < preview.index('You are the safety check.')
+            < preview.index('def run') < preview.index("Atlas's summary (written by the model, not the permissions)")
+            < preview.index('Summarise spending.'))
     assert 'Files it can read: data' in preview and 'Files it can write: none' in preview and 'Programs: none' in preview
     assert 'not a sandbox' in preview
     assert 'secret-preview-value' not in preview and 'secret-preview-value' not in seen[-1].question

@@ -214,3 +214,9 @@ Sandbox status is what the runner would select now; it does not guarantee startu
 All fields pass through the common response masker. Render tool content as plain text.
 `ever_enabled` persists across disable and source updates; older state without this flag
 can only establish prior activation while a tool is currently enabled.
+
+Live `Confirmation` payloads also contain `kind` (empty, `tool_propose`, or `learned_call`),
+`manifest` (the structured lists above), and `os_sandbox` (`{state,reason}` for calls,
+empty for proposals). `description` and `code` carry the complete masked plain text used
+by the tool cards. Cards use these fields rather than extracting permissions from the
+question. The full `question` and `preview` remain available to CLI and Telegram clients.

@@ -47,10 +47,17 @@ class Confirmation:
     query_has_tainted_text: bool = False
     approval_decision: str | None = None
     call_id: str | None = None
+    kind: str = ""
+    manifest: dict = field(default_factory=dict)
+    os_sandbox: dict = field(default_factory=dict)
+    description: str = ""
+    code: str = ""
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
     """Render a confirmation as text: tool, then each arg, then the reason."""
+    if confirmation.kind in {"tool_propose", "learned_call"}:
+        return redact_secrets(confirmation.question)
     lines = [confirmation.tool]
     for key, value in confirmation.args.items():
         text = redact_secrets(str(value))
@@ -202,6 +209,8 @@ class ApprovalBroker:
         c = a.confirmation
         return dict(id=a.id, surface=a.surface, tool=c.tool, args=c.args, call_id=c.call_id,
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
+                    kind=c.kind, manifest=c.manifest, os_sandbox=c.os_sandbox,
+                    description=c.description, code=c.code,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,
                     url_parts=url_parts(c.args), tainted=c.tainted,

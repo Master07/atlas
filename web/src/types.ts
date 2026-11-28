@@ -17,6 +17,11 @@ export interface Session {
   message_count: number;
 }
 export interface Approval {
+  kind?: '' | 'tool_propose' | 'learned_call';
+  manifest?: Manifest;
+  os_sandbox?: Sandbox;
+  description?: string;
+  code?: string;
   id: string;
   tool?: string;
   args?: Data;
