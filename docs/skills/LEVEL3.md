@@ -8,8 +8,54 @@ acceptance does not establish that code is safe.
 S3 provides `run_tool(settings, skill, args, *, confirm, session_id)` and
 `run_enabled_tool(settings, name, args, *, confirm, session_id)`. The latter
 loads through SkillStore, rechecks the source and refuses disabled tools.
-These functions do not register model tools or change the cockpit. S4 must
-supply the outer always-ask approval and audit integration.
+The agent adapter exposes enabled tools as `learned_<name>`, replacing hyphens
+with underscores (for example, `spending-total` becomes `learned_spending_total`).
+The `learned_` prefix is reserved; built-ins cannot register it and skills
+cannot reuse a built-in's name. Descriptions include when-to-use guidance
+(up to 600 characters), and parameters come from the declared inputs.
+
+New or edited tools are saved disabled. To turn one on:
+
+- Run `atlas skills enable <name>` at a terminal. Atlas shows the manifest,
+  safety review line and full code, then asks for confirmation, defaulting
+  to **no**. Redirected input cannot enable tools.
+- The web API requires `{"confirm": true, "version": N}` at
+  `POST /api/skills/{name}/enable`. Review the current source first; a missing
+  confirmation or stale version returns 409. This is the API contract for
+  the future cockpit toggle; this section adds no cockpit screens.
+- Telegram refuses tool enabling: “Turn tools on from the computer”.
+  `/skills disable <name>` disables it in one step.
+
+Enabling re-runs the checker on the stored source and manifest. It grants no
+approval for execution. Every learned call has confirm risk and asks every
+time, including full-auto, auto_approve and folder-auto policies. Readonly
+mode denies it. There is no session grant. The approval question identifies
+Atlas as the author, names the tool and version, shows the arguments and
+plain manifest lines, and reports the expected OS sandbox state and reason.
+The live tool_end event reports the actual `os_sandbox` and
+`os_sandbox_reason` from the runner. A sandbox selected but unable to start
+fails closed.
+
+The reviewed version stays pinned across the runner reload/run using the
+existing skill-publication lock. Source publication and other learned runs
+wait for that run to finish. Disabling uses the separate enabled-state lock
+and remains available during a run.
+
+The model tool list is rebuilt before every model call. Disabling or deleting
+a tool removes it on the next call; stale calls return an error without
+running code. Routines must explicitly list learned step tools in
+`allowed_tools`. Active narrowing still applies to calls by name.
+
+Calls use the same agent execution path as built-ins, with audit records,
+live events and taint flags. Results are untrusted, masked and capped at 64 KB;
+third-party output cannot teach a skill or tool without the user's teaching
+words, just as with web_fetch. Runner errors remain plain error categories,
+without parent exception text or tracebacks.
+
+Scheduled jobs deny learned calls unless `job_approvals` is enabled. When it
+is enabled, each call queues through the existing job approval flow, including
+the full review preview. Each ctx operation still passes the runner's manifest
+and policy gates and may require another approval.
 
 The parent launches a fresh interpreter with `-I -S`, an environment built
 from scratch (only SYSTEMROOT on Windows), and an empty temporary working
@@ -40,8 +86,8 @@ policy decision. HTTP hosts are exact; redirects undergo both checks again
 before a request is sent. Read/list permissions and write permissions are
 separate. Existing protected paths and workspace roots still apply. Each
 confirmation includes taint flags from earlier read results in the run.
-`confirm(question) -> bool` receives the masked review text. S4 must carry
-any taint from the calling conversation into its outer approval as well.
+`confirm(question) -> bool` receives the masked review text. The agent carries
+conversation taint into its outer approval and any ctx approval.
 All replies and returned results pass through the shared secret masker.
 
 The parent uses threaded pipe reads and writes with a wall deadline. Limits
@@ -71,7 +117,7 @@ sandbox here**, so its additional OS protection is weaker than macOS's and
 bubblewrap's. Native Windows execution still requires independent verification.
 
 `report_sandbox(os_sandbox="on"|"off"|"unavailable", reason=...)` emits structured
-status for the future S4 adapter and the parent log. The returned string also
+status for the agent adapter and the parent log. The returned string also
 carries `os_sandbox` and `os_sandbox_reason` attributes. A configured sandbox that
 fails to start fails closed; the runner never retries without it.
 

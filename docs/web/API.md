@@ -71,7 +71,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/skills` | GET | Auth | no | `{skills}` |
 | `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
 | `/api/skills/{name}/versions/{version}` | GET | Auth | no | `{rendered,version}` |
-| `/api/skills/{name}/enable` | POST | Auth | yes | `{ok}` |
+| `/api/skills/{name}/enable` | POST | Auth | yes | tools: `{confirm:true,version:N}` → `{ok}`; missing confirmation/stale version: 409 |
 | `/api/skills/{name}/disable` | POST | Auth | yes | `{ok}` |
 | `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
@@ -158,7 +158,14 @@ first and skips malformed lines across both files.
 
 Skills include name, description, version, enabled, available, reason, triggers, allowed_tools
 and validation errors. Rendered skill content is Markdown text, not HTML. Toggle writes use
-SkillStore, without creating versions. Testing validates/coerces inputs and evaluates each
+SkillStore, without creating versions. For `kind: tool`, enabling requires the
+JSON body `{"confirm": true, "version": N}` where N is the current integer
+version. Missing/false confirmation, a missing version, or a stale version
+returns **409** with a plain `detail` reason and leaves the enabled state unchanged.
+Stored source and manifest are checked again before enabling. Enabling does
+not approve calls: every `learned_<name>` invocation still asks. Disabling
+requires no body and takes effect on the next model call. Routine enabling
+continues to accept an empty body. Testing validates/coerces inputs and evaluates each
 step with `decide()`; it never invokes a tool. Saved step outputs are represented with symbolic
 placeholders, so output-dependent args/verdicts are a preview rather than an execution guarantee.
 
