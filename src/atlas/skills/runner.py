@@ -38,9 +38,7 @@ def report_sandbox(**metadata):
     logging.getLogger('atlas').info('tool runner %s', json.dumps(metadata))
 
 
-def sandbox_command(command, cwd):
-    return command, 'off', 'OS sandbox adapter is added in R3'
-
+from .runner_sandbox import sandbox_command
 
 
 def _darwin_memory(pid):

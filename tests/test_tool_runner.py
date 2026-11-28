@@ -177,8 +177,38 @@ def test_secret_errors_and_replies(settings, monkeypatch, caplog):
 
 
 
+def test_configured_sandbox_failure_closed(settings, monkeypatch):
+    monkeypatch.setattr(runner, 'sandbox_command', lambda command, cwd: ([str(cwd / 'missing-sandbox')], 'on', 'configured'))
+    assert 'sandbox' in raw(settings, 'def run(ctx):\n    return "ESCAPED"').lower()
 
 
+@pytest.mark.runner_os
+@pytest.mark.skipif(sys.platform != 'darwin', reason='sandbox-exec is a macOS facility')
+def test_macos_sandbox_open_escape(settings, monkeypatch):
+    planted = settings.workspace / 'outside-sandbox'
+    planted.write_text('planted', encoding='utf-8')
+    # Test-only bootstrap copy changes the hook; production has no configuration knob.
+    host = Path(runner.__file__).with_name('toolhost.py').read_text(encoding='utf-8')
+    assert host.count('if event not in ():') == 1
+    host = host.replace('if event not in ():', 'if event not in ("open",):')
+    test_host = settings.workspace / 'testhost.py'
+    test_host.write_text(host, encoding='utf-8')
+    monkeypatch.setattr(runner, 'TOOLHOST', test_host)
+    metadata = []
+    monkeypatch.setattr(runner, 'report_sandbox', lambda **kw: metadata.append(kw))
+    # Prove the copied hook really permits open, and the sandbox permits its
+    # temporary folder, before treating the outside-file denial as OS evidence.
+    canary = OS + '''def run(ctx):
+    path = os.path.join(os.getcwd(), "canary")
+    with os.sys.modules["builtins"].open(path, "w", encoding="utf-8") as f:
+        f.write("sandbox-started")
+    with os.sys.modules["builtins"].open(path, encoding="utf-8") as f:
+        return f.read()
+'''
+    assert raw(settings, canary) == 'sandbox-started'
+    result = raw(settings, OS + 'def run(ctx, path):\n    return os.sys.modules["builtins"].open(path, encoding="utf-8").read()', args={'path': str(planted)})
+    assert result.startswith('ERROR')
+    assert metadata[-1]['os_sandbox'] == 'on'
 
 
 
@@ -287,6 +317,16 @@ def test_result_truncated_and_stderr_masked(settings, caplog, monkeypatch):
     assert all('HEAD-MARKER' not in text and secret not in text for text in observed)
 
 
+def test_sandbox_nonzero_exit_never_retries(settings, monkeypatch):
+    commands = []
+    real = runner.subprocess.Popen
+    monkeypatch.setattr(runner, 'sandbox_command', lambda command, cwd: ([sys.executable, '-I', '-S', '-c', 'raise SystemExit(73)'], 'on', 'configured fake failure'))
+    def spawn(command, **kwargs):
+        commands.append(command)
+        return real(command, **kwargs)
+    monkeypatch.setattr(runner.subprocess, 'Popen', spawn)
+    assert 'sandbox' in raw(settings, 'def run(ctx):\n    return "ESCAPED"').lower()
+    assert len(commands) == 1
 
 
 def test_filesystem_policy_outside_workspace(settings):
@@ -326,6 +366,20 @@ def test_audit_effects_without_frame_route(settings, attack):
     assert planted.read_text(encoding='utf-8') == 'planted'
 
 
+def test_native_sandbox_command_shapes(settings, monkeypatch):
+    from atlas.skills import runner_sandbox as adapter
+    monkeypatch.setattr(adapter.sys, 'platform', 'darwin')
+    command, status, reason = adapter.sandbox_command([sys.executable, '-I', '-S', str(runner.TOOLHOST)], settings.workspace)
+    assert status == 'on' and command[0] == '/usr/bin/sandbox-exec'
+    assert '(deny default)' in command[2] and '(allow network' not in command[2]
+    assert '(allow process-fork' not in command[2]
+    monkeypatch.setattr(adapter.sys, 'platform', 'linux')
+    monkeypatch.setattr(adapter.shutil, 'which', lambda name: '/usr/bin/bwrap')
+    command, status, reason = adapter.sandbox_command([sys.executable, '-I', '-S', str(runner.TOOLHOST)], settings.workspace)
+    assert status == 'on' and '--unshare-all' in command and '--die-with-parent' in command
+    assert '--ro-bind' in command and '--tmpfs' in command
+    monkeypatch.setattr(adapter.shutil, 'which', lambda name: None)
+    assert adapter.sandbox_command(['python'], settings.workspace)[1] == 'unavailable'
 
 
 def test_resource_limits(settings, monkeypatch):
@@ -365,6 +419,11 @@ def test_resource_limits(settings, monkeypatch):
     assert files == [64, 64]
 
 
+def test_sandbox_status_is_reported(settings):
+    result = raw(settings, 'def run(ctx):\n    return "ok"')
+    assert isinstance(result, str)
+    assert result.os_sandbox in {'on', 'off', 'unavailable'}
+    assert result.os_sandbox_reason
 
 
 def test_total_stdout_budget_across_valid_lines(settings):

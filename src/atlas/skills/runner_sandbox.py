@@ -1,0 +1,49 @@
+"""Native sandbox commands. A selected sandbox is never retried unsandboxed."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+
+def sandbox_command(command, cwd):
+    if sys.platform == 'darwin':
+        executable = Path(command[0]).resolve()
+        host = Path(command[-1]).resolve()
+        reads = {str(Path(sys.base_prefix).resolve()), str(Path(sys.prefix).resolve()), '/System/Library', '/usr/lib',
+                 '/Library/Apple/System/Library', str(executable.parent)}
+        clauses = ['(version 1)', '(deny default)', '(allow sysctl-read)',
+                   '(allow process-exec (literal ' + json.dumps(str(executable)) + '))']
+        clauses.extend('(allow file-read* (subpath ' + json.dumps(p) + '))' for p in sorted(reads))
+        clauses += ['(allow file-read* (literal ' + json.dumps(str(host)) + '))',
+                    '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).absolute())) + '))',
+                    '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).parent.parent / 'pyvenv.cfg')) + '))',
+                    '(allow file-read* file-write* (subpath ' + json.dumps(str(cwd)) + '))',
+                    '(allow file-read* file-write* (literal "/dev/null") (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/[012]$"))']
+        # sandbox-exec receives the fixed interpreter path; no process-fork or
+        # process-exec permission for shells, and no network permission at all.
+        return ['/usr/bin/sandbox-exec', '-p', '\n'.join(clauses), *command], 'on', 'macOS deny-by-default sandbox-exec'
+    if sys.platform.startswith('linux'):
+        binary = shutil.which('bwrap')
+        if binary:
+            # Mask homes and temp after the read-only system mount. /proc is
+            # private to the PID namespace; /dev supplies only standard devices.
+            args = [binary, '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/',
+                    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+            for home in ('/home', '/root'):
+                if Path(home).exists():
+                    args += ['--tmpfs', home]
+            # Recreate the actual cwd after /tmp masking (without a host bind).
+            # Python and the fixed host may themselves live below /tmp. Bind
+            # only these runtime inputs back after masking, never the workspace.
+            runtime = str(Path(command[0]).resolve())
+            host = str(Path(command[-1]).resolve())
+            for source in {str(Path(sys.base_prefix).resolve()), runtime, host}:
+                if source.startswith('/tmp/'):
+                    args += ['--ro-bind', source, source]
+            args += ['--dir', str(cwd), '--chdir', str(cwd), '--', runtime, *command[1:-1], host]
+            return args, 'on', 'Linux bubblewrap private namespaces and read-only system'
+        return command, 'unavailable', 'bubblewrap is not installed; interpreter boundary and resource limits only'
+    if os.name == 'nt':
+        return command, 'off', 'Windows Job object limits; no filesystem sandbox'
+    return command, 'unavailable', 'no native sandbox adapter for this platform'
