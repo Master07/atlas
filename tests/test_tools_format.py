@@ -28,7 +28,9 @@ def test_checker_rejects_escapes(source):
 @pytest.mark.parametrize('module', ALLOWED)
 def test_checker_allows_modules(module):
     assert check(f'import {module}\ndef run(ctx, **args):\n return "ok"') == []
-    assert check(f'from {module} import x\ndef run(ctx, count=1):\n return count') == []
+    member = dict(zip(ALLOWED, 'loads match sqrt date dataclass Optional chain partial Counter ascii_lowercase dedent Decimal mean b64encode sha256 urlencode DictReader'.split()))[module]
+    assert check(f'from {module} import {member}\ndef run(ctx, count=1):\n return count') == []
+    assert check(f'import {module}\ndef run(ctx):\n return {module}.{member}') == []
 
 
 @pytest.mark.parametrize('source', ['(' * 100_000, '-' * 100_000 + '1', '[' * 50_000 + ']' * 50_000, '-' * 60_000 + '1', '[' * 30_000 + ']' * 30_000])

@@ -1,0 +1,98 @@
+"""Offline regressions for imported-module traversal in reviewed tool code."""
+import pytest
+
+from atlas.skills.codecheck import check_code
+
+REPROS = [
+    'import dataclasses\ndef run(ctx):\n    return dataclasses.inspect.os.getcwd()',
+    'import typing\ndef run(ctx):\n    return str(typing.sys.modules)',
+    'from dataclasses import inspect\ndef run(ctx):\n    return inspect.os.getcwd()',
+    "def run(ctx):\n    return '{0.__globals__}'.format(run)",
+    'def run(ctx):\n    breakpoint()',
+]
+
+
+@pytest.mark.parametrize('source', REPROS, ids=['dataclasses-inspect', 'typing-sys', 'from-inspect', 'format-globals', 'breakpoint'])
+def test_exact_traversal_repros(source):
+    assert check_code(source)
+
+
+@pytest.mark.parametrize('body', [
+    'return re.sys', 'return json.decoder.re', "return getattr(x, 'format')",
+    'x = json; return x.decoder', 'return x.os', 'return x.socket',
+    "return getattr(x, 'sys')", "return getattr(json, 'decoder')",
+    "return '{}'.format_map(x)", 'return string.Formatter()',
+    "return getattr(x, 'format_map')", "return getattr(x, 'Formatter')",
+    'help()', 'input()', 'exit()', 'quit()',
+])
+def test_traversal_and_formatting_rejected(body):
+    assert check_code('import json, re, string\ndef run(ctx):\n    ' + body)
+
+
+@pytest.mark.parametrize('statement', [
+    'json = 1', 'del json', 'for json in []: pass',
+    'def f(json): pass', 'def f(**json): pass', 'def f(*json): pass',
+    'def f(*, json): pass', 'def f(json, /): pass', 'f = lambda json: 1',
+    '[json for json in []]', '(json := 1)', 'json += 1',
+    'with ctx as json: pass', 'try:\n pass\nexcept Exception as json:\n pass',
+    'def json(): pass', 'class json: pass', 'import re as json',
+    'from math import sqrt as json', 'match ctx:\n case {"x": json}: pass',
+])
+def test_import_bindings_cannot_be_rebound(statement):
+    assert check_code('import json\ndef run(ctx): pass\n' + statement)
+
+
+@pytest.mark.parametrize('body', ['return json', 'return f(json)', 'return [json]', 'return getattr(json, "loads")("{}") if False else json'])
+def test_module_values_cannot_escape_binding(body):
+    assert check_code('import json\ndef run(ctx):\n    ' + body)
+
+
+@pytest.mark.parametrize('source', [
+    'import urllib.parse\ndef run(ctx): return urllib.request',
+    'import urllib.parse as p\ndef run(ctx): return p.sys',
+    'from json import decoder\ndef run(ctx): pass',
+    'from json import *\ndef run(ctx): pass',
+    'import json\ndef run(ctx): return json.not_a_public_name',
+    'import json\ndef run(ctx): return getattr(json, "not_a_public_name")',
+])
+def test_module_attribute_allowlists(source):
+    assert check_code(source)
+
+
+def test_allowed_aliases_and_reflection():
+    assert check_code('import json as os\ndef run(ctx): return os.loads("{}")') == []
+    assert check_code('import urllib.parse as p\ndef run(ctx): return p.urlencode({"a": 1})') == []
+    assert check_code('import urllib.parse\ndef run(ctx): return urllib.parse.urlencode({"a": 1})') == []
+    assert check_code('from json import loads as decode\ndef run(ctx): return decode("{}")') == []
+    assert check_code('import json\ndef run(ctx): return getattr(json, "loads")("{}")') == []
+
+
+def test_decimal_spending_tool():
+    assert check_code('''import csv
+import collections
+import decimal
+def run(ctx, path):
+    rows = csv.DictReader(ctx.fs.read(path).splitlines())
+    totals = collections.defaultdict(decimal.Decimal)
+    for row in rows:
+        totals[row['category']] += decimal.Decimal(row['amount'])
+    return '\\n'.join(f'{category}: {total:.2f}' for category, total in totals.items())
+''') == []
+
+
+@pytest.mark.parametrize('source', [
+    'from string import Formatter as F\ndef run(ctx): return F()',
+    'import json\ndef run(ctx): return json._default_encoder',
+    'from json import _default_encoder\ndef run(ctx): pass',
+    'import urllib.parse\ndef run(ctx): return urllib.parse',
+    'import urllib.parse\ndef run(ctx): return getattr(urllib, "parse")',
+    'from json import loads\ndef run(ctx, loads): pass',
+])
+def test_additional_binding_and_member_escapes(source):
+    assert check_code(source)
+
+
+@pytest.mark.parametrize('module', ['os', 'sys', 'inspect', 'subprocess', 'importlib', 'builtins', 'io', 'socket', 'pathlib', 'ctypes', 'pickle', 'threading'])
+def test_forbidden_stdlib_attributes(module):
+    assert check_code(f'def run(ctx): return ctx.{module}')
+    assert check_code(f'def run(ctx): return getattr(ctx, "{module}")')

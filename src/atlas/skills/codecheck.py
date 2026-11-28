@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import ast
+import importlib
+import sys
+from functools import lru_cache
+from types import ModuleType
 import unicodedata
 
 MAX_CODE_BYTES = 64 * 1024
@@ -11,8 +15,12 @@ ALLOWED_IMPORTS = frozenset(
     "string textwrap decimal statistics base64 hashlib urllib.parse csv".split()
 )
 BANNED_NAMES = frozenset(
-    "open exec eval compile __import__ globals locals vars __builtins__".split()
+    "open exec eval compile __import__ globals locals vars __builtins__ breakpoint help input exit quit".split()
 )
+_FORMATTING = frozenset({"format", "format_map", "Formatter"})
+_FORBIDDEN_MODULE_ATTRS = sys.stdlib_module_names - {
+    name.split(".")[0] for name in ALLOWED_IMPORTS
+}
 _REFLECTION = frozenset({"getattr", "setattr", "delattr"})
 
 
@@ -26,6 +34,19 @@ def _normal(name: str) -> str:
 
 def _dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
+
+
+@lru_cache(maxsize=None)
+def _module_members(module_name: str) -> frozenset[str]:
+    """Inspect only explicitly allowed modules, without importing their members."""
+    if module_name == "urllib":
+        return frozenset({"parse"})
+    assert module_name in ALLOWED_IMPORTS
+    module = importlib.import_module(module_name)
+    return frozenset(
+        name for name, value in vars(module).items()
+        if not name.startswith("_") and not isinstance(value, ModuleType)
+    )
 
 
 def check_code(source: str) -> list[str]:
@@ -67,9 +88,69 @@ def check_code(source: str) -> list[str]:
             or len(args.defaults) >= len(positional)
         ):
             problem(run, "run must take ctx first, followed by named arguments or **args")
+    # Bindings are reserved across all scopes: shadowing one would make a
+    # syntactic module check ambiguous. No user code is imported or executed.
+    nodes = list(ast.walk(tree))
+    bindings: set[str] = set()
+    modules: dict[str, str] = {}
+
+    def bind(node: ast.AST, name: str, module: str | None = None) -> None:
+        name = _normal(name)
+        if name in bindings:
+            problem(node, f"import-bound name {name} cannot be rebound")
+        bindings.add(name)
+        if module is not None:
+            modules[name] = module
+
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module = alias.name if alias.asname else alias.name.split(".")[0]
+                bind(node, alias.asname or module, module)
+                if alias.name not in ALLOWED_IMPORTS:
+                    problem(node, f"import {alias.name} is not allowed; use ctx for access")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or node.module not in ALLOWED_IMPORTS:
+                problem(node, "import source is not allowed (relative imports are forbidden)")
+            else:
+                for alias in node.names:
+                    if alias.name not in _module_members(node.module):
+                        problem(node, f"{node.module}.{alias.name} is not an allowed module member")
+            for alias in node.names:
+                bind(node, alias.asname or alias.name)
+
+    def module_of(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return modules.get(_normal(node.id))
+        # The only permitted module-valued member is urllib.parse.
+        if (isinstance(node, ast.Attribute) and node.attr == "parse"
+                and isinstance(node.value, ast.Name)
+                and modules.get(_normal(node.value.id)) == "urllib"):
+            return "urllib.parse"
+        return None
+
+    def check_attribute(node: ast.AST, attr: str, target: ast.AST) -> None:
+        attr = _normal(attr)
+        if _dunder(attr):
+            problem(node, "dunder attributes are not allowed")
+        if attr in _FORMATTING:
+            problem(node, f"attribute {attr} is not allowed (string formatting walks attributes)")
+        if attr in _FORBIDDEN_MODULE_ATTRS:
+            problem(node, f"attribute {attr} names a forbidden standard-library module")
+        module = module_of(target)
+        if module is not None and (
+            module not in ALLOWED_IMPORTS and module != "urllib"
+            or attr not in _module_members(module)
+        ):
+            problem(node, f"{module}.{attr} is not an allowed module member")
+
     # ast.walk uses a queue, so a deep tree does not recurse in our checker.
     safe_reflection_names: set[int] = set()
-    for node in ast.walk(tree):
+    module_uses: set[int] = set()
+    for node in nodes:
+        if isinstance(node, ast.Attribute):
+            check_attribute(node, node.attr, node.value)
+            module_uses.add(id(node.value))
         if (
             isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and _normal(node.func.id) in _REFLECTION
@@ -77,24 +158,45 @@ def check_code(source: str) -> list[str]:
             attr = node.args[1] if len(node.args) > 1 else None
             if not isinstance(attr, ast.Constant) or not isinstance(attr.value, str):
                 problem(node, "attribute helpers need a literal attribute name")
-            elif _dunder(_normal(attr.value)):
-                problem(node, "dunder attributes are not allowed")
+            elif node.args:
+                target = node.args[0]
+                check_attribute(node, attr.value, target)
+                # Reflection may return a member, but never the submodule itself.
+                if module_of(target) == "urllib" and attr.value == "parse":
+                    problem(node, "module references cannot be aliased or passed as values")
+                module_uses.add(id(target))
             safe_reflection_names.add(id(node.func))
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name not in ALLOWED_IMPORTS:
-                    problem(node, f"import {alias.name} is not allowed; use ctx for access")
-        elif isinstance(node, ast.ImportFrom):
-            if node.level or node.module not in ALLOWED_IMPORTS:
-                problem(node, "import source is not allowed (relative imports are forbidden)")
-        elif isinstance(node, ast.alias):
+
+    for node in nodes:
+        rebound: list[str] = []
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            rebound.append(node.id)
+        elif isinstance(node, ast.arg):
+            rebound.append(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rebound.append(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            rebound.append(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            rebound.append(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            rebound.append(node.rest)
+        elif isinstance(node, ast.Nonlocal):
+            rebound.extend(node.names)
+        for name in rebound:
+            if _normal(name) in bindings:
+                problem(node, f"import-bound name {name} cannot be rebound")
+        if module_of(node) is not None and isinstance(node, (ast.Name, ast.Attribute)):
+            if id(node) not in module_uses:
+                problem(node, "module references cannot be aliased or passed as values")
+        if isinstance(node, ast.alias):
             # An imported builtin can otherwise be hidden behind an innocent alias.
             if _normal(node.name) in BANNED_NAMES or _dunder(_normal(node.name)):
                 problem(node, "importing builtins or dunder names is not allowed")
+            if _normal(node.name) in _FORMATTING:
+                problem(node, f"importing {node.name} is not allowed")
         elif isinstance(node, ast.Global):
             problem(node, "global statements are not allowed")
-        elif isinstance(node, ast.Attribute) and _dunder(_normal(node.attr)):
-            problem(node, "dunder attributes are not allowed")
         if isinstance(node, ast.Name):
             name = _normal(node.id)
             if name in BANNED_NAMES:
