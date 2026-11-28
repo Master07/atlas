@@ -33,12 +33,12 @@ def _folder(settings: Settings) -> Path:
 
 
 def is_local(base_url: str | None) -> bool:
-    host = (urlsplit(base_url or "").hostname or "").lower()
-    if host in _LOCAL_HOSTS or host.endswith(".localhost"):
-        return True
     try:
+        host = (urlsplit(base_url or "").hostname or "").lower()
+        if host in _LOCAL_HOSTS or host.endswith(".localhost"):
+            return True
         return ipaddress.ip_address(host).is_loopback
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
@@ -54,10 +54,10 @@ def _append(settings: Settings, row: dict) -> None:
 
 def record(settings: Settings, client: Any, response: Any, *, source: str, session_id: str | None = None) -> None:
     """Record one model call's token counts. Never raises: usage must not break a chat."""
-    counts = getattr(response, "usage", None)
-    if counts is None or not settings.usage.enabled:
-        return
     try:
+        counts = getattr(response, "usage", None)
+        if counts is None or not settings.usage.enabled:
+            return
         _append(settings, {
             "ts": time.time(),
             "source": source,

@@ -330,3 +330,27 @@ def test_summary_sorts_models_by_all_tokens_including_cached(tmp_path):
     result = usage.summary(settings, days=1)
     assert [row["session_id"] for row in result["sessions"]] == ["cached", "uncached"]
     assert [row["model"] for row in result["models"]] == ["cached-model", "uncached-model"]
+
+
+def test_record_with_invalid_settings_writes_nothing(tmp_path, monkeypatch):
+    appended = []
+    monkeypatch.setattr(usage, "_append", lambda *args, **kwargs: appended.append(args))
+    monkeypatch.chdir(tmp_path)
+    usage.record(None, _Client(), LLMResponse(text="", usage=Usage(1, 2, 3)), source="chat")
+    assert appended == []
+    assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def test_record_with_broken_usage_property_writes_nothing(tmp_path, monkeypatch):
+    class BrokenResponse:
+        @property
+        def usage(self):
+            raise ValueError("malformed response")
+
+    settings = _settings(tmp_path)
+    usage.record(settings, _Client(), BrokenResponse(), source="chat")
+    assert not list((settings.state_dir / "usage").glob("*.jsonl"))
+
+
+def test_is_local_malformed_url_returns_false():
+    assert usage.is_local("http://[::1") is False
