@@ -36,12 +36,31 @@ Last updated 2026-11-29.
   (loopback). A model served from another machine on your network counts as remote.
 
 ## Browser and web
-- **`browser_allowlist` empty means any site.** When the list is set, it's checked before `browser_open` and on
-  the final address after loading. By then, a redirect or form post has already reached the other site. Fixed
-  properly by P4e's request interception (`docs/handoff/P4_PLAN.md`).
-- **The browser has none of your logins** (a hidden, empty Chromium). That's by design until P4e.
+- **`web_fetch`'s `browser_allowlist` empty means any site.** `web_fetch` asks every time, and the list is checked
+  before the request. Atlas's own browser uses site grants instead (below).
 - **PDFs come back as raw bytes from `web_fetch`.** Proposed fix: text extraction (`docs/ENHANCEMENTS.md`).
 - **Search scrapes DuckDuckGo's HTML page,** which can change without notice.
+
+## Atlas's own browser (P4e)
+- **Downloads are refused** for now. A download would need its own always-ask card and a place to save.
+- **Sign-in links sent by email open in your everyday browser,** not Atlas's. Copy the link into Atlas's window
+  while you've taken over.
+- **One tab, shared.** Cockpit sessions take turns in Atlas's one tab. Two conversations using the browser at once
+  will see each other's pages.
+- **Telegram approvals show the card as text,** without the screenshot (the path is in the text).
+- **"Never type" fields are recognised from the page's own hints** (type, `autocomplete`, name, label and
+  placeholder). A secret field with no hints at all would be treated as ordinary, but the card still shows
+  exactly what Atlas will type, and where, before it types.
+- **Other sites' embeds load** (third-party frames inside a page you allowed); Atlas reads and acts only on the
+  page itself.
+- **A Python one-liner naming the browser folder asks rather than being refused,** the same as one naming
+  `~/.ssh`: the shell scanner can't fully read scripts inside a command. The card shows the path. Closing this is
+  the OS-sandbox follow-up for `shell_run`.
+- **Long pages are cut** at 12,000 characters of snapshot.
+- **Not run on Windows or Linux desktops yet.** It's built on Playwright's Chromium, which runs on all three, but
+  only macOS has been tested.
+- **Installed desktop apps aren't driven.** Web apps (such as lovable.dev) work in Atlas's browser. Native apps
+  need macOS's Accessibility permission and are planned separately (P4f).
 
 ## Cockpit
 - **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.

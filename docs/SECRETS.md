@@ -42,6 +42,19 @@ neither leaks, and what isn't covered.
      caps the text at 300 characters. Error text is shown in full only for HTTP 400; other statuses get fixed
      advice.
 
+## Atlas's own browser (P4e)
+
+- **Your sign-ins stay in the profile.** Atlas's browser keeps its cookies in `state/browser/profile`. The whole
+  `state/browser` folder is on the deny list (`Settings.deny_roots`), so `fs_*`, `shell_run` and Atlas's own tools
+  can't read it. Before P4e, a shell command reading a file in the state folder only asked. Cookies never appear in
+  a tool result or reach the model.
+- **What you type into secret fields is hidden.** The accessibility snapshot Atlas reads shows what's in every
+  field. The values of password, one-time-code, card and bank fields are replaced with "(hidden)" before the
+  snapshot leaves the browser engine, using the same rules that stop Atlas typing into them.
+- **Atlas never types into those fields,** and the card shows exactly what it will type anywhere else.
+- **Screenshots** for cards are kept in `state/browser/shots` for a day and served only by their own random names,
+  behind the cockpit login.
+
 ## Unexpected errors
 
 The user sees only "Something failed in Atlas (error id 1a2b3c4d). The details are in the log." The details go to

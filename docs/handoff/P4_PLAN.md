@@ -215,6 +215,9 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
 
 # P4e outline: Atlas works in your browser
 
+> **Status (2026-11-29):** E1–E5 built on `feat/p4e-browser` (brief: `docs/handoff/P4E_PROMPT.md`; user docs:
+> `docs/browser/REAL_BROWSER.md`). Decisions taken: Atlas's own profile, and grants per site.
+
 ## Today
 The `browser_*` tools (`src/atlas/tools/browser.py`) drive a **hidden, empty** Chromium. Each call asks, and the
 page text counts as untrusted. Two limits matter for everyday use:
