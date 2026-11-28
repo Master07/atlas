@@ -161,6 +161,13 @@ class WebConfig(BaseModel):
     max_runners: int = 4
 
 
+class BrowserConfig(BaseModel):
+    """Atlas's own browser (P4e). Its profile, grants and screenshots live in ``state/browser``."""
+    headless: bool = False  # True hides the window (tests); you're meant to watch it work
+    launch_args: list[str] = Field(default_factory=list)  # extra Chromium switches (tests map fake hosts)
+    action_timeout_seconds: int = 30
+
+
 class ModelPrice(BaseModel):
     """US dollars per million tokens."""
     input: float = Field(ge=0)
@@ -202,6 +209,7 @@ class Settings(BaseModel):
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     web: WebConfig = Field(default_factory=WebConfig)
+    browser: BrowserConfig = Field(default_factory=BrowserConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     usage: UsageConfig = Field(default_factory=UsageConfig)
     approval_timeout: float = 300.0

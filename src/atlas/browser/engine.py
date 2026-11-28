@@ -1,0 +1,340 @@
+"""Atlas's own browser: one visible Chromium profile, driven from one dedicated thread.
+
+Why a thread with its own event loop: Playwright's objects belong to the thread that made
+them, cockpit sessions run on several threads, and paused requests must be answered even
+while Atlas is idle (you clicking in the window). So every operation is submitted to this
+thread's asyncio loop, and tools wait for the result.
+
+The guard (probed on macOS, Playwright 1.64; see docs/handoff/P4E_PROMPT.md):
+- CDP ``Fetch`` on Atlas's tab pauses every document request, **each redirect hop included**.
+  A main-frame request to a site without a grant fails there, before it is sent. Sub-frame
+  documents (third-party embeds) and other requests (a granted site's own scripts) pass.
+- Pop-ups and new tabs get their own CDP session too late, so a context route aborts any
+  navigation that doesn't belong to Atlas's tab, and the extra page is closed.
+- While you've taken over, nothing is blocked: grants limit Atlas, not you.
+"""
+from __future__ import annotations
+
+import asyncio
+import atexit
+import threading
+
+from pathlib import Path
+from typing import Any, Callable
+
+from .sites import READ, SiteGrants
+
+SNAPSHOT_LIMIT = 12_000
+
+
+class BrowserUnavailable(RuntimeError):
+    """Atlas's browser couldn't start or was closed; the message is plain English."""
+
+
+class BrowserEngine:
+    def __init__(self, state_dir: Path, *, headless: bool = False, launch_args: list[str] | None = None,
+                 timeout_seconds: int = 30) -> None:
+        self.folder = Path(state_dir) / "browser"
+        self.grants = SiteGrants(state_dir)
+        self.headless = headless
+        self.launch_args = list(launch_args or [])
+        self.timeout = timeout_seconds
+        self.taken_over = False
+        self.blocked: list[str] = []  # addresses stopped since the last tool call
+        self.on_state: Callable[[dict], None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._pw = None
+        self._ctx = None
+        self._page = None
+        self._closing = False
+        self._closed_by_user = False
+        self._run_stop: threading.Event | None = None
+        self._op = threading.Lock()  # sessions share one tab: operations take turns
+
+    # --- the thread -----------------------------------------------------------------------------------
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+
+                def run() -> None:
+                    asyncio.set_event_loop(loop)
+                    loop.call_soon(ready.set)
+                    loop.run_forever()
+
+                self._thread = threading.Thread(target=run, name="atlas-browser", daemon=True)
+                self._thread.start()
+                ready.wait(10)
+                self._loop = loop
+            return self._loop
+
+    def _call(self, coro_fn, *args, timeout: float | None = None) -> Any:
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(coro_fn(*args), loop)
+        return future.result(timeout or self.timeout + 15)
+
+    # --- starting and stopping ------------------------------------------------------------------------
+
+    async def _ensure_page(self):
+        if self._page is not None and not self._page.is_closed():
+            return self._page
+        if self._ctx is not None and self._closed_by_user:
+            await self._teardown()  # you closed Atlas's tab or window: start a fresh one
+        if self._ctx is None:
+            from playwright.async_api import async_playwright
+
+            self.folder.mkdir(parents=True, exist_ok=True)
+            try:
+                self._pw = await async_playwright().start()
+                self._ctx = await self._pw.chromium.launch_persistent_context(
+                    str(self.folder / "profile"),
+                    headless=self.headless,
+                    service_workers="block",
+                    accept_downloads=False,
+                    no_viewport=not self.headless,
+                    viewport={"width": 1280, "height": 800} if self.headless else None,
+                    args=self.launch_args,
+                )
+            except Exception as exc:  # noqa: BLE001
+                await self._teardown()
+                raise BrowserUnavailable(
+                    "Atlas's browser couldn't start. Install it with: uv run playwright install chromium") from exc
+            self._ctx.on("page", lambda page: asyncio.ensure_future(self._new_page(page)))
+            self._ctx.on("close", lambda _ctx: self._lost("closed"))
+            await self._ctx.route("**/*", self._route)
+        pages = [p for p in self._ctx.pages if not p.is_closed()]
+        page = pages[0] if pages else await self._ctx.new_page()
+        for extra in pages[1:]:
+            await extra.close()
+        page.set_default_timeout(self.timeout * 1000)
+        try:
+            await self._guard(page)
+        except Exception:  # noqa: BLE001 - the tab went away under us: one fresh start
+            await self._teardown()
+            return await self._ensure_page()
+        page.on("close", lambda _page: self._lost("tab closed"))
+        self._page = page
+        self._closed_by_user = False
+        self._emit_state()
+        return page
+
+    def _lost(self, why: str) -> None:
+        """You closed Atlas's tab or window: Atlas's run stops, and the next use opens a fresh window."""
+        if self._closing:
+            return
+        self._closed_by_user = True
+        self._page = None
+        if self._run_stop is not None:
+            self._run_stop.set()
+        self._emit_state()
+
+    async def _teardown(self) -> None:
+        self._closing = True
+        try:
+            if self._ctx is not None:
+                await self._ctx.close()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        try:
+            if self._pw is not None:
+                await self._pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._ctx = self._pw = self._page = None
+        self._closing = False
+
+    def close(self) -> None:
+        """Close the window (from the cockpit, or when Atlas exits)."""
+        if self._loop is None:
+            return
+        try:
+            self._call(self._teardown, timeout=20)
+        except Exception:  # noqa: BLE001
+            pass
+        self.taken_over = False
+        self._emit_state()
+
+    # --- the guard ------------------------------------------------------------------------------------
+
+    async def _guard(self, page) -> None:
+        cdp = await self._ctx.new_cdp_session(page)
+        tree = await cdp.send("Page.getFrameTree")
+        main_frame = tree["frameTree"]["frame"]["id"]
+
+        def paused(event: dict) -> None:
+            asyncio.ensure_future(self._decide(cdp, event, main_frame))
+
+        cdp.on("Fetch.requestPaused", paused)
+        await cdp.send("Fetch.enable", {"patterns": [
+            {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]})
+
+    def navigation_allowed(self, url: str) -> bool:
+        """Whether Atlas's tab may load this address as its page."""
+        if self.taken_over:
+            return True
+        if url == "about:blank":
+            return True
+        return self.grants.allows(url, READ)
+
+    async def _decide(self, cdp, event: dict, main_frame: str) -> None:
+        request_id = event["requestId"]
+        try:
+            url = event["request"]["url"]
+            if event.get("frameId") != main_frame or self.navigation_allowed(url):
+                await cdp.send("Fetch.continueRequest", {"requestId": request_id})
+                return
+            self.blocked.append(url)
+            # "Aborted" cancels the navigation and keeps the current page, with no error page
+            # for Atlas to get stuck on. The request never leaves either way.
+            await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+        except Exception:  # noqa: BLE001 - fail closed: a request we can't judge doesn't go out
+            try:
+                await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _route(self, route, request) -> None:
+        if not request.is_navigation_request() or self.taken_over:
+            await route.continue_()
+            return
+        try:
+            mine = request.frame.page == self._page
+        except Exception:  # noqa: BLE001 - a pop-up's first request comes before its frame exists
+            mine = False
+        if mine:
+            await route.continue_()  # Atlas's own tab: the CDP guard checks every hop
+            return
+        self.blocked.append(request.url)
+        await route.abort("aborted")
+
+    async def _new_page(self, page) -> None:
+        if self.taken_over or page == self._page:
+            return
+        if page.url and page.url != "about:blank":
+            self.blocked.append(page.url)
+        try:
+            await page.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --- what the tools use ---------------------------------------------------------------------------
+
+    def set_run_stop(self, stop: threading.Event | None) -> None:
+        """The current run's stop signal: closing Atlas's window stops that run."""
+        self._run_stop = stop
+
+    def take_blocked(self) -> list[str]:
+        blocked, self.blocked = self.blocked, []
+        return blocked
+
+    def _check_usable(self) -> None:
+        if self.taken_over:
+            raise BrowserUnavailable("You're using Atlas's browser. Hand it back in the cockpit, then ask again.")
+
+    async def _open(self, url: str) -> dict:
+        page = await self._ensure_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded")
+        except Exception as exc:  # noqa: BLE001 - a blocked or failed navigation
+            if not self.blocked:
+                raise BrowserUnavailable(f"The page didn't open ({type(exc).__name__}).") from exc
+        return await self._describe(page)
+
+    async def _describe(self, page) -> dict:
+        try:
+            snapshot = await page.locator("body").aria_snapshot(mode="ai")
+        except Exception:  # noqa: BLE001 - an empty or still-loading page
+            snapshot = ""
+        if len(snapshot) > SNAPSHOT_LIMIT:
+            snapshot = snapshot[:SNAPSHOT_LIMIT] + "\n…[the rest of the page was cut]"
+        title = ""
+        try:
+            title = await page.title()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"title": title, "url": page.url, "snapshot": snapshot}
+
+    async def _read(self) -> dict:
+        page = await self._ensure_page()
+        return await self._describe(page)
+
+    def open(self, url: str) -> dict:
+        from urllib.parse import urlsplit
+
+        if urlsplit(url).scheme.lower() not in ("http", "https"):
+            # Not a network request, so the guard wouldn't see it: refused here (the policy refuses it too).
+            raise BrowserUnavailable("Atlas's browser opens web pages only (http or https).")
+        with self._op:
+            self._check_usable()
+            result = self._call(self._open, url)
+            result["blocked"] = self.take_blocked()
+        self._emit_state()
+        return result
+
+    def read(self) -> dict:
+        with self._op:
+            self._check_usable()
+            result = self._call(self._read)
+            result["blocked"] = self.take_blocked()
+        if not self.navigation_allowed(result["url"]):
+            raise BrowserUnavailable("The page in Atlas's browser isn't on a site you allowed.")
+        return result
+
+    def current_url(self) -> str | None:
+        page = self._page
+        return None if page is None or page.is_closed() else page.url
+
+    # --- you, in control ------------------------------------------------------------------------------
+
+    def take_over(self) -> None:
+        self.taken_over = True
+        self._emit_state()
+
+    def hand_back(self) -> None:
+        self.taken_over = False
+        self._emit_state()
+
+    def state(self) -> dict:
+        page = self._page
+        is_open = page is not None and not page.is_closed()
+        return {"open": is_open, "taken_over": self.taken_over, "url": page.url if is_open else None,
+                "closed_by_you": self._closed_by_user}
+
+    def _emit_state(self) -> None:
+        if self.on_state is not None:
+            try:
+                self.on_state(self.state())
+            except Exception:  # noqa: BLE001
+                pass
+
+
+_engines: dict[Path, BrowserEngine] = {}
+_engines_lock = threading.Lock()
+
+
+def engine_for(settings) -> BrowserEngine:
+    """The one browser for this state folder (one profile can't be opened twice)."""
+    key = Path(settings.state_dir).resolve()
+    with _engines_lock:
+        engine = _engines.get(key)
+        if engine is None:
+            engine = BrowserEngine(settings.state_dir, headless=settings.browser.headless,
+                                   launch_args=settings.browser.launch_args,
+                                   timeout_seconds=settings.browser.action_timeout_seconds)
+            _engines[key] = engine
+        return engine
+
+
+def close_all() -> None:
+    with _engines_lock:
+        engines = list(_engines.values())
+        _engines.clear()
+    for engine in engines:
+        engine.close()
+
+
+atexit.register(close_all)
