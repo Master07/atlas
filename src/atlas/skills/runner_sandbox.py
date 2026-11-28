@@ -11,15 +11,26 @@ def sandbox_command(command, cwd):
         executable = Path(command[0]).resolve()
         host = Path(command[-1]).resolve()
         reads = {str(Path(sys.base_prefix).resolve()), str(Path(sys.prefix).resolve()), '/System/Library', '/usr/lib',
-                 '/Library/Apple/System/Library', str(executable.parent)}
-        clauses = ['(version 1)', '(deny default)', '(allow sysctl-read)',
+                 '/Library/Apple/System/Library', '/private/var/db/dyld', str(executable.parent)}
+        real_cwd = Path(os.path.realpath(cwd))
+        # Python resolves its own location at startup, which reads each parent
+        # folder of the interpreter, the venv and its cwd. Allow those folders
+        # themselves (literal), never what's inside them, plus metadata lookups.
+        # Side effect, recorded as a known limit: names in those folders can be
+        # listed at the OS level; the audit hook still refuses os.listdir.
+        parents = set()
+        for anchor in (executable, Path(os.path.realpath(sys.base_prefix)), Path(os.path.realpath(sys.prefix)),
+                       host, real_cwd):
+            parents.update(str(x) for x in anchor.parents)
+        clauses = ['(version 1)', '(deny default)', '(allow sysctl-read)', '(allow file-read-metadata)',
                    '(allow process-exec (literal ' + json.dumps(str(executable)) + '))']
         clauses.extend('(allow file-read* (subpath ' + json.dumps(p) + '))' for p in sorted(reads))
         clauses += ['(allow file-read* (literal ' + json.dumps(str(host)) + '))',
                     '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).absolute())) + '))',
                     '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).parent.parent / 'pyvenv.cfg')) + '))',
-                    '(allow file-read* file-write* (subpath ' + json.dumps(str(cwd)) + '))',
+                    '(allow file-read* file-write* (subpath ' + json.dumps(str(real_cwd)) + '))',
                     '(allow file-read* file-write* (literal "/dev/null") (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/[012]$"))']
+        clauses.extend('(allow file-read* (literal ' + json.dumps(p) + '))' for p in sorted(parents))
         # sandbox-exec receives the fixed interpreter path; no process-fork or
         # process-exec permission for shells, and no network permission at all.
         return ['/usr/bin/sandbox-exec', '-p', '\n'.join(clauses), *command], 'on', 'macOS deny-by-default sandbox-exec'
