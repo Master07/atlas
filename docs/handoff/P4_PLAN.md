@@ -51,7 +51,8 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
 ```
 <workspace>/skills/hue/
   SKILL.md        # front matter declares  kind: tool  and the input schema; the body says when to use it
-  manifest.toml   # [permissions] hosts = ["192.168.1.20"]  programs = []  paths = []  (all default empty)
+  manifest.toml   # [permissions] hosts = ["192.168.1.20"]  programs = []  read_paths = []  write_paths = []
+                  # (all default empty)
   tool.py         # def run(ctx, **args) -> str
 <workspace>/skills/.history/hue/v1/{SKILL.md,manifest.toml,tool.py}   # every version kept
 ```
@@ -66,7 +67,8 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
   - `ctx.log(text)`.
 
   Every `ctx` call goes through `decide()` exactly as a model tool call would, **plus** the manifest as an
-  additional allowlist. A call must pass **both**: hosts for `http`, paths for `fs`, programs for `shell`. Empty
+  additional allowlist. A call must pass **both**: hosts for `http`, `read_paths` for `fs.read`/`fs.list`, `write_paths` for
+  `fs.write` (a write path is not readable unless also listed in `read_paths`), programs for `shell`. Empty
   lists mean no access of that kind. Paths resolve against the workspace, like the fs tools.
 - **Run the tool out of process:**
   - start it in a child Python with `-I` (isolated mode), a minimal environment (**no API keys**, no
@@ -78,7 +80,7 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
 - **Static checks when a tool is saved and when it's loaded,** by walking the AST:
   - **An allowlist of imports**, not a denylist: the standard library's pure modules (`json`, `re`, `math`,
     `datetime`, `dataclasses`, `typing`, `itertools`, `functools`, `collections`, `string`, `textwrap`,
-    `decimal`, `statistics`, `base64`, `hashlib`, `urllib.parse`) and nothing else, **not even `httpx`**: network
+    `decimal`, `statistics`, `base64`, `hashlib`, `urllib.parse`, `csv`) and nothing else, **not even `httpx`**: network
     access goes through `ctx.http`.
   - **Rejected:**
     - `open`, `exec`, `eval`, `compile`, `__import__`, `globals`, `locals`, `vars`, `getattr`/`setattr` with a
@@ -142,7 +144,8 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
     folder is empty);
   - a `ctx.http` call to a host outside the manifest is denied;
   - a host in the manifest still goes through `decide()` (browser allowlist, taint);
-  - `ctx.fs` outside the manifest paths, or outside the allowed roots, is denied;
+  - `ctx.fs` outside the manifest paths, or outside the allowed roots, is denied; a read of a path listed only
+    in `write_paths` is denied, and a write to a path listed only in `read_paths` is denied;
   - `ctx.shell` with a program not in the manifest is denied;
   - the timeout kills a runaway tool;
   - a huge output is truncated.
