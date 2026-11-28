@@ -344,6 +344,8 @@ function Cockpit({
               const shell = t?.tool === 'shell_run';
               return <div key={e.id} class="tool-call">
                 {t && <ToolChip tool={t} />}
+                {callApprovals(String(e.data.call_id))}
+                {/* After its approval, in the order things happened, so it stays near the bottom. */}
                 {t && running && t.ok === undefined && (shell || out) && <LivePane
                   command={shell ? String(t.args.command ?? '') : undefined}
                   output={out}
@@ -351,7 +353,6 @@ function Cockpit({
                   stopping={stopButton}
                   onStop={() => stop(sid)}
                 />}
-                {callApprovals(String(e.data.call_id))}
               </div>;
             }
             if (e.kind === 'skill_start' || e.kind === 'skill_end') {
