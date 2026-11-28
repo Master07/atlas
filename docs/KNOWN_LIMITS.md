@@ -72,9 +72,50 @@ Last updated 2026-11-29.
 - **Installed desktop apps aren't driven.** Web apps (such as lovable.dev) work in Atlas's browser. Native apps
   need macOS's Accessibility permission and are planned separately (P4f).
 
+## macOS permissions and desktop apps (from the Lovable conversation, 2026-11-29)
+- **Driving a desktop app still needs Accessibility** for the app Atlas runs under, and that grant covers
+  everything started from that app. Atlas has no desktop-control tool of its own: keystrokes go through
+  `osascript` in `shell_run`. Web apps such as Lovable (its desktop app wraps the website) now go through Atlas's
+  own browser (P4e) on sites you grant. Closes for native apps when: P4f (a small helper app holding the
+  permission) is built.
+- **Finding the app Atlas runs under** uses an undocumented macOS call (the process macOS holds responsible),
+  with the parent-process chain as a fallback. Checked live on macOS 27.0.1 for Atlas under ChatGPT's Codex and
+  for a shell under Claude Code. The Claude app's terminal panel (Claude → Claude Helper → zsh → uv → python) is
+  covered by a test built from `ps` output, not by a live run. Closes when: a cockpit started from that panel
+  names Claude.
+- **The permission checks only reported "off" here.** Accessibility and Screen Recording status come from
+  `AXIsProcessTrusted` and `CGPreflightScreenCaptureAccess`. Nothing was switched on during testing, so the "on"
+  answer is unverified. The system prompt records the status when a conversation starts; a later change shows up
+  only in tool results.
+- **The Settings links for macOS 13 and later** were checked against the anchors in
+  `SecurityPrivacyExtension.appex` on macOS 27.0.1. None was opened during testing, because that opens System
+  Settings on your screen. macOS 13 to 26 haven't been checked at all. Closes when: each link is opened once
+  on a real Mac.
+- **Screen text is fast-mode text recognition.** It can misread a lone character (a 0 as an O) and missed a row
+  at the image edge in a test. The accurate mode took 20 to 46 s to load on macOS 27 and then often failed
+  (`CRImageReaderError` 1, and a neural-engine error from a compiled Swift probe). Alternatives tried or ruled
+  out: JavaScript for Automation (crashed in Vision), a compiled Swift helper (needs the Xcode tools; 65 s to
+  build; same accurate-mode failure), and Shortcuts' Extract Text (needs a shortcut you make yourself).
+- **Screen text goes to the model,** like any tool result. Only Atlas's own secrets are masked, so anything
+  private on screen is sent. The screenshot approval card says so.
+- **The teach flow is enforced only on its first turn.** A "Teach me a skill:" message can't save a skill or a
+  tool on that turn. "Do it once together, then save the steps that worked" is a system-prompt rule after that,
+  not a gate. Recording takes every successful tool call in the conversation, including exploratory ones; you
+  review them on the card. Saving after the demonstration needs your own words ("save it as a skill"): the
+  routine's tools read untrusted text, so the provenance gate refuses a plain "yes". Atlas is told to ask for
+  those words.
+- **When no app is found** (over SSH, or the Telegram bot under launchd), Atlas says it couldn't tell, and that a
+  background service is checked as the Atlas program itself. It doesn't name that program. Closes when: the
+  program's path is reported for background services.
+- **The approval card's Screen Recording label** doesn't follow the macOS version (macOS 15 and later say
+  "Screen & System Audio Recording"). Atlas's own messages do.
+
 ## Cockpit
 - **Restarting `atlas web` straight after stopping it can say the port is in use** for up to about 30 seconds on
   macOS, while old connections close. Wait, or use `--port`.
+- **Generic approval cards show the raw request** ("Allow screen_capture(path=…)? (requires confirmation)") under
+  the plain title. It's the same for every built-in tool without its own card. Closes when: approval questions
+  are written in plain English for each tool.
 - **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
