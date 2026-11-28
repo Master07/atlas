@@ -150,6 +150,23 @@ Each entry: what happened, the lesson, and how to apply it next time.
   test that goes through the **whole real path**, from proposal check to runner to effect. Run a real demo of the
   feature before calling it done: it is cheap, and it finds what the tests were designed not to look at.
 
+### 1.14 When the lead builds, the review is the only independent check
+- **What happened:** in P4b the user asked the lead to build instead of the usual builder. The builder was
+  already three items in; the lead stopped it, kept its patches aside unread, and started from the brief's commit.
+  Building it itself, the lead hit what a builder would have hit: a test that passed for the wrong reason, a
+  leftover process, a gap the brief missed (§4.3).
+- **Apply:** a lead who builds keeps the same rules as any builder: a failing test first, one commit per item,
+  the full gate. The review by a different model is then the only independent check, so tell the reviewer that.
+  A stopped builder's partial work is kept as a patch, not quietly mixed in.
+
+### 1.15 A demo finds what the tests were written around
+- **What happened:** 122 frontend tests and two browser tests passed, and the P4b demo still found two problems
+  in a minute: the live output pane sat above a long approval card, out of view on a small window, and a command
+  the user stopped was labelled "Error". The tests had checked the pane's content, not where it landed, and
+  checked the stopped reply, not the card's badge.
+- **Apply:** demo every user-facing change at a small window size, and look at every label the new state can
+  show, before review (§1.13).
+
 ---
 
 ## 2. Security engineering
@@ -259,6 +276,14 @@ Each entry: what happened, the lesson, and how to apply it next time.
   and keep a real-process sweep that plants every known format and searches every output for any 8-character
   window of it.
 
+### 2.3a A failing-first test must clean up even when it fails early
+- **What happened:** P4b's process tests were run against the old code first, as §2.3 says. One of them started
+  a child that ignores SIGTERM and loops forever; on the old code the test failed before the line that read the
+  child's pid, so its cleanup had nothing to kill. The loop ran for 20 minutes until the lead found it.
+- **Apply:** a test that starts processes records what it started before any assertion, and its `finally`
+  cleans up from that record (or from the pid file) whatever happened. After a failing-first run, check for
+  leftovers by exact command line.
+
 ### 2.4 Test for speed on adversarial input
 - **What happened:**
   - several sanitizer regexes were quadratic: up to 6.7 s on 200 KB;
@@ -359,6 +384,25 @@ Each entry: what happened, the lesson, and how to apply it next time.
   because file tools resolved paths against the process's working directory.
 - **Apply:** resolve every relative path once, against the configured workspace, before the policy check and
   before execution. Turn "include the current folder" off for non-CLI surfaces.
+
+### 4.3 A new kind of result must be taught to everything that reads results
+- **What happened:** P4b added `STOPPED` results. The agent's "was this ok" check got it, but the skill runner
+  classifies step results with its own prefix list, and would have counted a stopped step as a success and gone
+  on to the next step. The brief hadn't mentioned skills; reading the code for every place that classifies a
+  result found it.
+- **Apply:** when adding an outcome, grep for every place that classifies results (`startswith("ERROR"`, the
+  declined and denied prefixes) and decide for each one. Also make the central path refuse new work once the
+  outcome is final (here, no tool starts after Stop).
+
+### 4.4 Giving commands their own process group changes how Atlas shuts down
+- **What happened:** to stop a command with everything it started, P4b runs each command in its own process
+  group. That fixed a real bug (a timeout killed only the shell; its children lived on and held the pipe for
+  5 s). But a Ctrl-C on Atlas's terminal, or closing it, used to reach running commands through the shared
+  group, and no longer did: they would have outlived Atlas, with nothing left to enforce their time limit.
+- **Apply:** when you move children out of the parent's process group or session, take over everything the
+  terminal used to do for them: stop them at exit, treat a hangup like Ctrl-C (unless hangups are ignored, as
+  with `nohup`), and record what still can't be covered (`kill -9`). On macOS, `killpg` raises `PermissionError`
+  when the group's only member is an exited, unreaped leader: reap first, then signal.
 
 ---
 
