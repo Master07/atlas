@@ -131,3 +131,23 @@ FRAME_ESCAPES = [
 @pytest.mark.parametrize("source", FRAME_ESCAPES)
 def test_frame_code_and_traceback_introspection_is_rejected(source):
     assert check_code(source)
+
+
+# Every ctx API a tool is meant to use must pass the checker. ctx.http was rejected because "http" is on the
+# dangerous-module attribute list (found in the lead's demo: no tool could use the network).
+@pytest.mark.parametrize("call", [
+    'ctx.http.get("http://127.0.0.1:1/x")', 'ctx.http.post("http://127.0.0.1:1/x", "data")',
+    'ctx.fs.read("a")', 'ctx.fs.list("a")', 'ctx.fs.write("a", "b")', 'ctx.shell.run(["ls"])', 'ctx.log("x")',
+])
+def test_every_ctx_api_passes_the_checker(call):
+    assert check_code(f"def run(ctx):\n    return str({call})\n") == []
+
+
+@pytest.mark.parametrize("source", [
+    "def run(ctx, x):\n    return x.http\n",
+    "def run(ctx):\n    c = ctx\n    return c.http.__class__\n",
+    "def run(ctx):\n    return ctx.http.__dict__\n",
+    "def run(ctx):\n    return ctx.os\n",
+])
+def test_the_ctx_exemption_is_exact(source):
+    assert check_code(source)

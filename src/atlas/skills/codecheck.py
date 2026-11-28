@@ -30,6 +30,9 @@ _FORBIDDEN_MODULE_ATTRS = frozenset(
     "faulthandler weakref atexit".split()
 ) - {name.split(".")[0] for name in ALLOWED_IMPORTS} - {"urllib"}
 _REFLECTION = frozenset({"getattr", "setattr", "delattr"})
+# The ctx interface a tool is meant to use. ctx.http shares its name with a dangerous module, so the
+# dangerous-module attribute rule exempts exactly these attributes on the name `ctx` itself (not on aliases).
+_CTX_API = frozenset({"http", "fs", "shell", "log"})
 # Frame, code, traceback, generator and coroutine internals: frames expose
 # f_builtins and f_globals, which reach every builtin (open, __import__).
 _INTROSPECTION_PREFIXES = ("gi_", "cr_", "ag_", "f_", "tb_", "co_")
@@ -150,7 +153,8 @@ def check_code(source: str) -> list[str]:
             problem(node, f"attribute {attr} is not allowed")
         if attr in _FORMATTING:
             problem(node, f"attribute {attr} is not allowed (string formatting walks attributes)")
-        if attr in _FORBIDDEN_MODULE_ATTRS:
+        on_ctx = isinstance(target, ast.Name) and _normal(target.id) == "ctx" and attr in _CTX_API
+        if attr in _FORBIDDEN_MODULE_ATTRS and not on_ctx:
             problem(node, f"attribute {attr} names a forbidden standard-library module")
         module = module_of(target)
         if module is not None and (

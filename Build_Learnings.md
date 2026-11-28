@@ -108,6 +108,15 @@ Each entry: what happened, the lesson, and how to apply it next time.
   values in arguments, code) is always shown verbatim. Say so in the brief whenever you give a wording rule, and
   test that a value containing the rewritten pattern survives unchanged.
 
+### 1.13 Test every capability's happy path through the real gate
+- **What happened:** after four review rounds and 3,500 passing tests, the lead's own demo found that **no tool
+  could use the network**: the checker rejected `ctx.http`, because "http" was on the dangerous-module list the
+  lead had written in F3. Every security test bypassed the checker on purpose (the runner is the boundary), and
+  the browser tests used only files, so nothing ever sent a network tool through the real checker.
+- **Apply:** for every capability a feature offers (here `ctx.http`, `ctx.fs`, `ctx.shell`, `ctx.log`), keep one
+  test that goes through the **whole real path**, from proposal check to runner to effect. Run a real demo of the
+  feature before calling it done: it is cheap, and it finds what the tests were designed not to look at.
+
 ---
 
 ## 2. Security engineering
