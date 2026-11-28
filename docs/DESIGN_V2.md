@@ -242,18 +242,34 @@ After any non-skill tool in a turn, saving a skill needs one of save/learn/teach
    `atlas teach`. Nothing is saved without the human approving that preview.
 
 ### 2.5 Level-3 tools (generated code)
+Built in P4a (2026-11-28). The full reference, including limits, platforms and the known limits, is
+`docs/skills/LEVEL3.md`.
 
 ```
-skills/hue/
-  SKILL.md
-  manifest.toml   # [permissions] hosts=["192.168.1.20"] programs=[] paths=[] risk="confirm"
-  tool.py         # def run(ctx, **args) -> str ; uses ctx.http / ctx.fs / ctx.shell only
+skills/<name>/
+  SKILL.md        # kind: tool, inputs, when to use
+  manifest.toml   # [permissions] hosts, programs, read_paths, write_paths (all default empty)
+  tool.py         # def run(ctx, **args) -> str ; effects only through ctx.http / ctx.fs / ctx.shell / ctx.log
 ```
 
-- `ctx.*` helpers route through `policy.decide` with the manifest as an *additional* allowlist (intersection).
-- Imports checked by AST: only stdlib + `httpx`; `os.system`, `subprocess`, `ctypes`, `socket`, `eval/exec`
-  → rejected at load. (Defence in depth, not a sandbox — the diff review is the real gate.)
-- New tools load as `confirm`, can't be session-granted, and are disabled until `atlas skills enable hue`.
+- **The runner is the boundary, and human review is the main gate.** This replaced the earlier design, where
+  "the diff review is the real gate" and the static checker was the only other defence. Three review rounds found
+  ways around the checker (`Build_Learnings.md` §2.1b).
+- **The runner:** a fresh `-I -S` interpreter with an environment built from scratch, an empty temp folder, an audit
+  hook allowing no events, and a minimal builtins table. It has limits on time, CPU, memory, output and `ctx`
+  calls, and runs under the OS sandbox where one exists (macOS `sandbox-exec`; Linux `bwrap`; Windows Job object
+  limits only). A sandbox that fails to start fails closed.
+- **`ctx` calls** must pass the manifest **and** `policy.decide`, exactly like model tool calls.
+- **The static checker** (an import allowlist with per-module attribute limits; banned builtins, dunders and
+  frame/code internals) is defence in depth.
+- **`tool_propose`** always asks, is never session-grantable, is denied in readonly mode and unattended, and sits
+  under the provenance gate. Tools are saved disabled.
+- **Turning a tool on is deliberate:** a terminal confirmation that shows the code, or the versioned API call
+  `{"confirm": true, "version": N}` used by the cockpit toggle. It's refused from Telegram.
+- **Enabled tools appear as `learned_<name>`:** each call asks every time in every mode, results are untrusted, and
+  jobs need `job_approvals`.
+- **`skills/` and the enabled-state file are protected paths** for `fs_*`, `shell_run` and `ctx`, and manifests
+  can't name protected places.
 
 ### 2.6 CLI
 
@@ -369,7 +385,7 @@ P3a and P3b are implemented; the complete contract and route/guard table are in 
 | **Validation** | the four self-hosted runners per `RUNNER_SETUP.md`; nightly `fieldtest` on real macOS, Windows and Linux; day-to-day use plus `atlas fieldtest manual`; a findings list | 7 clean nightlies; every finding triaged into P3 or the enhancements round |
 | **Enhancements** | fixes and improvements from Validation, in small rounds like P2c.1. Already queued (2026-11-26): **custom model providers**: a `custom` provider entry with a base URL plus the name of its keyring key, covering OpenAI-compatible services (OpenRouter, Groq, Mistral, DeepSeek, Together, Fireworks, a local vLLM server), with Azure OpenAI's deployment name and API version handled separately; **a model per task**: e.g. a stronger model for research skills, plus a fallback when a provider is down. Proposed, not yet agreed: a ready-made `research` skill (summary, sources, FAQ) and PDF reading for `web_fetch`. See `docs/ENHANCEMENTS.md`. | findings list closed or deferred with a reason |
 | **P2d Installers** (parked until after P3 + Validation, decided 2026-11-26) | macOS signed + notarized `.pkg` (and a Homebrew tap), Windows signed installer (`.msi` via WiX, plus winget manifest), Linux `.deb` + install script; `atlas service install` (launchd / Task Scheduler / systemd user unit) pulled forward from P4; installer tests in fresh VMs | clean install, upgrade and uninstall pass in fresh VMs of each OS; no SmartScreen/Gatekeeper warnings on signed builds |
-| P4 (later) | Level-3 generated tools, Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
+| P4 (see `docs/handoff/P4_PLAN.md`) | **P4a, level-3 generated tools: built 2026-11-28** (§2.5). Still to come: Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
 
 Order matters: P2 depends on P1's protected-path list; P3 depends on P2's skills API. Packaging (P2d) waits until the tool has been validated on real machines, so installers ship a version that has proven itself.
 

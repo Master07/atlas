@@ -18,6 +18,11 @@ wants to try it sooner, since it builds only on P2 (skills) and P3 (cockpit), wh
 
 # P4a brief: level-3 tools (generated code)
 
+> **Status (2026-11-28):** S1–S7 built and verified on `feat/p4a-impl`, with a review from a different model family
+> after each section and every P1 and P2 finding fixed. The design changed during the build: **the runner, not the
+> static checker, is the security boundary** (see "Decisions already made" and `docs/skills/LEVEL3.md`).
+> Remaining before merge: the security-harness runner-escape suite, the probe script and a real demo.
+
 Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it yourself.
 
 ## What already exists (read it first)
