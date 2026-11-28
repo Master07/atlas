@@ -197,6 +197,7 @@ test('memory screen loads and displays its document', async () => {
   await waitFor(() => expect(r.getByText('Remember this note')).toBeTruthy());
 });
 test('audit screen loads and displays records', async () => {
+  vi.spyOn(api, 'usage').mockResolvedValue({days: 30, total: {calls: 0, input: 0, cached: 0, output: 0, reasoning: 0, cost_usd: 0, cost_complete: true}, by_day: [], models: [], sources: [], sessions: []});
   vi.spyOn(api, 'audit').mockResolvedValue({records: [{tool: 'fs_read', verdict: 'allow'}]});
   const r = render(<Audit />);
   await waitFor(() => expect(r.getByText('fs_read')).toBeTruthy());
@@ -215,4 +216,34 @@ test('skill front matter preserves exact text separately from safe Markdown body
   expect(r.container.querySelector('.skill-frontmatter')?.textContent).toBe(header);
   expect(r.container.querySelector('.markdown p')?.textContent).toContain('A separate body');
   expect(r.container.querySelector('script')).toBeNull();
+});
+
+test('activity shows model usage with cost, local models and unpriced models', async () => {
+  const bucket = {calls: 3, input: 1200, cached: 4000, output: 300, reasoning: 200, cost_usd: 0.0021, cost_complete: false};
+  vi.spyOn(api, 'usage').mockResolvedValue({days: 30, total: bucket, by_day: [], sources: [], sessions: [], models: [
+    {...bucket, calls: 2, model: 'gpt-5-mini', local: false, priced: true},
+    {...bucket, calls: 1, model: 'llama3.1', local: true, priced: true, cost_usd: 0},
+    {...bucket, calls: 1, model: '<b>odd</b>', local: false, priced: false, cost_usd: null}
+  ]});
+  vi.spyOn(api, 'audit').mockResolvedValue({records: []});
+  const r = render(<Audit />);
+  await waitFor(() => expect(r.getByText('gpt-5-mini')).toBeTruthy());
+  const panel = r.getByLabelText('Model usage');
+  expect(panel.textContent).toContain('$0.0021');
+  expect(panel.textContent).toContain('5,200 tokens in (4,000 cached)');
+  expect(panel.textContent).toContain('300 out (200 of it hidden reasoning)');
+  expect(panel.textContent).toContain('llama3.1 (local)');
+  expect(panel.textContent).toContain('no price set');
+  expect(panel.textContent).toContain('incomplete');
+  expect(panel.querySelector('b')).toBeNull();
+  expect(panel.textContent).toContain('Atlas never records what was said');
+});
+test('changing the usage period asks for that many days', async () => {
+  const usage = vi.spyOn(api, 'usage').mockResolvedValue({days: 7, total: {calls: 0, input: 0, cached: 0, output: 0, reasoning: 0, cost_usd: 0, cost_complete: true}, by_day: [], models: [], sources: [], sessions: []});
+  vi.spyOn(api, 'audit').mockResolvedValue({records: []});
+  const r = render(<Audit />);
+  await waitFor(() => expect(usage).toHaveBeenCalledWith(30));
+  fireEvent.change(r.getByLabelText('Period'), {target: {value: '7'}});
+  await waitFor(() => expect(usage).toHaveBeenCalledWith(7));
+  expect(r.getByText('No model calls recorded in this period.')).toBeTruthy();
 });

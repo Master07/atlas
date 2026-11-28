@@ -4,7 +4,7 @@ import sys
 
 import httpx
 
-from .base import LLMResponse, ToolCall, ToolSpec
+from .base import anthropic_usage, LLMResponse, ToolCall, ToolSpec
 from .errors import (
     redact_messages,
     ModelError,
@@ -184,4 +184,4 @@ class AnthropicClient:
             for b in data.get("content", [])
             if b.get("type") == "tool_use"
         ]
-        return LLMResponse(text=text, tool_calls=calls, raw=data)
+        return LLMResponse(text=text, tool_calls=calls, raw=data, usage=anthropic_usage(data))

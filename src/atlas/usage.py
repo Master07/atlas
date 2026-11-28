@@ -1,0 +1,163 @@
+"""Token usage per model call: counts only, never content.
+
+Each call the provider reports usage for becomes one JSON line in
+``<state_dir>/usage/<YYYY-MM>.jsonl``: time, source (chat, memory, triage), the
+session id when there is one, the model, whether it runs locally, and the input,
+cached-input and output token counts. Monthly files are never rotated away, so
+history survives; they stay small (about 150 bytes a call).
+
+Estimated cost uses ``settings.usage.prices`` (US dollars per million tokens)
+over the built-in defaults. Local models cost nothing. A model with no price
+has no cost, and the totals say the estimate is incomplete.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from ._filelock import exclusive_lock
+from .config import ModelPrice, Settings, _default_prices
+
+_lock = threading.Lock()
+_LOCAL_HOSTS = {"localhost"}
+
+
+def _folder(settings: Settings) -> Path:
+    return settings.state_dir / "usage"
+
+
+def is_local(base_url: str | None) -> bool:
+    host = (urlsplit(base_url or "").hostname or "").lower()
+    if host in _LOCAL_HOSTS or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _append(settings: Settings, row: dict) -> None:
+    folder = _folder(settings)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (time.strftime("%Y-%m", time.localtime(row["ts"])) + ".jsonl")
+    line = json.dumps(row, separators=(",", ":")) + "\n"
+    with _lock, exclusive_lock(folder / ".lock"):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+
+
+def record(settings: Settings, client: Any, response: Any, *, source: str, session_id: str | None = None) -> None:
+    """Record one model call's token counts. Never raises: usage must not break a chat."""
+    counts = getattr(response, "usage", None)
+    if counts is None or not settings.usage.enabled:
+        return
+    try:
+        _append(settings, {
+            "ts": time.time(),
+            "source": source,
+            "session_id": session_id,
+            "model": str(getattr(client, "model", "") or "unknown"),
+            "local": is_local(getattr(client, "base_url", None)),
+            "input": counts.input_tokens,
+            "cached": counts.cached_input_tokens,
+            "output": counts.output_tokens,
+            "reasoning": counts.reasoning_tokens,
+        })
+    except Exception:  # noqa: BLE001 - best effort, by design
+        pass
+
+
+def price_for(settings: Settings, model: str) -> ModelPrice | None:
+    prices = {**_default_prices(), **settings.usage.prices}
+    return prices.get(model)
+
+
+def _cost(price: ModelPrice | None, local: bool, n_in: int, n_cached: int, n_out: int) -> float | None:
+    if local:
+        return 0.0
+    if price is None:
+        return None
+    return (n_in * price.input + n_cached * price.cached_input + n_out * price.output) / 1_000_000
+
+
+def _rows(settings: Settings, since: float):
+    folder = _folder(settings)
+    if not folder.is_dir():
+        return
+    first_month = time.strftime("%Y-%m", time.localtime(since))
+    for path in sorted(folder.glob("*.jsonl")):
+        if path.stem < first_month:
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+                ts = float(row["ts"])
+                counts = [int(row[k]) for k in ("input", "cached", "output")]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if ts >= since and min(counts) >= 0:
+                yield row, ts, counts
+
+
+def _bucket() -> dict:
+    return {"calls": 0, "input": 0, "cached": 0, "output": 0, "reasoning": 0, "cost_usd": 0.0, "cost_complete": True}
+
+
+def _add(bucket: dict, counts: list[int], cost: float | None, reasoning: int = 0) -> None:
+    bucket["calls"] += 1
+    bucket["reasoning"] += reasoning
+    bucket["input"] += counts[0]
+    bucket["cached"] += counts[1]
+    bucket["output"] += counts[2]
+    if cost is None:
+        bucket["cost_complete"] = False
+    else:
+        bucket["cost_usd"] += cost
+
+
+def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
+    """Totals over the last ``days`` days: overall, per day, per model, per source and per session."""
+    since = time.time() - days * 86400
+    total, by_day, by_model, by_source, by_session = _bucket(), {}, {}, {}, {}
+    for row, ts, counts in _rows(settings, since):
+        model = str(row.get("model") or "unknown")
+        local = bool(row.get("local"))
+        cost = _cost(price_for(settings, model), local, *counts)
+        r = row.get("reasoning")
+        reasoning = min(r, counts[2]) if isinstance(r, int) and not isinstance(r, bool) and r > 0 else 0
+        _add(total, counts, cost, reasoning)
+        _add(by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(ts)), _bucket()), counts, cost, reasoning)
+        m = by_model.setdefault(model, dict(_bucket(), model=model, local=local, priced=local or price_for(settings, model) is not None))
+        _add(m, counts, cost, reasoning)
+        _add(by_source.setdefault(str(row.get("source") or "chat"), _bucket()), counts, cost, reasoning)
+        sid = row.get("session_id")
+        if isinstance(sid, str) and sid:
+            s = by_session.setdefault(sid, dict(_bucket(), session_id=sid, last_ts=ts))
+            s["last_ts"] = max(s["last_ts"], ts)
+            _add(s, counts, cost, reasoning)
+
+    def finish(bucket: dict) -> dict:
+        if not bucket["cost_complete"] and bucket["cost_usd"] == 0:
+            bucket["cost_usd"] = None
+        elif bucket["cost_usd"] is not None:
+            bucket["cost_usd"] = round(bucket["cost_usd"], 6)
+        return bucket
+
+    sessions = sorted(by_session.values(), key=lambda s: s["input"] + s["cached"] + s["output"], reverse=True)
+    return {
+        "days": days,
+        "total": finish(total),
+        "by_day": [dict(finish(b), day=d) for d, b in sorted(by_day.items())],
+        "models": [finish(m) for m in sorted(by_model.values(), key=lambda m: m["input"] + m["output"], reverse=True)],
+        "sources": [dict(finish(b), source=s) for s, b in sorted(by_source.items())],
+        "sessions": [finish(s) for s in sessions[:top_sessions]],
+    }

@@ -166,6 +166,13 @@ security_enabled = false
 host = "127.0.0.1"
 port = 8765
 
+[usage]
+enabled = true                      # token counts per model call; never content
+[usage.prices."gpt-5-mini"]         # US dollars per million tokens, for estimated cost
+input = 0.25
+cached_input = 0.025
+output = 2.0
+
 [voice]
 input_device = "0"
 seconds = 10                        # max length

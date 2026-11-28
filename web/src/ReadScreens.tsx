@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from './api';
-import type { Data } from './types';
+import type { Data, UsageSummary } from './types';
 import { Markdown } from './Markdown';
 const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 const fail = (set: (s: string) => void) => (e: unknown) => set(e instanceof Error ? e.message : String(e));
@@ -132,6 +132,85 @@ export function AuditTable({
     </table>
   </div>;
 }
+const count = (n: number) => n.toLocaleString('en-US');
+export const money = (v: number | null) => v === null ? 'unknown' : '$' + (v < 1 ? v.toFixed(4) : v.toFixed(2));
+export function UsagePanel() {
+  const [data, setData] = useState<UsageSummary | null>(null);
+  const [days, setDays] = useState(30);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    setError('');
+    api.usage(days).then(r => {
+      if (active) {
+        setData(r);
+      }
+    }).catch(fail(e => active && setError(e)));
+    return () => {
+      active = false;
+    };
+  }, [days]);
+  return <section class="card usage" aria-label="Model usage">
+    <div class="row">
+      <h3>Model usage</h3>
+      <label>Period <select
+          value={String(days)}
+          onChange={e => setDays(Number(e.currentTarget.value))}
+        >
+          {[1, 7, 30, 90].map(d => <option value={String(d)}>
+            {d === 1 ? 'Today' : 'Last ' + d + ' days'}
+          </option>)}
+        </select>
+      </label>
+    </div>
+    {error && <p role="alert">
+      {error}
+    </p>}
+    {data && !data.total.calls && <p>No model calls recorded in this period.</p>}
+    {data && data.total.calls > 0 && <>
+      <p class="usage-total">
+        <strong>{money(data.total.cost_usd)}</strong> estimated · {count(data.total.calls)} calls ·{' '}
+        {count(data.total.input + data.total.cached)} tokens in ({count(data.total.cached)} cached) ·{' '}
+        {count(data.total.output)} out{data.total.reasoning ? ' (' + count(data.total.reasoning) + ' of it hidden reasoning)' : ''}
+      </p>
+      {!data.total.cost_complete && <p class="muted">Some models have no price set, so this is incomplete.</p>}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              {['Model', 'Calls', 'Input', 'Cached input', 'Output', 'Estimated cost'].map(c => <th>
+                {c}
+              </th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {data.models.map(m => <tr>
+              <td>
+                {m.model}{m.local ? ' (local)' : ''}
+              </td>
+              <td>
+                {count(m.calls)}
+              </td>
+              <td>
+                {count(m.input)}
+              </td>
+              <td>
+                {count(m.cached)}
+              </td>
+              <td>
+                {count(m.output)}
+              </td>
+              <td>
+                {m.priced ? money(m.cost_usd) : 'no price set'}
+              </td>
+            </tr>)}
+          </tbody>
+        </table>
+      </div>
+    </>}
+    <p class="muted">Token counts only. Atlas never records what was said.</p>
+  </section>;
+}
 export function Audit() {
   const [records, setRecords] = useState<Data[]>([]);
   const [tool, setTool] = useState('');
@@ -165,6 +244,7 @@ export function Audit() {
     };
   }, [filters, before]);
   return <>
+    <UsagePanel />
     <form
       class="row"
       onSubmit={e => {

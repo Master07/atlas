@@ -101,3 +101,14 @@ token_env = "ATLAS_WEB_TOKEN"
 allow_mutations = ["web", "telegram"]
 # Which surfaces may approve security scans (empty = none; the CLI is always interactive).
 allow_security = []
+
+[usage]
+# Token counts for every model call, kept in the state folder (counts only, never content).
+# See them with `atlas usage` or the cockpit's Activity screen.
+enabled = true
+# Estimated cost, US dollars per million tokens. Local models (Ollama, LM Studio) cost nothing.
+# gpt-5-mini is built in; add your own models here, or override it when prices change.
+# [usage.prices."gpt-5-mini"]
+# input = 0.25
+# cached_input = 0.025
+# output = 2.0

@@ -161,6 +161,23 @@ class WebConfig(BaseModel):
     max_runners: int = 4
 
 
+class ModelPrice(BaseModel):
+    """US dollars per million tokens."""
+    input: float = Field(ge=0)
+    cached_input: float = Field(ge=0)
+    output: float = Field(ge=0)
+
+
+def _default_prices() -> dict[str, ModelPrice]:
+    # Checked 2026-11-28. Prices change; set your own under [usage.prices."<model>"].
+    return {"gpt-5-mini": ModelPrice(input=0.25, cached_input=0.025, output=2.0)}
+
+
+class UsageConfig(BaseModel):
+    enabled: bool = True  # record token counts per model call (counts only, never content)
+    prices: dict[str, ModelPrice] = Field(default_factory=_default_prices)
+
+
 class SurfacesConfig(BaseModel):
     # Surfaces allowed to approve non-security ("mutating") tools.
     allow_mutations: list[str] = Field(default_factory=lambda: ["web", "telegram"])
@@ -186,6 +203,7 @@ class Settings(BaseModel):
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
+    usage: UsageConfig = Field(default_factory=UsageConfig)
     approval_timeout: float = 300.0
     # Scheduled jobs may request confirmation instead of declining outright; resolve with
     # `atlas approvals allow|deny <id>` or the Telegram /approve|/deny commands.

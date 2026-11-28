@@ -107,7 +107,7 @@ def _default_runner(settings: Settings, session_id: str | None = None) -> AgentR
 def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, HTTPException, Query
     from fastapi.responses import FileResponse, PlainTextResponse
 
     settings = settings.for_surface("web")
@@ -306,6 +306,11 @@ def build_app(
     def audit(limit: int = 100, before: float | None = None, tool: str | None = None, verdict: str | None = None):
         from ..audit import read
         return {"records": read(settings, limit, before, tool, verdict)}
+
+    @app.get("/api/usage")
+    def usage_summary(days: int = Query(30, ge=1, le=366)):
+        from ..usage import summary
+        return summary(settings, days=days)
 
     @app.get("/api/tools")
     def tools() -> dict:

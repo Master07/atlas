@@ -1,4 +1,4 @@
-import type { Data, Session, Message, Queues, Skill } from './types';
+import type { Data, Session, Message, Queues, Skill, UsageSummary } from './types';
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -72,6 +72,9 @@ export const api = {
   decide: (id: string, decision: string) => request('approvals/' + name(id), 'POST', {
     decision
   }),
+  usage: (days: number) => request<UsageSummary>('usage?' + new URLSearchParams({
+    days: String(days)
+  })),
   audit: (filters: Record<string, string>) => request<{
     records: Data[];
   }>('audit?' + new URLSearchParams(filters)),

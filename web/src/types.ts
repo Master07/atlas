@@ -71,3 +71,20 @@ export interface Envelope {
   session_id: string | null;
   data: Data;
 }
+export interface UsageBucket {
+  calls: number;
+  input: number;
+  cached: number;
+  output: number;
+  reasoning: number;
+  cost_usd: number | null;
+  cost_complete: boolean;
+}
+export interface UsageSummary {
+  days: number;
+  total: UsageBucket;
+  by_day: (UsageBucket & { day: string })[];
+  models: (UsageBucket & { model: string; local: boolean; priced: boolean })[];
+  sources: (UsageBucket & { source: string })[];
+  sessions: (UsageBucket & { session_id: string; last_ts: number })[];
+}
