@@ -3021,7 +3021,7 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     # Teaching or forgetting a skill always needs a human decision: never
     # auto-approved (folder auto, full-auto, auto_approve), never session-
     # granted (see approvals._grantable), denied outright in readonly mode.
-    if tool.name in ALWAYS_ASK_TOOLS:
+    if tool.name in ALWAYS_ASK_TOOLS or tool.name.startswith("learned_"):
         if mode == "readonly":
             return "deny", "policy mode is read-only"
         return "ask", "skill changes always need confirmation"

@@ -178,6 +178,8 @@ class Agent:
             return self._execute_inner(name, tool_obj, args, call_id)
         except Exception as exc:  # noqa: BLE001 - the loop reports failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            if name.startswith("learned_"):
+                return "ERROR " + report_unexpected(exc, "learned tool call")
             return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _execute_inner(self, name: str, tool_obj: Tool, args: dict, call_id: str | None = None) -> str:
@@ -212,6 +214,21 @@ class Agent:
         # preview. skill_forget only needs its name to exist.
         proposal: Skill | None = None
         preview = ""
+        reviewed_tool = None
+        if name.startswith("learned_"):
+            from ..skills.tool import proposal_preview
+            from ..skills import runner
+            learned_store = SkillStore(self.settings)
+            reviewed_tool = learned_store.load(name[len("learned_"):].replace("_", "-"))
+            args = coerce_inputs(reviewed_tool, args)
+            _, sandbox, sandbox_reason = runner.sandbox_command(
+                [sys.executable, '-I', '-S', str(runner.TOOLHOST)], self.settings.state_dir / 'tool-preview')
+            preview = (f"{name}: Atlas wrote this tool, v{reviewed_tool.version}\n"
+                       f"Arguments: {args!r}\n" + proposal_preview(reviewed_tool, None)
+                       + f"\nOS sandbox: {sandbox} — {sandbox_reason}")
+            preview = redact_secrets(preview)
+            if not self.interactive and not self.settings.job_approvals:
+                return "DENIED by policy: learned tools need job_approvals for scheduled jobs"
         if name in ("skill_propose", "tool_propose"):
             try:
                 proposal, preview = self._prepare_proposal(
@@ -285,6 +302,48 @@ class Agent:
         self._turn_tools.append(name)
         self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
         try:
+            if name.startswith("learned_"):
+                from ..skills.runner import run_enabled_tool
+                from .._filelock import exclusive_lock
+                learned_store = SkillStore(self.settings)
+                skill_name = name[len("learned_"):].replace("_", "-")
+                learned_store.skill_path(skill_name)  # guard before opening the shared publish lock
+                # Pin the reviewed source across the runner's independent reload.
+                # SkillStore.save uses this same lock for every version publication.
+                with exclusive_lock(learned_store.skills_dir / ".lock"):
+                    if not learned_store.is_enabled(skill_name) or learned_store.load(skill_name) != reviewed_tool:
+                        return "ERROR tool changed or was disabled after review; retry"
+                    def confirm_ctx(question):
+                        import json
+                        review_args = {'tool_args': args, 'ctx_args': question}
+                        runner_flags = {}
+                        try:
+                            detail = json.loads(question)
+                            if not isinstance(detail, dict) or not isinstance(detail.get('args'), dict):
+                                raise ValueError('invalid ctx preview')
+                            review_args.update(ctx_args=detail['args'], ctx_tool=detail.get('tool'))
+                            runner_flags = detail
+                        except (ValueError, TypeError):
+                            # A capped runner preview can be incomplete JSON. Keep the
+                            # text for review and conservatively retain untrusted status.
+                            runner_flags = {'tainted': True}
+                        taint = flags(review_args, self._tool_result_record)
+                        for key in ('tainted', 'query_has_tainted_text'):
+                            taint[key] |= runner_flags.get(key) is True
+                        inner_names = runner_flags.get('tainted_args', [])
+                        if isinstance(inner_names, list):
+                            taint['tainted_args'] = sorted(set(taint['tainted_args']) | {
+                                'ctx_args.' + key for key in inner_names if isinstance(key, str)})
+                        question = redact_secrets(question + "\n\n" + preview)
+                        if self.confirm_detail_fn is None:
+                            return self.confirm_fn(question)
+                        return self.confirm_detail_fn(Confirmation(
+                            tool=name, call_id=call_id, question=question, args=review_args,
+                            reason="tool ctx operation requires confirmation", preview=question,
+                            session_id=self.session_id, risk="confirm", **taint))
+                    return run_enabled_tool(
+                        self.settings.for_surface(self.surface if self.interactive else "job"),
+                        skill_name, args, confirm=confirm_ctx, session_id=self.session_id)
             if name == "skill_use":
                 return self._run_skill_use(args)
             if name in ("skill_propose", "tool_propose"):
@@ -295,6 +354,8 @@ class Agent:
             return invoke(tool_obj, args)
         except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.
+            if name.startswith("learned_"):
+                return "ERROR " + report_unexpected(exc, "learned tool call")
             return f"ERROR {type(exc).__name__}: {sanitize(str(exc))}"
 
     def _run_skill_use(self, args: dict) -> str:
@@ -318,7 +379,7 @@ class Agent:
         except SkillError as exc:
             return f"ERROR {exc}"
         if skill.kind == "tool":
-            return "ERROR This is a tool, not a routine. Turn it on from Routines once tools can run."
+            return "ERROR This is a tool, not a routine. Enable it from the computer, then call its learned_ tool name."
         if not store.is_enabled(name):
             return f"ERROR skill '{name}' is disabled"
         if skill.platforms is not None and effective_platform() not in skill.platforms:

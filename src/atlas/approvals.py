@@ -25,7 +25,7 @@ def is_session_grantable(tool_name: str) -> bool:
     """Whether the "Allow session" option may be offered for a tool."""
     return (
         tool_name not in ALWAYS_ASK_TOOLS
-        and not tool_name.startswith("security_")
+        and not tool_name.startswith(("security_", "learned_"))
         and tool_name != "shell_run"
     )
 
