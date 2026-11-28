@@ -148,3 +148,11 @@ test('activity chips say Not allowed, hide element references, and name the leve
   expect(summary).toContain('Read and act');
   expect(summary).not.toContain('level: act');
 });
+
+test('a search card names DuckDuckGo and the words searched', () => {
+  const r = render(<ApprovalCard approval={{ id: 'w', tool: 'web_search', args: { query: 'Zscaler acquisition' },
+    reason: 'requires confirmation' } as never} decide={async () => {}} />);
+  const text = r.container.textContent || '';
+  expect(text).toContain('Atlas wants to search DuckDuckGo for "Zscaler acquisition".');
+  expect(text).toContain('The search words are sent to DuckDuckGo.');
+});

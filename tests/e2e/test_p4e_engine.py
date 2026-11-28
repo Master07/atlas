@@ -232,3 +232,19 @@ def test_a_granted_sites_own_background_requests_are_its_own_business(engine, si
     assert "supplier.test" in stayed            # no navigation away
     paths = {path.split("?")[0] for host, _, path in sites.got("evil.test")}
     assert {"/pixel.gif", "/beacon", "/ping"} <= paths  # the site's own requests went out, by design
+
+
+@pytest.mark.parametrize("html,expected", [
+    ("<h1>Our systems have detected unusual traffic</h1><div class=g-recaptcha>I'm not a robot</div>", "check"),
+    ("<h1>Verify you are human</h1>", "check"),
+    ("<label>Email <input></label><label>Password <input type=password></label>", "sign-in"),
+    ("<h1>Your bill</h1><p>Amount due</p>", ""),
+])
+def test_pages_that_need_a_person_are_noted(engine, sites, html, expected):
+    engine.visit(sites.url("supplier.test", "/bill"))
+
+    async def show():
+        await engine._page.set_content(html)
+
+    engine._call(show)
+    assert engine.read()["needs_person"] == expected

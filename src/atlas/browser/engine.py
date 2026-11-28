@@ -30,6 +30,10 @@ from .sites import ACT, READ, SiteGrants
 
 SNAPSHOT_LIMIT = 12_000
 SHOT_LIFETIME = 24 * 3600
+# Pages that want a person: a CAPTCHA, an "unusual traffic" stop, a "verify you're human" wall.
+_HUMAN_CHECK = re.compile(
+    r"captcha|i'?m not a robot|not a robot|unusual traffic|verify (?:that )?you(?:'re| are) (?:a )?human"
+    r"|are you a robot|checking your browser|google\.com/sorry/|cf-challenge|human verification")
 _REF = re.compile(r"e\d{1,7}")
 # What the card and the checks need to know about an element. Never its current value:
 # a password typed by you must not reach the card, the log or the model.
@@ -347,11 +351,24 @@ class BrowserEngine:
                 lines[index] = line[:cut] + ": (hidden)"
         return "\n".join(lines)
 
+    async def _needs_person(self, page, snapshot: str) -> str:
+        """"check" for a human check (CAPTCHA), "sign-in" for a password field, or "" for neither."""
+        text = (snapshot + " " + page.url).lower()
+        if _HUMAN_CHECK.search(text):
+            return "check"
+        try:
+            if await page.evaluate("() => !!document.querySelector('input[type=password]')"):
+                return "sign-in"
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     async def _describe(self, page) -> dict:
         try:
             snapshot = await page.locator("body").aria_snapshot(mode="ai")
         except Exception:  # noqa: BLE001 - an empty or still-loading page
             snapshot = ""
+        needs_person = await self._needs_person(page, snapshot)
         snapshot = await self._hide_field_lines(page, snapshot)
         try:
             hidden = await self._hidden_values(page)
@@ -365,7 +382,7 @@ class BrowserEngine:
             title = await page.title()
         except Exception:  # noqa: BLE001
             pass
-        return {"title": title, "url": page.url, "snapshot": snapshot}
+        return {"title": title, "url": page.url, "snapshot": snapshot, "needs_person": needs_person}
 
     async def _read(self) -> dict:
         page = await self._ensure_page()
