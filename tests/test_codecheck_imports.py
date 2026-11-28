@@ -112,3 +112,22 @@ def test_everyday_method_names_that_match_harmless_modules_pass(source):
                                   "pathlib", "shutil", "ctypes", "pickle", "gc", "types", "traceback"])
 def test_attributes_named_after_dangerous_modules_are_rejected(attr):
     assert any("forbidden standard-library module" in p for p in check_code(f"def run(ctx, x):\n    return x.{attr}\n"))
+
+
+# F4: frame, code and traceback objects reach every builtin (reviewer finding, reproduced by the lead).
+FRAME_ESCAPES = [
+    "def run(ctx):\n    def g():\n        yield 1\n    gen = g()\n    next(gen)\n"
+    "    return gen.gi_frame.f_builtins['__import__']('os').getcwd()\n",
+    "def run(ctx):\n    def g():\n        yield 1\n    return getattr(g().gi_frame, 'f_builtins')\n",
+    "def run(ctx):\n    async def a():\n        pass\n    return a().cr_frame.f_globals\n",
+    "def run(ctx):\n    async def a():\n        yield 1\n    return a().ag_frame.f_locals\n",
+    "def run(ctx, e):\n    return e.tb_frame.f_back\n",
+    "def run(ctx):\n    def f():\n        pass\n    return f.gi_code or f.co_consts\n",
+    "def run(ctx, obj):\n    return getattr(obj, 'open')\n",
+    "def run(ctx, obj):\n    return getattr(obj, 'eval')\n",
+]
+
+
+@pytest.mark.parametrize("source", FRAME_ESCAPES)
+def test_frame_code_and_traceback_introspection_is_rejected(source):
+    assert check_code(source)

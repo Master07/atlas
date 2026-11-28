@@ -30,6 +30,9 @@ _FORBIDDEN_MODULE_ATTRS = frozenset(
     "faulthandler weakref atexit".split()
 ) - {name.split(".")[0] for name in ALLOWED_IMPORTS} - {"urllib"}
 _REFLECTION = frozenset({"getattr", "setattr", "delattr"})
+# Frame, code, traceback, generator and coroutine internals: frames expose
+# f_builtins and f_globals, which reach every builtin (open, __import__).
+_INTROSPECTION_PREFIXES = ("gi_", "cr_", "ag_", "f_", "tb_", "co_")
 
 
 def normalize_source(source: str) -> str:
@@ -141,6 +144,10 @@ def check_code(source: str) -> list[str]:
         attr = _normal(attr)
         if _dunder(attr):
             problem(node, "dunder attributes are not allowed")
+        if attr.startswith(_INTROSPECTION_PREFIXES):
+            problem(node, f"attribute {attr} is not allowed (frame and code introspection)")
+        if attr in BANNED_NAMES:
+            problem(node, f"attribute {attr} is not allowed")
         if attr in _FORMATTING:
             problem(node, f"attribute {attr} is not allowed (string formatting walks attributes)")
         if attr in _FORBIDDEN_MODULE_ATTRS:
