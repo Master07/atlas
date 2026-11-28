@@ -67,6 +67,23 @@ Each entry: what happened, the lesson, and how to apply it next time.
 
   These held for the whole project, and are worth making the default in any harness.
 
+### 1.7 Check every brief against this file before a run
+- **What happened:** the first P4a builder brief, written from the plan alone, missed six lessons already recorded
+  here:
+  - run each new security test against the base commit (§2.3);
+  - adversarial-input limits for a new parser (§2.4): deeply nested code crashes Python's `ast.parse` with
+    `RecursionError`;
+  - the Windows checklist (§3.4);
+  - roles only in commits (§5): the draft told the builder to name itself;
+  - a reviewer from a different model, with a stop rule (§1.2, §2.1);
+  - a time cap and a first-output check (§1.5).
+
+  The user asked for the lessons to be applied. A section-by-section pass over this file found the six gaps in a
+  few minutes, before any code was written.
+- **Apply:** before every builder or reviewer run, go through this file section by section against the brief, and
+  add what's missing. A lesson that isn't in the brief doesn't exist for the builder. Turning this file into brief
+  boilerplate (see the open items) is the lasting fix.
+
 ---
 
 ## 2. Security engineering
