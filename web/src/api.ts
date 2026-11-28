@@ -83,8 +83,9 @@ export const api = {
   }>('skills'),
   skill: (s: string) => request<SkillDetail>('skills/' + name(s)),
   version: (s: string, v: string) => request<SkillDetail>('skills/' + name(s) + '/versions/' + name(v)),
-  toggle: (s: string, enabled: boolean) =>
-    request('skills/' + name(s) + '/' + (enabled ? 'enable' : 'disable'), 'POST'),
+  toggle: (s: string, enabled: boolean, version?: number) =>
+    request('skills/' + name(s) + '/' + (enabled ? 'enable' : 'disable'), 'POST',
+      enabled && version !== undefined ? {confirm: true, version} : undefined),
   test: (s: string, inputs: Data) => request<{
     dry_run: boolean;
     steps: Data[];

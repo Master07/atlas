@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from './api';
 import type { Data, Skill, SkillDetail } from './types';
-import { ToolDetail } from './ToolReview';
+import { Permissions, ToolDetail } from './ToolReview';
 import { Markdown } from './Markdown';
 const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 export function SkillBody({
@@ -43,6 +43,7 @@ export function Skills({
   useEffect(() => () => { requestId.current++; }, []);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [selected, setSelected] = useState('');
+  const [confirmation, setConfirmation] = useState<SkillDetail | null>(null);
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [body, setBody] = useState('');
   const [versions, setVersions] = useState<number[]>([]);
@@ -59,6 +60,8 @@ export function Skills({
   async function open(name: string) {
     const id = ++requestId.current;
     setSelected(name);
+    setConfirmation(null);
+    setPending(false);
     setBody('');
     setDetail(null);
     setSteps(null);
@@ -75,15 +78,32 @@ export function Skills({
       if (id === requestId.current) fail(e);
     }
   }
-  async function toggle(s: Skill) {
+  async function toggle(s: Skill, reviewed?: SkillDetail) {
+    const id = requestId.current;
     setPending(true);
+    setError('');
     try {
-      await api.toggle(s.name, !s.enabled);
+      await api.toggle(s.name, !s.enabled, reviewed?.version);
+      if (id !== requestId.current) return;
+      setConfirmation(null);
       await refresh();
     } catch (e) {
-      fail(e);
+      if (id !== requestId.current) return;
+      setConfirmation(null);
+      if (s.kind === 'tool' && !s.enabled && e instanceof Error && 'status' in e && e.status === 409) {
+        setError('This tool changed since you opened it. Review the new version first.');
+        setDetail(null);
+        try {
+          const d = await api.skill(s.name);
+          if (id !== requestId.current) return;
+          setDetail(d);
+          setVersions(d.versions || []);
+          setVersion('current');
+          await refresh();
+        } catch (e) { if (id === requestId.current) fail(e); }
+      } else fail(e);
     } finally {
-      setPending(false);
+      if (id === requestId.current) setPending(false);
     }
   }
   const active = skills.find(s => s.name === selected);
@@ -145,7 +165,9 @@ export function Skills({
       </article>)}
     </div> : <section>
       <div class="row">
-        <button onClick={() => { requestId.current++; setSelected(''); setPending(false); }}>Back to skills</button>
+        <button onClick={() => {
+          requestId.current++; setSelected(''); setPending(false); setConfirmation(null);
+        }}>Back to skills</button>
         <h2>
           {selected}
         </h2>
@@ -176,7 +198,19 @@ export function Skills({
         >
           {active.enabled ? 'Disable' : 'Enable'}
         </button>}
+        {active?.kind === 'tool' && <span class="badge">{active.enabled ? 'On' : 'Off'}</span>}
+        {active?.kind === 'tool' && version === 'current' && detail && <button
+          disabled={pending || !!confirmation}
+          onClick={() => active.enabled ? void toggle(active) : setConfirmation(detail)}
+        >{active.enabled ? 'Turn off' : 'Turn on'}</button>}
       </div>
+      {confirmation && active && <section role="group" aria-label="Confirm turning on" class="card">
+        <h3>Turn on {selected}?</h3>
+        <p>Atlas will be able to use this tool in any conversation. Every use still asks you first. It can only:</p>
+        <Permissions manifest={confirmation.manifest} />
+        <button disabled={pending} onClick={() => setConfirmation(null)}>Cancel</button>
+        <button class="primary" disabled={pending} onClick={() => toggle(active, confirmation)}>Turn on</button>
+      </section>}
       {active?.kind === 'tool' ? <>
         {detail && <ToolDetail detail={detail}>
         <h3>Versions</h3>
@@ -185,6 +219,7 @@ export function Skills({
           e.preventDefault();
           const id = ++requestId.current;
           setVersion(String(v));
+          setConfirmation(null);
           setDetail(null);
           try {
             const d = await api.version(selected, String(v));
