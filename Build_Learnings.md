@@ -149,6 +149,22 @@ Each entry: what happened, the lesson, and how to apply it next time.
   - **check the PR state before pushing to its branch:** a harness PR had been merged meanwhile, so the new commit
     landed on a merged branch and needed a follow-up PR.
 
+### 2.1b The same trap again: a static code checker
+- **What happened:** P4a's checker for tools Atlas writes for itself blocks risky Python by inspecting the
+  source. Each round found another way through:
+  - round 1 (the lead's probes): allowed modules leak others (`dataclasses.inspect.os`, `typing.sys`),
+    `str.format` walks attributes named inside a string, and `breakpoint()` opens a debugger;
+  - round 2 (a reviewer from a third model family): generator and coroutine frames
+    (`gen.gi_frame.f_builtins["__import__"]`) reach any builtin.
+
+  The fix for round 1 also over-blocked everyday methods (`dict.copy()`, `datetime.time()`), because the
+  brief asked to block every standard-library name.
+- **Lesson:** for untrusted *code*, a blocked list is §2.1's whack-a-mole: Python's object graph has more routes
+  than any list. Static checks catch the careless cases and make review easier. They can't be the boundary.
+- **Apply:** put the boundary where the effect happens, in the process that runs the code: an interpreter audit
+  hook that refuses file, network, process and import events, a minimal builtins table, and an OS sandbox where
+  the platform has one. Keep the checker as defence in depth, with a stop rule for adding to its lists.
+
 ### 2.2 Mask at the boundary the output really crosses
 - **What happened:** masking source strings missed secrets that the terminal library reassembled on screen. Masking
   the finished terminal text missed secrets that layout had split. Re-rendering on a private console lost the
