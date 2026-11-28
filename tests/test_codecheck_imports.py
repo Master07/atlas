@@ -96,3 +96,19 @@ def test_additional_binding_and_member_escapes(source):
 def test_forbidden_stdlib_attributes(module):
     assert check_code(f'def run(ctx): return ctx.{module}')
     assert check_code(f'def run(ctx): return getattr(ctx, "{module}")')
+
+
+@pytest.mark.parametrize("source", [
+    "def run(ctx):\n    d = {'a': 1}\n    return str(d.copy())\n",
+    "import datetime\ndef run(ctx):\n    return str(datetime.datetime(2026, 1, 1, 9, 30).time())\n",
+    "import csv\ndef run(ctx, text: str):\n    return str(len([r.copy() for r in csv.DictReader(text.splitlines())]))\n",
+    "def run(ctx, m):\n    return m.string + m.random + m.calendar\n",
+])
+def test_everyday_method_names_that_match_harmless_modules_pass(source):
+    assert check_code(source) == []
+
+
+@pytest.mark.parametrize("attr", ["os", "sys", "inspect", "subprocess", "importlib", "builtins", "socket", "io",
+                                  "pathlib", "shutil", "ctypes", "pickle", "gc", "types", "traceback"])
+def test_attributes_named_after_dangerous_modules_are_rejected(attr):
+    assert any("forbidden standard-library module" in p for p in check_code(f"def run(ctx, x):\n    return x.{attr}\n"))

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import sys
 from functools import lru_cache
 from types import ModuleType
 import unicodedata
@@ -18,9 +17,18 @@ BANNED_NAMES = frozenset(
     "open exec eval compile __import__ globals locals vars __builtins__ breakpoint help input exit quit".split()
 )
 _FORMATTING = frozenset({"format", "format_map", "Formatter"})
-_FORBIDDEN_MODULE_ATTRS = sys.stdlib_module_names - {
-    name.split(".")[0] for name in ALLOWED_IMPORTS
-}
+# Attribute names that would reach a module granting file, network, process,
+# interpreter or introspection access if some object held a reference to it.
+# Deliberately a list of dangerous modules, not every stdlib name: that would
+# also reject everyday methods such as dict.copy() and datetime.time().
+_FORBIDDEN_MODULE_ATTRS = frozenset(
+    "os posix nt posixpath ntpath sys subprocess inspect importlib builtins io socket ssl selectors select "
+    "shutil pathlib glob tempfile fileinput ctypes pickle marshal shelve dbm sqlite3 multiprocessing "
+    "threading _thread concurrent signal asyncio gc types code codeop pty tty termios fcntl msvcrt winreg "
+    "mmap resource http urllib ftplib smtplib imaplib poplib telnetlib socketserver xmlrpc webbrowser runpy "
+    "pdb bdb traceback linecache tracemalloc sysconfig site zipimport pkgutil platform getpass pwd grp "
+    "faulthandler weakref atexit".split()
+) - {name.split(".")[0] for name in ALLOWED_IMPORTS} - {"urllib"}
 _REFLECTION = frozenset({"getattr", "setattr", "delattr"})
 
 
