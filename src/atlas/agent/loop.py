@@ -149,6 +149,17 @@ class Agent:
             result = self._execute_guarded(name, args, call_id)
         finally:
             self._audit_stack.pop()
+        sandbox_metadata = {}
+        if name.startswith("learned_"):
+            sandbox_metadata = {
+                'os_sandbox': getattr(result, 'os_sandbox', 'off'),
+                'os_sandbox_reason': getattr(result, 'os_sandbox_reason', 'child was not started'),
+            }
+            result = redact_secrets(str(result))
+            encoded = result.encode('utf-8')
+            if len(encoded) > 65536:
+                marker = '\n[truncated: tool output exceeded 64 KB]'
+                result = encoded[:65536-len(marker)].decode('utf-8', errors='ignore') + marker
         record.update(ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                       error=("tool_error" if result.startswith("ERROR") else None),
                       duration_ms=round((time.monotonic() - started) * 1000))
@@ -158,7 +169,7 @@ class Agent:
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(("ERROR", "DENIED", "Tool not approved")),
                    duration_ms=round((time.monotonic() - started) * 1000),
-                   output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384)
+                   output=raw[:16384].decode("utf-8", errors="ignore"), truncated=len(raw) > 16384, **sandbox_metadata)
         return result
 
     def _execute_guarded(self, name: str, args: Any, call_id: str | None = None) -> str:
