@@ -118,3 +118,131 @@ class StreamRedactor:
         for line in masked[:release]:
             self.emit(line)
         self.pending = self.pending[release:]
+
+
+STREAMS = ("stdout", "stderr")
+
+
+class LiveOutput:
+    """One tool call's live lines, sent as throttled, redacted ``tool_output`` events.
+
+    Lines pass through one :class:`StreamRedactor` per stream (a secret printed in pieces
+    on several stdout lines is held back as a whole; mixing the streams in one redactor
+    would break that), then through ``redact_secrets`` line by line. Only then are they
+    batched, so cutting a batch to size can never leave a recognisable piece of a key.
+
+    A small thread sends at most one event per stream every ``INTERVAL`` seconds, each at
+    most ``MAX_TEXT`` bytes: the newest lines, with the size of what was left out in
+    ``skipped_bytes``. ``close()`` sends what's left; lines that arrive after it (a
+    background child still writing) are dropped, so nothing follows the call's end.
+    """
+
+    INTERVAL = 0.25
+    MAX_TEXT = 4096
+
+    def __init__(self, call_id: str, send: Callable[[dict], None],
+                 echo: Callable[[str, str], None] | None = None) -> None:
+        self.call_id = call_id
+        self._send = send
+        self._echo = echo
+        self._lock = threading.Lock()
+        self._tick_lock = threading.Lock()
+        self._pending: dict[str, list[str]] = {s: [] for s in STREAMS}
+        self._pending_bytes = dict.fromkeys(STREAMS, 0)
+        self._skipped = dict.fromkeys(STREAMS, 0)
+        self._redactors = {s: StreamRedactor(self._releaser(s)) for s in STREAMS}
+        self._seq = 0
+        self._closed = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def line(self, stream: str, line: str) -> None:
+        redactor = self._redactors.get(stream)
+        if redactor is None:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="atlas-live-output", daemon=True)
+                self._thread.start()
+        redactor(line)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            thread = self._thread
+        self._stop.set()
+        if thread is not None:
+            thread.join(timeout=2)
+        for redactor in self._redactors.values():
+            redactor.flush()
+        self._tick()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.INTERVAL):
+            self._tick()
+
+    def _releaser(self, stream: str) -> Callable[[str], None]:
+        def release(line: str) -> None:
+            from ..providers.errors import redact_secrets
+
+            line = redact_secrets(line)
+            size = len(line.encode("utf-8")) + 1
+            with self._lock:
+                lines = self._pending[stream]
+                lines.append(line)
+                self._pending_bytes[stream] += size
+                # Bound memory between ticks: only the newest MAX_TEXT bytes can be sent.
+                while len(lines) > 1 and self._pending_bytes[stream] - (len(lines[0].encode("utf-8")) + 1) >= self.MAX_TEXT:
+                    dropped = len(lines.pop(0).encode("utf-8")) + 1
+                    self._pending_bytes[stream] -= dropped
+                    self._skipped[stream] += dropped
+            if self._echo is not None:
+                try:
+                    self._echo(stream, line)
+                except Exception:  # noqa: BLE001 - a bad printer must not kill the tool
+                    pass
+        return release
+
+    def _tick(self) -> None:
+        with self._tick_lock:
+            with self._lock:
+                batches = []
+                for stream in STREAMS:
+                    if self._pending[stream] or self._skipped[stream]:
+                        batches.append((stream, self._pending[stream], self._skipped[stream]))
+                        self._pending[stream] = []
+                        self._pending_bytes[stream] = 0
+                        self._skipped[stream] = 0
+            for stream, lines, skipped in batches:
+                text, cut = _newest(lines, self.MAX_TEXT)
+                self._seq += 1
+                try:
+                    self._send({"call_id": self.call_id, "stream": stream, "text": text,
+                                "seq": self._seq, "skipped_bytes": skipped + cut})
+                except Exception:  # noqa: BLE001 - a failed send must not kill the tool
+                    pass
+
+
+def _newest(lines: list[str], limit: int) -> tuple[str, int]:
+    """The newest lines that fit in ``limit`` bytes, and how many bytes were left out.
+
+    Cuts at a line boundary where it can; a single line longer than the limit keeps its end.
+    """
+    kept: list[str] = []
+    size = 0
+    for line in reversed(lines):
+        n = len(line.encode("utf-8")) + (1 if kept else 0)
+        if size + n > limit:
+            break
+        kept.append(line)
+        size += n
+    total = sum(len(line.encode("utf-8")) for line in lines) + max(0, len(lines) - 1)
+    if not kept and lines:
+        tail = lines[-1].encode("utf-8")[-limit:].decode("utf-8", errors="ignore")
+        return tail, total - len(tail.encode("utf-8"))
+    text = "\n".join(reversed(kept))
+    return text, total - len(text.encode("utf-8"))

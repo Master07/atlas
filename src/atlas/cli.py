@@ -155,6 +155,15 @@ class SecretSafeConsole(Console):
         return super().end_capture()
 
 
+def _print_live(stream: str, line: str) -> None:
+    """A command's output as it runs, for the interactive commands.
+
+    Each line was already held back while it could be the start of a secret, and masked
+    (``LiveOutput``); the console masks once more as it prints.
+    """
+    console.print(line, markup=False, highlight=False)
+
+
 class _LenientSecretSafeConsole(SecretSafeConsole):
     """For Typer's own help and error panels (the same buffer masking)."""
 
@@ -224,6 +233,7 @@ def chat(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{s}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     if session:
         agent.resume(session)
@@ -303,6 +313,7 @@ def run(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{s}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
     try:
@@ -440,6 +451,7 @@ def teach() -> None:
         all_tools(),
         echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
 
@@ -703,6 +715,7 @@ def skills_test(
         all_tools(),
         echo=lambda s: console.print(f"[dim]{escape(s)}[/dim]"),
         confirm_fn=_confirm,
+        stream_output=_print_live,
     )
     agent.new_session()
     try:

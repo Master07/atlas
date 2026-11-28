@@ -19,6 +19,7 @@ from .model import MAX_SKILL_OUTPUT_CHARS, Skill, SkillError, substitute, value_
 DENIED_PREFIX = "DENIED"
 ERROR_PREFIX = "ERROR"
 DECLINED_PREFIX = "Tool not approved"
+STOPPED_PREFIX = "STOPPED"
 
 
 def coerce_inputs(skill: Skill, raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -80,6 +81,8 @@ def quote_shell_value(value: str, platform_name: str) -> str:
 
 
 def _classify(result: str) -> str:
+    if result.startswith(STOPPED_PREFIX):
+        return "stopped"
     if result.startswith(DENIED_PREFIX):
         return "denied"
     if result.startswith(DECLINED_PREFIX):
@@ -135,6 +138,9 @@ def execute_skill(
             )
         result = executor(step.tool, args)
         outcome = _classify(result)
+        if outcome == "stopped":
+            # Starts with STOPPED, so an outer skill and the agent stop as well.
+            return f"STOPPED skill {skill.name!r} at step {index} ({step.tool}): {result}"
         if outcome != "ok":
             why = {
                 "denied": f"denied: {result}",

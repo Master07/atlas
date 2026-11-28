@@ -132,8 +132,11 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
         raise
     if ended is not None:
         _kill_tree(proc)
+    # One shared limit: a background child the command left behind can hold both pipes
+    # open, and waiting 5 s for each reader made that 10 s.
+    give_up = time.monotonic() + 5
     for t in threads:
-        t.join(timeout=5)
+        t.join(timeout=max(0.0, give_up - time.monotonic()))
 
     if ended == "timeout":
         return f"ERROR command timed out after {timeout}s"
