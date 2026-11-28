@@ -53,8 +53,6 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     (cockpit.workspace / 'statements').mkdir()
     (cockpit.workspace / 'statements/november.txt').write_text('12.50\n30.00\n')
     (cockpit.workspace / 'reports').mkdir()
-    # Pin inner fs_write policy; the outer learned call must still ask every time.
-    cockpit.settings.policy.auto_approve = ['fs_write']
     cockpit.script(call('tool_propose', **proposal()), 'Saved the spending tool.')
     login(page)
     sid = new_session(page, 'Teach yourself a spending tool for my statements and reports.')
@@ -82,6 +80,10 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     expect(approval.locator('pre').first).to_contain_text('November')
     expect(approval).to_contain_text('OS sandbox:')
     approval.get_by_role('button', name='Allow this time', exact=True).click()
+    # The tool's own file write asks too: every ctx operation goes through decide().
+    inner = page.locator('article.approval').filter(has_text='fs_write').last
+    expect(inner).to_contain_text('Total: 42.50')
+    inner.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Your total is 42.50.')
     assert (cockpit.workspace / 'reports/spending.txt').read_text() == 'Total: 42.50'
     results = [m['content'] for m in cockpit.model.messages if m['role'] == 'tool']

@@ -37,6 +37,6 @@ class ScriptedModel:
             gate.set()
 
 
-def call(name, **args):
+def call(name, /, **args):
     import uuid
     return ToolCall(uuid.uuid4().hex, name, args)
