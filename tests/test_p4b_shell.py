@@ -120,11 +120,11 @@ def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(tmp_path: Path) 
                 f"sh -c 'trap \"\" TERM; echo $$ > \"{pidfile}\"; while :; do sleep 0.1; done' & sleep 0.5; wait",
                 timeout=60,
             )
-        assert out.startswith("STOPPED")
         pid = _pid_from(pidfile)
+        assert out.startswith("STOPPED")
         assert _wait_gone(pid), "a child that ignores SIGTERM survived"
     finally:
-        _cleanup(pid)
+        _cleanup(pid if pid is not None else (_pid_from(pidfile, 0.1) if pidfile.exists() else None))
 
 
 @posix_only
@@ -141,7 +141,7 @@ def test_ctrl_c_while_waiting_kills_the_group_and_reraises(tmp_path: Path) -> No
         assert _wait_gone(pid), "the command outlived Ctrl-C"
     finally:
         timer.cancel()
-        _cleanup(pid)
+        _cleanup(pid if pid is not None else (_pid_from(pidfile, 0.1) if pidfile.exists() else None))
 
 
 def test_stdout_and_stderr_lines_reach_the_stream_labelled() -> None:
@@ -232,3 +232,46 @@ def test_python_lines_arrive_while_the_command_runs() -> None:
     assert len(arrivals) == 2
     assert arrivals[1] - arrivals[0] >= 1.0, "both lines arrived together, at exit"
     assert arrivals[0] < total - 1.0
+
+
+@posix_only
+def test_commands_still_running_are_stopped_when_atlas_exits(tmp_path: Path) -> None:
+    """Commands have their own process group now, so a Ctrl-C on `atlas web` no longer reaches
+    them through the terminal: Atlas must stop them itself on the way out."""
+    import subprocess as sp
+
+    pidfile = tmp_path / "bg.pid"
+    script = (
+        "import threading, time, pathlib\n"
+        "import atlas.tools.shell as shell\n"
+        f"pidfile = pathlib.Path({str(pidfile)!r})\n"
+        "threading.Thread(target=shell.shell_run, args=(f\"sleep 77 & echo $! > '{pidfile}'; sleep 77\",),\n"
+        "                 kwargs={'timeout': 120}, daemon=True).start()\n"
+        "while not (pidfile.exists() and pidfile.read_text().strip()): time.sleep(0.05)\n"
+    )
+    pid = None
+    try:
+        sp.run([sys.executable, "-c", script], timeout=60, check=True)
+        pid = _pid_from(pidfile)
+        assert _wait_gone(pid), "a command outlived Atlas"
+    finally:
+        _cleanup(pid if pid is not None else (_pid_from(pidfile, 0.1) if pidfile.exists() else None))
+
+
+def test_a_hangup_acts_like_ctrl_c_unless_atlas_was_told_to_ignore_it(monkeypatch) -> None:
+    import signal as sig
+
+    from atlas import cli
+
+    if not hasattr(sig, "SIGHUP"):
+        pytest.skip("no hangup signal on this platform")
+    previous = sig.getsignal(sig.SIGHUP)
+    try:
+        sig.signal(sig.SIGHUP, sig.SIG_DFL)
+        cli._hangup_acts_like_ctrl_c()
+        assert sig.getsignal(sig.SIGHUP) is sig.default_int_handler
+        sig.signal(sig.SIGHUP, sig.SIG_IGN)  # started with nohup
+        cli._hangup_acts_like_ctrl_c()
+        assert sig.getsignal(sig.SIGHUP) is sig.SIG_IGN
+    finally:
+        sig.signal(sig.SIGHUP, previous)

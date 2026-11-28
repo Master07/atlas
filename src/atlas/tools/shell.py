@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import os
 import signal
 import subprocess
@@ -17,6 +18,34 @@ MAX_TIMEOUT = 300
 KEEP_PER_STREAM = 1_000_000
 #: How long a stopped command gets to exit after SIGTERM before the group is killed.
 STOP_GRACE = 2.0
+
+# Commands running right now. Each has its own process group, so a Ctrl-C on Atlas's
+# terminal no longer reaches them: Atlas stops them itself when it exits.
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
+
+
+def _stop_running_commands() -> None:
+    """At exit: SIGTERM to every running command's group, a shared grace, then SIGKILL."""
+    with _running_lock:
+        procs = list(_running)
+    if not procs:
+        return
+    if os.name == "nt":
+        for proc in procs:
+            _kill_tree(proc)
+        return
+    alive = [p for p in procs if _signal_group(p, signal.SIGTERM)]
+    give_up = time.monotonic() + STOP_GRACE
+    while alive and time.monotonic() < give_up:
+        alive = [p for p in alive if _signal_group(p, 0)]
+        if alive:
+            time.sleep(0.05)
+    for proc in alive:
+        _signal_group(proc, signal.SIGKILL)
+
+
+atexit.register(_stop_running_commands)
 
 
 def _clamp_timeout(timeout: int) -> int:
@@ -90,6 +119,17 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
         errors="replace",
         **_own_group(),
     )
+    with _running_lock:
+        _running.add(proc)
+    try:
+        return _supervise(proc, stream, started, timeout)
+    finally:
+        with _running_lock:
+            _running.discard(proc)
+
+
+def _supervise(proc: subprocess.Popen, stream, started: float, timeout: int) -> str:
+    """Collect the command's output, stream it, and enforce the time limit and Stop."""
     out_parts: list[str] = []
     err_parts: list[str] = []
 

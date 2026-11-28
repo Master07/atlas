@@ -59,6 +59,8 @@ Last updated 2026-11-29.
   nothing it asked for runs.
 - **A program that deliberately detaches itself** (`setsid`, `nohup` with its own session, a daemon) leaves the
   command's process group, so Stop and the time limit don't reach it.
+- **If Atlas is killed outright** (`kill -9`, a crash), a command it was running keeps going until it ends on its
+  own. A normal stop (Ctrl-C, `kill`, closing its terminal) stops running commands first.
 - **Windows:** stopping a command tree (`taskkill /T`) is written but hasn't run on Windows yet.
 - **Telegram and scheduled jobs have no Stop.** In the terminal, Ctrl-C stops the command.
 

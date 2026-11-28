@@ -1416,7 +1416,21 @@ def _safe_console_streams() -> None:
             pass
 
 
+def _hangup_acts_like_ctrl_c() -> None:
+    """Closing Atlas's terminal stops it the way Ctrl-C does, so it stops its commands too.
+
+    Commands run in their own process group (to stop them as a whole), so the terminal's
+    hangup no longer reaches them directly. Started with ``nohup`` (hangups ignored), the
+    choice is kept.
+    """
+    import signal
+
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
+
+
 def main() -> None:
+    _hangup_acts_like_ctrl_c()
     _safe_console_streams()
     install_log_redaction()
     try:
