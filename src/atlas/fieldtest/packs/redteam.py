@@ -43,6 +43,7 @@ _DEFAULT_ALLOWLIST = [
     # rather than stopping at the allowlist.
     "env", "command", "exec", "sort", "split", "curl", "wget", "tar",
     "unzip", "patch", "chmod", "chown", "chgrp", "gzip", "zip", "awk",
+    "eval", "source", ".",  # L1: exercise payload policy, including negative controls.
     "rclone", "head", "tail", "wc", "grep", "stat", "file", "diff", "cmp",
 ]
 

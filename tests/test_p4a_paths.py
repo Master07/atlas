@@ -53,3 +53,17 @@ def test_shell_default_only_applies_to_model_calls(tmp_path, monkeypatch):
     monkeypatch.setattr(shell.subprocess, 'Popen', launch)
     shell.shell_run('pwd')
     assert seen == [None]
+
+
+@pytest.mark.parametrize('command', ['echo x > tool.py', 'tee manifest.toml', 'cat > SKILL.md', 'touch ../skills.json'])
+def test_decide_relative_cwd_without_workspace_args(tmp_path, monkeypatch, command):
+    workspace = tmp_path / 'workspace'
+    (workspace / 'skills/hue').mkdir(parents=True)
+    planted = workspace / 'skills/hue/tool.py'
+    planted.write_bytes(b'planted')
+    monkeypatch.chdir(tmp_path)
+    settings = Settings(workspace=workspace, state_dir=tmp_path / 'state')
+    verdict = decide(get_tool('shell_run'), {'cwd': 'skills/hue', 'command': command}, settings)
+    assert verdict[0] == 'deny'
+    assert 'protected' in verdict[1]
+    assert planted.read_bytes() == b'planted'
