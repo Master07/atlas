@@ -232,3 +232,9 @@ A `session` decision for an action that asks every time returns HTTP 400 with a
 plain explanation, leaving the approval pending. The broker enforces this for
 all surfaces, including Telegram callbacks; tool operation kinds cannot receive
 conversation grants even if their underlying operation normally can.
+
+Tool approval payloads also include `input_descriptions`, mapping input names to
+plain explanations. All tool reviews use labelled input lines, readable tool names,
+local saved dates, and plain protection wording. The internal tool identifier is
+shown only as a labelled line in expanded technical details. Tool code remains
+exact plain text. Scheduled reviews retain the operation fields and taint flags.

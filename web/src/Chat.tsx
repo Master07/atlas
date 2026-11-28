@@ -2,8 +2,11 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Approval, Message, ToolEvent } from './types';
 import { Permissions, SandboxState, safetyReview, summaryLabel } from './ToolReview';
+import { Inputs, toolName, words, toolError, englishValue } from './ToolLanguage';
 import { Markdown } from './Markdown';
-const json = (v: unknown) => JSON.stringify(v, null, 2);
+function outputText(value: string) {
+  try { return englishValue(JSON.parse(value)); } catch { return toolError(value); }
+}
 export function MessageView({
   message,
   results = [],
@@ -32,24 +35,24 @@ export function ToolChip({
 }: {
   tool: ToolEvent;
 }) {
+  const proposal = t.tool === 'tool_propose';
   return <details class="tool">
     <summary>
       <code>
-        {t.tool}
+        {toolName(t.tool)}
       </code> · <span>
-        {json(t.args)?.slice(0, 90)}
+        {proposal ? words(String(t.args.name || '')) : Object.entries(t.args)
+          .map(([key, v]) => words(key) + ': ' + englishValue(v)).join(' · ').slice(0, 90)}
       </span> <span class={'badge ' + (t.ok === undefined ? 'ask' : t.ok ? 'allow' : 'deny')}>
         {t.ok === undefined ? t.output === undefined ? 'Running' : 'Recorded' : t.ok ? 'Complete' : 'Error'}
       </span> {t.duration_ms !== undefined && `${t.duration_ms} ms`}
     </summary>
-    <h4>Arguments</h4>
-    <pre>
-      {json(t.args)}
-    </pre>
+    {proposal ? <p>Review the permissions and code in the approval.</p>
+      : <><h4>Arguments</h4><Inputs args={t.args} /></>}
     {t.output !== undefined && <>
       <h4>Output</h4>
       <pre>
-        {t.output}
+        {outputText(t.output)}
       </pre>
       {t.truncated && <p>output truncated</p>}
     </>}
@@ -99,7 +102,7 @@ export function ApprovalCard({
       await decide(a.id, d);
       setChosen(d);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not record decision. Try again.');
+      setError(toolError(e instanceof Error ? e.message : 'Could not record decision. Try again.'));
     } finally {
       setBusy(false);
     }
@@ -115,7 +118,7 @@ export function ApprovalCard({
     ref={ref}
     tabIndex={0}
     class={'approval ' + (resolved ? 'resolved ' : '') + 'risk-' + riskClass}
-    aria-label={'Approval for ' + (a.tool || 'proposal')}
+    aria-label={'Approval for ' + (toolCard ? toolName(a.tool) : a.tool || 'proposal')}
     onKeyDown={e => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -130,8 +133,9 @@ export function ApprovalCard({
     <div class="approval-heading">
       <div>
         {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
-        <h3>{operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing ? 'Add a new tool: ' + String(a.args?.name || '')
-          : 'Use your ' + (a.tool || '').replace(/^learned_/, '').replaceAll('_', '-') + ' tool'
+        <h3>{operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing
+          ? 'Add a new tool: ' + words(String(a.args?.name || a.display_name || ''))
+          : 'Use your ' + words((a.tool || '').replace(/^learned_/, '')) + ' tool'
           : approvalTitle(a)}</h3>
       </div>
       {!resolved && remaining !== null && <ApprovalCountdown
@@ -148,7 +152,7 @@ export function ApprovalCard({
         {a.content_truncated && <p>Only the first 2,000 characters are shown.</p>}
       </>}
     </> : toolCard ? <>
-      {!proposing && <><h4>Arguments</h4><pre class="wrapped">{json(a.args)}</pre></>}
+      {!proposing && <><h4>Arguments</h4><Inputs args={a.args} descriptions={a.input_descriptions} /></>}
       <Permissions manifest={a.manifest} />
       {proposing ? <>
         <p>{safetyReview}</p>
@@ -170,14 +174,13 @@ export function ApprovalCard({
     {a.tainted && <p class="warning">Part of this came from a file or tool result, not from you</p>}
     <details class="approval-details">
       <summary>Show technical details</summary>
-      <div class="technical-grid">
-        <span>Action</span><strong>{friendlyTool(a.tool)}</strong>
-        <span>Tool</span><code>{a.tool || 'proposal'}</code>
-        <span>Risk</span><code>{a.risk || 'confirm'}</code>
-      </div>
-      <h4>Full arguments</h4>
-      <pre class="wrapped">{json(a.args ?? a)}</pre>
-      <ApprovalUrls approval={a} />
+      <p>Action: {toolName(a.tool)}</p>
+      <p class="internal-name">Internal name: {a.tool || 'proposal'}</p>
+      <p>Approval: {toolCard ? 'asks every time' : a.grantable
+        ? 'can be allowed for this conversation' : 'asks every time'}</p>
+      {!proposing && !operation && <><h4>Inputs</h4>
+        <Inputs args={a.args} descriptions={a.input_descriptions} /></>}
+      {!toolCard && <ApprovalUrls approval={a} />}
     </details>
     {error && <p
       role="alert"

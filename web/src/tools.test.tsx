@@ -20,10 +20,10 @@ test('tool list marks new tools off and tool detail is plain, complete and read-
   const r = setup();
   await r.findByText('New tool · review the code');
   expect(r.getByText('Off')).toBeTruthy();
-  fireEvent.click(r.getByRole('button', {name: 'spending'}));
+  fireEvent.click(r.getByRole('button', {name: 'Spending tool'}));
   await r.findByText('A tool Atlas wrote');
   expect(r.getByText('What it may touch')).toBeTruthy();
-  for (const text of ['statements', 'reports', 'Native sandbox', '2026-11-28']) {
+  for (const text of ['statements', 'reports', 'Extra protection: on.', '2026']) {
     expect(r.getByText(text, {exact: false})).toBeTruthy();
   }
   expect(r.getAllByText('None')).toHaveLength(2);
@@ -39,7 +39,7 @@ test('tool list marks new tools off and tool detail is plain, complete and read-
 test('turn on requires in-page confirmation pinned to the reviewed version; off is one click', async () => {
   const r = setup();
   const toggle = vi.spyOn(api, 'toggle').mockResolvedValue({});
-  fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+  fireEvent.click(await r.findByRole('button', {name: 'Spending tool'}));
   fireEvent.click(await r.findByRole('button', {name: /^Turn on$/}));
   const confirm = r.getByRole('group', {name: 'Confirm turning on'});
   expect(confirm.textContent).toContain('Every use still asks you first. It can only:');
@@ -60,7 +60,7 @@ test('turn on requires in-page confirmation pinned to the reviewed version; off 
 test('stale enable reloads detail, keeps off and requires a fresh review', async () => {
   const r = setup();
   vi.spyOn(api, 'toggle').mockRejectedValue(Object.assign(new Error('changed'), {status: 409}));
-  fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+  fireEvent.click(await r.findByRole('button', {name: 'Spending tool'}));
   fireEvent.click(await r.findByRole('button', {name: /^Turn on$/}));
   vi.mocked(api.skill).mockResolvedValue({...detail, version: 3, code: '# new version'});
   fireEvent.click(r.getByRole('group').querySelector('button.primary')!);
@@ -77,7 +77,7 @@ test('enable request includes explicit confirmation and reviewed version', async
 for (const feature of ['identity', 'summary', 'manifest', 'approval rule', 'sandbox', 'versions', 'code', 'read only']) {
   test('tool review independently requires ' + feature, async () => {
     const r = setup();
-    fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+    fireEvent.click(await r.findByRole('button', {name: 'Spending tool'}));
     await r.findByRole('button', {name: 'Turn on'});
     if (feature === 'identity') expect(r.getByText('A tool Atlas wrote')).toBeTruthy();
     if (feature === 'summary') expect(r.getByText("Atlas's own summary, not the permissions")).toBeTruthy();
@@ -87,7 +87,7 @@ for (const feature of ['identity', 'summary', 'manifest', 'approval rule', 'sand
       }
     }
     if (feature === 'approval rule') expect(r.getByText(/When it runs: asks you every time/)).toBeTruthy();
-    if (feature === 'sandbox') expect(r.getByText(/OS sandbox: on/)).toBeTruthy();
+    if (feature === 'sandbox') expect(r.getByText(/Extra protection: on/)).toBeTruthy();
     if (feature === 'versions') expect(r.getByRole('link', {name: 'View code v1'})).toBeTruthy();
     if (feature === 'code') expect(r.container.querySelector('pre.tool-code')?.textContent).toBe(detail.code);
     if (feature === 'read only') expect(r.container.querySelector('textarea, input')).toBeNull();
@@ -97,7 +97,7 @@ for (const feature of ['identity', 'summary', 'manifest', 'approval rule', 'sand
 test('off appears after server confirmation even while the list refresh is pending', async () => {
   const r = setup(true);
   vi.spyOn(api, 'toggle').mockResolvedValue({});
-  fireEvent.click(await r.findByRole('button', {name: 'spending'}));
+  fireEvent.click(await r.findByRole('button', {name: 'Spending tool'}));
   await r.findByRole('button', {name: 'Turn off'});
   vi.mocked(api.skills).mockImplementation(() => new Promise(() => {}));
   fireEvent.click(r.getByRole('button', {name: 'Turn off'}));

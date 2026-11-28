@@ -152,7 +152,7 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
                 except ValueError:
                     target = str(resolved)
             elif name == 'web_fetch':
-                target = urlsplit(url_args['url']).netloc
+                target = urlsplit(url_args['url']).hostname or ''
             else:
                 target = url_args['command']
             content = url_args.get('content', '')

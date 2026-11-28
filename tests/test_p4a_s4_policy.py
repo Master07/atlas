@@ -64,7 +64,7 @@ def test_jobs_denied_or_queued(tmp_path, monkeypatch, enabled):
     assert len(pending) == int(enabled)
     if enabled:
         assert 'Atlas wrote' in pending[0]['preview']
-        assert 'OS sandbox:' in pending[0]['preview']
+        assert 'Extra protection:' in pending[0]['preview']
         assert 'Files it can read: statements' in pending[0]['preview']
     assert not ran
 
@@ -76,11 +76,11 @@ def test_question_manifest_version_args_sandbox_and_taint(tmp_path, monkeypatch,
     a._tool_result_record = 'attacker supplied text'
     a._execute('learned_spending', {})
     q = seen[0].question
-    assert 'learned_spending' in q and 'Atlas wrote' in q and 'v1' in q
+    assert 'your spending tool' in q and 'Atlas wrote' in q and 'version 1' in q
     for line in proposal_preview(store.load('spending'), None).splitlines():
         assert line in q
-    assert f'OS sandbox: {status}' in q and 'test reason' in q
-    assert 'Arguments: {}' in q
+    assert ('Extra protection: on.' if status == 'on' else 'Extra protection: not available') in q
+    assert 'Arguments\nNo inputs' in q
     # Inner ctx confirmations use the same detailed surface, preserving review and taint.
     ran[0][1]['confirm']('ctx request')
     assert seen[-1].tool == 'learned_spending' and 'ctx request' in seen[-1].question
@@ -182,5 +182,5 @@ def test_approval_shows_effective_input_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr('atlas.skills.runner.run_enabled_tool', lambda *args,**kwargs: ran.append(args) or 'one')
     assert a._execute('learned_spending', {}) == 'one'
     assert seen[0].args == {'folder':'statements'}
-    assert "'folder': 'statements'" in seen[0].question
+    assert "Folder: statements" in seen[0].question
     assert ran[0][2] == seen[0].args

@@ -29,9 +29,9 @@ for (const kind of ['tool_propose', 'learned_call'] as const) {
     if (kind === 'learned_call') {
       expect(content.indexOf('Arguments')).toBeLessThan(content.indexOf('What it may touch'));
       expect(r.getByText('Tools Atlas wrote ask every time.')).toBeTruthy();
-      expect(r.getByText(/OS sandbox: off/)).toBeTruthy();
-      expect(content.indexOf('What it may touch')).toBeLessThan(content.indexOf('OS sandbox:'));
-      expect(content.indexOf('OS sandbox:')).toBeLessThan(content.indexOf('Tools Atlas wrote ask every time.'));
+      expect(r.getByText(/Extra protection: not available/)).toBeTruthy();
+      expect(content.indexOf('What it may touch')).toBeLessThan(content.indexOf('Extra protection:'));
+      expect(content.indexOf('Extra protection:')).toBeLessThan(content.indexOf('Tools Atlas wrote ask every time.'));
       expect(content.indexOf('Tools Atlas wrote ask every time.')).toBeLessThan(content.indexOf("Atlas's summary"));
     } else {
       expect(r.container.querySelector('pre.tool-code')?.textContent).toBe(literal);

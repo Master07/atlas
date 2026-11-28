@@ -235,9 +235,13 @@ class Agent:
             args = coerce_inputs(reviewed_tool, args)
             _, sandbox, sandbox_reason = runner.sandbox_command(
                 [sys.executable, '-I', '-S', str(runner.TOOLHOST)], self.settings.state_dir / 'tool-preview')
-            preview = (f"{name}: Atlas wrote this tool, v{reviewed_tool.version}\n"
-                       f"Arguments: {args!r}\n" + proposal_preview(reviewed_tool, None)
-                       + f"\nOS sandbox: {sandbox} — {sandbox_reason}")
+            from ..approvals import input_lines, protection_text
+            display_name = reviewed_tool.name.replace('-', ' ')
+            descriptions = {key: spec.description for key, spec in reviewed_tool.inputs.items()}
+            preview = (f"Use your {display_name} tool. Atlas wrote this tool, version {reviewed_tool.version}\n"
+                       + "Arguments\n" + input_lines(args, descriptions) + "\n"
+                       + protection_text(sandbox, sandbox_reason) + "\n"
+                       + proposal_preview(reviewed_tool, None))
             preview = redact_secrets(preview)
             if not self.interactive and not self.settings.job_approvals:
                 return "DENIED by policy: learned tools need job_approvals for scheduled jobs"
@@ -289,12 +293,12 @@ class Agent:
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
             if name == "tool_propose":
                 question = f"Add a new tool: {proposal.name}? ({reason})"
+            elif reviewed_tool is not None:
+                question = ""
             else:
                 question = f"Allow {name}({arg_preview})? ({reason})"
             if preview:
-                question += f"\n\n{preview}"
-            if name == "tool_propose":
-                question += f"\n\nFull proposal arguments: {args!r}"
+                question = question + f"\n\n{preview}" if question else preview
             question = redact_secrets(question)
             if self.confirm_detail_fn is not None:
                 review_skill = reviewed_tool or (proposal if name == "tool_propose" else None)
@@ -305,6 +309,7 @@ class Agent:
                         kind="learned_call" if reviewed_tool else "tool_propose",
                         manifest=parse_manifest(review_skill.manifest.encode('utf-8')),
                         os_sandbox={"state": sandbox, "reason": sandbox_reason} if reviewed_tool else {},
+                        input_descriptions={key: spec.description for key, spec in review_skill.inputs.items()},
                         description=review_skill.description,
                         code=review_skill.code,
                     ))
@@ -329,7 +334,14 @@ class Agent:
                 return "Tool not approved (declined or blocked by policy)."
 
         self._turn_tools.append(name)
-        self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
+        if name.startswith("learned_"):
+            from ..approvals import input_lines
+            display_name = name[len("learned_"):].replace('_', ' ')
+            self.echo(f"Using your {display_name} tool\n" + redact_secrets(input_lines(args)))
+        elif name == "tool_propose":
+            self.echo("Saving a new tool: " + str(args.get('name', '')).replace('-', ' '))
+        else:
+            self.echo(f"  → {name}({', '.join(f'{k}={v!r}' for k, v in args.items())})")
         try:
             if name.startswith("learned_"):
                 from ..skills.runner import run_enabled_tool
@@ -382,6 +394,8 @@ class Agent:
                                 question += "\nOnly the first 2,000 characters are shown."
                         if taint['tainted']:
                             question += "\nPart of this came from a file or tool result, not from you."
+                        if not runner_flags.get('operation'):
+                            question += "\nDetails: " + redact_secrets(str(review_args['ctx_args']))
                         if self.confirm_detail_fn is None:
                             return self.confirm_fn(question)
                         return self.confirm_detail_fn(Confirmation(

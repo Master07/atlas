@@ -1,3 +1,4 @@
+import { savedDate } from './ToolLanguage';
 import type { ComponentChildren } from 'preact';
 import type { Manifest, Sandbox, SkillDetail } from './types';
 export const summaryLabel = "Atlas's summary (written by the model, not the permissions)";
@@ -13,12 +14,15 @@ export function Permissions({manifest}: {manifest?: Manifest}) {
   </section>;
 }
 export function SandboxState({sandbox}: {sandbox?: Sandbox}) {
-  return <p>OS sandbox: {sandbox?.state || 'unavailable'} · {sandbox?.reason || 'State not supplied'}</p>;
+  return <p>{sandbox?.state === 'on' ? 'Extra protection: on. '
+    + (sandbox.reason.toLowerCase().includes('macos') ? 'macOS' : 'This computer')
+    + ' keeps this tool away from the network and from files outside its own folder.'
+    : "Extra protection: not available on this computer. Atlas's own checks still apply."}</p>;
 }
 export function ToolDetail({detail, children}: {detail: SkillDetail; children?: ComponentChildren}) {
   return <>
     <p>A tool Atlas wrote</p>
-    <p>Version {detail.version} · <time>{detail.date}</time></p>
+    <p>Version {detail.version} · <time>{savedDate(detail.date)}</time></p>
     <h3>What it does</h3>
     <p>Atlas's own summary, not the permissions</p>
     <p class="plain-text">{detail.description}</p>

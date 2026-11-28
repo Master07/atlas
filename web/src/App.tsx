@@ -1,3 +1,4 @@
+import { ActivityLine, toolError } from './ToolLanguage';
 import './styles.css';
 import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import { Memory, Schedules, Audit, Settings } from './ReadScreens';
@@ -278,7 +279,7 @@ function Cockpit({
         role="alert"
         class="error"
       >
-        {error} <button onClick={() => setError('')}>Dismiss</button>
+        {toolError(error)} <button onClick={() => setError('')}>Dismiss</button>
       </p>}
       {unavailable && <p
         role="status"
@@ -332,7 +333,7 @@ function Cockpit({
               >
                 <b>Atlas</b>
                 <p>
-                  {text(e.data.error)}
+                  {toolError(text(e.data.error))}
                 </p>
               </div>;
             }
@@ -413,10 +414,10 @@ function Cockpit({
         ? `${sessionPending} ${sessionPending === 1 ? 'request needs' : 'requests need'} your decision.`
         : 'Nothing needs your attention.'}</p>
       {pending.filter(a => a.session_id === sid).map(a => <a href={'#chat/' + sid}>
-        {a.tool} · Confirm</a>)}
+        <ActivityLine tool={a.tool} pending /></a>)}
       <h3>Live activity</h3>
       {live.tools[sid]?.slice(-5).map(t => <p>
-        {t.tool} · {t.ok === undefined ? 'running' : t.ok ? 'complete' : 'error'}
+        <ActivityLine tool={t.tool} ok={t.ok} />
       </p>)}
       <h3>Session info</h3>
       <p>Policy: {text(policy.mode)}

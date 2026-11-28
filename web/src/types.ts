@@ -18,6 +18,7 @@ export interface Session {
 }
 export interface Approval {
   kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation';
+  input_descriptions?: Record<string, string>;
   display_name?: string;
   operation?: string;
   target?: string;

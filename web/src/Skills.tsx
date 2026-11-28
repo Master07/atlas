@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from './api';
 import type { Data, Skill, SkillDetail } from './types';
 import { Permissions, ToolDetail } from './ToolReview';
+import { toolTitle, toolError } from './ToolLanguage';
 import { Markdown } from './Markdown';
 const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 export function SkillBody({
@@ -52,7 +53,7 @@ export function Skills({
   const [steps, setSteps] = useState<Data[] | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) => setError(toolError(e instanceof Error ? e.message : String(e)));
   const refresh = () => api.skills().then(s => setSkills(s.skills)).catch(fail);
   useEffect(() => {
     refresh();
@@ -127,7 +128,7 @@ export function Skills({
       {skills.map(s => <article class="card">
         <div class="row">
           <button onClick={() => open(s.name)}>
-            {s.name}
+            {s.kind === 'tool' ? toolTitle(s.name) : s.name}
           </button>
           <span class="badge">v{s.version ?? 'invalid'}
           </span>
@@ -141,19 +142,19 @@ export function Skills({
           {s.kind === 'tool' && !s.ever_enabled && <p>New tool · review the code</p>}
         </div>
         <p>
-          {s.description}
+          {s.kind === 'tool' ? "Atlas's summary: " : ''}{s.description}
         </p>
         <p class={s.available ? '' : 'warning'}>
           {s.available ? 'Available' : 'Unavailable'}
-          {s.reason && ': ' + s.reason}
+          {s.reason && ': ' + toolError(s.reason)}
         </p>
         {s.error && <p
           role="alert"
           class="error"
         >
-          {s.error}
+          {toolError(s.error)}
         </p>}
-        <dl>
+        {s.kind !== 'tool' && <dl>
           <dt>Triggers</dt>
           <dd>
             {text(s.triggers)}
@@ -162,15 +163,15 @@ export function Skills({
           <dd>
             {text(s.allowed_tools)}
           </dd>
-        </dl>
+        </dl>}
       </article>)}
     </div> : <section>
       <div class="row">
         <button onClick={() => {
           requestId.current++; setSelected(''); setPending(false); setConfirmation(null);
-        }}>Back to skills</button>
+        }}>Back to Routines</button>
         <h2>
-          {selected}
+          {active?.kind === 'tool' ? toolTitle(selected) : selected}
         </h2>
         {active?.kind !== 'tool' && <label>Version <select
             value={version}
@@ -206,7 +207,7 @@ export function Skills({
         >{active.enabled ? 'Turn off' : 'Turn on'}</button>}
       </div>
       {confirmation && active && <section role="group" aria-label="Confirm turning on" class="card">
-        <h3>Turn on {selected}?</h3>
+        <h3>Turn on {active?.kind === 'tool' ? toolTitle(selected) : selected}?</h3>
         <p>Atlas will be able to use this tool in any conversation. Every use still asks you first. It can only:</p>
         <Permissions manifest={confirmation.manifest} />
         <button disabled={pending} onClick={() => setConfirmation(null)}>Cancel</button>

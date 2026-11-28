@@ -6,7 +6,27 @@ from atlas.skills.store import SkillStore
 from atlas.skills.tool import build_tool
 from .conftest import new_session
 from .fake_model import call
-from .test_chat import card
+
+
+def card(page, tool):
+    name = 'Saving a new tool' if tool == 'tool_propose' else 'Spending tool'
+    result = page.get_by_role('article', name='Approval for ' + name, exact=True).last
+    expect(result).to_be_visible()
+    return result
+
+
+def assert_plain_tool_surface(surface):
+    import re
+    # Code is exact, and a labelled internal name is permitted in expanded details.
+    surface.locator('details.approval-details').evaluate_all('(els) => els.forEach(el => { el.open = true; })')
+    text = surface.evaluate('''el => {
+        const copy = el.cloneNode(true);
+        copy.querySelectorAll('.tool-code, .internal-name').forEach(node => node.remove());
+        return copy.textContent;
+    }''')
+    assert not re.search(r'[{}]|\bnull\b|\[\]|\btrue\b|\bfalse\b|learned_|tool_propose|'
+                         r'[a-z]_[a-z]|\d{4}-\d{2}-\d{2}T', text, re.I), text
+
 
 pytestmark = pytest.mark.browser
 INJECTION = '<img src=x onerror=window.__pwned=1> [link](https://evil.test)'
@@ -27,7 +47,7 @@ def proposal(code=CODE, description='Add spending and save a report.'):
 
 def open_detail(page, cockpit):
     page.goto(cockpit.base + '/#skills')
-    page.get_by_role('button', name='spending', exact=True).click()
+    page.get_by_role('button', name='Spending tool', exact=True).click()
     expect(page.get_by_text('A tool Atlas wrote', exact=True)).to_be_visible()
 
 
@@ -35,6 +55,7 @@ def turn_on(page):
     page.get_by_role('button', name='Turn on', exact=True).click()
     confirm = page.get_by_role('group', name='Confirm turning on')
     expect(confirm).to_contain_text('Every use still asks you first.')
+    assert_plain_tool_surface(confirm)
     confirm.get_by_role('button', name='Turn on', exact=True).click()
     expect(page.get_by_role('button', name='Turn off', exact=True)).to_be_visible()
     expect(page.get_by_text('On', exact=True)).to_be_visible()
@@ -58,17 +79,22 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     sid = new_session(page, 'Teach yourself a spending tool for my statements and reports.')
     approval = card(page, 'tool_propose')
     assert_permissions_first(approval)
+    assert_plain_tool_surface(approval)
+    assert_plain_tool_surface(page.locator('section.content'))
     expect(approval.locator('pre.tool-code')).to_have_text(CODE)
     approval.get_by_role('button', name='Save this tool').click()
     expect(page.locator('.message.assistant').last).to_contain_text('Saved the spending tool.')
     page.goto(cockpit.base + '/#skills')
-    row = page.locator('article.card').filter(has=page.get_by_role('button', name='spending', exact=True))
+    row = page.locator('article.card').filter(has=page.get_by_role('button', name='Spending tool', exact=True))
+    expect(row).to_be_visible()
+    assert_plain_tool_surface(row)
     expect(row).to_contain_text('Off')
     expect(row).to_contain_text('New tool · review the code')
-    row.get_by_role('button', name='spending', exact=True).click()
+    row.get_by_role('button', name='Spending tool', exact=True).click()
     expect(page.locator('p').filter(has_text='Version 1 ·')).to_be_visible()
     expect(page.locator('pre.tool-code')).to_have_text(CODE)
     expect(page.locator('.tool-permissions')).to_contain_text('statements')
+    assert_plain_tool_surface(page.locator('section.content'))
     turn_on(page)
     cockpit.script(call('learned_spending', period='November'), 'Your total is 42.50.')
     page.goto(cockpit.base + '/#chat/' + sid)
@@ -77,8 +103,10 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     page.get_by_role('button', name='Send', exact=True).click()
     approval = card(page, 'learned_spending')
     assert_permissions_first(approval)
-    expect(approval.locator('pre').first).to_contain_text('November')
-    expect(approval).to_contain_text('OS sandbox:')
+    assert_plain_tool_surface(approval)
+    assert_plain_tool_surface(page.locator('section.content'))
+    expect(approval.locator('.tool-inputs').first).to_contain_text('November')
+    expect(approval).to_contain_text('Extra protection:')
     approval.get_by_role('button', name='Allow this time', exact=True).click()
     # The tool's own file write asks too: every ctx operation goes through decide().
     inner = page.locator('article.approval:not(.resolved)').last
@@ -86,6 +114,8 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     expect(inner).to_contain_text('File: reports/spending.txt (in your workspace)')
     expect(inner).to_contain_text('What it would write')
     expect(inner).to_contain_text('Total: 42.50')
+    assert_plain_tool_surface(inner)
+    assert_plain_tool_surface(page.locator('.inspector'))
     expect(page.locator('article.approval').last).to_have_text(inner.inner_text())
     expect(inner.get_by_role('button')).to_have_count(2)
     inner.get_by_role('button', name='Allow this time', exact=True).click()
@@ -132,6 +162,7 @@ def test_tool_outside_manifest_is_denied_before_read(page, cockpit, login, monke
     new_session(page, 'Use the spending tool.')
     approval = card(page, 'learned_spending')
     assert_permissions_first(approval)
+    assert_plain_tool_surface(approval)
     expect(approval.get_by_role('button', name='Allow this time', exact=True)).to_be_visible()
     approval.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('The tool was denied access.')
@@ -149,6 +180,8 @@ def test_injection_is_literal_in_proposal_detail_and_call(page, cockpit, login):
     sid = new_session(page, 'Teach yourself a spending tool.')
     approval = card(page, 'tool_propose')
     assert_permissions_first(approval)
+    assert_plain_tool_surface(approval)
+    assert_plain_tool_surface(page.locator('section.content'))
     expect(approval.locator('pre.tool-code')).to_have_text(code)
     assert page.evaluate('() => window.__pwned') is None
     expect(approval.locator('.plain-text')).to_have_text(INJECTION)
@@ -159,6 +192,7 @@ def test_injection_is_literal_in_proposal_detail_and_call(page, cockpit, login):
     expect(page.locator('.plain-text')).to_have_text(INJECTION)
     expect(page.locator('img, a[href="https://evil.test"]')).to_have_count(0)
     assert page.evaluate('() => window.__pwned') is None
+    assert_plain_tool_surface(page.locator('section.content'))
     turn_on(page)
     cockpit.script(call('learned_spending', period=INJECTION), 'Declined the tool call.')
     page.goto(cockpit.base + '/#chat/' + sid)
@@ -166,9 +200,10 @@ def test_injection_is_literal_in_proposal_detail_and_call(page, cockpit, login):
     page.get_by_label('Ask Atlas').fill('Use my spending tool.')
     page.get_by_role('button', name='Send', exact=True).click()
     approval = card(page, 'learned_spending')
-    expect(approval.locator('pre').first).to_contain_text(INJECTION)
+    expect(approval.locator('.tool-inputs').first).to_contain_text(INJECTION)
     expect(approval.locator('.plain-text')).to_have_text(INJECTION)
     assert_permissions_first(approval)
+    assert_plain_tool_surface(approval)
     expect(page.locator('img')).to_have_count(0)
     expect(page.locator('a[href="https://evil.test"]')).to_have_count(0)
     assert page.evaluate('() => window.__pwned') is None

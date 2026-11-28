@@ -52,12 +52,42 @@ class Confirmation:
     os_sandbox: dict = field(default_factory=dict)
     description: str = ""
     code: str = ""
+    input_descriptions: dict = field(default_factory=dict)
     display_name: str = ""
     operation: str = ""
     target: str = ""
     in_workspace: bool = False
     content: str = ""
     content_truncated: bool = False
+
+
+def input_lines(args: dict, descriptions: dict | None = None) -> str:
+    """Plain labelled inputs shared by local and remote text surfaces."""
+    def value_text(value):
+        if value is None:
+            return "Not supplied"
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        if isinstance(value, list):
+            return ", ".join(value_text(v) for v in value) or "None"
+        if isinstance(value, dict):
+            return input_lines(value)
+        return str(value)
+    lines = []
+    for key, value in args.items():
+        label = key.replace('_', ' ').replace('-', ' ')
+        lines.append(f"{label[:1].upper() + label[1:]}: {value_text(value)}")
+        if (descriptions or {}).get(key):
+            lines.append(descriptions[key])
+    return "\n".join(lines) or "No inputs"
+
+
+def protection_text(state: str, reason: str) -> str:
+    if state != "on":
+        return "Extra protection: not available on this computer. Atlas's own checks still apply."
+    computer = "macOS" if "macos" in reason.lower() else "This computer"
+    return (f"Extra protection: on. {computer} keeps this tool away from the network "
+            "and from files outside its own folder.")
 
 
 def format_confirmation(confirmation: Confirmation) -> str:
@@ -220,7 +250,8 @@ class ApprovalBroker:
                     risk=c.risk, reason=c.reason, question=c.question, preview=c.preview,
                     kind=c.kind, manifest=c.manifest, os_sandbox=c.os_sandbox,
                     description=c.description, code=c.code,
-                    display_name=c.display_name, operation=c.operation, target=c.target,
+                    input_descriptions=c.input_descriptions, display_name=c.display_name,
+                    operation=c.operation, target=c.target,
                     in_workspace=c.in_workspace, content=c.content, content_truncated=c.content_truncated,
                     grantable=_grantable(c), created_at=a.created_at,
                     expires_at=a.created_at + self.timeout, session_id=c.session_id,

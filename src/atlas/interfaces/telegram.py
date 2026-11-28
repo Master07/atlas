@@ -84,6 +84,8 @@ def split_telegram_text(text: str, limit: int = TELEGRAM_CHUNK_CHARS) -> list[st
 
 def approval_short_card(confirmation: Confirmation) -> str:
     """The short button card sent after a chunked approval preview."""
+    if confirmation.kind in {"tool_propose", "learned_call", "tool_operation"}:
+        return confirmation.question.split("\n", 1)[0] + "\nFull review above; choose below."
     reason = confirmation.reason or "confirmation required"
     return (
         f"Approval needed: {confirmation.tool} — {reason}\n"
