@@ -58,6 +58,9 @@ Last updated 2026-11-29.
   allowed, not the site's own code from making requests. That was a decision after the P4e review: narrow blocking
   would break real sites and add little, since the site already has its page and what you approved typing.
   `test_a_granted_sites_own_background_requests_are_its_own_business` pins it down.
+- **The "came from a page" warning on a site card looks for the site's whole name** in what tools returned during
+  the conversation. A name broken up in the page text ("evil", then ".test" further on) isn't noticed. The card
+  still needs your OK, and names the site plainly.
 - **A Python one-liner naming the browser folder asks rather than being refused,** the same as one naming
   `~/.ssh`: the shell scanner can't fully read scripts inside a command. The card shows the path. Closing this is
   the OS-sandbox follow-up for `shell_run`.

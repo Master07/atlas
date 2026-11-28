@@ -221,11 +221,14 @@ def test_a_granted_sites_own_background_requests_are_its_own_business(engine, si
           <a id=ping href="#" ping="http://evil.test:{port}/ping">ping</a>
           <script>navigator.sendBeacon('http://evil.test:{port}/beacon', 'page')</script>""")
         await engine._page.click("#ping")
-        await asyncio.sleep(1.0)
+        for _ in range(60):  # pings are sent in the background: wait for them, up to 6 s
+            if {"/pixel.gif", "/beacon", "/ping"} <= {p.split("?")[0] for _, _, p in sites.got("evil.test")}:
+                break
+            await asyncio.sleep(0.1)
         return engine._page.url
 
     sites.received.clear()
     stayed = engine._call(page_scripts)
     assert "supplier.test" in stayed            # no navigation away
     paths = {path.split("?")[0] for host, _, path in sites.got("evil.test")}
-    assert "/pixel.gif" in paths and "/beacon" in paths  # the site's own requests went out, by design
+    assert {"/pixel.gif", "/beacon", "/ping"} <= paths  # the site's own requests went out, by design

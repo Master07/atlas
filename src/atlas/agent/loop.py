@@ -33,6 +33,15 @@ from .session import SessionStore
 _BROWSER_ACT_TOOLS = frozenset({"browser_click", "browser_type", "browser_select"})
 _BROWSER_NOT_UNATTENDED = _BROWSER_ACT_TOOLS | {"browser_allow_site"}
 
+def _names_site(text: str, site: str) -> bool:
+    """Whether text names the site or one of its subdomains as a whole name (``notlovable.dev`` doesn't count)."""
+    import re
+
+    site = site.lower()
+    names = {site, site[4:]} if site.startswith("www.") else {site}
+    return any(re.search(r"(?<![a-z0-9-])" + re.escape(name) + r"(?![a-z0-9-])", text.lower()) for name in names)
+
+
 #: Result prefixes that mean a tool call didn't do its job.
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
@@ -92,7 +101,9 @@ class Agent:
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
         self._tool_result_record = ""
-        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
+        # Tool results that aren't Atlas's own refusals or errors, for the whole conversation (a page read
+        # in one turn can steer the next): the "came from outside" warning on a site card.
+        self._outside_text = ""
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
@@ -117,6 +128,7 @@ class Agent:
 
     def new_session(self) -> str:
         self.session_id = self.store.new()
+        self._outside_text = ""
         self.messages = [{"role": "system", "content": build_system_prompt(self.settings, self.tools)}]
         self._ended = False
         self.store.save(self.session_id, self.messages)
@@ -150,6 +162,7 @@ class Agent:
             self.new_session()
             return
         self.session_id = session_id
+        self._outside_text = ""
         self.messages = messages
 
     def _find_tool(self, name: str) -> Tool | None:
@@ -383,9 +396,7 @@ class Agent:
                     # Site names are short, so the 12-character overlap check misses them, and it also
                     # counts Atlas's own "not allowed to use <site>" message. A site counts as coming from
                     # outside when a page, file or command output (not Atlas's own refusal) named it.
-                    site = browser_review.site.lower()
-                    outside = self._outside_text.lower()
-                    from_outside = site in outside or (site.startswith("www.") and site[4:] in outside)
+                    from_outside = _names_site(self._outside_text, browser_review.site)
                     taint = dict(tainted=from_outside, tainted_args=["site"] if from_outside else [],
                                  query_has_tainted_text=False)
                 confirmation = Confirmation(
@@ -692,7 +703,6 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
-        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -715,7 +725,6 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = ""
-        self._outside_text = ""  # tool results that aren't Atlas's own refusals or errors
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
