@@ -45,7 +45,29 @@ export interface Queues {
   jobs: Approval[];
   memory: Approval[];
 }
+export interface Manifest {
+  hosts: string[];
+  programs: string[];
+  read_paths: string[];
+  write_paths: string[];
+}
+export interface Sandbox { state: 'on' | 'off' | 'unavailable'; reason: string; }
+export interface SkillDetail {
+  rendered: string;
+  versions?: number[];
+  kind?: 'steps' | 'tool';
+  name?: string;
+  description?: string;
+  version?: number;
+  date?: string;
+  enabled?: boolean;
+  manifest?: Manifest;
+  code?: string;
+  os_sandbox?: Sandbox;
+}
 export interface Skill {
+  kind?: 'steps' | 'tool';
+  ever_enabled?: boolean;
   name: string;
   description: string;
   version: number | null;

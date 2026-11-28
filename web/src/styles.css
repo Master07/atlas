@@ -947,3 +947,7 @@ dd pre {
   font-size: 1.25em;
   color: var(--accent);
 }
+
+.tool-code { overflow: auto; max-height: 36rem; white-space: pre; }
+.plain-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-permissions li { white-space: pre-wrap; overflow-wrap: anywhere; }

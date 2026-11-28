@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from './api';
-import type { Data, Skill } from './types';
+import type { Data, Skill, SkillDetail } from './types';
+import { ToolDetail } from './ToolReview';
 import { Markdown } from './Markdown';
 const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 export function SkillBody({
@@ -42,6 +43,7 @@ export function Skills({
   useEffect(() => () => { requestId.current++; }, []);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [selected, setSelected] = useState('');
+  const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [body, setBody] = useState('');
   const [versions, setVersions] = useState<number[]>([]);
   const [version, setVersion] = useState('current');
@@ -58,6 +60,7 @@ export function Skills({
     const id = ++requestId.current;
     setSelected(name);
     setBody('');
+    setDetail(null);
     setSteps(null);
     setError('');
     setVersion('current');
@@ -66,7 +69,8 @@ export function Skills({
       const d = await api.skill(name);
       if (id !== requestId.current) return;
       setBody(d.rendered);
-      setVersions(d.versions);
+      setDetail(d);
+      setVersions(d.versions || []);
     } catch (e) {
       if (id === requestId.current) fail(e);
     }
@@ -106,13 +110,14 @@ export function Skills({
           </button>
           <span class="badge">v{s.version ?? 'invalid'}
           </span>
-          <label>
+          {s.kind === 'tool' ? <span class="badge">{s.enabled ? 'On' : 'Off'}</span> : <label>
             <input
               type="checkbox"
               checked={s.enabled}
               disabled={pending || !!s.error}
               onChange={() => toggle(s)}
-            />Enabled</label>
+            />Enabled</label>}
+          {s.kind === 'tool' && !s.ever_enabled && <p>New tool · review the code</p>}
         </div>
         <p>
           {s.description}
@@ -144,7 +149,7 @@ export function Skills({
         <h2>
           {selected}
         </h2>
-        <label>Version <select
+        {active?.kind !== 'tool' && <label>Version <select
             value={version}
             onChange={async e => {
               const id = ++requestId.current;
@@ -154,7 +159,7 @@ export function Skills({
               setSteps(null);
               try {
                 const d = v === 'current' ? await api.skill(selected) : await api.version(selected, v);
-                if (id === requestId.current) setBody(d.rendered);
+                if (id === requestId.current) { setBody(d.rendered); setDetail(d); }
               } catch (e) {
                 if (id === requestId.current) fail(e);
               }
@@ -164,15 +169,30 @@ export function Skills({
             {versions.map(v => <option value={String(v)}>v{v}
             </option>)}
           </select>
-        </label>
-        {active && <button
+        </label>}
+        {active && active.kind !== 'tool' && <button
           disabled={pending}
           onClick={() => toggle(active)}
         >
           {active.enabled ? 'Disable' : 'Enable'}
         </button>}
       </div>
-      <SkillBody
+      {active?.kind === 'tool' ? <>
+        {detail && <ToolDetail detail={detail}>
+        <h3>Versions</h3>
+        <a href="#skills" onClick={e => { e.preventDefault(); void open(selected); }}>View current version</a>
+        {versions.map(v => <p><a href="#skills" onClick={async e => {
+          e.preventDefault();
+          const id = ++requestId.current;
+          setVersion(String(v));
+          setDetail(null);
+          try {
+            const d = await api.version(selected, String(v));
+            if (id === requestId.current) setDetail(d);
+          } catch (e) { if (id === requestId.current) fail(e); }
+        }}>View code v{v}</a></p>)}
+        </ToolDetail>}
+      </> : <><SkillBody
         body={body}
         steps={steps}
       />
@@ -210,7 +230,7 @@ export function Skills({
           class="primary"
           disabled={pending}
         >Dry run</button>
-      </form>
+      </form></>}
     </section>}
   </>;
 }
