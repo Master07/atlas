@@ -124,6 +124,7 @@ fails to start fails closed; the runner never retries without it.
 ## Known limits (recorded after the S3 review, 2026-11-28)
 Each was reproduced and rated P3, meaning hardening, not a realistic path to files, network, processes or
 secrets. Under the stop rule, they are recorded rather than fixed:
+- **Unicode look-alikes in manifest paths.** `write_paths` accepts fullwidth `ｓkills` and U+2044 `⁄`; these name different paths and cannot reach the protected `skills/` folder.
 - **macOS: folder names above the runtime.** Python reads its own parent folders as it starts, so the sandbox
   profile allows those folders themselves (not their contents). At the OS level, the *names* in them, the home
   folder included, can be listed. The audit hook still refuses `os.listdir`.
@@ -141,3 +142,9 @@ secrets. Under the stop rule, they are recorded rather than fixed:
   the argument shape is tested there.
 - **Windows: no file sandbox.** The Job object limits memory, CPU and lifetime; the audit hook and the empty
   environment are the file and network boundary there.
+- **Disguised dynamic shell commands (applies to `shell_run`, not only tools).** `eval`, `source`, `.` and shells
+  reading here-docs are scanned like `sh -c`. A command that runs text the scanner can't read in advance is
+  denied when it names a protected file. A name deliberately split apart, as in
+  `eval "$(printf 'echo x > ../MEM''ORY.md')"`, still gets **ask**, not deny: you must approve a visibly unusual
+  command. The structural fix is to run `shell_run` under the OS sandbox, the same way tools run, so the operating
+  system blocks writes to protected folders however a command is phrased. That's a planned follow-up.
