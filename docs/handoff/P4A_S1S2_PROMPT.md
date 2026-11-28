@@ -8,7 +8,8 @@ come in later rounds, so don't build them. Don't stub them either, except where 
 ## Where to work
 - Work in `/tmp/atlas-p4a-wt` (branch `feat/p4a-impl`). Its venv is `.venv/`.
 - **Commits:**
-  - One per section. Each message ends with a blank line and a `Co-Authored-By:` line naming yourself.
+  - One per section. Name roles only in commit messages, code comments and docs ("the builder", "the
+    reviewer"), never a model or product name.
   - If git can't write its lock file, leave the changes uncommitted and save one patch per section, as
     `/tmp/p4a-S1.patch` and `/tmp/p4a-S2.patch`, each applying on top of the one before. Include new files
     (`git add -N` first).
@@ -27,7 +28,15 @@ Read first:
 - Use temp HOME/XDG_*, and `PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring`. The test suite's `conftest.py`
   already isolates HOME. Never touch the real config, state, keyring, `~/.ssh` or the Trash.
 - No real model API, ever. Use the scripted fake clients the existing tests use.
-- **Write a failing test first for every security rule**, and keep it in the commit.
+- **Write a failing test first for every security rule**, and keep it in the commit. **Run each new security
+  test against the base commit** (`git stash`, run it, `git stash pop`) and record that it failed there. A test
+  that also passes on the old code proves nothing (lessons file §2.3).
+- **Cross-platform rules** (lessons file §3.4): read and write text with `encoding="utf-8"`; read
+  `manifest.toml` as bytes for `tomllib`; normalise `\r\n` to `\n` before the checker and before diffing; gate
+  any POSIX-only assertion (file modes, symlink behaviour) on the platform, and say why in the test.
+- **Untrusted text:** the proposed code, manifest and description come from the model, so treat them as untrusted.
+  The preview goes through the existing redaction like any other approval text, and nothing in it is rendered as
+  Markup or HTML.
 
 ## S1. Format and validation
 - **`SKILL.md` with `kind: tool`.** Front matter gains `kind` (`steps`, the default, or `tool`). A `kind: tool`
@@ -52,7 +61,11 @@ Read first:
     normalisation, so a unicode look-alike of `eval` is still `eval`. Any attribute whose name starts and ends
     with `__` is rejected. Subscripting anything named `__builtins__` is rejected;
   - a size cap of 64 KB, checked on the UTF-8 bytes before parsing;
-  - a source that doesn't parse is rejected with the syntax error's line number, never its text.
+  - a source that doesn't parse is rejected with the syntax error's line number, never its text;
+  - **hostile input can't crash or stall it** (lessons file §2.4): deeply nested expressions (`"(" * 100_000`,
+    `"-" * 100_000 + "1"`, 50,000 nested lists) make `ast.parse` raise `RecursionError`, `MemoryError` or
+    `SyntaxError`, which must become a plain "too complex" problem, never an exception. Checking a 64 KB worst
+    case takes under 1 s of CPU time (use `time.process_time`, with a generous budget).
   - The result is a list of plain-language problems with line numbers. The proposal card shows them later.
 - **History.** `.history/<name>/v<N>/` holds `SKILL.md`, `manifest.toml` and `tool.py` for each version. Existing
   step skills keep working, and their history is unchanged.
@@ -90,7 +103,9 @@ Read first:
   - `import os.path`, `from os import path`, `from . import x`, `import importlib`, and `__import__` inside
     `try`;
   - `global` statements;
-  - a 64 KB + 1 byte file.
+  - a 64 KB + 1 byte file;
+  - the hostile-nesting inputs above (rejected, no exception, inside the CPU budget);
+  - a file with CRLF line endings checks and diffs the same as LF.
 
   Every allowed module passes, and a realistic tool (the CSV spending summary in the P4 mockups) passes.
 - **The manifest:** unknown keys and tables, wrong types, a host with a scheme or port, a program with a `/`, a
@@ -111,6 +126,12 @@ Read first:
 2. `ATLAS_PLATFORM=win32 .venv/bin/pytest -q -m "not browser"` and `ATLAS_PLATFORM=linux …`: report any failing
    names, and check whether they also fail on the branch's base (`git stash`, run, `git stash pop`).
 3. **Self-review:** for each security rule above, name the test that would fail without it.
+
+## What the lead agent does after you
+So you know your report will be checked: the lead re-runs every suite from scratch on your final commit, counts
+results from the output (never from the report), and re-runs each security test against the base commit. A
+reviewer from a different model family then reviews the range read-only. Findings with a realistic path (P1/P2)
+get fixed; theoretical ones (P3) are recorded as known limits.
 
 ## Finish with
 - each section → done / not done, with its commit or patch;
