@@ -123,14 +123,18 @@ class Agent:
         self.messages = messages
 
     def _find_tool(self, name: str) -> Tool | None:
-        return next((t for t in self.tools if t.name == name), None)
+        return next((t for t in self._current_tools() if t.name == name), None)
+
+    def _current_tools(self) -> list[Tool]:
+        from ..skills.registration import enabled_tools
+        return [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
 
     def _visible_tools(self) -> list[Tool]:
         """Tools the model may see: the narrowed set while a skill is active."""
         if self._narrowed is None:
-            return self.tools
+            return self._current_tools()
         return [
-            t for t in self.tools if t.name in self._narrowed or t.name == "skill_use"
+            t for t in self._current_tools() if t.name in self._narrowed or t.name == "skill_use"
         ]
 
     def _execute(self, name: str, args: Any, call_id: str | None = None) -> str:

@@ -208,6 +208,11 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 )
 
     names = known_tools if known_tools is not None else _registry_names()
+    if skill.name.replace('-', '_') in _registry_names():
+        raise SkillError("skill name collides with a built-in tool")
+    def learned(name):
+        return bool(re.fullmatch(r"learned_[a-z0-9][a-z0-9_]{0,40}", name))
+
     if skill.allowed_tools is not None:
         if not isinstance(skill.allowed_tools, list) or any(
             not isinstance(t, str) for t in skill.allowed_tools
@@ -227,7 +232,7 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                     f"skill {skill.name!r} must not list {forbidden} "
                     f"in allowed_tools: {why}"
                 )
-            if tool_name not in names:
+            if tool_name not in names and not learned(tool_name):
                 raise SkillError(
                     f"skill {skill.name!r} allows unknown tool {tool_name!r}"
                 )
@@ -276,7 +281,9 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 "tool_propose": "a skill can never teach tools",
             }[forbidden]
             raise SkillError(f"{where} must not call {forbidden}: {why}")
-        if step.tool not in names:
+        if learned(step.tool) and (skill.allowed_tools is None or step.tool not in skill.allowed_tools):
+            raise SkillError(f"{where} needs an explicit learned tool in allowed_tools")
+        if step.tool not in names and not learned(step.tool):
             raise SkillError(f"{where} calls unknown tool {step.tool!r}")
         if skill.allowed_tools is not None and step.tool not in skill.allowed_tools:
             raise SkillError(
