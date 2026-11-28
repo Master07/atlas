@@ -90,7 +90,10 @@ def _rows(settings: Settings, since: float):
     folder = _folder(settings)
     if not folder.is_dir():
         return
-    first_month = time.strftime("%Y-%m", time.localtime(since))
+    # A timezone change can put an in-window call in the previous local month.
+    start = time.localtime(since)
+    year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
+    first_month = f"{year:04d}-{month:02d}"
     latest = time.time() + 86400
     for path in sorted(folder.glob("*.jsonl")):
         if path.stem < first_month:

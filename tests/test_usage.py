@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timezone
 import time
 from pathlib import Path
 
@@ -279,3 +281,34 @@ def test_summary_separates_local_and_remote_same_model(tmp_path, priced, local_f
     for row in result["models"]:
         assert row["model"] == "llama3.1" and row["calls"] == 1
         assert (row["input"], row["cached"], row["output"]) == (1_000_000,) * 3
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Requires time.tzset; unavailable on Windows")
+@pytest.mark.parametrize("year, month, filename", [(2026, 11, "2026-10.jsonl"), (2027, 1, "2026-12.jsonl")])
+def test_summary_reads_previous_month_after_timezone_change(tmp_path, monkeypatch, year, month, filename):
+    settings = _settings(tmp_path)
+    original_tz = os.environ.get("TZ")
+    # November: 23:00 October 31 in New York is 03:00 November 1 UTC.
+    # January also exercises the scan's year rollover.
+    recorded = datetime(year, month, 1, 4 if month == 1 else 3, tzinfo=timezone.utc).timestamp()
+    try:
+        os.environ["TZ"] = "America/New_York"
+        time.tzset()
+        monkeypatch.setattr(usage.time, "time", lambda: recorded)
+        usage.record(settings, _Client(), LLMResponse(text="", usage=Usage(3, 5, 7)), source="chat")
+        # Same local file, but outside the eventual one-day window.
+        monkeypatch.setattr(usage.time, "time", lambda: recorded - 3 * 3600)
+        usage.record(settings, _Client(), LLMResponse(text="", usage=Usage(100, 0, 0)), source="chat")
+        assert (settings.state_dir / "usage" / filename).is_file()
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        monkeypatch.setattr(usage.time, "time", lambda: recorded + 23 * 3600)
+        result = usage.summary(settings, days=1)
+        assert result["total"]["calls"] == 1
+        assert (result["total"]["input"], result["total"]["cached"], result["total"]["output"]) == (3, 5, 7)
+    finally:
+        if original_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_tz
+        time.tzset()
