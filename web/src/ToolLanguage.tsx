@@ -10,7 +10,8 @@ export function toolName(value = '') {
     web_fetch: 'Contacting a website', browser_open: 'Opening a website', browser_read: 'Reading a website',
     browser_click: 'Clicking on a website', browser_type: 'Typing on a website',
     browser_select: 'Choosing on a website', browser_screenshot: 'Saving a picture of a website',
-    browser_allow_site: 'Asking to use a website'};
+    browser_allow_site: 'Asking to use a website', privacy_settings_open: 'Opening privacy settings',
+    screen_capture: 'Taking a screenshot', peekaboo_screenshot: 'Taking a screenshot'};
   return labels[value] || capital(words(value)) || 'Review a proposal';
 }
 export function toolTitle(value: string) { return capital(words(value.replace(/^learned_/, ''))) + ' tool'; }

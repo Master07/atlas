@@ -336,6 +336,7 @@ class Platform(Protocol):
     def dangerous_shell_match(self, command: str) -> str | None: ...
     def trash(self, path: Path) -> str: ...
     def screenshot(self, path: Path, app: str | None = None) -> str: ...
+    def image_text(self, path: Path) -> str | None: ...
     def list_apps(self) -> list[str]: ...
 
 
@@ -439,6 +440,10 @@ class BasePlatform:
         with mss.mss() as sct:
             sct.shot(mon=1, output=str(out))
         return f"saved screenshot to {out}"
+
+    def image_text(self, path: Path) -> str | None:
+        """The text in an image, read on this machine; None where Atlas can't read it."""
+        return None
 
     def list_apps(self) -> list[str]:
         names = {

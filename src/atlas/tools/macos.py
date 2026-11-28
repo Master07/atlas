@@ -231,3 +231,34 @@ def sonos_volume(name: str | None = None, level: int | None = None) -> str:
             argv += ["--name", name]
         argv.append(str(max(0, min(100, int(level)))))
     return _run(argv)
+
+
+# --- Privacy & Security settings ---------------------------------------------
+
+@tool(
+    "privacy_settings_open",
+    "Open System Settings at one Privacy & Security section, so the user can allow or "
+    "remove a permission there. Use this instead of writing a System Settings link. "
+    "The result names the app macOS checks and what allowing it means.",
+    {
+        "type": "object",
+        "properties": {
+            "section": {
+                "type": "string",
+                "enum": ["accessibility", "automation", "screen_recording", "full_disk_access"],
+                "description": (
+                    "accessibility: typing and clicking in other apps; automation: sending "
+                    "commands to other apps; screen_recording: screenshots of other apps' "
+                    "windows; full_disk_access: Messages, Mail and other protected files."
+                ),
+            },
+        },
+        "required": ["section"],
+    },
+    risk="confirm",
+    platforms=MACOS,
+)
+def privacy_settings_open(section: str) -> str:
+    from ..platform import macos as mac
+
+    return mac.open_privacy_settings(section)

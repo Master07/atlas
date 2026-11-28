@@ -41,3 +41,18 @@ TEACHING_WORDS = re.compile(r"\b(save|learn|teach|remember|skill)\b", re.IGNOREC
 def user_message_allows_teaching(text: str | None) -> bool:
     """True when the user's message explicitly asks to teach a skill."""
     return bool(text) and bool(TEACHING_WORDS.search(text))
+
+
+#: The cockpit's teach button starts a message with "Teach me a skill: ".
+TEACH_PREFIX = re.compile(r"\s*teach me a skill\b", re.IGNORECASE)
+
+TEACH_FIRST_TURN_DENIAL = (
+    "DENIED by policy: a skill isn't saved on the first turn of teaching. First "
+    "ask the user what you need to know, then do the routine with them once, "
+    "and save it from the steps that worked."
+)
+
+
+def is_teach_request(text: str | None) -> bool:
+    """True when a message starts with the teach prefix ("Teach me a skill: ...")."""
+    return bool(text) and TEACH_PREFIX.match(text) is not None
