@@ -91,6 +91,39 @@ Each entry: what happened, the lesson, and how to apply it next time.
   add what's missing. A lesson that isn't in the brief doesn't exist for the builder. Turning this file into brief
   boilerplate (see the open items) is the lasting fix.
 
+### 1.8 Test the design before writing the brief
+- **What happened:** in P4a, two instructions the lead wrote without trying them were wrong, and the builder
+  followed both:
+  - "`tool_propose` asks in readonly mode", which weakened readonly mode;
+  - "block every standard-library module name", which also blocked `dict.copy()` and `datetime.time()`.
+
+  For the S3 runner, the lead first prototyped the audit hook on the target machine (ten harmless probes), which
+  found the two calls the hook can't see (`os.getcwd()` and `os.environ`) before any code was written.
+- **Apply:** before a brief states a security rule or a design, try it for a few minutes on the real platform, and
+  put what the probe showed into the brief.
+
+### 1.9 Plan a fallback for every agent's quota
+- **What happened:** the first S1-S2 review stopped at once: the reviewer model's monthly usage limit was spent. The
+  review moved to another model family in the same tool. A third model was available but marked "no zero data
+  retention", so it was left unused without the user's say.
+- **Apply:** name a primary and a fallback model for each role in the brief's run notes. Check data-retention
+  terms before sending code to a fallback, and ask the user when they differ.
+
+### 1.10 The lead's own mechanics fail too
+- **What happened:**
+  - committing five builder patches in a loop gave the first commit no title, because zsh arrays start at 1;
+  - deleting the builder's report file broke the later patches, which also edited it;
+  - a reviewer started with a shell `&` ran untracked, so nobody would have been notified when it ended. A tracked
+    waiter had to be added;
+  - a push the user hadn't approved was refused by the permission classifier.
+- **Apply:**
+  - keep patch-applying scripts boring: apply each patch, commit, and check the tree against a verified copy
+    every time;
+  - keep the builder's reports in the tree but out of the index (`git reset -- <file>`), and delete them after
+    the last patch;
+  - start long runs only as tracked background tasks;
+  - ask before every push or merge, even inside an approved task.
+
 ### 1.11 Credits run out mid-run: plan for it like any other stop
 - **What happened:** the builder's account ran out of credits twice in P4a: once partway through S5, and once
   during its final checks for the S6 fixes. Both times, saving a patch after each item (§1.3) meant nothing was
@@ -294,6 +327,22 @@ Each entry: what happened, the lesson, and how to apply it next time.
   - check the machine's load before trusting a timing failure, and re-run on a quiet machine;
   - once CI is back, re-run it on everything merged without it.
 
+### 3.6 A shared machine makes timing tests meaningless
+- **What happened:** a mutation-testing job from another project kept this machine at a load average of 80 to
+  220 for hours. Speed tests failed by the dozen in full runs, and passed when re-run on a quieter machine.
+  One subprocess test with a time limit failed only under load.
+- **Apply:** check `uptime` before trusting any timing failure. Re-run timing failures alone, and on a quiet
+  machine, before calling one a regression. Record the load next to the result. Better still, schedule heavy jobs
+  from different projects so they don't overlap.
+
+### 3.7 A sandbox written where it can't run is untested
+- **What happened:** the builder wrote the macOS `sandbox-exec` profile in a sandbox where `sandbox-exec` itself
+  was refused. On the real machine, every tool failed closed. It was safe, but useless: Python needs to read its
+  own parent folders as it starts. The lead found the missing rule by narrowing the profile down on the target
+  machine, then re-checked that home files, `/tmp`, writes, the network and process launches stayed blocked.
+- **Apply:** treat any OS-level boundary the builder couldn't run as unwritten until the lead has run it on that
+  OS. Say so in the brief, and budget the lead's time for it.
+
 ---
 
 ## 4. Shell and policy engineering
@@ -324,6 +373,8 @@ Each entry: what happened, the lesson, and how to apply it next time.
 ---
 
 ## Open items to turn into harness pieces later
+- **A known-limits file kept current** (`docs/KNOWN_LIMITS.md`): every limit found in a review, a probe or
+  a measurement goes there the same day, with where it came from and what would close it.
 - A **"secrets and untrusted text" design checklist** for briefs (section 2.1).
 - The **black-box secret-leak suite** (planted formats, every output, the model's requests), as a template.
 - **A cross-platform test checklist** (section 3.4): encodings, POSIX-only checks, terminal emulation, speed budgets.
