@@ -208,9 +208,12 @@ class Agent:
         # preview. skill_forget only needs its name to exist.
         proposal: Skill | None = None
         preview = ""
-        if name == "skill_propose":
+        if name in ("skill_propose", "tool_propose"):
             try:
-                proposal, preview = self._prepare_proposal(args)
+                proposal, preview = self._prepare_proposal(
+                    args, kind="tool" if name == "tool_propose" else "steps"
+                )
+                preview = redact_secrets(preview)
             except SkillError as exc:
                 return f"ERROR invalid skill proposal: {exc}"
         elif name == "skill_forget":
@@ -221,7 +224,7 @@ class Agent:
         # Unattended contexts (scheduler jobs, loops without an interactive
         # confirm) can never teach or forget — denied before any approval
         # exists to queue.
-        if not self.interactive and name in ("skill_propose", "skill_forget"):
+        if not self.interactive and name in ("skill_propose", "skill_forget", "tool_propose"):
             return (
                 f"DENIED by policy: {name} needs an interactive session "
                 "(denied for scheduled jobs)"
@@ -233,10 +236,10 @@ class Agent:
         # `build_from_session` replays, not just the tools of this turn: an
         # untrusted read in an earlier turn still taints the skill it would
         # record. Anything else keeps the current-turn rule.
-        if name == "skill_propose":
+        if name in ("skill_propose", "tool_propose"):
             tainted = (
                 self._recorded_slice_is_tainted()
-                if args.get("record")
+                if name == "skill_propose" and args.get("record")
                 else self._turn_is_tainted()
             )
             if tainted and not user_message_allows_teaching(self._last_user_text()):
@@ -254,6 +257,7 @@ class Agent:
             question = f"Allow {name}({arg_preview})? ({reason})"
             if preview:
                 question += f"\n\n{preview}"
+            question = redact_secrets(question)
             if self.confirm_detail_fn is not None:
                 confirmation = Confirmation(
                         tool=name,
@@ -279,7 +283,7 @@ class Agent:
         try:
             if name == "skill_use":
                 return self._run_skill_use(args)
-            if name == "skill_propose":
+            if name in ("skill_propose", "tool_propose"):
                 assert proposal is not None  # prepared above; invalid ones returned early
                 return self._save_proposal(proposal)
             if name == "skill_forget":
@@ -309,6 +313,8 @@ class Agent:
             skill = store.load(name)
         except SkillError as exc:
             return f"ERROR {exc}"
+        if skill.kind == "tool":
+            return "ERROR This is a tool, not a routine. Turn it on from Routines once tools can run."
         if not store.is_enabled(name):
             return f"ERROR skill '{name}' is disabled"
         if skill.platforms is not None and effective_platform() not in skill.platforms:
@@ -325,7 +331,7 @@ class Agent:
             self._active_skill = name
         return execute_skill(skill, values, self._execute, platform_name=effective_platform())
 
-    def _prepare_proposal(self, args: dict) -> tuple[Skill, str]:
+    def _prepare_proposal(self, args: dict, *, kind: str = "steps") -> tuple[Skill, str]:
         """Build the proposed skill and its approval preview.
 
         The preview is the full rendered SKILL.md, or a unified diff against
@@ -333,6 +339,19 @@ class Agent:
         proposal could not be saved.
         """
         store = SkillStore(self.settings)
+        if kind == "tool":
+            from ..skills.tool import build_tool, proposal_preview
+            skill = build_tool(
+                args.get("name"), args.get("description"), args.get("inputs"),
+                args.get("code"), args.get("manifest"), args.get("when_to_use"),
+            )
+            store.validate_for_save(skill)
+            skill.version = store.next_version(skill.name)
+            try:
+                current_tool = store.load(skill.name)
+            except SkillNotFound:
+                current_tool = None
+            return skill, proposal_preview(skill, current_tool)
         if args.get("record"):
             # Teaching by demonstration: steps, inputs and allowed_tools are
             # filled from the current session's successful tool calls, so the
@@ -386,7 +405,7 @@ class Agent:
 
     def _save_proposal(self, proposal: Skill) -> str:
         store = SkillStore(self.settings)
-        skill = self._proposal_override or proposal
+        skill = (self._proposal_override or proposal) if proposal.kind == "steps" else proposal
         self._proposal_override = None
         try:
             version = store.save(skill)

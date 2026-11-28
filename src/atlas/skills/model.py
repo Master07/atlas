@@ -84,8 +84,8 @@ _StrictLoader.add_constructor(
 
 #: Tools a skill must never smuggle in: it can neither teach nor forget
 #: skills (P2a brief §1), and steps cannot nest skills via ``skill_use``.
-FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget"})
-FORBIDDEN_STEP_TOOLS = frozenset({"skill_propose", "skill_forget", "skill_use"})
+FORBIDDEN_ALLOWED_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose"})
+FORBIDDEN_STEP_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose", "skill_use"})
 
 
 def _normalized_tool_name(name: object) -> str:
@@ -273,6 +273,7 @@ def validate(skill: Skill, known_tools: set[str] | None = None) -> None:
                 "skill_propose": "a skill can never teach skills",
                 "skill_forget": "a skill can never forget skills",
                 "skill_use": "skills cannot nest",
+                "tool_propose": "a skill can never teach tools",
             }[forbidden]
             raise SkillError(f"{where} must not call {forbidden}: {why}")
         if step.tool not in names:

@@ -28,3 +28,29 @@ def build_tool(name, description, inputs, code, manifest, when_to_use) -> Skill:
     skill.code = normalize_source(code)
     skill.manifest = normalize_source(manifest)
     return skill
+
+
+SAFETY_REVIEW = (
+    "You are the safety check. Atlas blocks risky Python features and keeps the tool to this list, but "
+    "that is not a sandbox. Read the code before you save it."
+)
+
+
+def proposal_preview(skill: Skill, current: Skill | None) -> str:
+    """Plain review text; callers redact before displaying on any surface."""
+    import difflib
+
+    permissions = parse_manifest(skill.manifest.encode('utf-8'))
+    lines = [skill.description]
+    for key, label in [('hosts', 'Websites and devices'), ('read_paths', 'Files it can read'), ('write_paths', 'Files it can write'), ('programs', 'Programs')]:
+        lines.append(f"{label}: {', '.join(permissions[key]) or 'none'}")
+    lines.append(SAFETY_REVIEW)
+    code = normalize_source(skill.code)
+    if current is not None:
+        code = '\n'.join(difflib.unified_diff(
+            normalize_source(current.code).splitlines(), code.splitlines(),
+            fromfile=f'{skill.name}/tool.py (current)',
+            tofile=f'{skill.name}/tool.py v{skill.version}', lineterm='',
+        )) or code
+    lines.append(code)
+    return '\n\n'.join(lines)

@@ -18,7 +18,7 @@ DECISIONS = {"allow", "session", "deny"}
 #: never be auto-approved (not even in full-auto mode or via auto_approve) and
 #: can never be session-granted ("always allow"). Enforced in
 #: :func:`atlas.safety.policy.decide` so every surface inherits it.
-ALWAYS_ASK_TOOLS = frozenset({"skill_propose", "skill_forget"})
+ALWAYS_ASK_TOOLS = frozenset({"skill_propose", "skill_forget", "tool_propose"})
 
 
 def is_session_grantable(tool_name: str) -> bool:

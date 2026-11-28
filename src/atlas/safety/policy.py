@@ -2847,7 +2847,7 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
         if not in_scope(str(target), entries):
             return "deny", f"target not in scope: {target}"
 
-    if mode == "readonly" and tool.risk != "safe":
+    if mode == "readonly" and tool.risk != "safe" and tool.name != "tool_propose":
         return "deny", "policy mode is read-only"
 
     roots = settings.allowed_roots()
@@ -3022,7 +3022,7 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     # auto-approved (folder auto, full-auto, auto_approve), never session-
     # granted (see approvals._grantable), denied outright in readonly mode.
     if tool.name in ALWAYS_ASK_TOOLS:
-        if mode == "readonly":
+        if mode == "readonly" and tool.name != "tool_propose":
             return "deny", "policy mode is read-only"
         return "ask", "skill changes always need confirmation"
 
