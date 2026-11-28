@@ -72,6 +72,11 @@ linux_tests() {
       sh -ec 'mkdir /w && cd /w && tar -xf - && uv sync -q && uv run pytest -q -m "not browser"'
 }
 
+if [ ! -d web/node_modules ]; then
+  echo "web/node_modules is missing (a fresh worktree?): run 'cd web && npm ci' first, then re-run." >&2
+  exit 2
+fi
+
 run "python tests (macOS)" uv run pytest -q -m "not browser"
 run "browser tests"        uv run pytest -q -m browser tests/e2e
 run "frontend tests"       sh -c 'cd web && npm test'
