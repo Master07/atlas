@@ -168,7 +168,7 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
         "days": days,
         "total": finish(total),
         "by_day": [dict(finish(b), day=d) for d, b in sorted(by_day.items())],
-        "models": [finish(m) for m in sorted(by_model.values(), key=lambda m: m["input"] + m["output"], reverse=True)],
+        "models": [finish(m) for m in sorted(by_model.values(), key=lambda m: m["input"] + m["cached"] + m["output"], reverse=True)],
         "sources": [dict(finish(b), source=s) for s, b in sorted(by_source.items())],
         "sessions": [finish(s) for s in sessions[:top_sessions]],
     }

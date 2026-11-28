@@ -312,3 +312,21 @@ def test_summary_reads_previous_month_after_timezone_change(tmp_path, monkeypatc
         else:
             os.environ["TZ"] = original_tz
         time.tzset()
+
+
+def test_summary_sorts_models_by_all_tokens_including_cached(tmp_path):
+    settings = _settings(tmp_path)
+
+    class Cached:
+        model = "cached-model"
+        base_url = "https://example.invalid/v1"
+
+    class Uncached:
+        model = "uncached-model"
+        base_url = "https://example.invalid/v1"
+
+    usage.record(settings, Uncached(), LLMResponse(text="", usage=Usage(50, 0, 50)), source="chat", session_id="uncached")
+    usage.record(settings, Cached(), LLMResponse(text="", usage=Usage(1, 1000, 1)), source="chat", session_id="cached")
+    result = usage.summary(settings, days=1)
+    assert [row["session_id"] for row in result["sessions"]] == ["cached", "uncached"]
+    assert [row["model"] for row in result["models"]] == ["cached-model", "uncached-model"]
