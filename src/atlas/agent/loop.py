@@ -33,6 +33,8 @@ from .session import SessionStore
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
+#: The reply that ends a run the user stopped.
+STOPPED_REPLY = "Stopped at your request."
 
 
 class Agent:
@@ -90,6 +92,17 @@ class Agent:
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
         self._audit_stack = []
+
+    def _stopped(self) -> bool:
+        return self.stop_event is not None and self.stop_event.is_set()
+
+    def _finish_stopped(self) -> str:
+        """End a run the user stopped. The history stays valid: every tool call has a result."""
+        self.messages.append({"role": "assistant", "content": STOPPED_REPLY})
+        self.store.save(self.session_id, self.messages)
+        self._emit("message", role="assistant", text=STOPPED_REPLY, message_index=len(self.messages) - 1)
+        self._emit("done", reply=STOPPED_REPLY, stopped=True)
+        return STOPPED_REPLY
 
     def _emit(self, kind: str, **data) -> None:
         try:
@@ -354,6 +367,8 @@ class Agent:
                 approved = self.confirm_fn(question)
                 self._audit_stack[-1]["approval"] = "allow" if approved else "deny"
             if not approved:
+                if self._stopped():
+                    return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
 
         self._turn_tools.append(name)
@@ -678,9 +693,14 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
+                if self._stopped():
+                    return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
                 record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                if self._stopped():
+                    # A model call can't be interrupted; its reply is dropped, and no tool runs.
+                    return self._finish_stopped()
 
                 if response.tool_calls:
                     self.messages.append(

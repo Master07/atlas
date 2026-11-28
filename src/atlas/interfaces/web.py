@@ -152,9 +152,12 @@ def build_app(
     app.state.sessions = manager
 
     def execute(selected, sid, text):
+        # Set by the session manager for this run: a Stop also declines a waiting approval.
+        stop = getattr(getattr(selected, "agent", None), "stop_event", None)
+
         def confirm(conf):
             conf.session_id = sid
-            return broker.decide("web", conf)
+            return broker.decide("web", conf, stop=stop)
         trigger = None
         if hasattr(selected, "agent"):
             from ..skills.store import SkillStore
@@ -215,6 +218,12 @@ def build_app(
         if not isinstance(text, str) or not text.strip():
             raise HTTPException(400, "text required")
         return {"run_id": manager.start(sid, text, execute)}
+
+    @app.post("/api/sessions/{sid}/stop")
+    def stop_run(sid: str):
+        # Kills a running command (its whole process group), declines a waiting approval,
+        # and ends the run with a plain "Stopped" reply; `done` follows on the event stream.
+        return {"stopped": manager.stop(sid)}
 
     @app.post("/api/login")
     async def login(request: Request):

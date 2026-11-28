@@ -33,7 +33,23 @@ class SessionManager:
                 entry = {'runner': self.factory(sid), 'busy': False, 'used': time.monotonic()}
                 self.runners[sid] = entry
             entry['busy'] = True
+            # A fresh stop signal for this run, in place before its thread starts, so a
+            # Stop can never reach the run after it (or be lost before it begins).
+            entry['stop'] = threading.Event()
+            agent = getattr(entry['runner'], 'agent', None)
+            if agent is not None:
+                agent.stop_event = entry['stop']
             return entry['runner']
+
+    def stop(self, sid):
+        """Ask the session's current run to stop. False when nothing is running."""
+        with self.lock:
+            self.validate(sid)
+            entry = self.runners.get(sid)
+            if not entry or not entry['busy']:
+                return False
+            entry['stop'].set()
+            return True
 
     def release(self, sid):
         with self.lock:
