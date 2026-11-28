@@ -53,6 +53,11 @@ Last updated 2026-11-29.
   exactly what Atlas will type, and where, before it types.
 - **Other sites' embeds load** (third-party frames inside a page you allowed); Atlas reads and acts only on the
   page itself.
+- **A page you allowed can still make its own requests elsewhere:** images, scripts, analytics beacons
+  (`sendBeacon`), link pings and prefetches. The guard stops Atlas's tab from *going* to a site you haven't
+  allowed, not the site's own code from making requests. That was a decision after the P4e review: narrow blocking
+  would break real sites and add little, since the site already has its page and what you approved typing.
+  `test_a_granted_sites_own_background_requests_are_its_own_business` pins it down.
 - **A Python one-liner naming the browser folder asks rather than being refused,** the same as one naming
   `~/.ssh`: the shell scanner can't fully read scripts inside a command. The card shows the path. Closing this is
   the OS-sandbox follow-up for `shell_run`.

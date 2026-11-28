@@ -34,6 +34,10 @@ bit of typing, and it never types your passwords.
 - **Go to a site you haven't allowed.** That covers links, redirects, pop-ups, new tabs, forms and scripts. The
   attempt is stopped inside the browser before anything is sent, and Atlas is told what was stopped. Text on a page
   can't allow a site: if Atlas asks for a site that a page mentioned, the card says so.
+
+  A site you allowed still runs its own code: its scripts, images and analytics can contact other hosts, as in
+  any browser. Atlas doesn't stop that. Blocking it would break real sites, and that site already has what's on
+  its own pages and what you approved typing into it. Allow only sites you trust with that.
 - **Act when no one is watching.** Scheduled jobs may read sites you allowed, but never click, type or ask for a
   new site.
 - **Let anything read its profile.** The browser folder (`state/browser`) is off limits to every tool, like
