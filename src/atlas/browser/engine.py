@@ -30,6 +30,12 @@ from .sites import ACT, READ, SiteGrants
 
 SNAPSHOT_LIMIT = 12_000
 SHOT_LIFETIME = 24 * 3600
+#: How long Atlas waits for you to complete a human check before telling the model it's still there.
+WAIT_FOR_PERSON = 300
+# Pages that want a person: a CAPTCHA, an "unusual traffic" stop, a "verify you're human" wall.
+_HUMAN_CHECK = re.compile(
+    r"captcha|i'?m not a robot|not a robot|unusual traffic|verify (?:that )?you(?:'re| are) (?:a )?human"
+    r"|are you a robot|checking your browser|google\.com/sorry/|cf-challenge|human verification")
 _REF = re.compile(r"e\d{1,7}")
 # What the card and the checks need to know about an element. Never its current value:
 # a password typed by you must not reach the card, the log or the model.
@@ -104,6 +110,8 @@ class BrowserEngine:
         self.launch_args = list(launch_args or [])
         self.timeout = timeout_seconds
         self.taken_over = False
+        self.waiting_for_you = False  # a human check is on screen: your turn
+        self.wait_for_person = WAIT_FOR_PERSON
         self.blocked: list[str] = []  # addresses stopped since the last tool call
         self.on_state: Callable[[dict], None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -347,11 +355,24 @@ class BrowserEngine:
                 lines[index] = line[:cut] + ": (hidden)"
         return "\n".join(lines)
 
+    async def _needs_person(self, page, snapshot: str) -> str:
+        """"check" for a human check (CAPTCHA), "sign-in" for a password field, or "" for neither."""
+        text = (snapshot + " " + page.url).lower()
+        if _HUMAN_CHECK.search(text):
+            return "check"
+        try:
+            if await page.evaluate("() => !!document.querySelector('input[type=password]')"):
+                return "sign-in"
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     async def _describe(self, page) -> dict:
         try:
             snapshot = await page.locator("body").aria_snapshot(mode="ai")
         except Exception:  # noqa: BLE001 - an empty or still-loading page
             snapshot = ""
+        needs_person = await self._needs_person(page, snapshot)
         snapshot = await self._hide_field_lines(page, snapshot)
         try:
             hidden = await self._hidden_values(page)
@@ -365,7 +386,7 @@ class BrowserEngine:
             title = await page.title()
         except Exception:  # noqa: BLE001
             pass
-        return {"title": title, "url": page.url, "snapshot": snapshot}
+        return {"title": title, "url": page.url, "snapshot": snapshot, "needs_person": needs_person}
 
     async def _read(self) -> dict:
         page = await self._ensure_page()
@@ -382,7 +403,7 @@ class BrowserEngine:
             result = self._call(self._open, url)
             result["blocked"] = self.take_blocked()
         self._emit_state()
-        return result
+        return self._your_turn(result)
 
     def read(self) -> dict:
         with self._op:
@@ -391,7 +412,7 @@ class BrowserEngine:
             result["blocked"] = self.take_blocked()
         if not self.navigation_allowed(result["url"]):
             raise BrowserUnavailable("The page in Atlas's browser isn't on a site you allowed.")
-        return result
+        return self._your_turn(result)
 
     # --- acting (after a card) -------------------------------------------------------------------------
 
@@ -489,7 +510,7 @@ class BrowserEngine:
             result = self._call(self._act, kind, ref, expected, text, submit, option)
             result["blocked"] = self.take_blocked()
         self._emit_state()
-        return result
+        return self._your_turn(result)
 
     async def _screenshot(self, path: Path) -> str:
         page = await self._ensure_page()
@@ -510,6 +531,57 @@ class BrowserEngine:
 
     # --- you, in control ------------------------------------------------------------------------------
 
+    # --- a human check: your turn, then Atlas carries on ----------------------------------------------
+
+    async def _check_now(self) -> str:
+        page = await self._ensure_page()
+        try:
+            text = await page.locator("body").inner_text(timeout=3000)
+        except Exception:  # noqa: BLE001 - a page in the middle of loading
+            return "check"
+        return await self._needs_person(page, text)
+
+    async def _bring_to_front(self) -> None:
+        page = await self._ensure_page()
+        try:
+            await page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _your_turn(self, result: dict) -> dict:
+        """A page that wants a human check: pause, show you it's your turn, and carry on when it's done.
+
+        Atlas never touches the check itself. It brings its window to the front, the cockpit says
+        "Your turn", and Atlas looks every second until the check is gone (you did it), the run is
+        stopped, or WAIT_FOR_PERSON seconds pass.
+        """
+        if result.get("needs_person") != "check" or self.taken_over:
+            return result
+        self.waiting_for_you = True
+        self._emit_state()
+        try:
+            self._call(self._bring_to_front)
+            give_up = time.monotonic() + self.wait_for_person
+            done = False
+            while time.monotonic() < give_up:
+                if self._run_stop is not None and self._run_stop.is_set():
+                    break
+                time.sleep(1.0)
+                if self._call(self._check_now) != "check":
+                    done = True
+                    break
+        finally:
+            self.waiting_for_you = False
+            self._emit_state()
+        if not done:
+            result["person_wait"] = "gave up"
+            return result
+        with self._op:
+            fresh = self._call(self._read)
+            fresh["blocked"] = self.take_blocked()
+        fresh["person_wait"] = "done"
+        return fresh
+
     def take_over(self) -> None:
         self.taken_over = True
         self._emit_state()
@@ -522,7 +594,7 @@ class BrowserEngine:
         page = self._page
         is_open = page is not None and not page.is_closed()
         return {"open": is_open, "taken_over": self.taken_over, "url": page.url if is_open else None,
-                "closed_by_you": self._closed_by_user}
+                "closed_by_you": self._closed_by_user, "waiting_for_you": self.waiting_for_you}
 
     def _emit_state(self) -> None:
         listener = self.on_state or _listeners.get(self.folder.parent.resolve())

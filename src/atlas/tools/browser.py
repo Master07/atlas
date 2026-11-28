@@ -27,6 +27,18 @@ def _page_text(result: dict) -> str:
     lines = [f"# {result.get('title') or '(no title)'}", result.get("url") or ""]
     for url in result.get("blocked") or []:
         lines.append(f"Atlas's browser stopped a move to {url} (not a site you allowed).")
+    need = result.get("needs_person")
+    if result.get("person_wait") == "done":
+        lines.append("The user completed the human check in Atlas's window; Atlas carried on. This is the page now.")
+    elif result.get("person_wait") == "gave up":
+        lines.append("Atlas waited 5 minutes for the user to complete the human check, and it's still there. "
+                     "Tell the user, and don't try it yourself.")
+    elif need == "check":
+        lines.append("This page wants a person to prove they're human. Don't try it: ask the user to press Take over "
+                     "in the cockpit, complete it in Atlas's window, then press Hand back.")
+    elif need == "sign-in":
+        lines.append("This page asks for a sign-in. Atlas never types passwords: ask the user to press Take over, "
+                     "sign in in Atlas's window, then press Hand back.")
     lines += ["", result.get("snapshot") or "(the page has no readable content yet)"]
     return "\n".join(lines)
 

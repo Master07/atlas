@@ -358,7 +358,7 @@ function friendlyTool(tool?: string) {
     browser_screenshot: 'Save a picture of a website',
     browser_allow_site: 'Let Atlas use a website',
     web_fetch: 'Contact a website',
-    web_search: 'Search the web',
+    web_search: 'Search DuckDuckGo',
     skill_propose: 'Save a routine',
     skill_forget: 'Forget a routine',
     memory_apply: 'Update what Atlas remembers'
@@ -371,6 +371,10 @@ function approvalTitle(a: Approval) {
   const url = Object.values(a.url_parts || {})[0];
   if (a.tool === 'fs_write') return `Atlas wants to save ${path || 'a file'}.`;
   if (a.tool === 'shell_run') return 'Atlas wants to run a command.';
+  if (a.tool === 'web_search') {
+    // Say which engine: a search here doesn't go through the site you may have named.
+    return `Atlas wants to search DuckDuckGo for "${String(args.query ?? '')}".`;
+  }
   if (a.tool?.startsWith('browser_') || a.tool?.startsWith('web_')) {
     return `Atlas wants to contact ${url?.host || 'a website'}.`;
   }
@@ -382,6 +386,7 @@ function approvalImpact(a: Approval) {
   if (a.preview) return 'The proposed change is shown below. Nothing has been applied yet.';
   if (a.tool === 'fs_write') return 'This may create a new file or change an existing one.';
   if (a.tool === 'shell_run') return 'This command can make changes on your computer.';
+  if (a.tool === 'web_search') return 'The search words are sent to DuckDuckGo.';
   if (a.tool?.startsWith('browser_') || a.tool?.startsWith('web_')) {
     return 'Information may be sent to the website shown above.';
   }

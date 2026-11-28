@@ -68,14 +68,22 @@ class StreamRedactor:
     registered secret, or a strong key prefix such as ``sk-``) and released, masked
     together, once it can't. Ordinary lines are never delayed. At most 16 lines are
     held; ``flush()`` releases the rest when the command ends.
+
+    A secret can also trickle out a character or two per line. So the text released most
+    recently is kept (in memory only) as context: a line that carries on a secret begun
+    there is held and masked too, and at most the first two characters can go out before
+    the start is recognised.
     """
 
     MAX_HOLD = 16
+    #: How much recently released text is kept to judge what follows.
+    CONTEXT = 512
     _KEY_START = re.compile(r"(?:sk-|AIza|xai-|gsk_|hf_|ghp_|gho_|eyJ)[A-Za-z0-9+/_=.-]*$")
 
     def __init__(self, emit) -> None:
         self.emit = emit
         self.pending: list[str] = []
+        self._released = ""  # recent released lines, unmasked, never emitted again
         self._lock = threading.Lock()
 
     def __call__(self, line: str) -> None:
@@ -87,36 +95,64 @@ class StreamRedactor:
         with self._lock:
             self._drain(final=True)
 
-    def _could_continue(self, lines: list[str]) -> bool:
-        squashed = "".join("".join(line.split()) for line in lines)
-        if len(squashed) < 3:
+    @staticmethod
+    def _squash(text: str) -> str:
+        return "".join(text.split())
+
+    def _context_size(self) -> int:
+        """Twice the longest registered secret (at most CONTEXT): enough to see one begin."""
+        longest = max((len(self._squash(s)) for s in _known_secret_snapshot()), default=0)
+        return min(self.CONTEXT, 2 * longest)
+
+    def _could_continue(self, lines: list[str], context: str = "") -> bool:
+        """Whether the text ending with these lines could still be the start of a secret."""
+        own = "".join(self._squash(line) for line in lines)
+        if not own:
             return False
-        if self._KEY_START.fullmatch(squashed):
+        if len(own) >= 3 and self._KEY_START.fullmatch(own):
             return True
+        text = context + own
         for secret in _known_secret_snapshot():
-            target = "".join(secret.split())
-            if len(target) > len(squashed) and target.startswith(squashed):
-                return True
+            target = self._squash(secret)
+            if len(target) < 4:
+                continue
+            # Endings of the text that begin the secret: 3+ characters, shorter than the whole
+            # secret. Every ending reaches into these lines (it includes the last character).
+            i = text.find(target[0], len(text) - min(len(text), len(target) - 1))
+            while i != -1:
+                if len(text) - i >= 3 and target.startswith(text[i:]):
+                    return True
+                i = text.find(target[0], i + 1)
         return False
 
     def _drain(self, final: bool) -> None:
         if not self.pending:
             return
         text = "\n".join(self.pending)
+        # Mask with what was just released as context, so a secret that began there is
+        # masked in these lines too (the context itself was already emitted).
+        context = self._released
+        full = context + "\n" + text if context else text
+        offset = len(full) - len(text)
         chars = list(text)
-        for start, end in displayed_secret_spans(text):
-            for i in range(start, end):
-                chars[i] = "*"
+        for start, end in displayed_secret_spans(full):
+            for i in range(max(start, offset), end):
+                chars[i - offset] = "*"
         masked = "".join(chars).split("\n")
         hold = 0
         if not final and len(self.pending) < self.MAX_HOLD:
+            squashed_context = self._squash(context)
             for k in range(len(self.pending), 0, -1):
-                if self._could_continue(self.pending[-k:]):
+                if self._could_continue(self.pending[-k:], squashed_context if k == len(self.pending) else ""):
                     hold = k
                     break
         release = len(self.pending) - hold
         for line in masked[:release]:
             self.emit(line)
+        if release:
+            size = self._context_size()
+            done = "\n".join(self.pending[:release])
+            self._released = ((context + "\n" + done) if context else done)[-size:] if size else ""
         self.pending = self.pending[release:]
 
 

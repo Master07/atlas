@@ -290,6 +290,16 @@ Each entry: what happened, the lesson, and how to apply it next time.
   switched the guard off for one run: 9 of the 10 failed. The secret-field masking test got the same check.
 - **Apply:** when a security feature is new and there's no old commit to fail on, disable the protection
   temporarily, run its tests, and expect them to fail. Restore it and confirm the switch-off line is gone.
+### 2.3c A black-box harness finds what the unit tests were written around
+- **What happened:** after P4b passed its tests, two reviews and the local gate, the security harness's new
+  live-output suite printed a registered secret one character per line, slowly. It was readable down the column of
+  the cockpit's live pane. The unit tests had split secrets into two halves, never into 32 pieces across the 250 ms
+  batches. The suite's first version also had checks that couldn't fail: a base64 attack searched for the plain
+  secret, and a column attack searched across line breaks. A negative control (an unregistered value must be
+  found) and a whitespace-squashed search made them real.
+- **Apply:** for each new surface, add a harness suite that attacks it from outside, in the shapes a human would
+  still read (columns, encodings, slow trickles). Give every suite a positive and a negative control, and check
+  each attack can fail.
 
 ### 2.4 Test for speed on adversarial input
 - **What happened:**

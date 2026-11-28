@@ -61,6 +61,8 @@ export interface BrowserState {
   taken_over: boolean;
   url: string | null;
   closed_by_you?: boolean;
+  // A human check is on screen: you complete it in Atlas's window, and Atlas carries on by itself.
+  waiting_for_you?: boolean;
 }
 export interface BrowserSite {
   site: string;
