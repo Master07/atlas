@@ -34,18 +34,22 @@ def test_live_write_workspace_title_and_audit(page, cockpit, login):
     expect(approval.locator('pre').first).to_contain_text(str(cockpit.workspace / 'notes/e2e.md'))
     expect(approval.locator('pre').first).to_contain_text('private-e2e-file-content')
     expect(approval.locator('.countdown')).to_be_visible()
-    expect(approval.get_by_role('button', name='Allow for this session', exact=True)).to_be_visible()
+    expect(approval.get_by_role(
+        'button', name='Allow for this conversation', exact=True
+    )).to_be_visible()
     expect(page.locator('.sidebar .recent').filter(has_text='Write my e2e note')).to_be_visible()
     expect(page.get_by_label('Ask Atlas')).to_be_disabled()
-    approval.get_by_role('button', name='Allow once', exact=True).click()
-    expect(approval).to_contain_text('Allowed once')
-    countdown = approval.locator('.countdown').inner_text()
+    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    expect(approval).to_contain_text('Allowed this time')
     expect(page.locator('.message.assistant').last).to_contain_text('Write finished')
     assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
       [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")
-    # Advance the browser clock without a sleep to prove the resolved timer stopped.
+    # Once decided, the card drops its countdown and "needs your OK" label, and they stay gone.
+    expect(approval.locator('.countdown')).to_have_count(0)
+    expect(approval.locator('.approval-kicker')).to_have_count(0)
     page.clock.fast_forward(3000)
-    expect(approval.locator('.countdown')).to_have_text(countdown)
+    expect(approval.locator('.countdown')).to_have_count(0)
+    expect(approval).to_contain_text('Allowed this time')
     assert (cockpit.workspace / 'notes/e2e.md').read_text() == 'private-e2e-file-content'
     assert list(cockpit.repo.iterdir()) == []
     page.goto(cockpit.base + '/#audit')
@@ -64,8 +68,8 @@ def test_deny_does_not_write(page, cockpit, login):
     login(page)
     new_session(page, 'Deny this write')
     approval = card(page)
-    approval.get_by_role('button', name='Deny', exact=True).click()
-    expect(approval).to_contain_text('Denied')
+    approval.get_by_role('button', name="Don't allow", exact=True).click()
+    expect(approval).to_contain_text('Not allowed')
     expect(page.locator('.message.assistant').last).to_contain_text('The write was denied')
     assert any('declined' in str(m.get('content', '')).lower() for m in cockpit.model.messages
                if m['role'] == 'tool')
@@ -80,7 +84,9 @@ def test_approval_keyboard(page, cockpit, login, shortcut):
     approval = card(page)
     approval.focus()
     approval.press(shortcut)
-    expect(approval).to_contain_text('Denied' if shortcut == 'Escape' else 'Allowed once')
+    expect(approval).to_contain_text(
+        'Not allowed' if shortcut == 'Escape' else 'Allowed this time'
+    )
     expect(page.get_by_label('Ask Atlas')).to_be_enabled()
     assert (cockpit.workspace / 'notes/e2e.md').exists() == (shortcut != 'Escape')
 
@@ -101,10 +107,10 @@ def test_escape_only_focused_pending_card(page, cockpit, login):
     second = cards.filter(has_text='second.md')
     first.focus()
     first.press('Escape')
-    expect(first).to_contain_text('Denied')
-    expect(second.get_by_role('button', name='Allow once', exact=True)).to_be_enabled()
+    expect(first).to_contain_text('Not allowed')
+    expect(second.get_by_role('button', name='Allow this time', exact=True)).to_be_enabled()
     assert len(cockpit.app.state.broker.list_pending()) == 1
-    second.get_by_role('button', name='Deny', exact=True).click()
+    second.get_by_role('button', name="Don't allow", exact=True).click()
 
 
 def test_shell_has_no_session_grant(page, cockpit, login):
@@ -112,8 +118,8 @@ def test_shell_has_no_session_grant(page, cockpit, login):
     login(page)
     new_session(page, 'Review shell')
     approval = card(page, 'shell_run')
-    expect(approval.get_by_role('button', name='Allow for this session')).to_have_count(0)
-    approval.get_by_role('button', name='Deny', exact=True).click()
+    expect(approval.get_by_role('button', name='Allow for this conversation')).to_have_count(0)
+    approval.get_by_role('button', name="Don't allow", exact=True).click()
 
 
 def test_tainted_query_and_no_false_safety(page, cockpit, login):
@@ -127,12 +133,12 @@ def test_tainted_query_and_no_false_safety(page, cockpit, login):
     approval = card(page, 'web_fetch')
     expect(approval).to_contain_text('Part of this came from a file or tool result, not from you')
     expect(approval.locator('table mark')).to_have_text(marker)
-    approval.get_by_role('button', name='Deny', exact=True).click()
+    approval.get_by_role('button', name="Don't allow", exact=True).click()
     pending = page.locator('.approval:not(.resolved)')
     expect(pending).to_have_count(1)
     expect(pending.locator('.warning')).to_have_count(0)
     expect(pending).not_to_contain_text(re.compile(r'\b(safe|verified)\b', re.I))
-    pending.get_by_role('button', name='Deny', exact=True).click()
+    pending.get_by_role('button', name="Don't allow", exact=True).click()
 
 
 def test_busy_conflict_and_disabled_composer(page, cockpit, login, expected_http_errors):
@@ -181,7 +187,7 @@ def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     new_session(page, 'Open www.example.com')
     approval = card(page, 'browser_open')
     expect(approval.locator('pre').first).to_contain_text('https://www.example.com')
-    approval.get_by_role('button', name='Allow once', exact=True).click()
+    approval.get_by_role('button', name='Allow this time', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')
     assert seen == ['https://www.example.com']
 
@@ -207,8 +213,8 @@ def test_decided_approval_stays_before_reply(page, cockpit, login):
     login(page)
     new_session(page, 'Keep the card by its tool')
     approval = card(page)
-    approval.get_by_role('button', name='Allow once', exact=True).click()
-    expect(approval).to_contain_text('Allowed once')
+    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    expect(approval).to_contain_text('Allowed this time')
     expect(page.locator('.message.assistant').last).to_contain_text('Reply after approval')
     assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
       [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")

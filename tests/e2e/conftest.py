@@ -175,7 +175,7 @@ def login(cockpit):
 
 def new_session(page, text=None):
     before = page.url
-    page.get_by_role('button', name='+ New session', exact=True).click()
+    page.get_by_role('button', name='＋ New conversation', exact=True).click()
     # Wait for the *new* session's URL: when a session is already open, the composer is enabled
     # before the new one exists, and typing then would go into the old session.
     page.wait_for_url(lambda url: '#chat/' in url and url != before)

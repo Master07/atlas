@@ -13,16 +13,17 @@ export function MessageView({
   afterTool?: (callId: string) => ComponentChildren;
 }) {
   return <article class={'message ' + message.role}>
-    <b>
-      {message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Atlas' : message.role}
-    </b>
-    <Markdown text={message.text} />
-    {message.tool_calls?.map(t => <div key={t.id}><ToolChip tool={{
-      call_id: t.id,
-      tool: t.tool,
-      args: t.args,
-      output: results.find(m => m.call_id === t.id)?.text
-    }} />{afterTool(t.id)}</div>)}
+    {message.role === 'assistant' && <span class="message-avatar" aria-hidden="true">A</span>}
+    <div class="message-content">
+      <b>{message.role === 'user' ? 'You' : message.role === 'assistant' ? 'Atlas' : message.role}</b>
+      <Markdown text={message.text} />
+      {message.tool_calls?.map(t => <div key={t.id}><ToolChip tool={{
+        call_id: t.id,
+        tool: t.tool,
+        args: t.args,
+        output: results.find(m => m.call_id === t.id)?.text
+      }} />{afterTool(t.id)}</div>)}
+    </div>
   </article>;
 }
 export function ToolChip({
@@ -122,61 +123,65 @@ export function ApprovalCard({
       }
     }}
   >
-    <div class="row">
-      <h3>
-        {a.tool || 'Proposal'}
-      </h3>
-      <span class={'badge ' + (a.risk === 'deny' ? 'deny' : a.risk === 'safe' ? 'allow' : 'ask')}>
-        {a.risk || 'Confirm'}
-      </span>
-      {remaining !== null && <ApprovalCountdown
+    <div class="approval-heading">
+      <div>
+        {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
+        <h3>{approvalTitle(a)}</h3>
+      </div>
+      {!resolved && remaining !== null && <ApprovalCountdown
         remaining={remaining}
         percent={percent}
       />}
     </div>
-    <p>
-      {a.reason}
-    </p>
-    <p>
-      {a.question}
-    </p>
-    <h4>Full arguments</h4>
-    <pre class="wrapped">
-      {json(a.args ?? a)}
-    </pre>
-    {a.preview && <>
-      <h4>Preview</h4>
-      <pre class="wrapped">
-        {a.preview}
-      </pre>
-    </>}
+    {a.reason && <p><strong>Why Atlas is asking:</strong> {a.reason}</p>}
+    {a.question && <p>{a.question}</p>}
+    <div class="approval-impact"><strong>What could change:</strong> {approvalImpact(a)}</div>
+    {a.preview && <section class="approval-preview">
+      <h4>Review the proposed change</h4>
+      <pre class="wrapped">{a.preview}</pre>
+    </section>}
     {a.tainted && <p class="warning">Part of this came from a file or tool result, not from you</p>}
-    <ApprovalUrls approval={a} />
+    <details class="approval-details">
+      <summary>Show technical details</summary>
+      <div class="technical-grid">
+        <span>Action</span><strong>{friendlyTool(a.tool)}</strong>
+        <span>Tool</span><code>{a.tool || 'proposal'}</code>
+        <span>Risk</span><code>{a.risk || 'confirm'}</code>
+      </div>
+      <h4>Full arguments</h4>
+      <pre class="wrapped">{json(a.args ?? a)}</pre>
+      <ApprovalUrls approval={a} />
+    </details>
     {error && <p
       role="alert"
       class="error"
     >
       {error}
     </p>}
-    {resolved ? <p class="decision">Decision: {decisionLabel(resolved)}
-    </p> : remaining === 0 ? <p>Expired. Reload approvals to check its status.</p> : <div class="row">
+    {resolved
+      ? <p class="decision">Decision: {decisionLabel(resolved)}</p>
+      : remaining === 0
+        ? <p>Expired. Reload approvals to check its status.</p>
+        : <div class="approval-actions">
+      <small>{remaining !== null
+        ? `Answer within ${formatRemaining(remaining)}`
+        : 'Atlas is paused until you decide'}</small>
+      <button
+        class="danger"
+        disabled={busy}
+        onClick={() => choose('deny')}
+      >Don't allow</button>
+      {!queue && a.grantable && <button
+        disabled={busy}
+        onClick={() => choose('session')}
+      >Allow for this conversation</button>}
       <button
         class="primary"
         disabled={busy}
         onClick={() => choose('allow')}
       >
-        {queue ? 'Allow' : 'Allow once'}
+        {queue ? 'Allow' : 'Allow this time'}
       </button>
-      {!queue && a.grantable && <button
-        disabled={busy}
-        onClick={() => choose('session')}
-      >Allow for this session</button>}
-      <button
-        class="danger"
-        disabled={busy}
-        onClick={() => choose('deny')}
-      >Deny</button>
-      <small>⌘/Ctrl+Enter · Esc</small>
     </div>}
   </article>;
 }
@@ -263,7 +268,52 @@ function ApprovalUrls({
 }
 function decisionLabel(value: string) {
   if (value === 'session') {
-    return 'Allowed for this session';
+    return 'Allowed for this conversation';
   }
-  return value === 'allow' ? 'Allowed once' : 'Denied';
+  return value === 'allow' ? 'Allowed this time' : 'Not allowed';
+}
+function friendlyTool(tool?: string) {
+  const labels: Record<string, string> = {
+    fs_write: 'Save a file',
+    fs_read: 'Read a file',
+    fs_list: 'List files',
+    shell_run: 'Run a command',
+    browser_open: 'Open a website',
+    browser_click: 'Use a website',
+    browser_type: 'Enter text on a website',
+    web_fetch: 'Contact a website',
+    web_search: 'Search the web',
+    skill_propose: 'Save a routine',
+    skill_forget: 'Forget a routine',
+    memory_apply: 'Update what Atlas remembers'
+  };
+  return labels[tool || ''] || (tool ? tool.replaceAll('_', ' ') : 'Review a proposal');
+}
+function approvalTitle(a: Approval) {
+  const args = a.args || {};
+  const path = typeof args.path === 'string' ? args.path.split(/[\\/]/).filter(Boolean).at(-1) : '';
+  const url = Object.values(a.url_parts || {})[0];
+  if (a.tool === 'fs_write') return `Atlas wants to save ${path || 'a file'}.`;
+  if (a.tool === 'shell_run') return 'Atlas wants to run a command.';
+  if (a.tool?.startsWith('browser_') || a.tool?.startsWith('web_')) {
+    return `Atlas wants to contact ${url?.host || 'a website'}.`;
+  }
+  if (a.tool === 'skill_propose') return 'Atlas is ready to save this routine.';
+  if (a.tool === 'memory_apply') return 'Atlas wants to update what it remembers.';
+  return `Atlas needs your approval to ${friendlyTool(a.tool).toLowerCase()}.`;
+}
+function approvalImpact(a: Approval) {
+  if (a.preview) return 'The proposed change is shown below. Nothing has been applied yet.';
+  if (a.tool === 'fs_write') return 'This may create a new file or change an existing one.';
+  if (a.tool === 'shell_run') return 'This command can make changes on your computer.';
+  if (a.tool?.startsWith('browser_') || a.tool?.startsWith('web_')) {
+    return 'Information may be sent to the website shown above.';
+  }
+  if (a.tool === 'skill_propose') return 'This creates a reusable routine. Normal permissions will still apply.';
+  if (a.tool === 'memory_apply') return 'This changes information Atlas can use in future conversations.';
+  return 'Atlas will continue with this action only if you allow it.';
+}
+function formatRemaining(seconds: number) {
+  if (seconds >= 60) return `${Math.ceil(seconds / 60)} minute${seconds > 60 ? 's' : ''}`;
+  return `${seconds} second${seconds === 1 ? '' : 's'}`;
 }
