@@ -117,3 +117,25 @@ def skill_propose(
 )
 def skill_forget(name: str) -> str:
     return _LOOP_ONLY  # pragma: no cover - the loop intercepts skill_forget first
+
+
+@tool(
+    "tool_propose",
+    "Propose a new Python tool or a new version. The user must review the "
+    "permissions and full code or diff. Approved tools are saved disabled.",
+    {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string", "description": "One plain sentence of what it can do."},
+            "inputs": {"type": "object", "description": "Name -> {type, required?, description?}."},
+            "code": {"type": "string", "description": "Complete tool.py defining def run(ctx, **args) or named arguments."},
+            "manifest": {"type": "string", "description": "manifest.toml with [permissions]: hosts, programs, read_paths, write_paths."},
+            "when_to_use": {"type": "string"},
+        },
+        "required": ["name", "description", "inputs", "code", "manifest", "when_to_use"],
+    },
+    risk="confirm",
+)
+def tool_propose(name: str, description: str, inputs: dict, code: str, manifest: str, when_to_use: str) -> str:
+    return _LOOP_ONLY

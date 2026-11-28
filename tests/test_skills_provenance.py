@@ -388,7 +388,7 @@ def test_n4_write_then_save_with_teaching_words_still_asks(
 
 
 def test_n4_trusted_list_holds_only_skill_tools() -> None:
-    assert TRUSTED_OUTPUT_TOOLS == {"skill_use", "skill_propose", "skill_forget"}
+    assert TRUSTED_OUTPUT_TOOLS == {"skill_use", "skill_propose", "skill_forget", "tool_propose"}
 
 
 @pytest.mark.parametrize("text", ["that was skillful", "I saved the page"])

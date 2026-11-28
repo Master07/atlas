@@ -35,6 +35,9 @@ def tool(
     platforms: frozenset[str] | None = None,
     requires: tuple[str, ...] = (),
 ) -> Callable[[Callable[..., str]], Callable[..., str]]:
+    if name.startswith("learned_"):
+        raise ValueError("learned_ is reserved for enabled level-3 tools")
+
     def deco(fn: Callable[..., str]) -> Callable[..., str]:
         _REGISTRY[name] = Tool(
             name,

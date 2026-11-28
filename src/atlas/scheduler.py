@@ -229,6 +229,15 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         confirmation.reason,
         settings.approval_timeout,
         confirmation.preview,
+        extra={"kind": confirmation.kind, "manifest": confirmation.manifest,
+               "os_sandbox": confirmation.os_sandbox, "description": confirmation.description,
+               "code": confirmation.code, "question": confirmation.question,
+               "input_descriptions": confirmation.input_descriptions,
+               "display_name": confirmation.display_name, "operation": confirmation.operation,
+               "target": confirmation.target, "in_workspace": confirmation.in_workspace,
+               "content": confirmation.content, "content_truncated": confirmation.content_truncated,
+               "tainted": confirmation.tainted, "tainted_args": confirmation.tainted_args,
+               "query_has_tainted_text": confirmation.query_has_tainted_text},
     )
     _log_line(
         settings.state_dir / "approvals.log",

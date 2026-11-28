@@ -48,8 +48,8 @@ Last updated 2026-11-28.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
-## Tools Atlas writes for itself (P4a, in progress)
-P4a's own limits are listed in `docs/skills/LEVEL3.md` on the P4a branch, and land on `main` with it. In short:
+## Tools Atlas writes for itself (P4a, merged in #19)
+The full list, with background, is in `docs/skills/LEVEL3.md`. In short:
 - **macOS:** names in the interpreter's parent folders (the home folder included) can be listed at the OS
   level. The audit hook still refuses `os.listdir`.
 - **Unaudited `object.__getattribute__` dunder access** (class enumeration). No route from it to files or
@@ -57,4 +57,9 @@ P4a's own limits are listed in `docs/skills/LEVEL3.md` on the P4a branch, and la
 - **A tool can forge its own result line.** That adds nothing beyond `return`.
 - **`runner_fetch` keeps POST on a 303 redirect,** with permissions re-checked at every hop.
 - **Linux:** the `bwrap` sandbox hasn't been tested on a real host.
-- **Windows:** no file sandbox; the Job object only sets limits.
+- **Windows:** no file sandbox; the Job object only sets limits. Not run on Windows at all yet.
+- **Look-alike Unicode in manifest paths** (fullwidth or U+2044 slashes) passes the save check. It names different
+  paths, so nothing protected is reachable.
+- **Disguised dynamic shell commands** (applies to `shell_run` generally). A protected name deliberately split
+  apart inside `eval "$(printf …)"` gets "ask", not "deny". The fix is to run `shell_run` under the OS sandbox,
+  the same way tools run. That's a recommended follow-up.

@@ -71,7 +71,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/skills` | GET | Auth | no | `{skills}` |
 | `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
 | `/api/skills/{name}/versions/{version}` | GET | Auth | no | `{rendered,version}` |
-| `/api/skills/{name}/enable` | POST | Auth | yes | `{ok}` |
+| `/api/skills/{name}/enable` | POST | Auth | yes | tools: `{confirm:true,version:N}` → `{ok}`; missing confirmation/stale version: 409 |
 | `/api/skills/{name}/disable` | POST | Auth | yes | `{ok}` |
 | `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
@@ -158,7 +158,14 @@ first and skips malformed lines across both files.
 
 Skills include name, description, version, enabled, available, reason, triggers, allowed_tools
 and validation errors. Rendered skill content is Markdown text, not HTML. Toggle writes use
-SkillStore, without creating versions. Testing validates/coerces inputs and evaluates each
+SkillStore, without creating versions. For `kind: tool`, enabling requires the
+JSON body `{"confirm": true, "version": N}` where N is the current integer
+version. Missing/false confirmation, a missing version, or a stale version
+returns **409** with a plain `detail` reason and leaves the enabled state unchanged.
+Stored source and manifest are checked again before enabling. Enabling does
+not approve calls: every `learned_<name>` invocation still asks. Disabling
+requires no body and takes effect on the next model call. Routine enabling
+continues to accept an empty body. Testing validates/coerces inputs and evaluates each
 step with `decide()`; it never invokes a tool. Saved step outputs are represented with symbolic
 placeholders, so output-dependent args/verdicts are a preview rather than an execution guarantee.
 
@@ -193,3 +200,41 @@ and `atlas chat` print the identical plain message instead of a traceback for th
 Consumers must render all text/Markdown/arguments as untrusted.
 
 Session messages and live `message` events include `message_index`: the stable zero-based position in the saved session (including its system message). Clients use it to reconcile live and saved messages without comparing text.
+
+### Tool review fields (P4a S5)
+
+Skill list rows include `kind` (`steps` or `tool`) and `ever_enabled`.
+Current and historical tool detail responses retain `rendered` for compatibility and add
+`kind`, `name`, `description`, `version`, `enabled`, `ever_enabled`, `date` (source file
+modification time, UTC ISO timestamp), `code` (full tool.py text), `manifest` (object with
+`hosts`, `programs`, `read_paths`, `write_paths`, each a list of strings), and `os_sandbox`
+(`{state: "on"|"off"|"unavailable", reason: string}`). Historical `enabled` and
+`ever_enabled` describe the tool's current activation, not a historical grant.
+Sandbox status is what the runner would select now; it does not guarantee startup.
+All fields pass through the common response masker. Render tool content as plain text.
+`ever_enabled` persists across disable and source updates; older state without this flag
+can only establish prior activation while a tool is currently enabled.
+
+Live `Confirmation` payloads also contain `kind` (empty, `tool_propose`, or `learned_call`),
+`manifest` (the structured lists above), and `os_sandbox` (`{state,reason}` for calls,
+empty for proposals). `description` and `code` carry the complete masked plain text used
+by the tool cards. Cards use these fields rather than extracting permissions from the
+question. The full `question` and `preview` remain available to CLI and Telegram clients.
+
+Tool operation approvals use `kind: tool_operation`. They include `display_name`,
+`operation` (plain words), `target`, `in_workspace`, `content` (first 2,000 characters),
+and `content_truncated`, alongside the existing taint flags. File targets are derived
+from the resolved path, relative to the workspace when inside it. CLI and Telegram
+receive the same review in plain lines. Content is secret-masked; deriving a relative
+path happens before masking so a secret-like workspace parent cannot hide the target.
+
+A `session` decision for an action that asks every time returns HTTP 400 with a
+plain explanation, leaving the approval pending. The broker enforces this for
+all surfaces, including Telegram callbacks; tool operation kinds cannot receive
+conversation grants even if their underlying operation normally can.
+
+Tool approval payloads also include `input_descriptions`, mapping input names to
+plain explanations. All tool reviews use labelled input lines, readable tool names,
+local saved dates, and plain protection wording. The internal tool identifier is
+shown only as a labelled line in expanded technical details. Tool code remains
+exact plain text. Scheduled reviews retain the operation fields and taint flags.

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from './api';
-import type { Data, Skill } from './types';
+import type { Data, Skill, SkillDetail } from './types';
+import { Permissions, ToolDetail } from './ToolReview';
+import { toolTitle, toolError } from './ToolLanguage';
 import { Markdown } from './Markdown';
 const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 export function SkillBody({
@@ -42,6 +44,8 @@ export function Skills({
   useEffect(() => () => { requestId.current++; }, []);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [selected, setSelected] = useState('');
+  const [confirmation, setConfirmation] = useState<SkillDetail | null>(null);
+  const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [body, setBody] = useState('');
   const [versions, setVersions] = useState<number[]>([]);
   const [version, setVersion] = useState('current');
@@ -49,7 +53,7 @@ export function Skills({
   const [steps, setSteps] = useState<Data[] | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) => setError(toolError(e instanceof Error ? e.message : String(e)));
   const refresh = () => api.skills().then(s => setSkills(s.skills)).catch(fail);
   useEffect(() => {
     refresh();
@@ -57,7 +61,10 @@ export function Skills({
   async function open(name: string) {
     const id = ++requestId.current;
     setSelected(name);
+    setConfirmation(null);
+    setPending(false);
     setBody('');
+    setDetail(null);
     setSteps(null);
     setError('');
     setVersion('current');
@@ -66,20 +73,39 @@ export function Skills({
       const d = await api.skill(name);
       if (id !== requestId.current) return;
       setBody(d.rendered);
-      setVersions(d.versions);
+      setDetail(d);
+      setVersions(d.versions || []);
     } catch (e) {
       if (id === requestId.current) fail(e);
     }
   }
-  async function toggle(s: Skill) {
+  async function toggle(s: Skill, reviewed?: SkillDetail) {
+    const id = requestId.current;
     setPending(true);
+    setError('');
     try {
-      await api.toggle(s.name, !s.enabled);
+      await api.toggle(s.name, !s.enabled, reviewed?.version);
+      if (id !== requestId.current) return;
+      setConfirmation(null);
+      setSkills(old => old.map(item => item.name === s.name ? {...item, enabled: !s.enabled} : item));
       await refresh();
     } catch (e) {
-      fail(e);
+      if (id !== requestId.current) return;
+      setConfirmation(null);
+      if (s.kind === 'tool' && !s.enabled && e instanceof Error && 'status' in e && e.status === 409) {
+        setError('This tool changed since you opened it. Review the new version first.');
+        setDetail(null);
+        try {
+          const d = await api.skill(s.name);
+          if (id !== requestId.current) return;
+          setDetail(d);
+          setVersions(d.versions || []);
+          setVersion('current');
+          await refresh();
+        } catch (e) { if (id === requestId.current) fail(e); }
+      } else fail(e);
     } finally {
-      setPending(false);
+      if (id === requestId.current) setPending(false);
     }
   }
   const active = skills.find(s => s.name === selected);
@@ -102,32 +128,33 @@ export function Skills({
       {skills.map(s => <article class="card">
         <div class="row">
           <button onClick={() => open(s.name)}>
-            {s.name}
+            {s.kind === 'tool' ? toolTitle(s.name) : s.name}
           </button>
           <span class="badge">v{s.version ?? 'invalid'}
           </span>
-          <label>
+          {s.kind === 'tool' ? <span class="badge">{s.enabled ? 'On' : 'Off'}</span> : <label>
             <input
               type="checkbox"
               checked={s.enabled}
               disabled={pending || !!s.error}
               onChange={() => toggle(s)}
-            />Enabled</label>
+            />Enabled</label>}
+          {s.kind === 'tool' && !s.ever_enabled && <p>New tool · review the code</p>}
         </div>
         <p>
-          {s.description}
+          {s.kind === 'tool' ? "Atlas's summary: " : ''}{s.description}
         </p>
         <p class={s.available ? '' : 'warning'}>
           {s.available ? 'Available' : 'Unavailable'}
-          {s.reason && ': ' + s.reason}
+          {s.reason && ': ' + toolError(s.reason)}
         </p>
         {s.error && <p
           role="alert"
           class="error"
         >
-          {s.error}
+          {toolError(s.error)}
         </p>}
-        <dl>
+        {s.kind !== 'tool' && <dl>
           <dt>Triggers</dt>
           <dd>
             {text(s.triggers)}
@@ -136,15 +163,17 @@ export function Skills({
           <dd>
             {text(s.allowed_tools)}
           </dd>
-        </dl>
+        </dl>}
       </article>)}
     </div> : <section>
       <div class="row">
-        <button onClick={() => { requestId.current++; setSelected(''); setPending(false); }}>Back to skills</button>
+        <button onClick={() => {
+          requestId.current++; setSelected(''); setPending(false); setConfirmation(null);
+        }}>Back to Routines</button>
         <h2>
-          {selected}
+          {active?.kind === 'tool' ? toolTitle(selected) : selected}
         </h2>
-        <label>Version <select
+        {active?.kind !== 'tool' && <label>Version <select
             value={version}
             onChange={async e => {
               const id = ++requestId.current;
@@ -154,7 +183,7 @@ export function Skills({
               setSteps(null);
               try {
                 const d = v === 'current' ? await api.skill(selected) : await api.version(selected, v);
-                if (id === requestId.current) setBody(d.rendered);
+                if (id === requestId.current) { setBody(d.rendered); setDetail(d); }
               } catch (e) {
                 if (id === requestId.current) fail(e);
               }
@@ -164,15 +193,43 @@ export function Skills({
             {versions.map(v => <option value={String(v)}>v{v}
             </option>)}
           </select>
-        </label>
-        {active && <button
+        </label>}
+        {active && active.kind !== 'tool' && <button
           disabled={pending}
           onClick={() => toggle(active)}
         >
           {active.enabled ? 'Disable' : 'Enable'}
         </button>}
+        {active?.kind === 'tool' && <span class="badge">{active.enabled ? 'On' : 'Off'}</span>}
+        {active?.kind === 'tool' && version === 'current' && detail && <button
+          disabled={pending || !!confirmation}
+          onClick={() => active.enabled ? void toggle(active) : setConfirmation(detail)}
+        >{active.enabled ? 'Turn off' : 'Turn on'}</button>}
       </div>
-      <SkillBody
+      {confirmation && active && <section role="group" aria-label="Confirm turning on" class="card">
+        <h3>Turn on {active?.kind === 'tool' ? toolTitle(selected) : selected}?</h3>
+        <p>Atlas will be able to use this tool in any conversation. Every use still asks you first. It can only:</p>
+        <Permissions manifest={confirmation.manifest} />
+        <button disabled={pending} onClick={() => setConfirmation(null)}>Cancel</button>
+        <button class="primary" disabled={pending} onClick={() => toggle(active, confirmation)}>Turn on</button>
+      </section>}
+      {active?.kind === 'tool' ? <>
+        {detail && <ToolDetail detail={detail}>
+        <h3>Versions</h3>
+        <a href="#skills" onClick={e => { e.preventDefault(); void open(selected); }}>View current version</a>
+        {versions.map(v => <p><a href="#skills" onClick={async e => {
+          e.preventDefault();
+          const id = ++requestId.current;
+          setVersion(String(v));
+          setConfirmation(null);
+          setDetail(null);
+          try {
+            const d = await api.version(selected, String(v));
+            if (id === requestId.current) setDetail(d);
+          } catch (e) { if (id === requestId.current) fail(e); }
+        }}>View code v{v}</a></p>)}
+        </ToolDetail>}
+      </> : <><SkillBody
         body={body}
         steps={steps}
       />
@@ -210,7 +267,7 @@ export function Skills({
           class="primary"
           disabled={pending}
         >Dry run</button>
-      </form>
+      </form></>}
     </section>}
   </>;
 }

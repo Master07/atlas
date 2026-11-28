@@ -337,7 +337,11 @@ def build_app(
     ) -> dict:
         if body.decision not in {"allow", "session", "deny"}:
             raise HTTPException(400, "invalid decision")
-        if not broker.resolve(approval_id, body.decision):
+        try:
+            resolved = broker.resolve(approval_id, body.decision)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not resolved:
             from .. import job_approvals, memory_maintenance
             record = job_approvals.get(settings, approval_id)
             if record is None:

@@ -31,7 +31,9 @@ describing it. Be concise and concrete; report what you actually did and any err
 
 
 SKILLS_INSTRUCTION = (
-    "When a request matches a skill, use skill_use with that skill's name. "
+    "When a request matches a routine listed below, use skill_use with that routine's name. "
+    "Call enabled learned_ tools directly using the current model tool list, never skill_use. "
+    "For new code tools, use tool_propose; the user must enable them from the computer after review. "
     "When the user says \"learn this\", \"teach yourself\" or \"remember how to\", "
     "draft a skill with skill_propose. "
     "When the user says \"save that as a skill called X\", call skill_propose "
@@ -48,16 +50,22 @@ def _skills_section(settings: Settings) -> str:
     prompt building (it is still reported by `atlas doctor` and `skills list`).
     """
     try:
-        skills = SkillStore(settings).list_skills()
+        store = SkillStore(settings)
+        skills = store.list_skills()
     except Exception:  # noqa: BLE001 - the prompt must always build
         return f"## Skills\n{SKILLS_INSTRUCTION}"
     # Descriptions collapse to one line: a newline here would forge prompt
     # lines, and older skills on disk predate the validation that rejects them.
-    lines = [
-        f"{s.name}: {' '.join(s.description.split())}"
-        for s in skills
-        if s.enabled and s.available and not s.error
-    ]
+    lines = []
+    for summary in skills:
+        if not summary.enabled or not summary.available or summary.error:
+            continue
+        try:
+            if store.load(summary.name).kind == 'tool':
+                continue  # learned tools live only in the fresh model tool list
+        except Exception:  # noqa: BLE001 - fail closed, without breaking prompt building
+            continue
+        lines.append(f"{summary.name}: {' '.join(summary.description.split())}")
     body = "\n".join([*lines, SKILLS_INSTRUCTION]) if lines else SKILLS_INSTRUCTION
     return f"## Skills\n{body}"
 

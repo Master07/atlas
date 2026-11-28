@@ -30,6 +30,7 @@ TRUSTED_OUTPUT_TOOLS = frozenset(
     {
         "skill_forget",
         "skill_propose",
+        "tool_propose",
         "skill_use",
     }
 )

@@ -7,8 +7,12 @@ def workspace_args(name: str, args: dict[str, Any], workspace: Path) -> dict[str
     args = dict(args)
     if name in ('browser_open', 'web_fetch') and isinstance(args.get('url'), str):
         args['url'] = normalize_url(args['url'])
-    if name == 'shell_run' and not args.get('cwd'):
-        args['cwd'] = str(workspace)
+    if name == 'shell_run':
+        value = args.get('cwd')
+        if not value:
+            args['cwd'] = str(workspace)
+        elif isinstance(value, str) and not value.startswith('~') and not Path(value).is_absolute():
+            args['cwd'] = str(workspace.absolute() / value)
     if name.startswith('fs_'):
         keys = ('root',) if name == 'fs_search' else ('src', 'dst') if name == 'fs_move' else ('path',)
         for key in keys:

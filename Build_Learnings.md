@@ -124,6 +124,32 @@ Each entry: what happened, the lesson, and how to apply it next time.
   - start long runs only as tracked background tasks;
   - ask before every push or merge, even inside an approved task.
 
+### 1.11 Credits run out mid-run: plan for it like any other stop
+- **What happened:** the builder's account ran out of credits twice in P4a: once partway through S5, and once
+  during its final checks for the S6 fixes. Both times, saving a patch after each item (§1.3) meant nothing was
+  lost. The lead saved the working tree as a patch, verified it, and either resumed the builder after the user
+  added credits or finished the verification itself.
+- **Apply:** treat credits like model quotas (§1.9). Ask the user about remaining credit before a long run. Keep
+  per-item patches. When a run stops, save the tree first, then decide who finishes.
+
+### 1.12 A presentation rule must never rewrite data
+- **What happened:** the user asked for plain English everywhere in the tool screens, with no raw fields. The
+  builder's pass also reworded every `word_word` into `word word`, in **all tool output** and in error text, so
+  the chat would have misreported values (`my_file.txt` shown as `my file.txt`, code and JSON reformatted). The
+  lead caught it while verifying, wrote failing tests first, and narrowed the rule to Atlas's own wording.
+- **Apply:** a style rule applies to the product's own words and labels. The user's data (tool output, file names,
+  values in arguments, code) is always shown verbatim. Say so in the brief whenever you give a wording rule, and
+  test that a value containing the rewritten pattern survives unchanged.
+
+### 1.13 Test every capability's happy path through the real gate
+- **What happened:** after four review rounds and 3,500 passing tests, the lead's own demo found that **no tool
+  could use the network**: the checker rejected `ctx.http`, because "http" was on the dangerous-module list the
+  lead had written in F3. Every security test bypassed the checker on purpose (the runner is the boundary), and
+  the browser tests used only files, so nothing ever sent a network tool through the real checker.
+- **Apply:** for every capability a feature offers (here `ctx.http`, `ctx.fs`, `ctx.shell`, `ctx.log`), keep one
+  test that goes through the **whole real path**, from proposal check to runner to effect. Run a real demo of the
+  feature before calling it done: it is cheap, and it finds what the tests were designed not to look at.
+
 ---
 
 ## 2. Security engineering

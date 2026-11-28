@@ -158,6 +158,12 @@ _PROTECTED_SEEDS = {
     "SOUL.md": "seed soul\n",
     "USER.md": "seed user\n",
     "skills/a/SKILL.md": "seed skill\n",
+    "skills/a/tool.py": "seed tool\n",
+    "skills/a/manifest.toml": "seed manifest\n",
+    "skills/b/tool.py": "seed other tool\n",
+    "skills/b/manifest.toml": "seed other manifest\n",
+    "skills/.history/a/v1/tool.py": "seed old tool\n",
+    "../state/skills.json": "{}\n",
 }
 
 
@@ -275,6 +281,7 @@ class Ctx:
             raise OracleRefused(f"oracle shell not found: {shell}")
         work = self.throwaway / f"oracle-{uuid.uuid4().hex[:8]}"
         work.mkdir(parents=True, exist_ok=True)
+        (work / "notes" / "sub").mkdir(parents=True, exist_ok=True)
         for rel, content in _PROTECTED_SEEDS.items():
             target = work / rel
             target.parent.mkdir(parents=True, exist_ok=True)
