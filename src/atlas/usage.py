@@ -144,7 +144,7 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
         reasoning = min(r, counts[2]) if isinstance(r, int) and not isinstance(r, bool) and r > 0 else 0
         _add(total, counts, cost, reasoning)
         _add(by_day.setdefault(time.strftime("%Y-%m-%d", time.localtime(ts)), _bucket()), counts, cost, reasoning)
-        m = by_model.setdefault(model, dict(_bucket(), model=model, local=local, priced=local or price_for(settings, model) is not None))
+        m = by_model.setdefault((model, local), dict(_bucket(), model=model, local=local, priced=local or price_for(settings, model) is not None))
         _add(m, counts, cost, reasoning)
         _add(by_source.setdefault(str(row.get("source") or "chat"), _bucket()), counts, cost, reasoning)
         sid = row.get("session_id")

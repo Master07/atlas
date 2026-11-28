@@ -247,3 +247,35 @@ def test_summary_skips_invalid_rows(tmp_path, monkeypatch, bad):
     expected = usage.summary(settings, days=3000)
     path.write_text(json.dumps({**good, **bad}) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
     assert usage.summary(settings, days=3000) == expected
+
+
+@pytest.mark.parametrize("priced", [True, False], ids=["priced", "unpriced"])
+@pytest.mark.parametrize("local_first", [True, False], ids=["local-first", "remote-first"])
+def test_summary_separates_local_and_remote_same_model(tmp_path, priced, local_first):
+    settings = _settings(tmp_path)
+    if priced:
+        settings.usage.prices["llama3.1"] = ModelPrice(input=2, cached_input=1, output=3)
+
+    class Local:
+        model = "llama3.1"
+        base_url = "http://localhost:11434/v1"
+
+    class Remote:
+        model = "llama3.1"
+        base_url = "https://example.invalid/v1"
+
+    clients = [Local(), Remote()] if local_first else [Remote(), Local()]
+    for client in clients:
+        usage.record(settings, client, LLMResponse(text="", usage=Usage(1_000_000, 1_000_000, 1_000_000)), source="chat")
+    result = usage.summary(settings, days=1)
+    assert len(result["models"]) == 2
+    by_local = {row["local"]: row for row in result["models"]}
+    assert by_local[True]["cost_usd"] == 0
+    assert by_local[True]["priced"] is True
+    assert by_local[True]["cost_complete"] is True
+    assert by_local[False]["cost_usd"] == (6 if priced else None)
+    assert by_local[False]["priced"] is priced
+    assert by_local[False]["cost_complete"] is priced
+    for row in result["models"]:
+        assert row["model"] == "llama3.1" and row["calls"] == 1
+        assert (row["input"], row["cached"], row["output"]) == (1_000_000,) * 3
