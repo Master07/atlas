@@ -98,6 +98,15 @@ export interface ToolEvent {
   duration_ms?: number;
   output?: string;
   truncated?: boolean;
+  // When this page saw the call start (its own clock), for the running timer.
+  seen_at?: number;
+}
+// A running call's output as it arrives: the newest text, in order, by stream.
+export interface LiveOutput {
+  parts: { stream: 'stdout' | 'stderr'; text: string }[];
+  seq: number;
+  skipped: boolean;
+  stderr: boolean;
 }
 export interface Envelope {
   id: number;

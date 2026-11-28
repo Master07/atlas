@@ -1,4 +1,4 @@
-import type { Envelope, Message, ToolEvent, Approval } from './types';
+import type { Envelope, Message, ToolEvent, Approval, LiveOutput } from './types';
 export interface Live {
   completed: Approval[];
   timeline: Record<string, Envelope[]>;
@@ -10,6 +10,43 @@ export interface Live {
   approvals: Approval[];
   decisions: Record<string, string>;
   running: Record<string, boolean>;
+  // Per session, per running call: the output that has arrived so far.
+  output: Record<string, Record<string, LiveOutput>>;
+}
+// How much live output a card keeps: the newest 16 KB.
+export const LIVE_LIMIT = 16384;
+export function appendLive(prev: LiveOutput | undefined, d: Record<string, unknown>): LiveOutput {
+  const seq = Number(d.seq);
+  if (prev && seq <= prev.seq) {
+    return prev;
+  }
+  const stream = d.stream === 'stderr' ? 'stderr' : 'stdout';
+  const text = String(d.text ?? '');
+  const parts = [...(prev?.parts || [])];
+  const joined = (parts.length ? '\n' : '') + text;
+  const last = parts[parts.length - 1];
+  if (last && last.stream === stream) {
+    parts[parts.length - 1] = { stream, text: last.text + joined };
+  } else {
+    parts.push({ stream, text: joined });
+  }
+  let size = parts.reduce((n, p) => n + p.text.length, 0);
+  while (size > LIVE_LIMIT && parts.length) {
+    const over = size - LIVE_LIMIT;
+    if (parts[0].text.length <= over) {
+      size -= parts[0].text.length;
+      parts.shift();
+    } else {
+      parts[0] = { ...parts[0], text: parts[0].text.slice(over) };
+      size -= over;
+    }
+  }
+  return {
+    parts,
+    seq,
+    skipped: Boolean(prev?.skipped) || Number(d.skipped_bytes) > 0,
+    stderr: Boolean(prev?.stderr) || stream === 'stderr'
+  };
 }
 export const initial: Live = {
   completed: [],
@@ -21,7 +58,8 @@ export const initial: Live = {
   markers: {},
   approvals: [],
   decisions: {},
-  running: {}
+  running: {},
+  output: {}
 };
 export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'reconnected') {
@@ -66,8 +104,16 @@ export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'tool_start') {
     n.tools = {
       ...s.tools,
-      [id]: [...(s.tools[id] || []), d as unknown as ToolEvent]
+      [id]: [...(s.tools[id] || []), { ...d, seen_at: Date.now() } as unknown as ToolEvent]
     };
+  }
+  if (e.kind === 'tool_output') {
+    const call = String(d.call_id);
+    const mine = s.output[id] || {};
+    const next = appendLive(mine[call], d);
+    if (next !== mine[call]) {
+      n.output = { ...s.output, [id]: { ...mine, [call]: next } };
+    }
   }
   if (e.kind === 'tool_end') {
     n.tools = {
@@ -77,6 +123,11 @@ export function reduce(s: Live, e: Envelope): Live {
         ...d
       } : t)
     };
+    if (s.output[id]?.[String(d.call_id)]) {
+      const rest = { ...s.output[id] };
+      delete rest[String(d.call_id)];
+      n.output = { ...s.output, [id]: rest };
+    }
   }
   if (e.kind === 'skill_start' || e.kind === 'skill_end') {
     n.markers = {
@@ -134,7 +185,7 @@ export function connect(
       delay = 1000;
     };
     const kinds = [
-      'run_started', 'message', 'tool_start', 'tool_end', 'skill_start', 'skill_end',
+      'run_started', 'message', 'tool_start', 'tool_output', 'tool_end', 'skill_start', 'skill_end',
       'approval', 'approval_resolved', 'done', 'error', 'lagged'
     ];
     for (const kind of kinds) source.addEventListener(kind, event => {
