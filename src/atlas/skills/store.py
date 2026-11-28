@@ -2,7 +2,8 @@
 
 The store is the only writer of skill files: it writes straight to disk (never
 through ``fs_write``) and keeps append-only version history as plain files
-under ``<workspace>/skills/.history/<name>/v<N>.md``. Enabled/disabled state
+under ``<workspace>/skills/.history/<name>/v<N>.md`` for routines, or
+``v<N>/{SKILL.md,manifest.toml,tool.py}`` for tools. Enabled/disabled state
 lives in ``<state_dir>/skills.json`` so toggling never creates a version.
 """
 
@@ -26,10 +27,10 @@ from .model import NAME_RE, Skill, SkillError, SkillNotFound, parse, render, val
 SKILL_FILENAME = "SKILL.md"
 HISTORY_DIRNAME = ".history"
 STATE_FILENAME = "skills.json"
-_HISTORY_RE = re.compile(r"^v(\d+)\.md$")
+_HISTORY_RE = re.compile(r"^v(\d+)(?:\.md)?$")
 
 
-def _read_text_guarded(path: Path) -> str:
+def _read_text_guarded(path: Path, *, binary: bool = False) -> str | bytes:
     """Read a SKILL.md/history file, refusing links (N5).
 
     On POSIX the file is opened with ``O_NOFOLLOW`` so a symlink swapped in
@@ -48,7 +49,7 @@ def _read_text_guarded(path: Path) -> str:
                 f"refusing {path}: {st.st_nlink} hard links to one file "
                 "(not followed)"
             )
-        handle = os.fdopen(fd, "r", encoding="utf-8")
+        handle = os.fdopen(fd, "rb") if binary else os.fdopen(fd, "r", encoding="utf-8")
     except BaseException:
         os.close(fd)
         raise
@@ -196,7 +197,7 @@ class SkillStore:
             if not path.is_file():
                 continue
             try:
-                skill = parse(_read_text_guarded(path))
+                skill = self.load(entry.name)
             except (SkillError, OSError, UnicodeDecodeError) as exc:
                 out.append(
                     SkillSummary(
@@ -281,17 +282,49 @@ class SkillStore:
             raise SkillError(
                 f"skill {name!r} file names a different skill: {skill.name!r}"
             )
+        self._load_tool_files(skill, path.parent)
         return skill
+
+    def _load_tool_files(self, skill: Skill, folder: Path) -> None:
+        if skill.kind != "tool":
+            return
+        from .manifest import parse_manifest
+        from .tool import validate_tool
+
+        try:
+            for filename in ("tool.py", "manifest.toml"):
+                path = folder / filename
+                problem = self._link_problem_for(path, str(path))
+                if problem:
+                    raise SkillError(problem)
+            skill.code = _read_text_guarded(folder / "tool.py")
+            manifest_bytes = _read_text_guarded(folder / "manifest.toml", binary=True)
+            parse_manifest(manifest_bytes)
+            skill.manifest = manifest_bytes.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise SkillError(f"cannot read tool files: {exc}") from exc
+        validate_tool(skill)
 
     def load_version(self, name: str, version: int) -> Skill:
         path = self._history_path(name, version)
+        bundle = self.history_dir / name / f"v{version}"
+        if bundle.exists() or _is_link(bundle):
+            problem = self._link_problem_for(bundle, str(bundle))
+            if problem:
+                raise SkillError(problem)
+            path = bundle / SKILL_FILENAME
+            problem = self._link_problem_for(path, str(path))
+            if problem:
+                raise SkillError(problem)
         try:
             text = _read_text_guarded(path)
         except FileNotFoundError:
             raise SkillNotFound(f"no v{version} of skill {name!r}") from None
         except (OSError, UnicodeDecodeError) as exc:
             raise SkillError(f"skill {name!r} v{version} cannot be read: {exc}") from exc
-        return parse(text)
+        skill = parse(text)
+        self._load_tool_files(skill, path.parent)
+        return skill
 
     def history(self, name: str) -> list[int]:
         """Saved version numbers, oldest first."""
@@ -307,6 +340,9 @@ class SkillStore:
         for filename in names:
             match = _HISTORY_RE.match(filename)
             if match:
+                problem = self._link_problem_for(folder / filename, str(folder / filename))
+                if problem:
+                    raise SkillError(problem)
                 versions.append(int(match.group(1)))
         return sorted(versions)
 
@@ -334,6 +370,9 @@ class SkillStore:
     def validate_for_save(self, skill: Skill) -> None:
         """Everything ``save`` checks before writing (so callers can pre-check)."""
         validate(skill)
+        if skill.kind == "tool":
+            from .tool import validate_tool
+            validate_tool(skill)
         self._check_trigger_conflicts(skill)
 
     # --- writes ----------------------------------------------------------
@@ -344,7 +383,7 @@ class SkillStore:
         ignored. Every save also appends to the ``.history`` folder, so history
         is append-only and rollbacks are just new saves.
         """
-        validate(skill)
+        self.validate_for_save(skill)
         # Links are refused before the lock is even taken, so not even the
         # lock file is created outside the workspace; re-checked under the
         # lock to narrow the swap-after-check window.
@@ -366,9 +405,29 @@ class SkillStore:
             # and rename stay inside the parent dir fd, so a swap after
             # the guard above is refused instead of followed (B6).
             history_path = self._history_path(skill.name, version)
-            self._safe_atomic_write(history_path, content)
             skill_path = self.skill_path(skill.name)
-            self._safe_atomic_write(skill_path, content)
+            if skill.kind == "tool":
+                from .codecheck import normalize_source
+                bundle = self.history_dir / skill.name / f"v{version}"
+                files = {
+                    SKILL_FILENAME: content,
+                    "tool.py": normalize_source(skill.code),
+                    "manifest.toml": normalize_source(skill.manifest),
+                }
+                for folder in (bundle, skill_path.parent):
+                    for filename in files:
+                        problem = self._link_problem_for(folder / filename, str(folder / filename))
+                        if problem:
+                            raise SkillError(problem)
+                # Disable before publishing any code, including edits to an enabled tool.
+                self._set_enabled_state(skill.name, False)
+                for filename, text in files.items():
+                    self._safe_atomic_write(bundle / filename, text)
+                for filename in ("manifest.toml", "tool.py", SKILL_FILENAME):
+                    self._safe_atomic_write(skill_path.parent / filename, files[filename])
+            else:
+                self._safe_atomic_write(history_path, content)
+                self._safe_atomic_write(skill_path, content)
             return version
 
     def _current_version(self, name: str) -> int:
@@ -401,7 +460,9 @@ class SkillStore:
         raises :class:`SkillError` and nothing is written outside the tree.
         """
         if os.name == "nt":
-            self._safe_atomic_write_windows(path, content, path.parent.name)
+            parts = path.relative_to(self.skills_dir).parts
+            name = parts[1] if parts[0] == HISTORY_DIRNAME else parts[0]
+            self._safe_atomic_write_windows(path, content, name)
             return
         o_dir = getattr(os, "O_DIRECTORY", None)
         o_nofollow = getattr(os, "O_NOFOLLOW", None)
@@ -651,6 +712,9 @@ class SkillStore:
     def set_enabled(self, name: str, enabled: bool) -> None:
         if not self.skill_path(name).is_file():
             raise SkillNotFound(f"no such skill: {name!r}")
+        self._set_enabled_state(name, enabled)
+
+    def _set_enabled_state(self, name: str, enabled: bool) -> None:
         with exclusive_lock(self.state_path.with_suffix(".lock")):
             state, error = self._load_state()
             if error is not None:
