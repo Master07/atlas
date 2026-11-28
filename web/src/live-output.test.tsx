@@ -140,6 +140,8 @@ test('Stop asks once, shows Stopping…, and goes away when the run ends', async
   await waitFor(() => expect(r.queryByLabelText('Stop this run')).toBeNull());
   expect(r.queryByText('Stopping…')).toBeNull();
   expect(r.getByText('Stopped at your request.')).toBeTruthy();
+  // The card says what happened: stopped, not an error.
+  expect(r.container.querySelector('.tool .badge')?.textContent?.trim()).toBe('Stopped');
 });
 
 test('a failed Stop comes back so it can be tried again', async () => {
