@@ -171,7 +171,8 @@ export function UsagePanel() {
       <p class="usage-total">
         <strong>{money(data.total.cost_usd)}</strong> estimated · {count(data.total.calls)} calls ·{' '}
         {count(data.total.input + data.total.cached)} tokens in ({count(data.total.cached)} cached) ·{' '}
-        {count(data.total.output)} out{data.total.reasoning ? ' (' + count(data.total.reasoning) + ' of it hidden reasoning)' : ''}
+        {count(data.total.output)} out
+        {data.total.reasoning ? ' (' + count(data.total.reasoning) + ' of it hidden reasoning)' : ''}
       </p>
       {!data.total.cost_complete && <p class="muted">Some models have no price set, so this is incomplete.</p>}
       <div class="table-wrap">
