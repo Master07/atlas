@@ -1,186 +1,154 @@
+"""Atlas's own browser (P4e): a visible Chrome profile, used only on sites the user grants.
+
+Pages are read as an accessibility snapshot with element references (``[ref=e7]``); clicking,
+typing and choosing act on a reference, each with an approval card showing a screenshot of the
+element outlined. See ``atlas.browser`` and docs/browser/REAL_BROWSER.md.
+"""
 from __future__ import annotations
 
-import atexit
 from pathlib import Path
-from urllib.parse import quote_plus
 
-from ..config import load_settings
-from ..safety.scope import in_scope
+from ..browser.actions import current_settings
+from ..browser.engine import BrowserUnavailable, engine_for
+from ..browser.sites import SiteGrants
+from . import streaming
 from .base import tool
 
-MAX_TEXT = 8000
-DEFAULT_TIMEOUT_MS = 15000
-SEARCH_URL = "https://html.duckduckgo.com/html/?q="
 
-# A single headless page is kept alive across calls so logins/session state persist.
-_state: dict = {"pw": None, "browser": None, "context": None, "page": None, "hooked": False}
-
-
-def _ensure_page():
-    page = _state["page"]
-    if page is not None and not page.is_closed():
-        return page
-
-    from playwright.sync_api import sync_playwright  # lazy: optional capability
-
-    _shutdown()
-    try:
-        pw = sync_playwright().start()
-        browser = pw.chromium.launch(headless=True)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(
-            f"could not start the browser ({exc}); run: uv run playwright install chromium"
-        ) from exc
-    context = browser.new_context()
-    page = context.new_page()
-    page.set_default_timeout(DEFAULT_TIMEOUT_MS)
-    _state.update(pw=pw, browser=browser, context=context, page=page)
-    if not _state["hooked"]:
-        atexit.register(_shutdown)
-        _state["hooked"] = True
-    return page
+def _engine():
+    settings = current_settings()
+    engine = engine_for(settings)
+    call = streaming.current()
+    engine.set_run_stop(call.stop if call is not None else None)
+    return settings, engine
 
 
-def _shutdown() -> None:
-    for key in ("context", "browser"):
-        obj = _state.get(key)
-        try:
-            if obj is not None:
-                obj.close()
-        except Exception:  # noqa: BLE001 - best-effort teardown
-            pass
-    pw = _state.get("pw")
-    try:
-        if pw is not None:
-            pw.stop()
-    except Exception:  # noqa: BLE001
-        pass
-    _state.update(pw=None, browser=None, context=None, page=None)
-
-
-def _clip(text: str) -> str:
-    text = (text or "").strip()
-    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + "\n…[truncated]"
-
-
-def _check_navigation(url: str) -> str | None:
-    """Re-check the current host after a navigation against browser_allowlist."""
-    allow = load_settings().policy.browser_allowlist
-    if allow and not in_scope(url, allow):
-        return f"ERROR navigated to a host not in browser_allowlist: {url}"
-    return None
-
-
-def _visible_text(page) -> str:
-    try:
-        return page.inner_text("body")
-    except Exception:  # noqa: BLE001
-        return page.content()
+def _page_text(result: dict) -> str:
+    lines = [f"# {result.get('title') or '(no title)'}", result.get("url") or ""]
+    for url in result.get("blocked") or []:
+        lines.append(f"Atlas's browser stopped a move to {url} (not a site you allowed).")
+    lines += ["", result.get("snapshot") or "(the page has no readable content yet)"]
+    return "\n".join(lines)
 
 
 @tool(
     "browser_open",
-    "Navigate the browser to a URL and return the page title and visible text.",
+    "Open a web page in Atlas's own browser, on a site the user allowed, and return its title, address "
+    "and content with element references like [ref=e7] for browser_click, browser_type and browser_select. "
+    "If the site isn't allowed yet, ask with browser_allow_site.",
     {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
-    risk="confirm",
+    risk="safe",
 )
 def browser_open(url: str) -> str:
     from .paths import http_url_error
-    if error := http_url_error(url):
+
+    if error := http_url_error(url):  # answered at once, without starting the browser
         return error
-    page = _ensure_page()
-    page.goto(url, wait_until="domcontentloaded")
-    problem = _check_navigation(page.url)
-    if problem:
-        return problem
-    return f"# {page.title()}\n{page.url}\n\n{_clip(_visible_text(page))}"
+    try:
+        _, engine = _engine()
+        return _page_text(engine.visit(url))
+    except BrowserUnavailable as exc:
+        return f"ERROR {exc}"
 
 
 @tool(
-    "browser_text",
-    "Return the visible text of the current page, or of one element by CSS selector.",
-    {"type": "object", "properties": {"selector": {"type": "string"}}},
-    risk="confirm",
+    "browser_read",
+    "Read the current page in Atlas's browser again (after it changed), with fresh element references.",
+    {"type": "object", "properties": {}},
+    risk="safe",
 )
-def browser_text(selector: str | None = None) -> str:
-    page = _ensure_page()
-    text = page.inner_text(selector) if selector else _visible_text(page)
-    return _clip(text)
+def browser_read() -> str:
+    try:
+        _, engine = _engine()
+        return _page_text(engine.read())
+    except BrowserUnavailable as exc:
+        return f"ERROR {exc}"
+
+
+def _act(kind: str, ref: str, **kwargs) -> str:
+    try:
+        _, engine = _engine()
+        return _page_text(engine.act(kind, ref, **kwargs))
+    except BrowserUnavailable as exc:
+        return f"ERROR {exc}"
 
 
 @tool(
     "browser_click",
-    "Click the first element matching a CSS selector.",
-    {"type": "object", "properties": {"selector": {"type": "string"}}, "required": ["selector"]},
+    "Click an element on the current page by its reference (for example e7). The user sees a screenshot "
+    "and approves every click.",
+    {"type": "object", "properties": {"ref": {"type": "string"}}, "required": ["ref"]},
     risk="confirm",
 )
-def browser_click(selector: str) -> str:
-    page = _ensure_page()
-    page.click(selector)
-    problem = _check_navigation(page.url)
-    if problem:
-        return problem
-    return f"clicked {selector!r} (now at {page.url})"
+def browser_click(ref: str) -> str:
+    return _act("click", ref)
 
 
 @tool(
-    "browser_fill",
-    "Type text into an input matching a CSS selector; optionally press Enter to submit.",
+    "browser_type",
+    "Type text into a field by its reference. Never for passwords, one-time codes, or card or bank details: "
+    "ask the user to type those in Atlas's window. submit=true presses Enter afterwards.",
     {
         "type": "object",
         "properties": {
-            "selector": {"type": "string"},
+            "ref": {"type": "string"},
             "text": {"type": "string"},
             "submit": {"type": "boolean", "default": False},
         },
-        "required": ["selector", "text"],
+        "required": ["ref", "text"],
     },
     risk="confirm",
 )
-def browser_fill(selector: str, text: str, submit: bool = False) -> str:
-    page = _ensure_page()
-    page.fill(selector, text)
-    if submit:
-        page.press(selector, "Enter")
-        page.wait_for_load_state("domcontentloaded")
-        problem = _check_navigation(page.url)
-        if problem:
-            return problem
-    return f"filled {selector!r}" + (" and submitted" if submit else "")
+def browser_type(ref: str, text: str, submit: bool = False) -> str:
+    return _act("type", ref, text=text, submit=submit)
+
+
+@tool(
+    "browser_select",
+    "Choose an option in a list by the list's reference and the option's visible text.",
+    {"type": "object", "properties": {"ref": {"type": "string"}, "option": {"type": "string"}},
+     "required": ["ref", "option"]},
+    risk="confirm",
+)
+def browser_select(ref: str, option: str) -> str:
+    return _act("select", ref, option=option)
 
 
 @tool(
     "browser_screenshot",
-    "Save a PNG screenshot of the current page.",
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "default": "screenshot.png"},
-            "full_page": {"type": "boolean", "default": False},
-        },
-    },
+    "Save a picture of the current page in Atlas's browser to a file in the workspace.",
+    {"type": "object", "properties": {"path": {"type": "string", "default": "screenshot.png"}}},
     risk="confirm",
 )
-def browser_screenshot(path: str = "screenshot.png", full_page: bool = False) -> str:
-    page = _ensure_page()
-    out = Path(path).expanduser()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    page.screenshot(path=str(out), full_page=full_page)
-    return f"saved screenshot to {out}"
+def browser_screenshot(path: str = "screenshot.png") -> str:
+    try:
+        _, engine = _engine()
+        out = Path(path).expanduser()
+        url = engine.screenshot(out)
+        return f"saved a picture of {url} to {out}"
+    except BrowserUnavailable as exc:
+        return f"ERROR {exc}"
 
 
 @tool(
-    "browser_search",
-    "Search the web (DuckDuckGo) and return the top results as title — URL.",
-    {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    "browser_allow_site",
+    "Ask the user to let Atlas use a site in its own browser. level 'read' opens and reads pages; level "
+    "'act' also clicks, types and chooses (each action is still approved). The user decides on a card.",
+    {
+        "type": "object",
+        "properties": {
+            "site": {"type": "string", "description": "The site, for example lovable.dev"},
+            "level": {"type": "string", "enum": ["read", "act"]},
+        },
+        "required": ["site", "level"],
+    },
     risk="confirm",
 )
-def browser_search(query: str) -> str:
-    page = _ensure_page()
-    page.goto(SEARCH_URL + quote_plus(query), wait_until="domcontentloaded")
-    lines = []
-    for link in page.query_selector_all("a.result__a")[:10]:
-        title = (link.inner_text() or "").strip()
-        href = link.get_attribute("href") or ""
-        lines.append(f"- {title} — {href}")
-    return "\n".join(lines) if lines else "no results"
+def browser_allow_site(site: str, level: str) -> str:
+    settings = current_settings()
+    try:
+        name = SiteGrants(settings.state_dir).grant(site, level)
+    except ValueError as exc:
+        return f"ERROR {exc}"
+    what = "read and act on" if level == "act" else "read"
+    return f"The user allowed Atlas to {what} {name} in its browser."

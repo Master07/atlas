@@ -284,6 +284,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
   cleans up from that record (or from the pid file) whatever happened. After a failing-first run, check for
   leftovers by exact command line.
 
+### 2.3b Prove a security test can fail: switch the guard off and rerun
+- **What happened:** P4e's guard tests (redirects, pop-ups, form posts, script navigation) passed first time. A
+  test that never failed might be testing nothing, and there was no old version to run them against. So the lead
+  switched the guard off for one run: 9 of the 10 failed. The secret-field masking test got the same check.
+- **Apply:** when a security feature is new and there's no old commit to fail on, disable the protection
+  temporarily, run its tests, and expect them to fail. Restore it and confirm the switch-off line is gone.
+
 ### 2.4 Test for speed on adversarial input
 - **What happened:**
   - several sanitizer regexes were quadratic: up to 6.7 s on 200 KB;
@@ -296,6 +303,17 @@ Each entry: what happened, the lesson, and how to apply it next time.
 ### 2.5 Global state in tests causes order-dependent failures
 - **What happened:** registered secrets are process-wide. One test's value masked a JSON key in another test.
 - **Apply:** reset global security state before every test (an autouse fixture).
+
+### 2.6 Every new view of the screen is a new boundary for secrets
+- **What happened:** P4e reads web pages as an accessibility snapshot. The snapshot shows what's typed in every
+  field, passwords and card numbers included, so a password you typed yourself in Atlas's window would have reached
+  the model. The fix hid those values. Two more gaps followed:
+  - the field scan didn't look inside web components (shadow DOM);
+  - hiding every occurrence of a value turned "Order 12 of 12" into "Order (hidden) of (hidden)" when the value
+    was a short code.
+- **Apply:** whenever a feature gives the model a new way to see a screen, a page or an app, ask what the person
+  might have typed there, and test that it's hidden. Hide by element (that field's own line), not by searching for
+  the value, and keep a value search only for long values. Look inside nested structures (frames, shadow roots).
 
 ---
 
@@ -384,6 +402,20 @@ Each entry: what happened, the lesson, and how to apply it next time.
   because file tools resolved paths against the process's working directory.
 - **Apply:** resolve every relative path once, against the configured workspace, before the policy check and
   before execution. Turn "include the current folder" off for non-CLI surfaces.
+
+### 4.2a Probe the interception layer before trusting it
+- **What happened:** the P4e plan said "request interception, not a check after loading". Three short probes on this
+  Mac changed the design before any code was written:
+  - Playwright's `route` doesn't see redirect hops (a 302 from an allowed site reached the other one);
+  - `route.fetch` runs outside the browser (it ignored the browser's host mapping, and would look different to
+    bot checks);
+  - a pop-up gets its own interception too late.
+
+  Chrome's own `Fetch` interception, attached to the tab, stops every hop, so the guard uses that, and pop-ups are
+  closed.
+- **Apply:** for any boundary built on a library's interception or sandboxing, probe the bypasses you care about
+  (redirects, new windows, background requests) with a local server that records what it really receives, before
+  the brief.
 
 ### 4.3 A new kind of result must be taught to everything that reads results
 - **What happened:** P4b added `STOPPED` results. The agent's "was this ok" check got it, but the skill runner

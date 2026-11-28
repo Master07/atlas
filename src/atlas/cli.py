@@ -1309,7 +1309,7 @@ def doctor() -> None:
     console.print(f"policy mode : [cyan]{settings.policy.mode}[/cyan]")
     console.print(f"allowed roots: {', '.join(str(p) for p in settings.allowed_roots())}")
     console.print(
-        f"deny paths  : {', '.join(str(p) for p in settings.policy.effective_deny_paths()) or '(none)'}"
+        f"deny paths  : {', '.join(str(p) for p in settings.deny_roots()) or '(none)'}"
     )
 
     from atlas.skills.store import SkillStore

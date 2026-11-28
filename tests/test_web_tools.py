@@ -4,7 +4,6 @@ from pathlib import Path
 
 import httpx
 
-import atlas.tools.browser as browser
 import atlas.tools.web as web
 from atlas.config import PolicyConfig, Settings
 from atlas.tools.web import _html_to_text, _ResultParser
@@ -74,9 +73,3 @@ def test_web_fetch_follows_allowed_redirect(monkeypatch) -> None:
     assert calls == ["https://example.com/start", "https://example.com/next"]
 
 
-def test_browser_navigation_check_enforces_allowlist(monkeypatch) -> None:
-    monkeypatch.setattr(
-        browser, "load_settings", lambda: _settings_with_allowlist(["example.com"])
-    )
-    assert browser._check_navigation("https://example.com/x") is None
-    assert "browser_allowlist" in browser._check_navigation("https://evil.test/x")

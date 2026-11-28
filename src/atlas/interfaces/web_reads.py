@@ -150,7 +150,7 @@ def install_read_routes(app, settings):
         p = settings.policy
         return dict(mode=p.mode, shell_allowlist=p.shell_allowlist,
                     allowed_roots=[str(p) for p in settings.allowed_roots()],
-                    deny_paths=[str(p) for p in p.effective_deny_paths()],
+                    deny_paths=[str(p) for p in settings.deny_roots()],
                     protected_paths=[str(p) for p in _protected_paths(settings)],
                     browser_allowlist=p.browser_allowlist, app_allowlist=p.app_allowlist,
                     allow_browser=p.allow_browser, security_enabled=p.security_enabled,

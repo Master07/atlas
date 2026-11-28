@@ -1,4 +1,14 @@
-import type { Data, Session, Message, Queues, Skill, SkillDetail, UsageSummary } from './types';
+import type {
+  Data,
+  Session,
+  Message,
+  Queues,
+  Skill,
+  SkillDetail,
+  UsageSummary,
+  BrowserState,
+  BrowserSite
+} from './types';
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -65,6 +75,12 @@ export const api = {
   stop: (id: string) => request<{
     stopped: boolean;
   }>('sessions/' + name(id) + '/stop', 'POST'),
+  browserState: () => request<BrowserState>('browser/state'),
+  takeOver: () => request<BrowserState>('browser/takeover', 'POST'),
+  handBack: () => request<BrowserState>('browser/handback', 'POST'),
+  closeBrowser: () => request<BrowserState>('browser/close', 'POST'),
+  browserSites: () => request<{ sites: BrowserSite[] }>('browser/sites'),
+  removeSite: (site: string) => request('browser/sites/' + name(site), 'DELETE'),
   legacyRun: (instruction: string) => request<{
     reply: string;
   }>('run', 'POST', {

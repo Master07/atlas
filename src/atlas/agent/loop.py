@@ -29,6 +29,19 @@ from .memory import append_note
 from .prompts import build_system_prompt
 from .session import SessionStore
 
+#: Atlas's own browser (P4e): actions that get a card, and what scheduled jobs may never do.
+_BROWSER_ACT_TOOLS = frozenset({"browser_click", "browser_type", "browser_select"})
+_BROWSER_NOT_UNATTENDED = _BROWSER_ACT_TOOLS | {"browser_allow_site"}
+
+def _names_site(text: str, site: str) -> bool:
+    """Whether text names the site or one of its subdomains as a whole name (``notlovable.dev`` doesn't count)."""
+    import re
+
+    site = site.lower()
+    names = {site, site[4:]} if site.startswith("www.") else {site}
+    return any(re.search(r"(?<![a-z0-9-])" + re.escape(name) + r"(?![a-z0-9-])", text.lower()) for name in names)
+
+
 #: Result prefixes that mean a tool call didn't do its job.
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
@@ -88,6 +101,9 @@ class Agent:
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
         self._tool_result_record = ""
+        # Tool results that aren't Atlas's own refusals or errors, for the whole conversation (a page read
+        # in one turn can steer the next): the "came from outside" warning on a site card.
+        self._outside_text = ""
         # `atlas teach` parks an editor-revised proposal here: the approved
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
@@ -112,6 +128,7 @@ class Agent:
 
     def new_session(self) -> str:
         self.session_id = self.store.new()
+        self._outside_text = ""
         self.messages = [{"role": "system", "content": build_system_prompt(self.settings, self.tools)}]
         self._ended = False
         self.store.save(self.session_id, self.messages)
@@ -145,6 +162,7 @@ class Agent:
             self.new_session()
             return
         self.session_id = session_id
+        self._outside_text = ""
         self.messages = messages
 
     def _find_tool(self, name: str) -> Tool | None:
@@ -202,6 +220,8 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
+        if not result.startswith(NOT_OK):
+            self._outside_text = (self._outside_text + "\n" + result)[-65536:]
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(NOT_OK),
                    duration_ms=round((time.monotonic() - started) * 1000),
@@ -294,6 +314,25 @@ class Agent:
             if missing is not None:
                 return missing
 
+        # Atlas's own browser (P4e): acting or granting a site needs someone watching, and the
+        # card is built first (the element found and outlined in a screenshot, never-type fields
+        # refused), so an action that can't be shown truthfully is never asked about.
+        browser_review = None
+        if name in _BROWSER_NOT_UNATTENDED and not self.interactive:
+            return "DENIED by policy: Atlas acts in its browser only while you're watching (not in scheduled jobs)"
+        if name in _BROWSER_ACT_TOOLS:
+            from ..browser.actions import prepare_review
+            from ..browser.engine import BrowserUnavailable
+            try:
+                browser_review = prepare_review(self.settings, name, args)
+            except BrowserUnavailable as exc:
+                return f"ERROR {exc}"
+            preview = redact_secrets(browser_review.preview)
+        elif name == "browser_allow_site":
+            from ..browser.actions import site_review
+            browser_review = site_review(args)
+            preview = browser_review.preview
+
         # Unattended contexts (scheduler jobs, loops without an interactive
         # confirm) can never teach or forget — denied before any approval
         # exists to queue.
@@ -329,7 +368,7 @@ class Agent:
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
             if name == "tool_propose":
                 question = f"Add a new tool: {proposal.name}? ({reason})"
-            elif reviewed_tool is not None:
+            elif reviewed_tool is not None or browser_review is not None:
                 question = ""
             else:
                 question = f"Allow {name}({arg_preview})? ({reason})"
@@ -338,6 +377,9 @@ class Agent:
             question = redact_secrets(question)
             if self.confirm_detail_fn is not None:
                 review_skill = reviewed_tool or (proposal if name == "tool_propose" else None)
+                if browser_review is not None:
+                    from ..providers.errors import redact_payload as mask_fields
+                    review_fields = mask_fields(dict(browser_review.fields))
                 if review_skill is not None:
                     from ..skills.manifest import parse_manifest
                     from ..providers.errors import redact_payload
@@ -349,6 +391,14 @@ class Agent:
                         description=review_skill.description,
                         code=review_skill.code,
                     ))
+                taint = flags(args, self._tool_result_record)
+                if name == "browser_allow_site" and browser_review is not None:
+                    # Site names are short, so the 12-character overlap check misses them, and it also
+                    # counts Atlas's own "not allowed to use <site>" message. A site counts as coming from
+                    # outside when a page, file or command output (not Atlas's own refusal) named it.
+                    from_outside = _names_site(self._outside_text, browser_review.site)
+                    taint = dict(tainted=from_outside, tainted_args=["site"] if from_outside else [],
+                                 query_has_tainted_text=False)
                 confirmation = Confirmation(
                         **review_fields,
                         tool=name,
@@ -359,7 +409,7 @@ class Agent:
                         preview=preview,
                         session_id=self.session_id,
                         risk=tool_obj.risk,
-                        **flags(args, self._tool_result_record),
+                        **taint,
                     )
                 approved = self.confirm_detail_fn(confirmation)
                 self._audit_stack[-1]["approval"] = confirmation.approval_decision or ("allow" if approved else "deny")
@@ -367,6 +417,9 @@ class Agent:
                 approved = self.confirm_fn(question)
                 self._audit_stack[-1]["approval"] = "allow" if approved else "deny"
             if not approved:
+                if browser_review is not None and name in _BROWSER_ACT_TOOLS:
+                    from ..browser.engine import engine_for
+                    engine_for(self.settings).forget(str(args.get("ref", "")))
                 if self._stopped():
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
@@ -454,6 +507,10 @@ class Agent:
                 return self._save_proposal(proposal)
             if name == "skill_forget":
                 return self._do_forget(args)
+            if name.startswith("browser_"):
+                from ..browser.actions import using_settings
+                with using_settings(self.settings):
+                    return invoke(tool_obj, args)
             return invoke(tool_obj, args)
         except Exception as exc:  # noqa: BLE001 - the loop reports tool failures, never crashes
             # KeyboardInterrupt/SystemExit are BaseExceptions: they propagate.

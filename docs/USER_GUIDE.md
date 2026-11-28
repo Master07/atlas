@@ -78,14 +78,20 @@ before.
 ### Browser & web
 | Tool | Risk | Purpose |
 |---|---|---|
-| `browser_open` | confirm | Navigate; return title + visible text. |
-| `browser_text` | confirm | Visible text of the page or one CSS selector. |
-| `browser_click` | confirm | Click the first matching element. |
-| `browser_fill` | confirm | Type into an input; optionally submit. |
-| `browser_screenshot` | confirm | Save a PNG screenshot. |
-| `browser_search` | confirm | DuckDuckGo results (title — URL). |
+| `browser_open` | site you allowed | Open a page in Atlas's own browser; title, address and content with element references. |
+| `browser_read` | site you allowed | Read the current page again. |
+| `browser_click` | asks every time | Click an element, after a card with a screenshot. |
+| `browser_type` | asks every time | Type into a field (never passwords, codes or card details). |
+| `browser_select` | asks every time | Choose an option in a list. |
+| `browser_screenshot` | confirm | Save a picture of the page. |
+| `browser_allow_site` | asks every time | Ask you to let Atlas use a site (Read, or Read and act). |
 | `web_fetch` | confirm | Fetch a URL and strip HTML to text. |
 | `web_search` | confirm | DuckDuckGo results. |
+
+**Atlas's own browser** is a separate, visible Chrome window that only uses sites you've allowed. You sign in to
+sites yourself (**Take over** in the cockpit, then **Hand back**), and Atlas asks before every click and every bit of
+typing, with a screenshot of what it's about to touch. It never types passwords, one-time codes or card details.
+See `docs/browser/REAL_BROWSER.md`. Remove a site in **Settings → Sites Atlas can use in its browser**.
 
 ### macOS apps (require the respective tools/permissions)
 | Tool | Risk | Purpose |

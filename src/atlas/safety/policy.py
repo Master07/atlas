@@ -87,7 +87,7 @@ def _is_within_normed(path: Path, roots: list[Path]) -> bool:
 
 def deny_path_containing(path: str | Path, settings: Settings) -> Path | None:
     """The first effective deny path that contains ``path``, else None."""
-    for denied in settings.policy.effective_deny_paths():
+    for denied in settings.deny_roots():
         if _is_within(Path(path), [denied]):
             return denied
     return None
@@ -2854,7 +2854,7 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
 
     # B5: the deny, protected and allowed roots are normalised once here, not
     # once per token; every check below compares already-normalised paths.
-    deny_roots = [p for p in (_safe_norm(dp) for dp in settings.policy.effective_deny_paths()) if p]
+    deny_roots = [p for p in (_safe_norm(dp) for dp in settings.deny_roots()) if p]
     protected = _protected_paths(settings)
     protected_normed = [p for p in (_safe_norm(p) for p in protected) if p]
 
@@ -2878,7 +2878,8 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     if (tool.name.startswith("browser_") or tool.name.startswith("web_")) and not settings.policy.allow_browser:
         return "deny", "network tools are disabled by policy"
 
-    if settings.policy.browser_allowlist and tool.name in {"browser_open", "web_fetch"}:
+    # Atlas's own browser uses site grants (P4e); browser_allowlist still limits web_fetch.
+    if settings.policy.browser_allowlist and tool.name == "web_fetch":
         url = str(args.get("url", ""))
         if url and not url.lower().startswith("file:") and not in_scope(url, settings.policy.browser_allowlist):
             return "deny", f"URL not in browser_allowlist: {url}"
@@ -2904,6 +2905,13 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
 
     if mode == "readonly" and tool.risk != "safe":
         return "deny", "policy mode is read-only"
+
+    if tool.name.startswith("browser_"):
+        from ..browser.policy import browser_verdict
+        verdict = browser_verdict(tool.name, args, settings)
+        if verdict is not None:
+            # Before full-auto and auto_approve below: acting on websites always asks.
+            return verdict
 
     roots = settings.allowed_roots()
     roots_normed = [p for p in (_safe_norm(r) for r in roots) if p]

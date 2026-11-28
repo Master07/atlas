@@ -188,9 +188,16 @@ def test_shell_allowlist_empty_allows_any_program() -> None:
     assert decision == "ask"
 
 
-def test_browser_open_asks_by_default() -> None:
-    decision, _ = decide(get_tool("browser_open"), {"url": "https://example.com"}, make_settings())
-    assert decision == "ask"
+def test_browser_open_needs_a_site_grant(tmp_path) -> None:
+    """P4e: Atlas's own browser opens only sites the user granted; empty means none."""
+    from atlas.browser.sites import SiteGrants
+
+    settings = make_settings(state_dir=tmp_path)
+    decision, reason = decide(get_tool("browser_open"), {"url": "https://example.com"}, settings)
+    assert decision == "deny" and "browser_allow_site" in reason
+    SiteGrants(tmp_path).grant("example.com", "read")
+    decision, _ = decide(get_tool("browser_open"), {"url": "https://example.com"}, settings)
+    assert decision == "allow"
 
 
 def test_browser_disabled_by_policy() -> None:
@@ -214,17 +221,19 @@ def test_browser_file_url_outside_roots_is_denied() -> None:
         get_tool("browser_open"), {"url": "file:///etc/hosts"}, make_settings()
     )
     assert decision == "deny"
-    assert "outside allowed roots" in reason
+    assert "outside allowed roots" in reason or "web pages only" in reason
 
 
-def test_browser_file_url_inside_roots_asks() -> None:
+def test_browser_file_url_inside_roots_is_denied_too() -> None:
+    """P4e: Atlas's browser opens web pages only; local files are read with fs_read."""
     settings = make_settings(workspace=Path("/tmp/atlas-test-workspace"))
-    decision, _ = decide(
+    decision, reason = decide(
         get_tool("browser_open"),
         {"url": "file:///tmp/atlas-test-workspace/page.html"},
         settings,
     )
-    assert decision == "ask"
+    assert decision == "deny"
+    assert "web pages only" in reason
 
 
 def test_web_fetch_asks_by_default() -> None:
@@ -330,15 +339,15 @@ def test_browser_allowlist_blocks_other_domain() -> None:
     assert "browser_allowlist" in reason
 
 
-def test_browser_allowlist_skips_file_urls() -> None:
+def test_browser_allowlist_skips_file_urls_for_web_fetch() -> None:
     settings = make_settings(workspace=Path("/tmp/atlas-test-workspace"))
     settings.policy.browser_allowlist = ["example.com"]
     decision, _ = decide(
-        get_tool("browser_open"),
+        get_tool("web_fetch"),
         {"url": "file:///tmp/atlas-test-workspace/a.html"},
         settings,
     )
-    assert decision == "ask"
+    assert decision != "deny" or "browser_allowlist" not in _
 
 
 def test_app_allowlist_permits_listed_binary() -> None:

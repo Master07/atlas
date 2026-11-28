@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from './api';
-import type { Data, UsageSummary } from './types';
+import type { BrowserSite, Data, UsageSummary } from './types';
 import { Markdown } from './Markdown';
 const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 const fail = (set: (s: string) => void) => (e: unknown) => set(e instanceof Error ? e.message : String(e));
@@ -384,5 +384,36 @@ export function Settings({
       policy={policy}
       summary={summary}
     />
+    <BrowserSites />
   </>;
+}
+// The sites you allowed Atlas to use in its own browser, and at which level (P4e).
+export function BrowserSites() {
+  const [sites, setSites] = useState<BrowserSite[] | null>(null);
+  const [error, setError] = useState('');
+  const load = () => api.browserSites().then(r => setSites(r.sites)).catch(fail(setError));
+  useEffect(() => {
+    void load();
+  }, []);
+  return <section class="card">
+    <h2>Sites Atlas can use in its browser</h2>
+    <p class="muted">Atlas asks before it uses a new site. Read: it opens and reads pages. Read and act: it
+      can also click, type and choose, with your OK each time.</p>
+    {error && <p role="alert">{error}</p>}
+    {sites === null ? <p>Loading sites…</p> : sites.length === 0 ? <p>None yet.</p>
+      : <ul class="site-list">{sites.map(s => <li key={s.site}>
+        <span class="plain-text">{s.site}</span> · {s.level === 'act' ? 'Read and act' : 'Read'}
+        <button
+          aria-label={'Remove ' + s.site}
+          onClick={async () => {
+            try {
+              await api.removeSite(s.site);
+              await load();
+            } catch (e) {
+              fail(setError)(e);
+            }
+          }}
+        >Remove</button>
+      </li>)}</ul>}
+  </section>;
 }

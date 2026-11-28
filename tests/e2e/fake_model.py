@@ -13,7 +13,7 @@ class ScriptedModel:
         self.messages = []
 
     def script(self, *turns):
-        """Turns are final strings, ToolCalls, lists of calls, or blocking Events."""
+        """Turns are final strings, ToolCalls, lists of calls, blocking Events, or functions of the messages."""
         with self.lock:
             self.turns.extend(turns)
             self.gates.extend(t for t in turns if isinstance(t, Event))
@@ -26,6 +26,8 @@ class ScriptedModel:
         if isinstance(turn, Event):
             assert turn.wait(20), 'Scripted model gate timed out'
             return self.chat(messages, tools)
+        if callable(turn) and not isinstance(turn, ToolCall):
+            turn = turn(messages)  # a turn that depends on what Atlas saw (e.g. an element reference)
         if isinstance(turn, BaseException):
             raise turn
         if isinstance(turn, str):

@@ -41,12 +41,17 @@ def test_policy_confirmation_and_invoke_share_url(tmp_path, monkeypatch, name):
         return original(tool, args, settings)
     monkeypatch.setattr(loop, 'decide', gate)
     monkeypatch.setattr(loop, 'invoke', lambda tool, args: (invoked.append(dict(args)) or 'stubbed'))
+    if name == 'browser_open':
+        # Atlas's own browser (P4e): a granted site opens without asking.
+        from atlas.browser.sites import SiteGrants
+        SiteGrants(settings.state_dir).grant('www.example.com', 'read')
     agent = Agent(None, settings, SessionStore(settings.db_path), [get_tool(name)],
                   surface='web', echo=lambda _: None,
                   confirm_detail_fn=lambda c: (confirmed.append(dict(c.args)) or True))
     args = {'url': 'www.example.com'}
     assert agent._execute(name, args) == 'stubbed'
-    assert gated == confirmed == invoked == [{'url': 'https://www.example.com'}]
+    assert gated == invoked == [{'url': 'https://www.example.com'}]
+    assert confirmed == ([] if name == 'browser_open' else [{'url': 'https://www.example.com'}])
     assert args == {'url': 'www.example.com'}
     assert agent._execute(name, {'url': 'evil.example.com'}).startswith('DENIED')
     assert len(invoked) == 1
@@ -56,6 +61,6 @@ def test_policy_confirmation_and_invoke_share_url(tmp_path, monkeypatch, name):
 @pytest.mark.parametrize('name', ['browser_open', 'web_fetch'])
 def test_tool_url_errors_are_actionable_without_network(name, value, monkeypatch):
     from atlas.tools import get_tool
-    monkeypatch.setattr('atlas.tools.browser._ensure_page', lambda: pytest.fail('started browser'))
+    monkeypatch.setattr('atlas.tools.browser.engine_for', lambda *a: pytest.fail('started browser'))
     monkeypatch.setattr('atlas.tools.web._http_get', lambda *a, **k: pytest.fail('network'))
     assert 'URL must start with http:// or https://' in get_tool(name).func(url=value)

@@ -80,6 +80,13 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/jobs` | GET | Auth | no | `{jobs}` |
 | `/api/policy` | GET | Auth | no | effective policy and config edit path |
 | `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |
+| `/api/browser/state` | GET | Auth | no | `{open,taken_over,url,closed_by_you}`; never starts the browser |
+| `/api/browser/takeover` | POST | Auth | yes | you have the browser: nothing is blocked, Atlas's browser tools wait |
+| `/api/browser/handback` | POST | Auth | yes | Atlas may use the browser again |
+| `/api/browser/close` | POST | Auth | yes | closes Atlas's window |
+| `/api/browser/sites` | GET | Auth | no | `{sites:[{site,level}]}`, level `read` or `act` |
+| `/api/browser/sites/{site}` | DELETE | Auth | yes | 204, or 404 when it wasn't allowed |
+| `/api/browser/shots/{name}` | GET | Auth | no | the outlined screenshot for a browser card (`[a-f0-9]{32}.jpg` only), `image/jpeg` |
 
 Unknown API paths and unsupported methods still pass the same boundary before 404/405.
 OPTIONS has no special exemption and supplies no CORS permission.
@@ -122,6 +129,7 @@ Disconnecting releases the subscriber. Callback failures never escape into the a
 | `approval` | full live approval payload |
 | `approval_resolved` | `{id,decision}` |
 | `done` | `{reply}`, plus `stopped: true` when the user stopped the run |
+| `browser_state` | `{open,taken_over,url,closed_by_you}` whenever Atlas's browser opens, closes or changes hands |
 | `error` | `{error,category}`: a plain-language message (what to do next included) and one of `unreachable`, `auth`, `not_found`, `invalid_request`, `rate_limit`, `provider_error` |
 | `lagged` | `{}` |
 
