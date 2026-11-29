@@ -10,7 +10,9 @@ This is an outline. Each part gets a full brief when its turn comes.
 - P4c's `atlas service install` (each employee always running);
 - P5a's tasks, which become the unit of work;
 - P5b's private link (Tailscale), which joins the devices;
-- the usage tracking that's already merged, for cost per employee.
+- the usage tracking that's already merged, for cost per employee;
+- the employee lifecycle ([EMPLOYEE_LIFECYCLE_PLAN.md](EMPLOYEE_LIFECYCLE_PLAN.md)): hire, suspend and offboard
+  with zero trust. Its part L3 takes over P6a below.
 
 ## What already exists
 Each Atlas is already a separate install, and each device already has:
@@ -30,6 +32,7 @@ So a "researcher", a "bookkeeper" and a "security analyst" are possible today, a
 | P6d | **Shared folders, locks and budgets:** one owner per kind of work, and a monthly budget per employee | No duplicate or conflicting work, and predictable cost |
 
 ## P6a. Roles and setup
+*Now part L3 of the employee lifecycle plan; kept here for the outline.*
 - A **role template** sets the identity text, the policy (mode, allowed folders, programs and hosts, and which
   tools are on), the model, the scheduled jobs, the budget and the board name. Examples:
   - *Researcher:* web tools, a stronger model, no shell;
