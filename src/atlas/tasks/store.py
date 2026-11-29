@@ -1,0 +1,239 @@
+"""Background tasks (P5a): the records behind the Tasks screen.
+
+A task is a conversation plus a goal, the folders it may write to, and limits. It starts life as an inert
+*proposal* (from ``task_propose`` or the user); only the user's Start in the cockpit moves it on. States:
+
+    proposed → queued → running ⇄ waiting → done | stopped | failed
+    proposed → discarded
+
+Kept in ``state/tasks.db`` (SQLite), next to the conversations.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from ..config import Settings, TaskLimits
+
+STATES = ("proposed", "queued", "running", "waiting", "done", "stopped", "failed", "discarded")
+ACTIVE = ("queued", "running", "waiting")
+FINISHED = ("done", "stopped", "failed")
+TITLE_MAX = 80
+GOAL_MAX = 4000
+FOLDERS_MAX = 8
+
+
+class TaskError(ValueError):
+    """A plain-English reason a task can't be created, started or changed."""
+
+
+@dataclass
+class Task:
+    id: str
+    title: str
+    goal: str
+    folders: list[str]
+    limits: dict
+    state: str = "proposed"
+    session_id: str | None = None
+    created: float = 0.0
+    started: float | None = None
+    ended: float | None = None
+    steps: int = 0
+    cost_usd: float = 0.0
+    cost_complete: bool = True
+    report: str = ""
+    reason: str = ""
+    last_step: str = ""
+    outside: bool = False  # proposed with text from a page, file or command output
+    origin_session: str | None = None
+    cleared: bool = False
+    extra: dict = field(default_factory=dict)
+
+    def public(self) -> dict:
+        return asdict(self)
+
+
+_COLUMNS = [f for f in Task.__dataclass_fields__]
+_JSON = {"folders", "limits", "extra"}
+_BOOL = {"cost_complete", "outside", "cleared"}
+
+
+def own_folder(settings: Settings, task_id: str) -> Path:
+    return settings.tasks_dir / task_id
+
+
+def check_limits(settings: Settings, limits: dict | None) -> dict:
+    """The task's limits, from the defaults plus what was given, within the configured bounds."""
+    cfg = settings.tasks
+    merged = cfg.defaults.model_dump()
+    for key, value in (limits or {}).items():
+        if key not in merged:
+            raise TaskError(f"unknown limit: {key}")
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TaskError(f"the {key} limit must be a number")
+        merged[key] = value
+    if not 1 <= merged["minutes"] <= cfg.max_minutes:
+        raise TaskError(f"the time limit must be between 1 and {cfg.max_minutes:g} minutes")
+    if int(merged["steps"]) != merged["steps"] or not 1 <= merged["steps"] <= cfg.max_steps:
+        raise TaskError(f"the step limit must be a whole number between 1 and {cfg.max_steps}")
+    if not 0 <= merged["spend_usd"] <= cfg.max_spend_usd:
+        raise TaskError(f"the spending cap must be between $0 and ${cfg.max_spend_usd:g}")
+    merged["steps"] = int(merged["steps"])
+    return TaskLimits(**merged).model_dump()
+
+
+def _within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def check_folders(settings: Settings, folders: list[str] | None) -> list[str]:
+    """Extra folders a task may write to: inside Atlas's allowed folders, never denied or protected."""
+    from ..safety.policy import _protected_paths
+
+    folders = list(folders or [])
+    if len(folders) > FOLDERS_MAX:
+        raise TaskError(f"at most {FOLDERS_MAX} extra folders")
+    roots = [Path(os.path.realpath(r)) for r in settings.allowed_roots()]
+    denied = [Path(os.path.realpath(d)) for d in settings.deny_roots()]
+    protected = [Path(os.path.realpath(p)) for p in _protected_paths(settings)]
+    out: list[str] = []
+    for raw in folders:
+        if not isinstance(raw, str) or not raw.strip():
+            raise TaskError("a folder must be a path")
+        path = Path(os.path.realpath(os.path.expanduser(raw if os.path.isabs(os.path.expanduser(raw))
+                                                       else str(settings.workspace / raw))))
+        if not any(_within(path, r) for r in roots):
+            raise TaskError(f"{raw} is outside the folders Atlas may use")
+        if any(_within(path, d) or _within(d, path) for d in denied):
+            raise TaskError(f"{raw} is on the deny list, or holds something that is")
+        if any(_within(path, p) or _within(p, path) for p in protected):
+            raise TaskError(f"{raw} is, or holds, a protected file (skills, memory, persona or logs)")
+        if str(path) not in out:
+            out.append(str(path))
+    return out
+
+
+def clean_text(value, limit: int, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TaskError(f"a task needs a {what}")
+    value = " ".join(value.split()) if what == "title" else value.strip()
+    if len(value) > limit:
+        raise TaskError(f"the {what} is too long (at most {limit} characters)")
+    return value
+
+
+class TaskStore:
+    """Thread-safe task records in SQLite."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.path = settings.tasks_db
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        with self._connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, created REAL, data TEXT)")
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.path, timeout=30)
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _save(self, task: Task) -> Task:
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO tasks (id, created, data) VALUES (?, ?, ?)",
+                         (task.id, task.created, json.dumps(task.public())))
+        return task
+
+    def get(self, task_id: str) -> Task:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT data FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise KeyError(task_id)
+        data = json.loads(row[0])
+        return Task(**{k: data[k] for k in _COLUMNS if k in data})
+
+    def list(self, include_cleared: bool = False) -> list[Task]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT data FROM tasks ORDER BY created").fetchall()
+        tasks = [Task(**{k: v for k, v in json.loads(r[0]).items() if k in _COLUMNS}) for r in rows]
+        return [t for t in tasks if include_cleared or not (t.cleared or t.state == "discarded")]
+
+    def propose(self, title: str, goal: str, *, folders: list[str] | None = None, limits: dict | None = None,
+                outside: bool = False, origin_session: str | None = None) -> Task:
+        task = Task(
+            id=uuid.uuid4().hex[:12], title=clean_text(title, TITLE_MAX, "title"),
+            goal=clean_text(goal, GOAL_MAX, "goal"), folders=check_folders(self.settings, folders),
+            limits=check_limits(self.settings, limits), created=time.time(), outside=bool(outside),
+            origin_session=origin_session,
+        )
+        return self._save(task)
+
+    def update(self, task_id: str, **fields) -> Task:
+        with self._lock:
+            task = self.get(task_id)
+            for key, value in fields.items():
+                if key not in _COLUMNS or key == "id":
+                    raise TaskError(f"unknown task field: {key}")
+                setattr(task, key, value)
+            return self._save(task)
+
+    def start(self, task_id: str, *, folders: list[str] | None = None, limits: dict | None = None) -> Task:
+        """The user's Start: the folders and limits they settled on, then the queue."""
+        with self._lock:
+            task = self.get(task_id)
+            if task.state != "proposed":
+                raise TaskError(f"this task is {task.state}, not waiting to be started")
+            task.folders = check_folders(self.settings, task.folders if folders is None else folders)
+            task.limits = check_limits(self.settings, task.limits if limits is None else limits)
+            own_folder(self.settings, task.id).mkdir(parents=True, exist_ok=True)
+            task.state = "queued"
+            return self._save(task)
+
+    def discard(self, task_id: str) -> Task:
+        with self._lock:
+            task = self.get(task_id)
+            if task.state != "proposed":
+                raise TaskError("only a proposed task can be discarded; stop it instead")
+            task.state = "discarded"
+            return self._save(task)
+
+    def clear(self, task_id: str) -> Task:
+        with self._lock:
+            task = self.get(task_id)
+            if task.state not in FINISHED:
+                raise TaskError("only a finished task can be cleared from the list")
+            task.cleared = True
+            return self._save(task)
+
+    def recover_after_restart(self) -> list[Task]:
+        """Tasks that were running or waiting when Atlas stopped: stopped, and resumable by the user."""
+        changed = []
+        with self._lock:
+            for task in self.list(include_cleared=True):
+                if task.state in ("running", "waiting"):
+                    task.state, task.reason, task.ended = "stopped", "Stopped by restart", time.time()
+                    changed.append(self._save(task))
+        return changed
+
+    def resume(self, task_id: str) -> Task:
+        """The user's Resume for a stopped task: back in the queue, same conversation, same limits."""
+        with self._lock:
+            task = self.get(task_id)
+            if task.state != "stopped":
+                raise TaskError(f"only a stopped task can be resumed (this one is {task.state})")
+            task.state, task.reason, task.ended = "queued", "", None
+            return self._save(task)
