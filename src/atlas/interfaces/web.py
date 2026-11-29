@@ -120,7 +120,21 @@ def build_app(
         max_log_bytes=settings.log_max_bytes,
     )
     auth = WebAuth(settings)
-    app = FastAPI(title="Atlas", docs_url=None, redoc_url=None, openapi_url=None)
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        # Background tasks (P5a) run while the cockpit runs.
+        runner = getattr(app.state, "tasks", None)
+        if runner is not None:
+            runner.start()
+        try:
+            yield
+        finally:
+            if runner is not None:
+                runner.close()
+
+    app = FastAPI(title="Atlas", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     from fastapi.exceptions import RequestValidationError
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
@@ -167,6 +181,92 @@ def build_app(
             return selected.run_triggered(text, trigger, confirm_detail_fn=confirm, block=False)
         return selected.run(text, confirm_detail_fn=confirm, block=False)
 
+    # --- Background tasks (P5a) ------------------------------------------------------------------------------
+    from ..tasks.runner import TaskRunner
+    from ..tasks.store import ACTIVE, TaskError, TaskStore
+
+    tasks = TaskStore(settings)
+
+    def make_task_agent(scoped, sid):
+        result = _default_runner(scoped, sid)
+        result.agent.on_event = lambda kind, data: bus.publish(kind, data, sid)
+        result.agent.surface = "web"
+        return result
+
+    task_runner = TaskRunner(settings, tasks, broker=broker, make_agent=make_task_agent, new_session=store.new,
+                             on_event=bus.publish)
+    app.state.tasks = task_runner
+
+    def task_session_active(sid: str) -> bool:
+        return any(t.session_id == sid and t.state in ACTIVE for t in tasks.list())
+
+    @app.exception_handler(TaskError)
+    async def task_refused(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    def _task_id(task_id: str) -> str:
+        if not re.fullmatch(r"[a-f0-9]{12}", task_id):
+            raise KeyError(task_id)
+        return task_id
+
+    def _limits(body: dict):
+        limits = body.get("limits")
+        if limits is not None and not isinstance(limits, dict):
+            raise TaskError("limits must be minutes, steps and spend_usd")
+        folders = body.get("folders")
+        if folders is not None and not (isinstance(folders, list) and all(isinstance(f, str) for f in folders)):
+            raise TaskError("folders must be a list of paths")
+        return folders, limits
+
+    @app.get("/api/tasks")
+    def list_tasks():
+        return redact_payload({"tasks": [t.public() for t in tasks.list()],
+                               "max_running": settings.tasks.max_running})
+
+    @app.post("/api/tasks")
+    def add_task(body: dict):
+        # The user's own proposal, from the Tasks screen. It still starts only with Start.
+        folders, limits = _limits(body)
+        task = tasks.propose(body.get("title"), body.get("goal"), folders=folders, limits=limits)
+        bus.publish("task", task.public(), None)
+        return redact_payload(task.public())
+
+    @app.post("/api/tasks/{task_id}/start")
+    def start_task(task_id: str, body: dict | None = None):
+        folders, limits = _limits(body or {})
+        task = tasks.start(_task_id(task_id), folders=folders, limits=limits)
+        bus.publish("task", task.public(), None)
+        return redact_payload(task.public())
+
+    @app.post("/api/tasks/{task_id}/stop")
+    def stop_task(task_id: str):
+        return redact_payload(task_runner.stop(_task_id(task_id)).public())
+
+    @app.post("/api/tasks/{task_id}/resume")
+    def resume_task(task_id: str, body: dict | None = None):
+        _, limits = _limits(body or {})
+        task_id = _task_id(task_id)
+        if limits is not None:
+            from ..tasks.store import check_limits
+            if tasks.get(task_id).state != "stopped":
+                raise TaskError("only a stopped task can be resumed")
+            tasks.update(task_id, limits=check_limits(settings, limits))
+        task = tasks.resume(task_id)
+        bus.publish("task", task.public(), None)
+        return redact_payload(task.public())
+
+    @app.post("/api/tasks/{task_id}/discard")
+    def discard_task(task_id: str):
+        task = tasks.discard(_task_id(task_id))
+        bus.publish("task", task.public(), None)
+        return redact_payload(task.public())
+
+    @app.post("/api/tasks/{task_id}/clear")
+    def clear_task(task_id: str):
+        task = tasks.clear(_task_id(task_id))
+        bus.publish("task", task.public(), None)
+        return redact_payload(task.public())
+
     @app.exception_handler(KeyError)
     async def missing(request, exc):
         return JSONResponse({"detail": "not found"}, status_code=404)
@@ -209,6 +309,8 @@ def build_app(
 
     @app.delete("/api/sessions/{sid}", status_code=204)
     def delete_session(sid: str):
+        if task_session_active(sid):
+            raise HTTPException(409, "This conversation is a background task that hasn't finished; stop it first")
         manager.delete(sid)
         broker.clear_session(sid)
         return Response(status_code=204)
@@ -218,12 +320,18 @@ def build_app(
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             raise HTTPException(400, "text required")
+        if task_session_active(sid):
+            raise HTTPException(409, "This conversation is a background task that's still going; stop it first")
         return {"run_id": manager.start(sid, text, execute)}
 
     @app.post("/api/sessions/{sid}/stop")
     def stop_run(sid: str):
         # Kills a running command (its whole process group), declines a waiting approval,
         # and ends the run with a plain "Stopped" reply; `done` follows on the event stream.
+        for task in tasks.list():
+            if task.session_id == sid and task.state in ACTIVE:
+                task_runner.stop(task.id)
+                return {"stopped": True}
         return {"stopped": manager.stop(sid)}
 
     # --- Atlas's own browser (P4e) -----------------------------------------------------------------
