@@ -84,3 +84,11 @@ def test_discard_and_clear_only_where_they_make_sense(settings):
     store.update(u.id, state="done")
     store.clear(u.id)
     assert u.id not in {x.id for x in store.list()}
+
+
+def test_an_extra_folder_must_already_exist(settings):
+    with pytest.raises(TaskError, match="isn't an existing folder"):
+        check_folders(settings, ["workspace"])  # what a model wrote for "the workspace": ws/workspace
+    (settings.workspace / "report.txt").write_text("x")
+    with pytest.raises(TaskError, match="isn't an existing folder"):
+        check_folders(settings, ["report.txt"])

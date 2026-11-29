@@ -261,3 +261,31 @@ def test_auto_approved_file_writes_still_ask_outside_a_task_folder(world):
     outside = {"path": str(world.workspace / "notes" / "n.md"), "content": "x"}
     assert decide(get_tool("fs_write"), outside, world)[0] == "allow"  # a chat, with auto_approve
     assert decide(get_tool("fs_write"), outside, scoped)[0] == "ask"  # a task asks anyway
+
+
+def test_the_task_step_limit_governs_not_the_chat_turn_limit(world):
+    world.max_turns = 3  # a chat would stop after 3 model turns
+    store, runner, _ = build(world, Script(lambda g: [("fs_list", {"path": "."})] * 6))
+    t = store.start(store.propose("Long", "list six times").id, limits={"steps": 10}).id
+    runner.start()
+    assert until(lambda: store.get(t).state in ("done", "stopped", "failed"))
+    runner.close()
+    task = store.get(t)
+    assert task.state == "done" and task.steps == 6 and task.report.startswith("REPORT")
+
+
+def test_a_model_error_fails_the_task_with_a_plain_reason(world):
+    from atlas.providers.errors import ModelError
+
+    class Broken:
+        model, base_url = "test-model", "https://api.example.test"
+
+        def chat(self, messages, tools):
+            raise ModelError("rate_limit", "The model provider refused the request (rate limited).")
+
+    store, runner, _ = build(world, Broken())
+    t = store.start(store.propose("Doomed", "g").id).id
+    runner.start()
+    assert until(lambda: store.get(t).state == "failed")
+    runner.close()
+    assert "rate limited" in store.get(t).reason and store.get(t).report == ""

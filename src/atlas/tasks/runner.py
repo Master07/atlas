@@ -155,6 +155,9 @@ class TaskRunner:
         agent = runner.agent
         agent.task_id, agent.home_dir = task.id, home_dir(self.settings, task)
         agent.stop_event = stop
+        # The task's own step limit governs, not the chat's turn limit: enough turns to use every step, then report.
+        agent.max_turns = max(agent.max_turns, task.limits["steps"] + 2)
+        agent.ended_by = None
         began = time.monotonic()
         steps_before = task.steps
         limits = task.limits
@@ -215,6 +218,11 @@ class TaskRunner:
         if stop.is_set():
             reason = self._reasons.get(task_id) or agent.stop_reason or "Stopped by you"
             self._finish(task_id, "stopped", reason=reason, report=reply)
+        elif agent.ended_by == "turns":
+            self._finish(task_id, "stopped", reason="Ran out of turns before it finished; resume it to carry on",
+                         report=reply)
+        elif agent.ended_by == "error":
+            self._finish(task_id, "failed", reason=reply)
         else:
             self._finish(task_id, "done", report=reply)
 

@@ -116,6 +116,8 @@ def check_folders(settings: Settings, folders: list[str] | None) -> list[str]:
             raise TaskError(f"{raw} is outside the folders Atlas may use")
         if any(_within(path, d) or _within(d, path) for d in denied):
             raise TaskError(f"{raw} is on the deny list, or holds something that is")
+        if not path.is_dir():
+            raise TaskError(f"{raw} isn't an existing folder; create it first, or leave it out")
         if any(_within(path, p) or _within(p, path) for p in protected):
             raise TaskError(f"{raw} is, or holds, a protected file (skills, memory, persona or logs)")
         if str(path) not in out:

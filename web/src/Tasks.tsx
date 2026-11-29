@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from './api';
 import { Markdown } from './Markdown';
+import { toolName } from './ToolLanguage';
 import type { Task, TaskLimits } from './types';
 
 const STATE: Record<Task['state'], string> = {
@@ -50,7 +51,7 @@ export function Tasks({ tick }: { tick: number }) {
         <p class="task-progress">
           {t.steps} of {t.limits.steps} steps · {money(t.cost_usd)} of {money(t.limits.spend_usd)}
           {!t.cost_complete && ' (estimate incomplete)'}
-          {t.last_step && <> · last step: <span class="plain-text">{t.last_step}</span></>}
+          {t.last_step && <> · last step: {toolName(t.last_step).toLowerCase()}</>}
         </p>
         {t.state === 'waiting' && <p><a href="#approvals">Answer it in Waiting for you</a></p>}
         <div class="task-actions">

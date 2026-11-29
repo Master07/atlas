@@ -99,6 +99,8 @@ class Agent:
         # A reason means stop now; it's kept in stop_reason.
         self.guard: Callable[[str], str | None] | None = None
         self.stop_reason: str | None = None
+        # How the last run ended, for a background task's record (P5a): None, "turns" or "error".
+        self.ended_by: str | None = None
         self.messages: list[dict] = []
         self._ended = False
         # Tool narrowing while a skill is active: allowed_tools of the running
@@ -830,6 +832,7 @@ class Agent:
                 return final
 
             reply = "Stopped: reached the maximum number of turns without a final answer."
+            self.ended_by = "turns"
             self._emit("done", reply=reply)
             return reply
         except ModelError as exc:
@@ -837,6 +840,7 @@ class Agent:
             # (K2): safe for the SSE event, the console and (via
             # AgentRunner) the sync CLI reply. sanitize() runs again here
             # anyway — defense in depth, every place text leaves (K2).
+            self.ended_by = "error"
             self._emit("error", error=sanitize(exc.message), category=exc.category)
             raise
         except Exception as exc:
@@ -844,6 +848,7 @@ class Agent:
             # exception's own text (it might embed request/response
             # content), only a plain message with an error id. The masked
             # details go to errors.log (report_unexpected).
+            self.ended_by = "error"
             self._emit("error", error=report_unexpected(exc, "agent loop"), category="provider_error")
             raise
         finally:

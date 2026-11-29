@@ -40,7 +40,7 @@ test('a proposal made from outside content is marked', async () => {
 test('a running task shows progress and Stop; a finished one its report; refusals show plainly', async () => {
   vi.spyOn(api, 'tasks').mockResolvedValue({ tasks: [
     { ...base, id: 'bbbbbbbbbbbb', state: 'waiting', session_id: 'cccccccccccc', steps: 4, cost_usd: 0.12,
-      last_step: 'fs_write' },
+      last_step: 'fs_list' },
     { ...base, id: 'dddddddddddd', title: 'Spending', state: 'stopped', reason: 'Step limit reached (20 steps)',
       report: 'Got through **October**' }
   ], max_running: 4 });
@@ -49,6 +49,8 @@ test('a running task shows progress and Stop; a finished one its report; refusal
   await waitFor(() => expect(r.getByText('Waiting for your OK')).toBeTruthy());
   const text = r.container.textContent || '';
   expect(text).toContain('4 of 20 steps · $0.12 of $1.00');
+  expect(text).toContain('last step: listing a folder');
+  expect(text).not.toContain('fs_list');
   expect(text).toContain('Step limit reached (20 steps)');
   expect(r.container.querySelector('a[href="#chat/cccccccccccc"]')).toBeTruthy();
   expect(r.getByText('Answer it in Waiting for you')).toBeTruthy();
