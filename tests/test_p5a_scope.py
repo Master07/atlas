@@ -118,3 +118,20 @@ def test_fs_write_never_leaves_a_half_written_file(world):
     for t in threads:
         t.join()
     assert (own / "f.txt").read_text() == big and not list(own.glob(".*atlas-writing"))
+
+
+def test_fs_write_keeps_permissions_and_writes_through_symlinks(tmp_path):
+    import os
+    import stat
+
+    from atlas.tools.files import fs_write
+
+    script = tmp_path / "run.sh"
+    script.write_text("old")
+    os.chmod(script, 0o750)
+    fs_write(str(script), "new", True)
+    assert script.read_text() == "new" and stat.S_IMODE(script.stat().st_mode) == 0o750
+    link = tmp_path / "link.sh"
+    link.symlink_to(script)
+    fs_write(str(link), "through", True)
+    assert link.is_symlink() and script.read_text() == "through"

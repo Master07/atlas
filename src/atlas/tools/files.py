@@ -86,10 +86,14 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
             if f.exists() and not overwrite:
                 return f"ERROR {f} already exists; pass overwrite=true to replace it"
             f.parent.mkdir(parents=True, exist_ok=True)
-            # Written beside the file and moved into place, so a reader never sees half of it.
-            tmp = f.with_name(f".{f.name}.atlas-writing")
+            # Written beside the file and moved into place, so a reader never sees half of it. A symlink is
+            # written through (as before), and an existing file keeps its permissions.
+            real = f.resolve() if f.is_symlink() else f
+            tmp = real.with_name(f".{real.name}.atlas-writing")
             tmp.write_text(content, encoding="utf-8")
-            os.replace(tmp, f)
+            if real.exists():
+                os.chmod(tmp, real.stat().st_mode & 0o7777)
+            os.replace(tmp, real)
     except PathBusy as exc:
         return f"ERROR {exc}"
     return f"wrote {len(content)} chars to {f}"
