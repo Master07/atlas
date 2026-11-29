@@ -22,7 +22,8 @@ be true is true.
 **Build order: L1 and L2 first,** before hiring is easy. Then L3, L5, L4 and L6.
 
 **Where it sits:**
-- After P4c (`atlas service install`): employees run all the time.
+- After P4c (`atlas service install`): employees run all the time. P4c is in the backlog (2026-11-29); until it's
+  built, an employee runs only while `atlas web` is left running.
 - With P5a: tasks are the unit of work an employee is given.
 - **L3 absorbs P6a** (roles and setup). P6b to P6d (the team board, hand-offs, shared folders and budgets) build on
   this plan.
