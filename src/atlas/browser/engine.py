@@ -36,7 +36,8 @@ WAIT_FOR_PERSON = 300
 _HUMAN_CHECK = re.compile(
     r"captcha|i'?m not a robot|not a robot|unusual traffic|verify (?:that )?you(?:'re| are) (?:a )?human"
     r"|are you a robot|checking your browser|google\.com/sorry/|cf-challenge|human verification")
-_REF = re.compile(r"e\d{1,7}")
+# An element reference: e7, or f12e282 for an element inside a frame (real sites label most elements so).
+_REF = re.compile(r"(?:f\d{1,6})?e\d{1,7}")
 # What the card and the checks need to know about an element. Never its current value:
 # a password typed by you must not reach the card, the log or the model.
 _ELEMENT_JS = """(el) => {
@@ -418,12 +419,25 @@ class BrowserEngine:
 
     async def _inspect(self, ref: str):
         if not isinstance(ref, str) or not _REF.fullmatch(ref):
-            raise BrowserUnavailable("That isn't an element reference (they look like e7, from browser_read).")
+            raise BrowserUnavailable("That isn't an element reference (they look like e7 or f2e7, from browser_read).")
         page = await self._ensure_page()
         locator = page.locator(f"aria-ref={ref}")
         if await locator.count() != 1:
             raise BrowserUnavailable("That element isn't on the page any more (the page changed). Read the page again.")
         info = ElementInfo.from_page(await locator.evaluate(_ELEMENT_JS))
+        # An element inside a frame belongs to that frame's site: Atlas acts there only if you allowed it too.
+        # window.origin is the frame's effective origin: an inline (srcdoc) frame inherits its page's.
+        origin = await locator.evaluate("el => (el.ownerDocument.defaultView || {}).origin || ''")
+        page_origin = await page.evaluate("() => window.origin")
+        if origin == page_origin:
+            return page, locator, info  # the page itself: its own grant is checked when the card is built
+        if not isinstance(origin, str) or not origin.startswith(("http://", "https://")):
+            raise BrowserUnavailable("That element is inside part of the page whose site Atlas can't tell, so Atlas "
+                                     "won't act there.")
+        if not self.grants.allows(origin + "/", ACT):
+            from .sites import site_of
+            raise BrowserUnavailable(f"That element is inside part of the page that comes from {site_of(origin + '/')}. "
+                                     "Atlas acts only on sites you allowed with Read and act.")
         return page, locator, info
 
     async def _prepare(self, ref: str, shot: Path):

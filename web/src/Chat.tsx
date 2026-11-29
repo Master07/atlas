@@ -361,7 +361,10 @@ function friendlyTool(tool?: string) {
     web_search: 'Search DuckDuckGo',
     skill_propose: 'Save a routine',
     skill_forget: 'Forget a routine',
-    memory_apply: 'Update what Atlas remembers'
+    memory_apply: 'Update what Atlas remembers',
+    privacy_settings_open: 'Open privacy settings',
+    screen_capture: 'Take a screenshot',
+    peekaboo_screenshot: 'Take a screenshot'
   };
   return labels[tool || ''] || (tool ? tool.replaceAll('_', ' ') : 'Review a proposal');
 }
@@ -392,6 +395,17 @@ function approvalImpact(a: Approval) {
   }
   if (a.tool === 'skill_propose') return 'This creates a reusable routine. Normal permissions will still apply.';
   if (a.tool === 'memory_apply') return 'This changes information Atlas can use in future conversations.';
+  if (a.tool === 'privacy_settings_open') {
+    const sections: Record<string, string> = {accessibility: 'Accessibility', automation: 'Automation',
+      screen_recording: 'Screen Recording', full_disk_access: 'Full Disk Access'};
+    const section = sections[String(a.args?.section || '')];
+    return 'System Settings opens at Privacy & Security' + (section ? ' → ' + section : '')
+      + '. Nothing changes unless you switch something on or off yourself.';
+  }
+  if (a.tool === 'screen_capture' || a.tool === 'peekaboo_screenshot') {
+    return 'Atlas saves a picture of your screen. On a Mac it also reads the text on it, which is sent to the '
+      + 'AI model, so close anything private first.';
+  }
   return 'Atlas will continue with this action only if you allow it.';
 }
 function formatRemaining(seconds: number) {

@@ -5,6 +5,7 @@ from datetime import date
 from pathlib import Path
 
 from ..config import Settings
+from ..platform.base import effective_platform
 from ..skills.store import SkillStore
 from ..tools.base import Tool
 from .memory import load_memory, load_persona
@@ -24,14 +25,23 @@ describing it. Be concise and concrete; report what you actually did and any err
 - Only claim you used a tool if its result appears above. If a tool was denied, declined, or never
   ran, say so plainly and suggest an allowed alternative.
 - If asked what you can do, answer from the tool list; demonstrate only when it adds value.
+- After acting, check the result and report what the check shows. If it doesn't show what was meant to
+  happen (a list empty after adding to it, a price that looks wrong), say so plainly; never say "done".
 - Use the site, app or search engine the user named. If it doesn't work, say why and ask before
   switching to a different one (for example, never move from Google to DuckDuckGo on your own).
+- You only get text. A screenshot or other image is a file you can't look at: you know only the
+  text a tool result shows. Never claim to have seen, read or understood anything no tool result
+  shows.
+- Atlas can't receive images from the user: never ask the user to paste or attach a screenshot.
+  Ask them to describe what they see instead.
 
 ## Atlas's own browser
-- It's a real window on the user's screen. When a page needs a person (a "not a robot" check, a sign-in,
-  a code), never try it yourself and never offer a screenshot instead: tell the user to press
-  **Take over** in the cockpit's banner, do it in Atlas's window, then press **Hand back** and tell you
-  to carry on.
+- It's a real window on the user's screen. To use a site, call browser_allow_site: the card asks the
+  user. Never ask them to type a permission phrase. Ask for level act when the task needs clicking,
+  typing or choosing (a search does).
+- A "not a robot" check: Atlas pauses on its own and the user completes it; never try it yourself.
+- A sign-in or a code: tell the user to press **Take over** in the cockpit's banner, do it in Atlas's
+  window, then press **Hand back**. Never offer a screenshot instead.
 
 ## Safety
 - Destructive or external actions require the user's confirmation (the policy layer enforces this).
@@ -47,8 +57,54 @@ SKILLS_INSTRUCTION = (
     "When the user says \"save that as a skill called X\", call skill_propose "
     "with record=true plus the name, description and body: the steps, inputs "
     "and allowed_tools are filled in from this session's successful tool calls. "
-    "When the user says \"forget the X skill\", call skill_forget."
+    "When the user says \"forget the X skill\", call skill_forget. "
+    "When a message starts with \"Teach me a skill:\", don't save anything on that turn. "
+    "First ask what you need to know; never guess what an app, site or name is. "
+    "Then do the routine with the user once, step by step. Only when it worked, ask the "
+    "user to say \"save it as a skill\" if they want to keep it, then call skill_propose "
+    "with record=true, so the skill keeps the steps that worked."
 )
+
+
+def _onoff(value: bool | None) -> str:
+    return "unknown" if value is None else "on" if value else "off"
+
+
+def _macos_section() -> str:
+    """Which app macOS checks for Atlas's permissions, and how to talk about them."""
+    from ..platform import macos as mac
+
+    screen = mac.privacy_section_label("screen_recording")
+    host = mac.host_app()
+    if host is None:
+        who = "that app or program"
+        intro = (
+            "Atlas couldn't find an app it runs under. It may run as a background service, "
+            "where macOS checks the Atlas program itself, or over SSH. Ask the user how they "
+            "started Atlas before naming an app."
+        )
+    else:
+        who = host.name
+        not_others = "not Atlas itself" if host.name == "Terminal" else "not Terminal and not Atlas itself"
+        intro = (
+            f"Atlas runs under {host.name} ({host.bundle}). For Accessibility (typing and "
+            f"clicking in other apps), Automation (sending commands to other apps) and "
+            f"{screen} (seeing other apps' windows), macOS checks {host.name}, {not_others}."
+        )
+    status = (
+        f"At the start of this conversation: Accessibility: {_onoff(mac.accessibility_allowed())}; "
+        f"{screen}: {_onoff(mac.screen_recording_allowed())}."
+    )
+    rules = (
+        "- Ask for a permission only when a task needs it, and explain first: what it's for, and "
+        f"that allowing {who} lets everything started from {who} use it, not just Atlas. Let the "
+        "user decide, and offer a way to do the task by hand.\n"
+        "- macOS has no “this session only” permission: a switch stays on until the user turns it "
+        "off on the same page in System Settings → Privacy & Security. If the user offers "
+        "temporary access, say so, and when the task is done tell them how to switch it off.\n"
+        "- To open that page, use privacy_settings_open. Never write a System Settings link yourself."
+    )
+    return f"## macOS permissions\n{intro}\n{status}\n{rules}"
 
 
 def _skills_section(settings: Settings) -> str:
@@ -95,6 +151,11 @@ def build_system_prompt(settings: Settings, tools: list[Tool]) -> str:
         f"## Available tools\n{tool_lines}",
         _skills_section(settings),
     ]
+    if effective_platform() == "darwin":
+        try:
+            sections.append(_macos_section())
+        except Exception:  # noqa: BLE001 - the prompt must always build
+            pass
     if persona:
         sections.append(f"## Who you are\n{persona}")
     if memory:

@@ -32,7 +32,7 @@ First-time config lives in `~/.config/atlas/config.toml` (or `./atlas.toml`). AP
 |---|---|
 | `atlas chat` | Interactive chat; confirm prompts appear in the terminal. |
 | `atlas run "…"` | Run one instruction and exit. |
-| `atlas tools` | List the 35 tools with their risk level. |
+| `atlas tools` | List the tools with their risk level. |
 | `atlas web` | Serve the local cockpit (loopback only by default). |
 | `atlas telegram` | Run the Telegram bot (needs a token + allowed user IDs). |
 | `atlas schedule` | Run cron jobs + heartbeat (blocks; run under launchd for always-on). |
@@ -105,8 +105,9 @@ See `docs/browser/REAL_BROWSER.md`. Remove a site in **Settings → Sites Atlas 
 | `things_add` | confirm | Create a Things 3 todo. |
 | `sonos_status` | safe | Sonos playback status. |
 | `sonos_volume` | confirm | Get/set Sonos volume. |
-| `peekaboo_list_apps` | safe | List running apps. |
-| `peekaboo_screenshot` | confirm | Capture a screenshot to a file. |
+| `apps_list` | safe | List running apps (`peekaboo_list_apps` is an old name for it). |
+| `screen_capture` | confirm | Save a screenshot, and read the text on it with macOS's own text recognition (`peekaboo_screenshot` is an old name for it). See [macOS permissions](#macos-permissions). |
+| `privacy_settings_open` | confirm | Open System Settings at Accessibility, Automation, Screen Recording or Full Disk Access, and say which app to allow. |
 
 ### Security scans (off by default; every target must be in `workspace/scope.txt`)
 | Tool | Risk | Purpose |
@@ -136,6 +137,15 @@ into reports/"), and it proposes a small tool.
    run `atlas skills enable <name>` in a terminal. Telegram can't turn tools on.
 3. **Use it.** Ask as usual. Every use asks first, with **Allow this time** only. When the tool itself reads or
    writes a file or contacts a site, that asks too.
+
+### Teaching a routine in the cockpit
+**Routines → Teach Atlas a routine** opens a new chat that starts with "Teach me a skill:". Atlas then works in three steps:
+1. **It asks first.** On that first turn it doesn't save anything. It asks what it needs to know, such as what an
+   app or site is and what "done" looks like, instead of guessing.
+2. **You do it together once.** Atlas runs the routine with you, step by step, with the usual approvals.
+3. **It saves what worked.** When it worked, say "save it as a skill". Atlas then proposes the routine from the
+   steps that worked, and you review it on the approval card before anything is saved. A plain "yes" isn't
+   enough here: the routine read text from tools, so saving needs your own words.
 
 Tools run locked away in a separate process. They can only reach what you approved, with time and memory limits,
 and on macOS (and Linux with `bwrap`) under the operating system's sandbox. Turn a tool off at any time from
@@ -169,6 +179,39 @@ security scans can never be session-granted. Decisions are logged to `workspace/
 Scheduled jobs can opt in with `job_approvals = true`: the job queues the request and blocks up to
 `approval_timeout`. Resolve with `atlas approvals allow <id>` / `deny <id>`, or Telegram
 `/pending`, `/approve <id>`, `/deny <id>`.
+
+### macOS permissions
+Some tasks need a macOS permission: **Accessibility** to type and click in other apps, **Automation** to send
+commands to other apps, **Screen Recording** (called **Screen & System Audio Recording** on macOS 15 and later) to
+take screenshots of other apps' windows, and **Full Disk Access** for Messages and Things.
+
+**Which app to allow.** macOS doesn't ask about Atlas. It asks about the app Atlas runs under: the app at the top
+of the chain that started it.
+- Atlas started from the terminal panel in the **Claude** app runs under **Claude**, not Terminal. Allowing
+  Terminal changes nothing there.
+- Started from Terminal, it runs under **Terminal**; from iTerm, **iTerm**; from VS Code, **Visual Studio Code**.
+
+Atlas works out which app that is and names it in its messages. Ask it "which app do you run under?" if you're
+not sure.
+
+**What allowing it means.** The permission goes to the whole app. Allowing Claude or Terminal lets *everything*
+started from that app use the permission, not just Atlas. Atlas only asks when a task needs it, explains first,
+and offers a way to do the task by hand. To keep the risk small, start Atlas from an app you use for nothing else.
+
+**It lasts until you switch it off.** macOS has no "this session only" option: a permission stays on until you
+turn it off. Atlas can open the right page for you (it asks first). To turn a permission off later:
+1. Open **System Settings → Privacy & Security**.
+2. Open **Accessibility** (or **Automation**, **Screen & System Audio Recording**, or **Full Disk Access**).
+3. Switch the app off, or select it and click **−** to remove it. Under **Automation**, open the app to see each
+   app it may control.
+
+If a permission still doesn't work after you switch it on, quit that app and open it again.
+
+**Screenshots.** Atlas can't see pictures: the model only gets text. On a Mac, `screen_capture` reads the text on
+the screenshot with macOS's own text recognition, on your Mac, and only that text goes into the conversation. Like
+any tool result, it's sent to the AI model, so close anything private before you approve a screenshot. Without
+Screen Recording permission, a screenshot shows only the desktop and the menu bar, and Atlas says so. You can't
+send Atlas an image; describe what you see instead.
 
 ---
 
@@ -267,8 +310,10 @@ untested and tells you what evidence is missing.
 | `path outside allowed roots` | Add the folder to `allow_roots`, or use the workspace. Relative `.` resolves to the launch directory, which may not be allowed. |
 | `program not in app_allowlist` | Add the binary to `app_allowlist` or clear it. |
 | `target not in scope` | Add the authorized host to `workspace/scope.txt`; keep `security_enabled = true`. |
-| iMessage/Things tools fail | Grant Full Disk Access to your terminal (and the app) in System Settings → Privacy. |
-| Voice records silence | Grant Microphone permission to your terminal; tune `noise_db` / `silence_seconds`. |
+| iMessage/Things tools fail | Grant Full Disk Access to the app Atlas runs under (see [macOS permissions](#macos-permissions)). |
+| "not allowed to send keystrokes (1002)" | Accessibility is off for the app Atlas runs under. Atlas names that app; see [macOS permissions](#macos-permissions). |
+| A screenshot shows only the desktop | Screen Recording is off for the app Atlas runs under. |
+| Voice records silence | Grant Microphone permission to the app Atlas runs under; tune `noise_db` / `silence_seconds`. |
 | Provider errors | Set the provider key in `~/.config/atlas/.env`; run `atlas doctor`. |
 | Telegram doesn't start | Enable it, set the token, add numeric `allow_users`; never reuse another bot's token. |
 | Web page says “unauthorized” | `ATLAS_WEB_TOKEN` is set; paste it into the token box and press Connect. |

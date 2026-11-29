@@ -88,7 +88,7 @@ def _child_env() -> dict[str, str]:
                     "cwd means the workspace; a direct call without it uses the process cwd."
                 ),
             },
-            "timeout": {"type": "integer", "default": 30, "description": "Seconds."},
+            "timeout": {"type": "integer", "default": 30, "description": "Seconds, at most 300."},
         },
         "required": ["command"],
     },
@@ -187,7 +187,10 @@ def _supervise(proc: subprocess.Popen, stream, started: float, timeout: int) -> 
     if ended == "stop":
         seconds = max(1, round(time.monotonic() - started))
         return f"STOPPED by you after {seconds} s. Output so far:\n{out}"[:MAX_OUTPUT]
-    return f"exit={proc.returncode}\n{out}"[:MAX_OUTPUT]
+    result = f"exit={proc.returncode}\n{out}"[:MAX_OUTPUT]
+    note = _permission_note(proc.returncode, err)
+    # The command's own output stays verbatim; Atlas's note goes after it.
+    return f"{result}\n\n{note}" if note else result
 
 
 def _own_group() -> dict:
@@ -253,3 +256,13 @@ def _kill_leader(proc: subprocess.Popen) -> None:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _permission_note(returncode: int, err: str) -> str | None:
+    """On macOS, a failed command that a privacy setting blocked gets a plain note
+    naming the app macOS checked (the app Atlas runs under, not Terminal)."""
+    if returncode == 0 or not err or current().name != "darwin":
+        return None
+    from ..platform import macos as mac
+
+    return mac.permission_hint(err, mac.host_app())

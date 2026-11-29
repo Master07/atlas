@@ -18,7 +18,12 @@ from ..providers.errors import ModelError, redact_messages, report_unexpected, s
 from ..safety import confirm as default_confirm
 from ..safety import decide
 from ..skills.model import Skill, SkillError, SkillNotFound, build_skill, render
-from ..skills.provenance import TRUSTED_OUTPUT_TOOLS, user_message_allows_teaching
+from ..skills.provenance import (
+    TEACH_FIRST_TURN_DENIAL,
+    TRUSTED_OUTPUT_TOOLS,
+    is_teach_request,
+    user_message_allows_teaching,
+)
 from ..skills.record import build_from_session
 from ..skills.runtime import coerce_inputs, execute_skill
 from ..skills.store import SkillStore
@@ -301,6 +306,12 @@ class Agent:
             preview = redact_secrets(preview)
             if not self.interactive and not self.settings.job_approvals:
                 return "DENIED by policy: learned tools need job_approvals for scheduled jobs"
+        # Teach mode: a "Teach me a skill:" message is never saved on its own
+        # turn. Atlas asks first and does the routine once with the user, so the
+        # skill is built from what worked, not from a guess. This only refuses
+        # more; readonly mode and the provenance gate below still apply later.
+        if name in ("skill_propose", "tool_propose") and is_teach_request(self._last_user_text()):
+            return TEACH_FIRST_TURN_DENIAL
         if name in ("skill_propose", "tool_propose"):
             try:
                 proposal, preview = self._prepare_proposal(

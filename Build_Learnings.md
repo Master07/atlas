@@ -166,6 +166,22 @@ Each entry: what happened, the lesson, and how to apply it next time.
   checked the stopped reply, not the card's badge.
 - **Apply:** demo every user-facing change at a small window size, and look at every label the new state can
   show, before review (§1.13).
+### 1.14 Read real conversations, not just test results
+- **What happened:** with 3,600 tests passing, a single real cockpit conversation (read read-only from the
+  session store) showed five product failures:
+  - it sent the user to the wrong app for a macOS permission;
+  - it agreed to "this session only" access that macOS doesn't have;
+  - it guessed a System Settings link that opened iCloud;
+  - it said it had "familiarized" itself with an app from a screenshot it couldn't see;
+  - it saved a guessed skill on the first turn of teaching.
+
+  Each test checked a mechanism. None checked what the model told the user about the platform.
+- **Lesson:** platform facts in a prompt or a message must come from the live system, not the model's general
+  knowledge. Here that meant the process macOS holds responsible, the Settings pane's own anchors, and the
+  permission-status calls. Probing first (§1.8) also changed the design twice: the JavaScript bridge crashed in
+  the text-recognition framework, and its accurate mode took 20 to 46 s and then failed.
+- **Apply:** each round, read one or two real conversations, and turn every wrong claim into a failing test.
+  Prefer a tool that states the platform fact over a prompt that asks the model to remember it.
 
 ---
 
