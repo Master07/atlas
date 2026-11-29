@@ -120,6 +120,18 @@ Last updated 2026-11-29.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
+## Background tasks (P5a)
+- **Tasks run only while `atlas web` runs.** Starting Atlas at login (`atlas service install`) is in the backlog.
+  After a restart, working tasks show "Stopped by restart" and wait for you to resume them.
+- **Most shell commands in a task ask.** A command is allowed without asking only when every path it names is in the
+  task's folders; commands that name no path (`python3 x.py`, `curl …`) ask, like in chat.
+- **Shell writes aren't locked.** File-tool writes take a lock on the file; a command's writes aren't known in
+  advance, so two tasks running commands on the same file can still clash.
+- **The spending cap is an estimate,** from token counts and the price table, checked before each model call: one
+  model call can take a task a little past its cap. A model with no price isn't counted.
+- **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
+- **No phone or Telegram control yet:** P5b and P5c.
+
 ## Shell sandbox (`policy.shell_sandbox`)
 - **Standard mode leaves your other credential folders to the approval policy.** `~/.ssh`, `~/.aws`, `gh`'s login
   and the keychains are refused by the system only in **strict** mode, because macOS's sandbox can't make an

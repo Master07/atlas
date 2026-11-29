@@ -151,6 +151,12 @@ Tools run locked away in a separate process. They can only reach what you approv
 and on macOS (and Linux with `bwrap`) under the operating system's sandbox. Turn a tool off at any time from
 Routines. The full reference, including what is weaker on Windows, is `docs/skills/LEVEL3.md`.
 
+### Background tasks
+Ask Atlas to do something "in the background", or add a task yourself on **Background tasks**. Each task waits for
+your **Start**, with limits you can change first (time, steps, spending cap, extra folders). It writes freely only
+in its own folder (`workspace/tasks/<id>/`); anywhere else it asks, and its requests show in **Waiting for you**
+with the task's name. Its last reply is its report. Full guide: `docs/tasks/TASKS.md`.
+
 ---
 
 ## 4. Safety model
