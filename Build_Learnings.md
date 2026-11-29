@@ -477,6 +477,17 @@ Each entry: what happened, the lesson, and how to apply it next time.
 
 ---
 
+### 4.5 A new caller of a shared service inherits all its shortcuts
+- **What happened:** P5a's background tasks reused the approval broker the chat uses. Two of the chat's behaviours
+  quietly broke the tasks' rules, and the review found both:
+  - "Allow for this conversation" would have let a task's later writes outside its folder skip asking, against
+    "ask every time".
+  - The wait was made per-call (24 hours for tasks), but `resolve()` still checked the broker's 5-minute timeout,
+    so a late answer to a task was refused while the task kept waiting.
+- **Apply:** when a new kind of caller reuses a service, list every shortcut and clock that service has (grants,
+  caches, timeouts, defaults) and decide for each whether the new caller gets it. Where a limit is changed, change
+  every place that reads it: the wait, the check on answer, and what the screen shows.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,
