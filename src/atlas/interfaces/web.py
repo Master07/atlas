@@ -198,7 +198,8 @@ def build_app(
     app.state.tasks = task_runner
 
     def task_session_active(sid: str) -> bool:
-        return any(t.session_id == sid and t.state in ACTIVE for t in tasks.list())
+        # Unfinished, or stopped and resumable: its conversation belongs to the task.
+        return any(t.session_id == sid and t.state in (*ACTIVE, "stopped") for t in tasks.list())
 
     @app.exception_handler(TaskError)
     async def task_refused(request, exc):
@@ -310,7 +311,8 @@ def build_app(
     @app.delete("/api/sessions/{sid}", status_code=204)
     def delete_session(sid: str):
         if task_session_active(sid):
-            raise HTTPException(409, "This conversation is a background task that hasn't finished; stop it first")
+            raise HTTPException(409, "This conversation belongs to a background task that hasn't finished; clear "
+                                     "the task first")
         manager.delete(sid)
         broker.clear_session(sid)
         return Response(status_code=204)
@@ -321,7 +323,8 @@ def build_app(
         if not isinstance(text, str) or not text.strip():
             raise HTTPException(400, "text required")
         if task_session_active(sid):
-            raise HTTPException(409, "This conversation is a background task that's still going; stop it first")
+            raise HTTPException(409, "This conversation belongs to a background task; you can read it, and resume "
+                                     "the task on Background tasks")
         return {"run_id": manager.start(sid, text, execute)}
 
     @app.post("/api/sessions/{sid}/stop")

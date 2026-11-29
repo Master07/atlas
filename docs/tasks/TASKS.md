@@ -13,9 +13,11 @@ Atlas can work on things in the background while you chat, each within limits yo
    with **Stop** and **Open conversation**.
 4. **It asks when it needs you.** Anything a task needs your OK for appears in **Waiting for you**, labelled "From
    background task: …". While it waits, it doesn't hold a running place, so other tasks carry on. With no answer in
-   24 hours, it stops. Nothing is ever approved for you.
+   24 hours, it stops. Nothing is ever approved for you, and a task's request can't be allowed for the rest of the
+   conversation: it asks every time.
 5. **It reports.** When a task ends, a notice appears, and its last reply is its report under **Finished**. A
-   stopped task can be resumed, with new limits if you like.
+   stopped task can be resumed, with new limits if you like. Its conversation is read-only while the task can still
+   be resumed; clear the task to chat there or delete it.
 
 ## Limits
 | Limit | Default | Range |
@@ -25,7 +27,8 @@ Atlas can work on things in the background while you chat, each within limits yo
 | Spending cap (estimated from usage) | $1 | $0 to $50 |
 | Tasks running at once | 4 | `tasks.max_running` |
 
-A task stops when it reaches a limit, and its report says how far it got. A model with no price counts as unknown
+A task stops when it reaches a limit, and its report says how far it got. Steps and cost add up across resumes;
+the time limit counts from each start or resume. A model with no price counts as unknown
 cost: the task carries on, and its row says the estimate is incomplete. Local models cost nothing.
 
 ## Where a task can write
@@ -41,7 +44,8 @@ cost: the task carries on, and its row says the estimate is incomplete. Local mo
   message or tool can start, resume or widen one.
 - **Make more tasks.** A task can't propose tasks, and scheduled jobs can't either.
 - **Run while the cockpit is closed.** Tasks run inside `atlas web`. Starting Atlas at login is in the backlog, so
-  leave `atlas web` running. After a restart, tasks that were working show "Stopped by restart" and can be resumed.
+  leave `atlas web` running. After a restart, tasks that were working show "Stopped by restart" and can be resumed; tasks you started that
+  were still queued start by themselves.
 
 ## Settings (`config.toml`)
 ```toml

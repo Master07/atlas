@@ -116,7 +116,12 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 
 def _grantable(confirmation: Confirmation) -> bool:
-    """Only non-security, non-shell, non-skill calls may be granted for a session."""
+    """Only non-security, non-shell, non-skill calls may be granted for a session.
+
+    A background task's requests are never grantable: a task asks every time it writes outside its folders (P5a).
+    """
+    if confirmation.task_id is not None:
+        return False
     return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation", "browser_action",
                                      "browser_site"} and (
         is_session_grantable(confirmation.tool))
@@ -267,7 +272,8 @@ class ApprovalBroker:
             decision = "deny"
         with self._lock:
             approval = self._pending.get(approval_id)
-            if approval is None or approval.decision is not None or time.time() >= approval.created_at + self.timeout:
+            wait = self.timeout if approval is None or approval.timeout is None else approval.timeout
+            if approval is None or approval.decision is not None or time.time() >= approval.created_at + wait:
                 return False
             if approval.requester is not None and requester != approval.requester:
                 return False

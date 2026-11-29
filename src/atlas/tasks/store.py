@@ -203,6 +203,15 @@ class TaskStore:
             task.state = "queued"
             return self._save(task)
 
+    def claim(self, task_id: str) -> Task | None:
+        """The runner's start: queued → running in one step. None when it was stopped (or changed) meanwhile."""
+        with self._lock:
+            task = self.get(task_id)
+            if task.state != "queued":
+                return None
+            task.state = "running"
+            return self._save(task)
+
     def discard(self, task_id: str) -> Task:
         with self._lock:
             task = self.get(task_id)

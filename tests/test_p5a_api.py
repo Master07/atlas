@@ -102,3 +102,18 @@ def test_task_routes_need_the_login(cockpit):
     anon = TestClient(app, base_url="http://127.0.0.1:8765")
     assert anon.post(f"/api/tasks/{t['id']}/start").status_code == 401
     assert anon.get("/api/tasks").status_code == 401
+
+
+def test_a_stopped_task_conversation_is_read_only_until_cleared(cockpit):
+    app, c = cockpit
+    t = c.post("/api/tasks", json={"title": "Slow", "goal": "be slow"}).json()
+    c.post(f"/api/tasks/{t['id']}/start")
+    assert until(lambda: state(c, t["id"])["state"] == "running")
+    c.post(f"/api/tasks/{t['id']}/stop")
+    assert until(lambda: state(c, t["id"])["state"] == "stopped")
+    sid = state(c, t["id"])["session_id"]
+    r = c.post(f"/api/sessions/{sid}/run", json={"text": "slip something in"})
+    assert r.status_code == 409 and "belongs to a background task" in r.json()["detail"]
+    assert c.delete(f"/api/sessions/{sid}").status_code == 409
+    c.post(f"/api/tasks/{t['id']}/clear")
+    assert c.delete(f"/api/sessions/{sid}").status_code == 204

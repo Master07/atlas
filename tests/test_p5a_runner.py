@@ -195,3 +195,69 @@ def test_a_resumed_task_continues_its_own_conversation(world):
     assert until(lambda: store.get(t).state == "stopped" and store.get(t).steps == 4)
     runner.close()
     assert store.get(t).session_id == session
+
+
+def test_task_requests_are_never_granted_for_the_session(world):
+    from atlas.approvals import Confirmation, _grantable
+
+    conf = Confirmation(tool="fs_write", question="Write?", args={"path": "/w/notes/n.md"})
+    assert _grantable(conf)  # in a chat, a file write can be allowed for the conversation
+    conf.task_id, conf.task_title = "abcabcabcabc", "T"
+    assert not _grantable(conf)
+    broker = ApprovalBroker(timeout=5, log_path=world.state_dir / "a.log", allow_mutations=("web",))
+    result = []
+    threading.Thread(target=lambda: result.append(broker.decide("web", conf, timeout=5))).start()
+    assert until(lambda: broker.list_pending())
+    pending = broker.list_pending()[0]
+    assert pending["grantable"] is False
+    with pytest.raises(ValueError):
+        broker.resolve(pending["id"], "session")
+    broker.resolve(pending["id"], "allow")
+    assert until(lambda: result == [True])
+
+
+def test_an_answer_after_the_chat_timeout_still_counts_for_a_task(world):
+    from atlas.approvals import Confirmation
+
+    broker = ApprovalBroker(timeout=0.2, log_path=world.state_dir / "a.log", allow_mutations=("web",))
+    conf = Confirmation(tool="fs_write", question="Write?", args={"path": "/w/n.md"}, task_id="abcabcabcabc")
+    result = []
+    threading.Thread(target=lambda: result.append(broker.decide("web", conf, timeout=5))).start()
+    assert until(lambda: broker.list_pending())
+    time.sleep(0.5)  # past the chat's wait, well within the task's
+    assert broker.resolve(broker.list_pending()[0]["id"], "allow")
+    assert until(lambda: result == [True])
+
+
+def test_a_task_stopped_just_before_its_thread_claims_it_never_runs(world):
+    model = Script(lambda g: [("fs_write", {"path": "x.txt", "content": "ran"})])
+    store, runner, _ = build(world, model)
+    t = store.start(store.propose("Racer", "g").id).id
+    runner._stops[t] = threading.Event()  # the dispatcher made its thread; it hasn't claimed the task yet
+    runner.stop(t)
+    runner._run_task(t, runner._stops[t])
+    assert store.get(t).state == "stopped" and store.get(t).session_id is None
+    assert not (world.tasks_dir / t / "x.txt").exists()
+
+
+def test_a_model_with_no_price_doesnt_stop_the_task_but_says_the_cost_is_incomplete(world):
+    model = Script(lambda g: [("fs_list", {"path": "."})], usage=Usage(1000, 0, 1000))
+    model.model = "unpriced-model"
+    store, runner, _ = build(world, model)
+    t = store.start(store.propose("Unpriced", "g").id, limits={"spend_usd": 0}).id
+    runner.start()
+    assert until(lambda: store.get(t).state == "done")
+    runner.close()
+    assert store.get(t).cost_complete is False and store.get(t).cost_usd == 0
+
+
+def test_auto_approved_file_writes_still_ask_outside_a_task_folder(world):
+    from atlas.safety.policy import decide
+    from atlas.tasks.scope import task_settings
+    from atlas.tools import get_tool
+
+    world.policy.auto_approve = ["fs_write"]
+    scoped = task_settings(world, [str(world.tasks_dir / "abcabcabcabc")])
+    outside = {"path": str(world.workspace / "notes" / "n.md"), "content": "x"}
+    assert decide(get_tool("fs_write"), outside, world)[0] == "allow"  # a chat, with auto_approve
+    assert decide(get_tool("fs_write"), outside, scoped)[0] == "ask"  # a task asks anyway

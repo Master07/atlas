@@ -69,15 +69,15 @@ class TaskRunner:
             self.stop(task_id, "Atlas is shutting down")
 
     def stop(self, task_id: str, reason: str = "Stopped by you") -> Task:
-        task = self.store.get(task_id)
-        if task.state == "queued":
-            task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
-            self._publish(task)
-            return task
         event = self._stops.get(task_id)
-        if event is not None:
+        if event is not None:  # its thread exists, even if it hasn't claimed the task yet
             self._reasons.setdefault(task_id, reason)
             event.set()
+        with self.store._lock:
+            task = self.store.get(task_id)
+            if task.state == "queued":
+                task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
+                self._publish(task)
         return self.store.get(task_id)
 
     def running(self) -> set[str]:
@@ -92,8 +92,9 @@ class TaskRunner:
         while not self._quit.is_set():
             try:
                 self._start_queued()
-            except Exception:  # noqa: BLE001 - the queue must keep going
-                pass
+            except Exception as exc:  # noqa: BLE001 - the queue must keep going, and say why it stumbled
+                from ..providers.errors import report_unexpected
+                report_unexpected(exc, "background task queue")
             self._quit.wait(self.tick)
 
     def _start_queued(self) -> None:
@@ -140,11 +141,14 @@ class TaskRunner:
             self._reasons.pop(task_id, None)
 
     def _run_task(self, task_id: str, stop: threading.Event) -> None:
-        task = self.store.get(task_id)
+        task = self.store.claim(task_id)
+        if task is None or stop.is_set():  # stopped before it began
+            if task is not None:
+                self._finish(task_id, "stopped", reason=self._reasons.get(task_id) or "Stopped by you")
+            return
         resuming = task.session_id is not None
         session_id = task.session_id or self.new_session()
-        task = self.store.update(task_id, state="running", session_id=session_id,
-                                 started=task.started or time.time(), reason="")
+        task = self.store.update(task_id, session_id=session_id, started=task.started or time.time(), reason="")
         self._publish(task)
         scoped = task_settings(self.settings, folders_for(self.settings, task))
         runner = self.make_agent(scoped, session_id)
@@ -186,8 +190,7 @@ class TaskRunner:
             if waiting:
                 self._release(task_id)
                 self._publish(self.store.update(task_id, state="waiting"))
-            else:
-                self._acquire(task_id, stop)
+            elif self._acquire(task_id, stop):
                 self._publish(self.store.update(task_id, state="running"))
 
         def confirm(conf) -> bool:
