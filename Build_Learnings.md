@@ -488,6 +488,20 @@ Each entry: what happened, the lesson, and how to apply it next time.
   caches, timeouts, defaults) and decide for each whether the new caller gets it. Where a limit is changed, change
   every place that reads it: the wait, the check on answer, and what the screen shows.
 
+### 4.6 A live run with a real model finds what scripted models never will
+- **What happened:** P5a passed 3,800+ tests, a review and the browser tests with a scripted model. Then one live
+  hour with the real model (gpt-5-mini) found eight more problems:
+  - The chat's 12-turn limit cut tasks off before their own step limit, and the cut-off was reported as Done.
+  - The model reached for an unrelated saved routine in most tasks, burning their steps.
+  - It tried to propose tasks disguised as a routine.
+  - With those hidden, it searched the web for the hidden tool's name, because the system prompt still listed it.
+  - It asked for "." and for a folder that didn't exist.
+  - Raw tool names leaked into the screen, and a 24-hour wait read "86386s".
+- **Apply:** before a feature that runs on its own is called done, run it live for an hour on the user's real setup,
+  with a planted hostile file, several tasks at once, limits, Stop, Resume and a restart. Give the model only the
+  tools it may use, in the tool list and the prompt alike: a description of a tool it can't call is an invitation
+  to go looking for it.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,
