@@ -1,13 +1,14 @@
 # P4: Atlas writes its own tools (and the rest of P4)
 
-P4 has six parts. P4a, P4b and P4e are built and merged. P4c and P4d are in the backlog, and **P4f (your installed
+P4 has six parts. P4a, P4b and P4e are built and merged. P4d and P4c's `atlas service install` (start at login) are in the backlog; the rest of P4c
+(voice, audio and notifications) stays planned. **P4f (your installed
 apps) is parked until after P6** (the user, 2026-11-29). Each gets its own brief when its turn comes.
 
 | Part | What | Why it matters |
 |---|---|---|
 | **P4a** | **Level-3 tools:** "Teach yourself to dim my Hue lights" → Atlas writes `tool.py` plus `manifest.toml`, you review the code, and it becomes a new tool | Atlas can gain abilities nobody pre-built |
 | P4b | Live shell output: stream command output into the chat as it runs (today it arrives at the end) | Long commands stop looking frozen |
-| P4c *(backlog)* | Voice, audio, notifications and service layer: `platform.speak` / `record_audio` / `notify`, `faster-whisper`, `sounddevice`, and `atlas service install` (start at login) | A hands-free, always-on Atlas |
+| P4c | Voice, audio, notifications and service layer *(`atlas service install` in the backlog)*: `platform.speak` / `record_audio` / `notify`, `faster-whisper`, `sounddevice`, and `atlas service install` (start at login) | A hands-free, always-on Atlas |
 | P4d *(backlog)* | Platform reach: Windows Microsoft To Do (Graph), and a WSL shell on Windows | Windows parity |
 | P4e | Your browser: Atlas works in a browser of its own, signed in to the sites you grant, while you watch | Chores on sites that need your login (bills, bookings, forms) |
 | P4f *(after P6)* | **Your installed apps:** Atlas finds the real button in an app's own interface, shows it outlined on a card, presses it after you allow, and checks what changed | Desktop apps (Lovable, Slack, Notes) without blind keystrokes |
@@ -203,13 +204,13 @@ Implement level-3 tools from `docs/DESIGN_V2.md` §2.1 and §2.5, then verify it
   - the chat shows a live, collapsible output pane;
   - cancelling a run stops the process: `POST /api/sessions/{id}/stop` kills the command's whole process group,
     declines a waiting approval and ends the run. Limits: `docs/KNOWN_LIMITS.md`.
-- **P4c, voice, notifications and service** *(backlog, 2026-11-29; P5b, P6 and the employee lifecycle wait on
-  `atlas service install`)*:
+- **P4c, voice, notifications and service:**
   - `platform.speak`/`record_audio`/`notify` per OS;
   - local speech-to-text (`faster-whisper`);
   - push-to-talk in the cockpit, through the microphone permission;
   - `atlas service install|uninstall|status`, as a launchd agent, a Task Scheduler entry or a systemd user unit,
-    so Atlas starts at login. That one is also needed by P2d (installers).
+    so Atlas starts at login. That one is also needed by P2d (installers). *In the backlog (2026-11-29); P5b, P6
+    and the employee lifecycle wait on it.*
 - **P4d, Windows reach** *(backlog, 2026-11-29)*: Microsoft To Do through Graph, with sign-in and a token in the OS credential store; and a
   WSL shell backend option, so the same policy applies to commands run in WSL.
 
