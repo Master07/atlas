@@ -18,6 +18,8 @@ from .scope import folders_for, home_dir, task_settings
 from .store import FINISHED, Task, TaskStore
 
 NO_ANSWER = "No answer in time, so the task stopped"
+FOLDER_ASKS = "folder policy requires confirmation"
+OUTSIDE_FOLDER = "this is outside the task's own folder"
 
 
 def _first_message(task: Task, home) -> str:
@@ -209,6 +211,9 @@ class TaskRunner:
         def confirm(conf) -> bool:
             conf.session_id = session_id
             conf.task_id, conf.task_title = task.id, task.title
+            if conf.reason == FOLDER_ASKS:  # the task's own folder scope made this ask; say so plainly
+                conf.reason = OUTSIDE_FOLDER
+                conf.question = conf.question.replace(f"({FOLDER_ASKS})", f"({OUTSIDE_FOLDER})")
             allowed = self.broker.decide("web", conf, stop=stop, timeout=self.settings.tasks.approval_wait,
                                          on_wait=on_wait)
             if getattr(conf, "approval_decision", None) == "timeout":

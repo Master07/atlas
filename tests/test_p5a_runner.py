@@ -106,6 +106,7 @@ def test_a_task_waiting_for_you_frees_its_slot(world):
     assert until(lambda: store.get(other).state == "done")  # ran while the asker waited
     [pending] = broker.list_pending()
     assert pending["task_title"] == "Asker" and pending["task_id"] == asker
+    assert pending["reason"] == "this is outside the task's own folder" and "folder policy" not in pending["question"]
     broker.resolve(pending["id"], "allow")
     assert until(lambda: store.get(asker).state == "done")
     runner.close()
