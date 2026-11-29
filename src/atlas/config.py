@@ -91,6 +91,10 @@ class PolicyConfig(BaseModel):
     security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
     browser_allowlist: list[str] = Field(default_factory=list)  # domains for web_fetch; empty = any. Atlas's own browser uses site grants (P4e)
     app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
+    # The operating system's sandbox around shell commands (atlas/tools/shell_sandbox.py):
+    # standard = Atlas's own config/state unreadable and protected files unwritable; strict = the
+    # whole deny list too (git push over SSH, gh and aws then fail when Atlas runs them); off = none.
+    shell_sandbox: Literal["standard", "strict", "off"] = "standard"
 
     def effective_deny_paths(self) -> list[Path]:
         """The platform deny pack ∪ user deny_paths (or just the user list if replacing)."""
