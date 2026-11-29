@@ -134,7 +134,7 @@ def _skills_section(settings: Settings) -> str:
     return f"## Skills\n{body}"
 
 
-def build_system_prompt(settings: Settings, tools: list[Tool]) -> str:
+def build_system_prompt(settings: Settings, tools: list[Tool], *, skills: bool = True) -> str:
     persona = load_persona(settings.workspace)
     memory = load_memory(settings.workspace)
     tool_lines = "\n".join(f"- {t.name} ({t.risk}): {t.description}" for t in tools)
@@ -149,7 +149,7 @@ def build_system_prompt(settings: Settings, tools: list[Tool]) -> str:
         BASE,
         f"## Environment\n{env}",
         f"## Available tools\n{tool_lines}",
-        _skills_section(settings),
+        _skills_section(settings) if skills else "",
     ]
     if effective_platform() == "darwin":
         try:

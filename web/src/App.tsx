@@ -2,6 +2,7 @@ import { ActivityLine, toolError } from './ToolLanguage';
 import './styles.css';
 import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import { Memory, Schedules, Audit, Settings } from './ReadScreens';
+import { Tasks } from './Tasks';
 import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
@@ -11,9 +12,10 @@ import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
 import type { Approval, BrowserState, Data, Session, Queues, Message } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
-export const views = ['chat', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
+export const views = ['chat', 'tasks', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
 const navigation: Record<string, { icon: string; label: string }> = {
   chat: { icon: '✦', label: 'Ask Atlas' },
+  tasks: { icon: '☰', label: 'Background tasks' },
   approvals: { icon: '◷', label: 'Waiting for you' },
   history: { icon: '◴', label: 'Past conversations' },
   skills: { icon: '↻', label: 'Routines' },
@@ -79,6 +81,7 @@ function Cockpit({
   const [health, setHealth] = useState<Data>({});
   const [policy, setPolicy] = useState<Data>({});
   const [live, dispatch] = useReducer(reduce, initial);
+  const [dismissedTask, setDismissedTask] = useState<Record<string, boolean>>({});
   const [epoch, setEpoch] = useState(0);
   const [settled, setSettled] = useState<Approval[]>([]);
   const [snapshot, setSnapshot] = useState<{
@@ -321,6 +324,13 @@ function Cockpit({
         class="warning"
         title="Live updates unavailable"
       >Reconnecting…</p>}
+      {live.taskFinished && !dismissedTask[live.taskFinished.id] && <div class="task-banner" role="status">
+        <span>
+          Task {live.taskFinished.state === 'done' ? 'finished' : live.taskFinished.state}: {live.taskFinished.title}
+          {live.taskFinished.reason && <> · {live.taskFinished.reason}</>}</span>
+        <a href="#tasks">See the report</a>
+        <button onClick={() => setDismissedTask(d => ({ ...d, [live.taskFinished!.id]: true }))}>Dismiss</button>
+      </div>}
       {browser?.open && <div class="browser-banner" role="status">
         {browser.waiting_for_you ? <>
           <span><strong>Your turn:</strong> complete the check in Atlas's window. Atlas carries on by itself.</span>
@@ -413,6 +423,7 @@ function Cockpit({
           sessions={sessions}
           policy={policy}
           refreshKey={epoch + live.reload}
+          taskTick={live.taskTick + epoch}
           decide={decide}
           teach={() => newSession(true)}
           remove={async id => {
@@ -483,7 +494,10 @@ function Cockpit({
       <h3>Pending approvals</h3>
       <p>{sessionPending
         ? `${sessionPending} ${sessionPending === 1 ? 'request needs' : 'requests need'} your decision.`
-        : 'Nothing needs your attention.'}</p>
+        : pending.length
+          ? <a href="#approvals">{pending.length} {pending.length === 1 ? 'request is' : 'requests are'} waiting
+            for you</a>
+          : 'Nothing needs your attention.'}</p>
       {pending.filter(a => a.session_id === sid).map(a => <a href={'#chat/' + sid}>
         <ActivityLine tool={a.tool} pending /></a>)}
       <h3>Live activity</h3>
@@ -545,6 +559,7 @@ function SecondaryScreen({
   sessions,
   policy,
   refreshKey,
+  taskTick,
   decide,
   teach,
   remove
@@ -554,11 +569,14 @@ function SecondaryScreen({
   sessions: Session[];
   policy: Data;
   refreshKey: number;
+  taskTick: number;
   decide: (id: string, decision: string) => Promise<unknown>;
   teach: () => void;
   remove: (id: string) => Promise<unknown>;
 }) {
   switch (view) {
+    case 'tasks':
+      return <Tasks tick={taskTick} />;
     case 'approvals':
       return <Approvals
         queues={queues}
@@ -597,6 +615,7 @@ function screenSubtitle(view: string, hasSession: boolean, running: boolean, pen
     return 'Ready when you are';
   }
   const subtitles: Record<string, string> = {
+    tasks: 'Work Atlas does in the background, within the limits you set',
     approvals: 'Review requests before Atlas continues',
     history: 'Return to an earlier conversation',
     skills: 'Reusable things Atlas has learned from you',

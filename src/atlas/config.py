@@ -184,6 +184,24 @@ def _default_prices() -> dict[str, ModelPrice]:
     return {"gpt-5-mini": ModelPrice(input=0.25, cached_input=0.025, output=2.0)}
 
 
+class TaskLimits(BaseModel):
+    """One background task's limits (P5a). The user can change them before Start."""
+    minutes: float = 30.0
+    steps: int = 60
+    spend_usd: float = 1.0
+
+
+class TasksConfig(BaseModel):
+    """Background tasks (P5a): how many run at once, how long an approval waits, and the defaults."""
+    max_running: int = 4
+    approval_wait: float = 24 * 3600.0  # seconds; no answer by then stops the task
+    defaults: TaskLimits = Field(default_factory=TaskLimits)
+    # Bounds for any task's limits, whoever sets them.
+    max_minutes: float = 8 * 60.0
+    max_steps: int = 500
+    max_spend_usd: float = 50.0
+
+
 class UsageConfig(BaseModel):
     enabled: bool = True  # record token counts per model call (counts only, never content)
     prices: dict[str, ModelPrice] = Field(default_factory=_default_prices)
@@ -216,6 +234,7 @@ class Settings(BaseModel):
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     usage: UsageConfig = Field(default_factory=UsageConfig)
+    tasks: TasksConfig = Field(default_factory=TasksConfig)
     approval_timeout: float = 300.0
     # Scheduled jobs may request confirmation instead of declining outright; resolve with
     # `atlas approvals allow|deny <id>` or the Telegram /approve|/deny commands.
@@ -233,6 +252,16 @@ class Settings(BaseModel):
     @property
     def db_path(self) -> Path:
         return self.state_dir / "sessions.db"
+
+    @property
+    def tasks_db(self) -> Path:
+        """Background tasks (P5a): their goals, limits, state and reports."""
+        return self.state_dir / "tasks.db"
+
+    @property
+    def tasks_dir(self) -> Path:
+        """Where each task writes by default: workspace/tasks/<id>/ (P5a)."""
+        return self.workspace / "tasks"
 
     @property
     def browser_dir(self) -> Path:

@@ -63,6 +63,9 @@ class Confirmation:
     browser_url: str = ""
     screenshot: str = ""
     always_ask: str = ""
+    # A background task's request (P5a): shown with the task's title in Waiting for you.
+    task_id: str | None = None
+    task_title: str = ""
 
 
 def input_lines(args: dict, descriptions: dict | None = None) -> str:
@@ -113,7 +116,12 @@ def format_confirmation(confirmation: Confirmation) -> str:
 
 
 def _grantable(confirmation: Confirmation) -> bool:
-    """Only non-security, non-shell, non-skill calls may be granted for a session."""
+    """Only non-security, non-shell, non-skill calls may be granted for a session.
+
+    A background task's requests are never grantable: a task asks every time it writes outside its folders (P5a).
+    """
+    if confirmation.task_id is not None:
+        return False
     return confirmation.kind not in {"tool_propose", "learned_call", "tool_operation", "browser_action",
                                      "browser_site"} and (
         is_session_grantable(confirmation.tool))
@@ -145,6 +153,7 @@ class Approval:
     created_at: float = field(default_factory=time.time)
     decision: str | None = None
     event: threading.Event = field(default_factory=threading.Event)
+    timeout: float | None = None  # this request's own wait, when it differs from the broker's
 
 
 class ApprovalBroker:
@@ -180,15 +189,19 @@ class ApprovalBroker:
         notify=None,
         requester: str | None = None,
         stop: threading.Event | None = None,
+        timeout: float | None = None,
+        on_wait=None,
     ) -> bool:
-        result = self._decide(surface, confirmation, notify, requester, stop)
+        """Ask and wait. `timeout` overrides the broker's (a background task waits longer, P5a); `on_wait(True)`
+        is called when the wait for a person starts and `on_wait(False)` when it ends."""
+        result = self._decide(surface, confirmation, notify, requester, stop, timeout, on_wait)
         confirmation.approval_decision = result
         self._log(surface, confirmation, result)
         return result in {"allow", "session"}
 
     def _decide(
         self, surface: str, confirmation: Confirmation, notify, requester: str | None,
-        stop: threading.Event | None = None,
+        stop: threading.Event | None = None, timeout: float | None = None, on_wait=None,
     ) -> str:
         is_security = confirmation.tool.startswith("security_")
         grantable = _grantable(confirmation)
@@ -205,6 +218,7 @@ class ApprovalBroker:
             surface=surface,
             confirmation=confirmation,
             requester=requester,
+            timeout=timeout,
         )
         with self._lock:
             self._pending[approval.id] = approval
@@ -212,7 +226,13 @@ class ApprovalBroker:
         try:
             if notify is not None:
                 notify(approval)
-            completed = self._wait(approval, stop)
+            if on_wait is not None:
+                on_wait(True)
+            try:
+                completed = self._wait(approval, stop, timeout)
+            finally:
+                if on_wait is not None:
+                    on_wait(False)
         finally:
             with self._lock:
                 self._pending.pop(approval.id, None)
@@ -223,11 +243,12 @@ class ApprovalBroker:
             self._grants.add(_grant_key(confirmation))
         return result
 
-    def _wait(self, approval: Approval, stop: threading.Event | None) -> bool:
+    def _wait(self, approval: Approval, stop: threading.Event | None, timeout: float | None = None) -> bool:
         """Wait for a decision; a Stop on the run declines the approval at once."""
+        timeout = self.timeout if timeout is None else timeout
         if stop is None:
-            return approval.event.wait(self.timeout)
-        give_up = time.monotonic() + self.timeout
+            return approval.event.wait(timeout)
+        give_up = time.monotonic() + timeout
         while not approval.event.wait(max(0.0, min(0.1, give_up - time.monotonic()))):
             if stop.is_set():
                 with self._lock:
@@ -251,7 +272,8 @@ class ApprovalBroker:
             decision = "deny"
         with self._lock:
             approval = self._pending.get(approval_id)
-            if approval is None or approval.decision is not None or time.time() >= approval.created_at + self.timeout:
+            wait = self.timeout if approval is None or approval.timeout is None else approval.timeout
+            if approval is None or approval.decision is not None or time.time() >= approval.created_at + wait:
                 return False
             if approval.requester is not None and requester != approval.requester:
                 return False
@@ -277,7 +299,8 @@ class ApprovalBroker:
                     operation=c.operation, target=c.target,
                     in_workspace=c.in_workspace, content=c.content, content_truncated=c.content_truncated,
                     grantable=_grantable(c), created_at=a.created_at,
-                    expires_at=a.created_at + self.timeout, session_id=c.session_id,
+                    expires_at=a.created_at + (self.timeout if a.timeout is None else a.timeout),
+                    session_id=c.session_id, task_id=c.task_id, task_title=c.task_title,
                     url_parts=url_parts(c.args), tainted=c.tainted,
                     tainted_args=c.tainted_args, query_has_tainted_text=c.query_has_tainted_text,
                     browser_url=c.browser_url, screenshot=c.screenshot, always_ask=c.always_ask)

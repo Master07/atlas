@@ -17,6 +17,9 @@ export interface Session {
   message_count: number;
 }
 export interface Approval {
+  // A background task's request (P5a): which task asked.
+  task_id?: string | null;
+  task_title?: string;
   kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation' | 'browser_action' | 'browser_site';
   // Atlas's own browser (P4e): the page, the outlined screenshot's name, and why it needs care.
   browser_url?: string;
@@ -146,4 +149,30 @@ export interface UsageSummary {
   models: (UsageBucket & { model: string; local: boolean; priced: boolean })[];
   sources: (UsageBucket & { source: string })[];
   sessions: (UsageBucket & { session_id: string; last_ts: number })[];
+}
+
+// A background task (P5a).
+export interface TaskLimits {
+  minutes: number;
+  steps: number;
+  spend_usd: number;
+}
+export interface Task {
+  id: string;
+  title: string;
+  goal: string;
+  folders: string[];
+  limits: TaskLimits;
+  state: 'proposed' | 'queued' | 'running' | 'waiting' | 'done' | 'stopped' | 'failed' | 'discarded';
+  session_id: string | null;
+  created: number;
+  started: number | null;
+  ended: number | null;
+  steps: number;
+  cost_usd: number;
+  cost_complete: boolean;
+  report: string;
+  reason: string;
+  last_step: string;
+  outside: boolean;
 }

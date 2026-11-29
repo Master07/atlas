@@ -105,6 +105,27 @@ is serialized. A run reserves its slot before returning 202. Deleting a busy ses
 Deleting an idle session removes its runner and persisted history. Reset keeps the default ID.
 The `run_id` identifies the accepted request; events are correlated by session ID.
 
+## Background tasks (P5a)
+
+Task IDs are 12 hexadecimal characters. A task is `{id, title, goal, folders, limits:{minutes, steps, spend_usd},
+state, session_id, created, started, ended, steps, cost_usd, cost_complete, report, reason, last_step, outside}`.
+States: `proposed`, `queued`, `running`, `waiting`, `done`, `stopped`, `failed` (and `discarded`, not listed).
+
+| Route | What it does |
+|---|---|
+| `GET /api/tasks` | `{tasks, max_running}`, oldest first, without discarded or cleared ones |
+| `POST /api/tasks` | The user's own proposal: `{title, goal, folders?, limits?}` |
+| `POST /api/tasks/{id}/start` | Start a proposal with the user's `{folders?, limits?}`; 400 with a plain reason when out of bounds |
+| `POST /api/tasks/{id}/stop` | Stop a queued, running or waiting task (its command and approval too) |
+| `POST /api/tasks/{id}/resume` | Queue a stopped task again in its own conversation, with optional new `{limits}` |
+| `POST /api/tasks/{id}/discard` | Drop a proposal |
+| `POST /api/tasks/{id}/clear` | Hide a finished task from the list |
+
+A conversation that belongs to an unfinished task refuses `run` and `DELETE` with 409; its session's `stop` stops the
+task. Events: `task` (the task record, on every change) and `task_finished` (`{id, title, state, reason}`), both
+without a session ID. Approvals from a task carry `task_id` and `task_title`, and their `expires_at` uses the task's
+wait (24 hours by default).
+
 ## Event stream
 
 SSE frames: `id: <integer>`, `event: <kind>`, `data: <JSON envelope>`, blank line.

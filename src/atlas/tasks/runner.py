@@ -1,0 +1,249 @@
+"""Background tasks (P5a): the queue that runs them.
+
+- At most ``tasks.max_running`` tasks run at once; the rest wait in start order.
+- A task waiting for the user's OK gives up its slot; when answered it takes a slot again before carrying on.
+- Limits are checked before every model call and tool call (time, steps, spending cap). A timer also stops a task
+  whose time runs out in the middle of a long command.
+- Stop works like the chat's Stop: the running command and the waiting approval end at once.
+- When a task ends, its last reply is its report.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Callable
+
+from ..config import Settings
+from .scope import folders_for, home_dir, task_settings
+from .store import FINISHED, Task, TaskStore
+
+NO_ANSWER = "No answer in time, so the task stopped"
+FOLDER_ASKS = "folder policy requires confirmation"
+OUTSIDE_FOLDER = "this is outside the task's own folder"
+
+
+def _first_message(task: Task, home) -> str:
+    return (
+        f"Background task: {task.title}\n\nGoal: {task.goal}\n\n"
+        "You're working on this in the background while the user does other things. Your own folder already "
+        f"exists: {home}. Relative paths start there. Write any files there unless the goal says otherwise; writing "
+        "anywhere else needs the user's OK, and they may be slow to answer. Stay within the goal. "
+        f"You have at most {task.limits['steps']} steps (tool calls), so go "
+        "straight to the work. When you're done, reply with a short report: what you did, what you found or made "
+        "(with file paths), and anything left for the user."
+    )
+
+
+def _resume_message(task: Task) -> str:
+    return (f"The task was stopped ({task.reason or 'stopped'}) and the user has resumed it. Carry on from where "
+            "you left off, then reply with the report.")
+
+
+class TaskRunner:
+    """Runs started tasks. `make_agent(settings, session_id)` returns an AgentRunner for a conversation."""
+
+    def __init__(self, settings: Settings, store: TaskStore, *, broker, make_agent: Callable[[Settings, str], Any],
+                 new_session: Callable[[], str], on_event: Callable[[str, dict, str | None], None] | None = None,
+                 tick: float = 0.2) -> None:
+        self.settings = settings
+        self.store = store
+        self.broker = broker
+        self.make_agent = make_agent
+        self.new_session = new_session
+        self.on_event = on_event or (lambda kind, data, sid: None)
+        self.tick = tick
+        self._slots = threading.Condition()
+        self._running: set[str] = set()  # tasks holding a slot
+        self._stops: dict[str, threading.Event] = {}
+        self._reasons: dict[str, str] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self._quit = threading.Event()
+        self._dispatcher: threading.Thread | None = None
+
+    # --- control ----------------------------------------------------------------------------------------------
+    def start(self) -> None:
+        for task in self.store.recover_after_restart():
+            self._publish(task)
+        self._dispatcher = threading.Thread(target=self._dispatch, name="atlas-tasks", daemon=True)
+        self._dispatcher.start()
+
+    def close(self) -> None:
+        self._quit.set()
+        for task_id in list(self._stops):
+            self.stop(task_id, "Atlas is shutting down")
+
+    def stop(self, task_id: str, reason: str = "Stopped by you") -> Task:
+        event = self._stops.get(task_id)
+        if event is not None:  # its thread exists, even if it hasn't claimed the task yet
+            self._reasons.setdefault(task_id, reason)
+            event.set()
+        with self.store._lock:
+            task = self.store.get(task_id)
+            if task.state == "queued":
+                task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
+                self._publish(task)
+        return self.store.get(task_id)
+
+    def running(self) -> set[str]:
+        with self._slots:
+            return set(self._running)
+
+    # --- queue ------------------------------------------------------------------------------------------------
+    def _max(self) -> int:
+        return max(1, int(self.settings.tasks.max_running))
+
+    def _dispatch(self) -> None:
+        while not self._quit.is_set():
+            try:
+                self._start_queued()
+            except Exception as exc:  # noqa: BLE001 - the queue must keep going, and say why it stumbled
+                from ..providers.errors import report_unexpected
+                report_unexpected(exc, "background task queue")
+            self._quit.wait(self.tick)
+
+    def _start_queued(self) -> None:
+        queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
+        for task in sorted(queued, key=lambda t: (t.started or t.created)):
+            with self._slots:
+                if len(self._running) >= self._max():
+                    return
+                self._running.add(task.id)
+            self._stops[task.id] = threading.Event()
+            thread = threading.Thread(target=self._run, args=(task.id,), name=f"atlas-task-{task.id}", daemon=True)
+            self._threads[task.id] = thread
+            thread.start()
+
+    def _release(self, task_id: str) -> None:
+        with self._slots:
+            self._running.discard(task_id)
+            self._slots.notify_all()
+
+    def _acquire(self, task_id: str, stop: threading.Event) -> bool:
+        """Take a slot again after waiting for the user. False when the task was stopped meanwhile."""
+        with self._slots:
+            while len(self._running) >= self._max():
+                if stop.is_set():
+                    return False
+                self._slots.wait(self.tick)
+            self._running.add(task_id)
+            return True
+
+    # --- one task ---------------------------------------------------------------------------------------------
+    def _publish(self, task: Task) -> None:
+        self.on_event("task", task.public(), None)
+
+    def _run(self, task_id: str) -> None:
+        stop = self._stops[task_id]
+        try:
+            self._run_task(task_id, stop)
+        except Exception:  # noqa: BLE001 - a broken task fails alone
+            self._finish(task_id, "failed", reason="Something went wrong inside Atlas; see the logs")
+        finally:
+            self._release(task_id)
+            self._stops.pop(task_id, None)
+            self._threads.pop(task_id, None)
+            self._reasons.pop(task_id, None)
+
+    def _run_task(self, task_id: str, stop: threading.Event) -> None:
+        task = self.store.claim(task_id)
+        if task is None or stop.is_set():  # stopped before it began
+            if task is not None:
+                self._finish(task_id, "stopped", reason=self._reasons.get(task_id) or "Stopped by you")
+            return
+        resuming = task.session_id is not None
+        session_id = task.session_id or self.new_session()
+        task = self.store.update(task_id, session_id=session_id, started=task.started or time.time(), reason="")
+        self._publish(task)
+        scoped = task_settings(self.settings, folders_for(self.settings, task))
+        runner = self.make_agent(scoped, session_id)
+        agent = runner.agent
+        agent.task_id, agent.home_dir = task.id, home_dir(self.settings, task)
+        # Only the tools a task can use, in its tool list and its instructions: a prompt that describes tools or
+        # routines the task can't call sends the model looking for them (seen in live runs).
+        from ..agent.loop import TASK_FORBIDDEN
+        from ..agent.prompts import build_system_prompt
+        agent.tools = [t for t in agent.tools if t.name not in TASK_FORBIDDEN]
+        if agent.messages and agent.messages[0].get("role") == "system":
+            agent.messages[0] = {"role": "system",
+                                 "content": build_system_prompt(scoped, agent._current_tools(), skills=False)}
+        agent.stop_event = stop
+        # The task's own step limit governs, not the chat's turn limit: enough turns to use every step, then report.
+        agent.max_turns = max(agent.max_turns, task.limits["steps"] + 2)
+        agent.ended_by = None
+        began = time.monotonic()
+        steps_before = task.steps
+        limits = task.limits
+        deadline = began + limits["minutes"] * 60.0
+        state = {"steps": steps_before}
+
+        def guard(what: str) -> str | None:
+            if time.monotonic() >= deadline:
+                return f"Time limit reached ({limits['minutes']:g} minutes)"
+            if what == "model":
+                from ..usage import session_cost
+                cost, complete = session_cost(self.settings, session_id, since=task.created)
+                self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
+                cap = limits["spend_usd"]
+                if (cap == 0 and cost > 0) or (cap > 0 and cost >= cap):
+                    return f"Spending cap reached (${cap:g})"
+                return None
+            if state["steps"] >= limits["steps"]:
+                return f"Step limit reached ({limits['steps']} steps)"
+            state["steps"] += 1
+            self.store.update(task_id, steps=state["steps"], last_step=what)
+            self._publish(self.store.get(task_id))
+            return None
+
+        agent.guard = guard
+        # A timer for a command still running when the time is up: Stop ends it (its whole process group).
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), lambda: (
+            self._reasons.setdefault(task_id, f"Time limit reached ({limits['minutes']:g} minutes)"), stop.set()))
+        timer.daemon = True
+        timer.start()
+
+        def on_wait(waiting: bool) -> None:
+            if waiting:
+                self._release(task_id)
+                self._publish(self.store.update(task_id, state="waiting"))
+            elif self._acquire(task_id, stop):
+                self._publish(self.store.update(task_id, state="running"))
+
+        def confirm(conf) -> bool:
+            conf.session_id = session_id
+            conf.task_id, conf.task_title = task.id, task.title
+            if conf.reason == FOLDER_ASKS:  # the task's own folder scope made this ask; say so plainly
+                conf.reason = OUTSIDE_FOLDER
+                conf.question = conf.question.replace(f"({FOLDER_ASKS})", f"({OUTSIDE_FOLDER})")
+            allowed = self.broker.decide("web", conf, stop=stop, timeout=self.settings.tasks.approval_wait,
+                                         on_wait=on_wait)
+            if getattr(conf, "approval_decision", None) == "timeout":
+                hours = self.settings.tasks.approval_wait / 3600
+                self._reasons.setdefault(task_id, f"{NO_ANSWER} ({hours:g} hours)")
+                stop.set()
+            return allowed
+
+        try:
+            text = _resume_message(task) if resuming else _first_message(task, agent.home_dir)
+            reply = runner.run(text, confirm_detail_fn=confirm, block=False)
+        finally:
+            timer.cancel()
+        from ..usage import session_cost
+        cost, complete = session_cost(self.settings, session_id, since=task.created)
+        self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
+        if stop.is_set():
+            reason = self._reasons.get(task_id) or agent.stop_reason or "Stopped by you"
+            self._finish(task_id, "stopped", reason=reason, report=reply)
+        elif agent.ended_by == "turns":
+            self._finish(task_id, "stopped", reason="Ran out of turns before it finished; resume it to carry on",
+                         report=reply)
+        elif agent.ended_by == "error":
+            self._finish(task_id, "failed", reason=reply)
+        else:
+            self._finish(task_id, "done", report=reply)
+
+    def _finish(self, task_id: str, state: str, *, reason: str = "", report: str = "") -> None:
+        assert state in FINISHED
+        task = self.store.update(task_id, state=state, reason=reason, report=report or "", ended=time.time())
+        self._publish(task)
+        self.on_event("task_finished", {"id": task.id, "title": task.title, "state": state, "reason": reason},
+                      None)

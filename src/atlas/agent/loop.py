@@ -51,6 +51,9 @@ def _names_site(text: str, site: str) -> bool:
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
+#: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
+#: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
+TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
 #: The reply that ends a run the user stopped.
 STOPPED_REPLY = "Stopped at your request."
 
@@ -91,6 +94,16 @@ class Agent:
         # skill_forget are denied outright there — a job can never teach.
         self.interactive = interactive
         self.session_id: str | None = None
+        # Set when this agent runs a background task (P5a): no task_propose inside a task.
+        self.task_id: str | None = None
+        # Where relative paths and commands start: the task's own folder for a task, else the workspace.
+        self.home_dir: Path | None = None
+        # A task's limits (P5a): called before every model call ("model") and tool call (the tool's name).
+        # A reason means stop now; it's kept in stop_reason.
+        self.guard: Callable[[str], str | None] | None = None
+        self.stop_reason: str | None = None
+        # How the last run ended, for a background task's record (P5a): None, "turns" or "error".
+        self.ended_by: str | None = None
         self.messages: list[dict] = []
         self._ended = False
         # Tool narrowing while a skill is active: allowed_tools of the running
@@ -117,13 +130,27 @@ class Agent:
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
+    def _guard_stops(self, what: str) -> bool:
+        """True when a task limit says stop before `what` (P5a); the stop works like the user's Stop."""
+        if self.guard is None:
+            return False
+        reason = self.guard(what)
+        if reason is None:
+            return False
+        self.stop_reason = self.stop_reason or reason
+        if self.stop_event is None:
+            self.stop_event = threading.Event()
+        self.stop_event.set()
+        return True
+
     def _finish_stopped(self) -> str:
-        """End a run the user stopped. The history stays valid: every tool call has a result."""
-        self.messages.append({"role": "assistant", "content": STOPPED_REPLY})
+        """End a run the user (or a task's limit) stopped. The history stays valid: every tool call has a result."""
+        reply = f"Stopped: {self.stop_reason}." if self.stop_reason else STOPPED_REPLY
+        self.messages.append({"role": "assistant", "content": reply})
         self.store.save(self.session_id, self.messages)
-        self._emit("message", role="assistant", text=STOPPED_REPLY, message_index=len(self.messages) - 1)
-        self._emit("done", reply=STOPPED_REPLY, stopped=True)
-        return STOPPED_REPLY
+        self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
+        self._emit("done", reply=reply, stopped=True)
+        return reply
 
     def _emit(self, kind: str, **data) -> None:
         try:
@@ -175,7 +202,14 @@ class Agent:
 
     def _current_tools(self) -> list[Tool]:
         from ..skills.registration import enabled_tools
-        return [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
+        tools = [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
+        if self.task_id is not None or not self.interactive:
+            # Tasks can't make tasks, and scheduled jobs can't propose them (P5a).
+            tools = [t for t in tools if t.name != "task_propose"]
+        if self.task_id is not None:
+            # Teaching Atlas routines or tools happens in a conversation with you, not in a background task.
+            tools = [t for t in tools if t.name not in TASK_FORBIDDEN]
+        return tools
 
     def _visible_tools(self) -> list[Tool]:
         """Tools the model may see: the narrowed set while a skill is active."""
@@ -199,11 +233,14 @@ class Agent:
         stream = CallStream(on_line=live.line, stop=self.stop_event or threading.Event())
         try:
             from ..browser.actions import using_settings
-            with call_stream(stream), using_settings(self.settings):
-                if stream.stopped():
+            from ..tasks.context import CallPlace, at
+            place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
+                              unattended=not self.interactive, outside_record=self._tool_result_record)
+            with call_stream(stream), using_settings(self.settings), at(place):
+                if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
-                    record.update(reason="stopped by the user before it ran")
-                    result = STOPPED_BEFORE
+                    record.update(reason=self.stop_reason or "stopped by the user before it ran")
+                    result = f"STOPPED before this ran: {self.stop_reason}." if self.stop_reason else STOPPED_BEFORE
                 else:
                     result = self._execute_guarded(name, args, call_id)
         finally:
@@ -268,8 +305,11 @@ class Agent:
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
+        if self.task_id is not None and name in TASK_FORBIDDEN:
+            return ("DENIED: a background task can't teach or change Atlas's routines and tools; ask the user to do "
+                    "that in a conversation")
         from ..tools.paths import workspace_args
-        args = workspace_args(name, args, self.settings.workspace)
+        args = workspace_args(name, args, self.home_dir or self.settings.workspace)
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
@@ -764,7 +804,7 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
-                if self._stopped():
+                if self._stopped() or self._guard_stops("model"):
                     return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
@@ -802,6 +842,7 @@ class Agent:
                 return final
 
             reply = "Stopped: reached the maximum number of turns without a final answer."
+            self.ended_by = "turns"
             self._emit("done", reply=reply)
             return reply
         except ModelError as exc:
@@ -809,6 +850,7 @@ class Agent:
             # (K2): safe for the SSE event, the console and (via
             # AgentRunner) the sync CLI reply. sanitize() runs again here
             # anyway — defense in depth, every place text leaves (K2).
+            self.ended_by = "error"
             self._emit("error", error=sanitize(exc.message), category=exc.category)
             raise
         except Exception as exc:
@@ -816,6 +858,7 @@ class Agent:
             # exception's own text (it might embed request/response
             # content), only a plain message with an error id. The masked
             # details go to errors.log (report_unexpected).
+            self.ended_by = "error"
             self._emit("error", error=report_unexpected(exc, "agent loop"), category="provider_error")
             raise
         finally:
