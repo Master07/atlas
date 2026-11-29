@@ -91,6 +91,8 @@ class Agent:
         # skill_forget are denied outright there — a job can never teach.
         self.interactive = interactive
         self.session_id: str | None = None
+        # Set when this agent runs a background task (P5a): no task_propose inside a task.
+        self.task_id: str | None = None
         self.messages: list[dict] = []
         self._ended = False
         # Tool narrowing while a skill is active: allowed_tools of the running
@@ -175,7 +177,11 @@ class Agent:
 
     def _current_tools(self) -> list[Tool]:
         from ..skills.registration import enabled_tools
-        return [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
+        tools = [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
+        if self.task_id is not None or not self.interactive:
+            # Tasks can't make tasks, and scheduled jobs can't propose them (P5a).
+            tools = [t for t in tools if t.name != "task_propose"]
+        return tools
 
     def _visible_tools(self) -> list[Tool]:
         """Tools the model may see: the narrowed set while a skill is active."""
@@ -199,7 +205,10 @@ class Agent:
         stream = CallStream(on_line=live.line, stop=self.stop_event or threading.Event())
         try:
             from ..browser.actions import using_settings
-            with call_stream(stream), using_settings(self.settings):
+            from ..tasks.context import CallPlace, at
+            place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
+                              unattended=not self.interactive, outside_record=self._tool_result_record)
+            with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped():
                     # Stop was pressed: nothing new starts, skill steps included.
                     record.update(reason="stopped by the user before it ran")

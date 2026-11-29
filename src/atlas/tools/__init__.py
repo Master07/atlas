@@ -8,6 +8,7 @@ from . import (  # noqa: F401  (registers @tool)
     shell,
     skills,
     system,
+    tasks,
     voice,
     web,
 )
