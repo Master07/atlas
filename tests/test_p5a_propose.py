@@ -81,7 +81,7 @@ def test_bad_limits_come_back_as_a_plain_error(settings):
     assert out.startswith("ERROR") and "step limit" in out
 
 
-@pytest.mark.parametrize("name", ["skill_propose", "skill_forget", "tool_propose", "task_propose"])
+@pytest.mark.parametrize("name", ["skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"])
 def test_a_task_cant_teach_or_change_routines_and_tools(settings, name):
     model = Model([])
     a = agent(settings, model)

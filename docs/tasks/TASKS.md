@@ -43,6 +43,8 @@ cost: the task carries on, and its row says the estimate is incomplete. Local mo
 - **Start themselves, or anything else.** Only your Start (on this screen, signed in) runs a task. No page, file,
   message or tool can start, resume or widen one.
 - **Make more tasks.** A task can't propose tasks, and scheduled jobs can't either.
+- **Teach or run routines.** Saving, removing and running routines (and Atlas's own tools) happen in a
+  conversation with you, or as scheduled jobs. A task is offered none of them.
 - **Run while the cockpit is closed.** Tasks run inside `atlas web`. Starting Atlas at login is in the backlog, so
   leave `atlas web` running. After a restart, tasks that were working show "Stopped by restart" and can be resumed; tasks you started that
   were still queued start by themselves.

@@ -51,8 +51,9 @@ def _names_site(text: str, site: str) -> bool:
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
-#: Tools a background task can't use: teaching or removing routines and tools needs you in the conversation (P5a).
-TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "tool_propose", "task_propose"})
+#: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
+#: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
+TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
 #: The reply that ends a run the user stopped.
 STOPPED_REPLY = "Stopped at your request."
 
