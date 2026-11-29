@@ -290,3 +290,22 @@ def test_a_model_error_fails_the_task_with_a_plain_reason(world):
     assert until(lambda: store.get(t).state == "failed")
     runner.close()
     assert "rate limited" in store.get(t).reason and store.get(t).report == ""
+
+
+def test_a_task_prompt_and_tool_list_mention_only_what_it_can_use(world):
+    seen = {}
+
+    class Spy(Script):
+        def chat(self, messages, tools):
+            seen["system"] = messages[0]["content"]
+            seen["tools"] = [t.name for t in tools]
+            return LLMResponse(text="REPORT done")
+
+    store, runner, _ = build(world, Spy(lambda g: []))
+    t = store.start(store.propose("Spy", "g").id).id
+    runner.start()
+    assert until(lambda: store.get(t).state == "done")
+    runner.close()
+    for name in ("task_propose", "skill_use", "skill_propose", "skill_forget", "tool_propose"):
+        assert name not in seen["tools"] and name not in seen["system"], name
+    assert "fs_write" in seen["tools"] and "fs_write" in seen["system"]
