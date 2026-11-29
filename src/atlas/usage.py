@@ -172,3 +172,20 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
         "sources": [dict(finish(b), source=s) for s, b in sorted(by_source.items())],
         "sessions": [finish(s) for s in sessions[:top_sessions]],
     }
+
+
+def session_cost(settings: Settings, session_id: str, since: float) -> tuple[float, bool]:
+    """Estimated cost of one conversation's model calls since a time (P5a task caps): (dollars, complete).
+
+    Not complete when a model had no price; local models cost nothing.
+    """
+    total, complete = 0.0, True
+    for row, _ts, counts in _rows(settings, since):
+        if row.get("session_id") != session_id:
+            continue
+        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts)
+        if cost is None:
+            complete = False
+        else:
+            total += cost
+    return total, complete

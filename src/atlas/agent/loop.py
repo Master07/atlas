@@ -93,6 +93,12 @@ class Agent:
         self.session_id: str | None = None
         # Set when this agent runs a background task (P5a): no task_propose inside a task.
         self.task_id: str | None = None
+        # Where relative paths and commands start: the task's own folder for a task, else the workspace.
+        self.home_dir: Path | None = None
+        # A task's limits (P5a): called before every model call ("model") and tool call (the tool's name).
+        # A reason means stop now; it's kept in stop_reason.
+        self.guard: Callable[[str], str | None] | None = None
+        self.stop_reason: str | None = None
         self.messages: list[dict] = []
         self._ended = False
         # Tool narrowing while a skill is active: allowed_tools of the running
@@ -118,6 +124,19 @@ class Agent:
 
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
+
+    def _guard_stops(self, what: str) -> bool:
+        """True when a task limit says stop before `what` (P5a); the stop works like the user's Stop."""
+        if self.guard is None:
+            return False
+        reason = self.guard(what)
+        if reason is None:
+            return False
+        self.stop_reason = self.stop_reason or reason
+        if self.stop_event is None:
+            self.stop_event = threading.Event()
+        self.stop_event.set()
+        return True
 
     def _finish_stopped(self) -> str:
         """End a run the user stopped. The history stays valid: every tool call has a result."""
@@ -209,9 +228,9 @@ class Agent:
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
                               unattended=not self.interactive, outside_record=self._tool_result_record)
             with call_stream(stream), using_settings(self.settings), at(place):
-                if stream.stopped():
+                if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
-                    record.update(reason="stopped by the user before it ran")
+                    record.update(reason=self.stop_reason or "stopped by the user before it ran")
                     result = STOPPED_BEFORE
                 else:
                     result = self._execute_guarded(name, args, call_id)
@@ -278,7 +297,7 @@ class Agent:
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
         from ..tools.paths import workspace_args
-        args = workspace_args(name, args, self.settings.workspace)
+        args = workspace_args(name, args, self.home_dir or self.settings.workspace)
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
@@ -773,7 +792,7 @@ class Agent:
     def _model_loop(self) -> str:
         try:
             for _ in range(self.max_turns):
-                if self._stopped():
+                if self._stopped() or self._guard_stops("model"):
                     return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
