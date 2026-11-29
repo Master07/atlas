@@ -5,6 +5,7 @@ import asyncio
 import json
 import queue
 import re
+import threading
 from pathlib import Path
 from typing import Any, Callable
 from .events import EventBus
@@ -135,6 +136,9 @@ def build_app(
                 runner.close()
 
     app = FastAPI(title="Atlas", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    # Set when the server starts shutting down, so open event streams end and
+    # Ctrl-C is not held up by a connected browser tab (it reconnects later).
+    app.state.shutting_down = threading.Event()
     from fastapi.exceptions import RequestValidationError
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
@@ -489,7 +493,8 @@ def build_app(
                 for event in replay:
                     yield frame(event)
                 heartbeat = asyncio.get_running_loop().time()
-                while not await request.is_disconnected():
+                shutting_down = request.app.state.shutting_down
+                while not shutting_down.is_set() and not await request.is_disconnected():
                     if asyncio.get_running_loop().time() - heartbeat >= 15:
                         yield ": heartbeat\n\n"
                         heartbeat = asyncio.get_running_loop().time()
@@ -649,5 +654,13 @@ def run_web(
         # here — after the bind, before the server starts serving.
         if on_listening is not None:
             on_listening(settings.web.port)
-        server = uvicorn.Server(uvicorn.Config(app, host=settings.web.host, port=settings.web.port, access_log=False))
+        class CockpitServer(uvicorn.Server):
+            async def shutdown(self, sockets=None):
+                # uvicorn waits for open connections before it exits; end the
+                # live event streams first so one Ctrl-C is enough.
+                app.state.shutting_down.set()
+                await super().shutdown(sockets=sockets)
+
+        server = CockpitServer(uvicorn.Config(app, host=settings.web.host, port=settings.web.port,
+                                              access_log=False, timeout_graceful_shutdown=5))
         server.run(sockets=[sock])
