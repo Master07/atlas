@@ -108,10 +108,21 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     # not to, so it arrives as it's printed. A value the user set is kept.
     env.setdefault("PYTHONUNBUFFERED", "1")
     started = time.monotonic()
+    from ..browser.actions import current_settings
+    from .shell_sandbox import NO_SANDBOX_STRICT, refuses_without_sandbox, sandboxed
+
+    settings = current_settings()
+    argv, sandbox = sandboxed(current().shell_argv(command), settings)
+    if stream is not None:
+        stream.sandbox = sandbox  # recorded in the audit log with the call
+    if refuses_without_sandbox(settings, sandbox):
+        return "ERROR " + NO_SANDBOX_STRICT
     proc = subprocess.Popen(
-        current().shell_argv(command),
+        argv,
         cwd=cwd,
         env=env,
+        # Never Atlas's own input: a command could read whatever Atlas is given there.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -182,6 +193,10 @@ def _supervise(proc: subprocess.Popen, stream, started: float, timeout: int) -> 
         return f"ERROR command timed out after {timeout}s"
     out = "".join(out_parts).strip()
     err = "".join(err_parts).strip()
+    from .shell_sandbox import CANT_START, failed_to_start
+
+    if failed_to_start(proc.returncode, err):
+        return "ERROR " + CANT_START
     if err:
         out += ("\n[stderr]\n" if out else "[stderr]\n") + err
     if ended == "stop":

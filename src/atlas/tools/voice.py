@@ -27,6 +27,12 @@ def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) 
 
 
 def speak_argv(text: str, backend: str = "say", voice: str | None = None) -> list[str]:
+    # Text starting with "-" would be read as an option (say -o FILE writes audio over FILE); a leading space
+    # sounds the same and is never an option.
+    if text.startswith("-"):
+        text = " " + text
+    if voice is not None and voice.startswith("-"):
+        voice = None  # an option in disguise; the default voice is used
     if backend == "sag":
         argv = ["sag", "speak"]
         if voice:

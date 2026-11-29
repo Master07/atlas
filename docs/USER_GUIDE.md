@@ -230,6 +230,9 @@ include_cwd = false
 deny_paths = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/atlas", "~/.openclaw",
               "~/Library/Messages", "~/Library/Mail", "~/Library/Calendars"]
 shell_allowlist = []                # empty = any program, still confirmed
+shell_sandbox = "standard"          # the system refuses commands' access to Atlas's own data and protected
+                                    # files; "strict" adds ~/.ssh, ~/.aws, gh, keychains (git push over SSH,
+                                    # gh and aws then fail through Atlas); "off" turns it off
 app_allowlist = []
 browser_allowlist = []              # empty = any host
 security_enabled = false

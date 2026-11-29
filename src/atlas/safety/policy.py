@@ -36,6 +36,7 @@ _PATH_ARG_KEYS: dict[str, tuple[str, ...]] = {
     "screen_capture": ("path",),
     "peekaboo_screenshot": ("path",),
     "voice_transcribe": ("path",),
+    "security_ffuf": ("wordlist",),
 }
 
 # Tools that write to a model-chosen path. Any target of these is checked against the
@@ -171,6 +172,8 @@ def _protected_paths(settings: Settings) -> list[Path]:
         # The staged memory proposal: only the approval path may apply it,
         # otherwise the model could write one and get it approved.
         workspace / "MEMORY.proposed.md",
+        # The heartbeat's standing instructions: scheduled runs read and follow it.
+        workspace / "HEARTBEAT.md",
         workspace / "skills",
         workspace / SCOPE_FILENAME,  # legacy location, still honoured; must not be writable
         state / SCOPE_FILENAME,

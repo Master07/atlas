@@ -61,9 +61,9 @@ Last updated 2026-11-29.
 - **The "came from a page" warning on a site card looks for the site's whole name** in what tools returned during
   the conversation. A name broken up in the page text ("evil", then ".test" further on) isn't noticed. The card
   still needs your OK, and names the site plainly.
-- **A Python one-liner naming the browser folder asks rather than being refused,** the same as one naming
-  `~/.ssh`: the shell scanner can't fully read scripts inside a command. The card shows the path. Closing this is
-  the OS-sandbox follow-up for `shell_run`.
+- **A Python one-liner naming the browser folder** still gets an approval card from the policy (the shell scanner
+  can't fully read scripts inside a command), but since the shell sandbox, macOS (or bubblewrap on Linux)
+  refuses the read itself. See "Shell sandbox".
 - **A hostile page can make Atlas's click do nothing:** a navigation the page starts at the same moment cancels
   the click's own, then the guard stops the page's. Atlas's next read shows the page unchanged; nothing leaks.
 - **Long pages are cut** at 12,000 characters of snapshot.
@@ -120,6 +120,35 @@ Last updated 2026-11-29.
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
+## Shell sandbox (`policy.shell_sandbox`)
+- **Standard mode leaves your other credential folders to the approval policy.** `~/.ssh`, `~/.aws`, `gh`'s login
+  and the keychains are refused by the system only in **strict** mode, because macOS's sandbox can't make an
+  exception per program: strict would also stop `git push` over SSH, `gh`, `aws` and `docker` when Atlas runs
+  them. In standard mode a disguised read of those still gets an approval card, which shows the command.
+- **The network is open in every mode.** A command you approve can still send what it can read.
+- **Windows has no shell sandbox yet.** Linux needs bubblewrap installed (`apt install bubblewrap`, used only from
+  `/usr/bin` or `/bin`); without it, commands run unsandboxed in standard mode, and don't run at all in strict
+  mode. Linux was checked in a privileged container, not on a real Linux desktop.
+- **Linux is weaker than macOS.** bubblewrap hides a protected place by mounting over it, so: a protected file
+  that doesn't exist yet (`MEMORY.proposed.md`, `HEARTBEAT.md`) can be created by a command, and moving a folder
+  above a protected place can carry it out from under the mount. macOS refuses both. The approval policy still
+  reads each command. Closes with a read-only root and only the workspace writable (planned).
+- **A command can ask a program outside the sandbox to act for it** (a launchd job, `open`, AppleScript to another
+  app, a server already running). Those programs aren't sandboxed. A test job through `launchctl submit` didn't
+  run in our checks, but this isn't proven closed. The approval policy still asks for these commands.
+- **Atlas's keys in the keychain** (`atlas secrets set`) can be read with the `security` program in standard
+  mode; strict mode blocks the keychain folders, but not the keychain service, which reads them for any program.
+  Keys in `.env` files are refused in every mode.
+- **A hard link to a protected file made before the sandbox existed** (or by you) still changes the file when
+  written through. New hard links to protected files are refused.
+- **If Atlas itself runs inside another sandbox,** macOS won't nest them: every command then stops with a plain
+  message, until `shell_sandbox = "off"`.
+- **Helper tools run in the same sandbox** (speech, the security scans, Reminders, Things, iMessage, Sonos), with
+  the same environment as shell commands. The screenshot tool (`peekaboo`) isn't wrapped yet: it takes an app name
+  and a checked save path, nothing else.
+- **Programs that keep their own data under Atlas's folders** can't reach it through Atlas (for example `atlas`
+  commands run from inside Atlas, which read its config and state).
+
 ## Secrets in command output
 Registered secrets (your API keys and tokens Atlas knows) are masked everywhere, even when printed in pieces. Two
 gaps remain for **unregistered** values that merely look like keys (`sk-…`, `ghp_…`). Both affect the final output
@@ -159,5 +188,6 @@ The full list, with background, is in `docs/skills/LEVEL3.md`. In short:
 - **Look-alike Unicode in manifest paths** (fullwidth or U+2044 slashes) passes the save check. It names different
   paths, so nothing protected is reachable.
 - **Disguised dynamic shell commands** (applies to `shell_run` generally). A protected name deliberately split
-  apart inside `eval "$(printf …)"` gets "ask", not "deny". The fix is to run `shell_run` under the OS sandbox,
-  the same way tools run. That's a recommended follow-up.
+  apart inside `eval "$(printf …)"` gets "ask", not "deny", from the policy. Since the shell sandbox, the system
+  refuses the access itself for Atlas's own config and state and for protected files (and, in strict mode, for
+  the whole deny list). See "Shell sandbox".

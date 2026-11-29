@@ -198,7 +198,8 @@ class Agent:
         live = LiveOutput(call_id, lambda data: self._emit("tool_output", **data), echo=self.stream_output)
         stream = CallStream(on_line=live.line, stop=self.stop_event or threading.Event())
         try:
-            with call_stream(stream):
+            from ..browser.actions import using_settings
+            with call_stream(stream), using_settings(self.settings):
                 if stream.stopped():
                     # Stop was pressed: nothing new starts, skill steps included.
                     record.update(reason="stopped by the user before it ran")
@@ -208,6 +209,8 @@ class Agent:
         finally:
             live.close()  # everything streamed is sent before tool_end
             self._audit_stack.pop()
+        if stream.sandbox is not None:
+            record["shell_sandbox"] = stream.sandbox
         sandbox_metadata = {}
         if name.startswith("learned_"):
             sandbox_metadata = {

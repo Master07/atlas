@@ -212,7 +212,10 @@ class ToolRunResult(str):
 
 def run_tool(settings, skill, args, *, confirm, session_id) -> str:
     status = {'os_sandbox': 'off', 'reason': 'child was not started'}
-    result = _run_tool(settings, skill, args, confirm=confirm, session_id=session_id, _status=status)
+    from ..browser.actions import using_settings
+    # Shell commands the tool asks for (ctx.shell) follow these settings, sandbox mode included.
+    with using_settings(settings):
+        result = _run_tool(settings, skill, args, confirm=confirm, session_id=session_id, _status=status)
     return ToolRunResult(result, status)
 
 

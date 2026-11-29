@@ -14,6 +14,9 @@ neither leaks, and what isn't covered.
    - **Shell commands don't inherit Atlas's secrets.** Each command runs without the provider key variables
      (`OPENAI_API_KEY`, …), `ATLAS_WEB_TOKEN`, `TELEGRAM_BOT_TOKEN`, or any variable whose value is a registered
      secret. Other variables are kept, including your own tokens for other tools (`GITHUB_TOKEN` for `gh`).
+   - **The system refuses what a command hides.** Every shell command runs inside the operating system's sandbox
+     (`policy.shell_sandbox`): reading Atlas's own config and state (API keys in `.env`, browser sign-ins, logs) or
+     writing protected files fails at the system level, however the command is written.
    - **Tools still run with their real arguments.** Masking applies only to what's shown, stored or sent to the model.
 2. **Registered secrets: exact matching.** Every secret Atlas loads is registered (`register_secret`), together
    with its URL-encoded, form-encoded, percent-encoded and base64 forms. Registered secrets are masked wherever
