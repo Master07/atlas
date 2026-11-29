@@ -7,7 +7,7 @@ phone.
 This is an outline. Each part gets a full brief when its turn comes.
 
 **Where P6 sits:** after P5. It needs:
-- P4c's `atlas service install` (each employee always running);
+- P4c's `atlas service install` (each employee always running; P4c is in the backlog since 2026-11-29);
 - P5a's tasks, which become the unit of work;
 - P5b's private link (Tailscale), which joins the devices;
 - the usage tracking that's already merged, for cost per employee;

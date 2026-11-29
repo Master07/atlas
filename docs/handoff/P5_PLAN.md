@@ -9,7 +9,8 @@ P5 has three parts. These are outlines: each part gets a full brief, like P4a's,
 | P5c | **Telegram catch-up:** start, list and stop tasks from Telegram | Quick control with nothing new to set up |
 
 **Where P5 sits:** after P4a. A task can then use tools Atlas wrote for itself.
-- **P5b needs P4c's `atlas service install`**: Atlas has to be running while you're away from the computer.
+- **P5b needs P4c's `atlas service install`**: Atlas has to be running while you're away from the computer. P4c is in
+  the backlog (2026-11-29), so P5b waits for it, or `atlas web` is left running by hand.
 - **P5b can move before P5a** if phone access matters more. The two parts don't depend on each other.
 
 ## What already exists
