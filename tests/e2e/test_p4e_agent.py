@@ -1,6 +1,7 @@
 """P4e E3 through the real gate: agent, policy, approvals and browser on the offline fake site (§1.13)."""
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -268,3 +269,51 @@ def test_values_in_password_code_and_card_fields_never_reach_the_model(settings,
         assert secret not in page
     assert "INV-2026-11" in page  # an ordinary field's value stays visible
     assert page.count("(hidden)") >= 3
+
+
+def test_elements_in_frames_get_frame_references_and_same_site_ones_can_be_clicked(settings, sites):
+    """Real sites (Google results, YouTube) label elements like f12e282: those must work, on sites you allowed."""
+    SiteGrants(settings.state_dir).grant("supplier.test", ACT)
+    eng = engine_module.engine_for(settings)
+    eng.visit(sites.url("supplier.test", "/bill"))
+
+    async def page_with_frames():
+        port = sites.port
+        await eng._page.set_content(
+            "<h1>Results</h1>"
+            "<iframe srcdoc=\"<form method=post action='/mark-read' target=_top><button>Inner mark</button></form>\">"
+            "</iframe>"
+            f"<iframe src='http://evil.test:{port}/embedded-button'></iframe>")
+        await asyncio.sleep(1.0)
+
+    eng._call(page_with_frames)
+    snapshot = eng.read()["snapshot"]
+    inner = re.search(r'button "Inner mark" \[ref=(f\d+e\d+)\]', snapshot)
+    assert inner, snapshot
+    cards: list = []
+    sites.clicks.clear()
+    model = Model(ToolCall("c1", "browser_click", {"ref": inner.group(1)}), "ok")
+    agent(settings, model, cards).run("click it")
+    assert not model.results[1].startswith("ERROR"), model.results[1]
+    assert cards and cards[-1].kind == "browser_action"
+
+
+def test_an_element_inside_another_sites_frame_is_refused(settings, sites):
+    SiteGrants(settings.state_dir).grant("supplier.test", ACT)
+    eng = engine_module.engine_for(settings)
+    eng.visit(sites.url("supplier.test", "/bill"))
+
+    async def page_with_foreign_frame():
+        await eng._page.set_content(f"<iframe src='http://evil.test:{sites.port}/x'></iframe>")
+        await asyncio.sleep(1.0)
+
+    eng._call(page_with_foreign_frame)
+    snapshot = eng.read()["snapshot"]
+    foreign = re.search(r'heading "evil\.test /x" \[[^\]]*\]?\s*\[ref=(f\d+e\d+)\]|heading[^\n]*\[ref=(f\d+e\d+)\]', snapshot)
+    assert foreign, snapshot
+    ref = foreign.group(1) or foreign.group(2)
+    cards: list = []
+    model = Model(ToolCall("c1", "browser_click", {"ref": ref}), "ok")
+    agent(settings, model, cards).run("click inside the embed")
+    assert model.results[1].startswith("ERROR") and "evil.test" in model.results[1], model.results[1]
+    assert cards == []
