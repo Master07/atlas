@@ -244,7 +244,7 @@ function ApprovalCountdown({
 }) {
   return <span
     class="countdown"
-    aria-label={`${remaining} seconds remaining`}
+    aria-label={`${formatRemaining(remaining)} remaining`}
   >
     <svg
       viewBox="0 0 36 36"
@@ -264,7 +264,7 @@ function ApprovalCountdown({
         stroke-dasharray={`${percent} 100`}
       />
     </svg>
-    {remaining}s</span>;
+    {shortRemaining(remaining)}</span>;
 }
 function ApprovalUrls({
   approval: a
@@ -409,7 +409,16 @@ function approvalImpact(a: Approval) {
   }
   return 'Atlas will continue with this action only if you allow it.';
 }
+function shortRemaining(seconds: number) {
+  if (seconds >= 3600) return `${Math.ceil(seconds / 3600)}h`;
+  if (seconds >= 60) return `${Math.ceil(seconds / 60)}m`;
+  return `${seconds}s`;
+}
 function formatRemaining(seconds: number) {
+  if (seconds >= 3600) {
+    const hours = Math.ceil(seconds / 3600);
+    return `${hours} hour${hours === 1 ? '' : 's'}`;
+  }
   if (seconds >= 60) return `${Math.ceil(seconds / 60)} minute${seconds > 60 ? 's' : ''}`;
   return `${seconds} second${seconds === 1 ? '' : 's'}`;
 }

@@ -79,3 +79,20 @@ def test_bad_limits_come_back_as_a_plain_error(settings):
     a.session_id = "s"
     out = a._execute("task_propose", {"title": "T", "goal": "g", "limits": {"steps": 9999}})
     assert out.startswith("ERROR") and "step limit" in out
+
+
+@pytest.mark.parametrize("name", ["skill_propose", "skill_forget", "tool_propose", "task_propose"])
+def test_a_task_cant_teach_or_change_routines_and_tools(settings, name):
+    model = Model([])
+    a = agent(settings, model)
+    a.task_id = "abc123abc123"
+    a.run("go")
+    assert name not in model.seen[0]
+    out = a._execute(name, {"name": "x", "description": "d", "body": "b"})
+    assert out.startswith(("DENIED", "ERROR"))
+
+
+def test_a_chat_still_offers_teaching_and_task_tools(settings):
+    chat = Model([])
+    agent(settings, chat).run("go")
+    assert {"skill_propose", "tool_propose", "task_propose"} <= set(chat.seen[0])

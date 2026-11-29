@@ -494,7 +494,10 @@ function Cockpit({
       <h3>Pending approvals</h3>
       <p>{sessionPending
         ? `${sessionPending} ${sessionPending === 1 ? 'request needs' : 'requests need'} your decision.`
-        : 'Nothing needs your attention.'}</p>
+        : pending.length
+          ? <a href="#approvals">{pending.length} {pending.length === 1 ? 'request is' : 'requests are'} waiting
+            for you</a>
+          : 'Nothing needs your attention.'}</p>
       {pending.filter(a => a.session_id === sid).map(a => <a href={'#chat/' + sid}>
         <ActivityLine tool={a.tool} pending /></a>)}
       <h3>Live activity</h3>

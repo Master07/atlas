@@ -51,6 +51,8 @@ def _names_site(text: str, site: str) -> bool:
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
+#: Tools a background task can't use: teaching or removing routines and tools needs you in the conversation (P5a).
+TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "tool_propose", "task_propose"})
 #: The reply that ends a run the user stopped.
 STOPPED_REPLY = "Stopped at your request."
 
@@ -202,6 +204,9 @@ class Agent:
         if self.task_id is not None or not self.interactive:
             # Tasks can't make tasks, and scheduled jobs can't propose them (P5a).
             tools = [t for t in tools if t.name != "task_propose"]
+        if self.task_id is not None:
+            # Teaching Atlas routines or tools happens in a conversation with you, not in a background task.
+            tools = [t for t in tools if t.name not in TASK_FORBIDDEN]
         return tools
 
     def _visible_tools(self) -> list[Tool]:
@@ -298,6 +303,9 @@ class Agent:
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
+        if self.task_id is not None and name in TASK_FORBIDDEN:
+            return ("DENIED: a background task can't teach or change Atlas's routines and tools; ask the user to do "
+                    "that in a conversation")
         from ..tools.paths import workspace_args
         args = workspace_args(name, args, self.home_dir or self.settings.workspace)
 
