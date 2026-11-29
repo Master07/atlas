@@ -15,7 +15,7 @@ export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.str
 export const views = ['chat', 'tasks', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
 const navigation: Record<string, { icon: string; label: string }> = {
   chat: { icon: '✦', label: 'Ask Atlas' },
-  tasks: { icon: '☰', label: 'Tasks' },
+  tasks: { icon: '☰', label: 'Background tasks' },
   approvals: { icon: '◷', label: 'Waiting for you' },
   history: { icon: '◴', label: 'Past conversations' },
   skills: { icon: '↻', label: 'Routines' },
