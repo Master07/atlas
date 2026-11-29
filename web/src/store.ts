@@ -14,6 +14,9 @@ export interface Live {
   output: Record<string, Record<string, LiveOutput>>;
   // Atlas's own browser (P4e): open, closed, or in your hands. Null until an event says.
   browser: BrowserState | null;
+  // Background tasks (P5a): bumped on every task change, and the latest task that ended.
+  taskTick: number;
+  taskFinished: { id: string; title: string; state: string; reason: string } | null;
 }
 // How much live output a card keeps: the newest 16 KB.
 export const LIVE_LIMIT = 16384;
@@ -62,7 +65,9 @@ export const initial: Live = {
   decisions: {},
   running: {},
   output: {},
-  browser: null
+  browser: null,
+  taskTick: 0,
+  taskFinished: null
 };
 export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'reconnected') {
@@ -112,6 +117,13 @@ export function reduce(s: Live, e: Envelope): Live {
   }
   if (e.kind === 'browser_state') {
     n.browser = d as unknown as BrowserState;
+  }
+  if (e.kind === 'task') {
+    n.taskTick = (s.taskTick || 0) + 1;
+  }
+  if (e.kind === 'task_finished') {
+    n.taskTick = (s.taskTick || 0) + 1;
+    n.taskFinished = d as unknown as Live['taskFinished'];
   }
   if (e.kind === 'tool_output') {
     const call = String(d.call_id);
@@ -192,7 +204,7 @@ export function connect(
     };
     const kinds = [
       'run_started', 'message', 'tool_start', 'tool_output', 'tool_end', 'skill_start', 'skill_end', 'browser_state',
-      'approval', 'approval_resolved', 'done', 'error', 'lagged'
+      'task', 'task_finished', 'approval', 'approval_resolved', 'done', 'error', 'lagged'
     ];
     for (const kind of kinds) source.addEventListener(kind, event => {
       if (stopped) return;

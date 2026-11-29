@@ -148,6 +148,7 @@ export function ApprovalCard({
     <div class="approval-heading">
       <div>
         {!resolved && <p class="approval-kicker">◷ NEEDS YOUR OK</p>}
+        {a.task_title && <p class="approval-task">From background task: {a.task_title}</p>}
         <h3>{browserAction ? browserTitle(a) : browserSite ? 'Atlas wants to use a website'
           : operation ? `Your ${a.display_name} tool wants to ${a.operation}` : toolCard ? proposing
           ? 'Add a new tool: ' + words(String(a.args?.name || a.display_name || ''))

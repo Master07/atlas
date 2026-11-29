@@ -1,13 +1,5 @@
 import type {
-  Data,
-  Session,
-  Message,
-  Queues,
-  Skill,
-  SkillDetail,
-  UsageSummary,
-  BrowserState,
-  BrowserSite
+  Data, Session, Message, Queues, Skill, SkillDetail, UsageSummary, BrowserState, BrowserSite, Task, TaskLimits
 } from './types';
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -87,6 +79,15 @@ export const api = {
     instruction
   }),
   reset: () => request('reset', 'POST'),
+  tasks: () => request<{ tasks: Task[]; max_running: number }>('tasks'),
+  addTask: (title: string, goal: string) => request<Task>('tasks', 'POST', { title, goal }),
+  startTask: (id: string, body: { limits?: TaskLimits; folders?: string[] }) =>
+    request<Task>('tasks/' + name(id) + '/start', 'POST', body),
+  stopTask: (id: string) => request<Task>('tasks/' + name(id) + '/stop', 'POST'),
+  resumeTask: (id: string, limits?: TaskLimits) =>
+    request<Task>('tasks/' + name(id) + '/resume', 'POST', limits ? { limits } : {}),
+  discardTask: (id: string) => request<Task>('tasks/' + name(id) + '/discard', 'POST'),
+  clearTask: (id: string) => request<Task>('tasks/' + name(id) + '/clear', 'POST'),
   approvals: () => request<Queues>('approvals'),
   decide: (id: string, decision: string) => request('approvals/' + name(id), 'POST', {
     decision
