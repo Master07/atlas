@@ -204,6 +204,8 @@ class Agent:
         finally:
             live.close()  # everything streamed is sent before tool_end
             self._audit_stack.pop()
+        if stream.sandbox is not None:
+            record["shell_sandbox"] = stream.sandbox
         sandbox_metadata = {}
         if name.startswith("learned_"):
             sandbox_metadata = {

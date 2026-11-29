@@ -109,13 +109,20 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     env.setdefault("PYTHONUNBUFFERED", "1")
     started = time.monotonic()
     from ..browser.actions import current_settings
-    from .shell_sandbox import sandboxed
+    from .shell_sandbox import NO_SANDBOX_STRICT, refuses_without_sandbox, sandboxed
 
-    argv, _sandbox = sandboxed(current().shell_argv(command), current_settings())
+    settings = current_settings()
+    argv, sandbox = sandboxed(current().shell_argv(command), settings)
+    if stream is not None:
+        stream.sandbox = sandbox  # recorded in the audit log with the call
+    if refuses_without_sandbox(settings, sandbox):
+        return "ERROR " + NO_SANDBOX_STRICT
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
         env=env,
+        # Never Atlas's own input: a command could read whatever Atlas is given there.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

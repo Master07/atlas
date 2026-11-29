@@ -301,6 +301,19 @@ Each entry: what happened, the lesson, and how to apply it next time.
   still read (columns, encodings, slow trickles). Give every suite a positive and a negative control, and check
   each attack can fail.
 
+### 2.3d A read-only review guesses; a hands-on retest measures
+- **What happened:** the first review of the shell sandbox (read-only, no commands) listed 17 findings. Testing
+  them for real found 12 true and 2 false: hard links and different letter case were already refused, though the
+  review called them P1. Renaming a folder
+  above a protected place and a path with "é" in it were the real holes: the sandbox matched exact paths, and its
+  quoting turned "é" into a different path without any error. Two reviewer tools refused the hands-on brief
+  (provider filters), and one reviewer couldn't test at all inside its own sandbox, because macOS won't start a
+  sandbox inside another.
+- **Apply:** follow every read-only security review with a hands-on retest that records each command and its
+  output; keep the script, and rerun it after the fix. Protect a place and every folder above it. Never let a
+  quoting step change a path silently: test with a non-ASCII path. A reviewer that tests a sandbox can't itself be
+  inside one.
+
 ### 2.4 Test for speed on adversarial input
 - **What happened:**
   - several sanitizer regexes were quadratic: up to 6.7 s on 200 KB;

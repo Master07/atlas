@@ -26,6 +26,7 @@ class CallStream:
 
     on_line: Callable[[str, str], None] | None = None  # (stream, line): "stdout" or "stderr"
     stop: threading.Event = field(default_factory=threading.Event)
+    sandbox: str | None = None  # how shell_run sandboxed this call's command, for the audit log
 
     def line(self, stream: str, line: str) -> None:
         if self.on_line is None:

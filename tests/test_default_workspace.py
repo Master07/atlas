@@ -125,6 +125,7 @@ def test_default_workspace_is_outside_every_deny_and_protected_path(
         "USER.md",
         "MEMORY.md",
         "MEMORY.proposed.md",
+        "HEARTBEAT.md",
         "skills",
         "scope.txt",
     }
