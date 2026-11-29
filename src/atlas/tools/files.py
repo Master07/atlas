@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -77,11 +78,20 @@ def fs_read(path: str) -> str:
     risk="confirm",
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
+    from ..tasks.locks import PathBusy, writing
+
     f = _p(path)
-    if f.exists() and not overwrite:
-        return f"ERROR {f} already exists; pass overwrite=true to replace it"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(content, encoding="utf-8")
+    try:
+        with writing(f):
+            if f.exists() and not overwrite:
+                return f"ERROR {f} already exists; pass overwrite=true to replace it"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            # Written beside the file and moved into place, so a reader never sees half of it.
+            tmp = f.with_name(f".{f.name}.atlas-writing")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, f)
+    except PathBusy as exc:
+        return f"ERROR {exc}"
     return f"wrote {len(content)} chars to {f}"
 
 
@@ -112,11 +122,17 @@ def fs_mkdir(path: str) -> str:
     risk="confirm",
 )
 def fs_move(src: str, dst: str) -> str:
+    from ..tasks.locks import PathBusy, writing
+
     s, d = _p(src), _p(dst)
-    if not s.exists():
-        return f"ERROR no such path: {s}"
-    d.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(s), str(d))
+    try:
+        with writing(s, d):
+            if not s.exists():
+                return f"ERROR no such path: {s}"
+            d.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(s), str(d))
+    except PathBusy as exc:
+        return f"ERROR {exc}"
     return f"moved {s} -> {d}"
 
 
@@ -151,7 +167,13 @@ def fs_search(pattern: str, root: str = ".") -> str:
     risk="confirm",
 )
 def fs_delete(path: str) -> str:
+    from ..tasks.locks import PathBusy, writing
+
     p = _p(path)
-    if not p.exists():
-        return f"ERROR no such path: {p}"
-    return platform.current().trash(p)
+    try:
+        with writing(p):
+            if not p.exists():
+                return f"ERROR no such path: {p}"
+            return platform.current().trash(p)
+    except PathBusy as exc:
+        return f"ERROR {exc}"

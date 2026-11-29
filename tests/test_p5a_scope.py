@@ -1,0 +1,120 @@
+"""P5a section 3: a task writes freely only in its own folders; everywhere else asks. Path locks."""
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from atlas.config import Settings
+from atlas.safety.policy import decide
+from atlas.tasks.locks import PathBusy, held, writing
+from atlas.tasks.scope import folders_for, task_settings
+from atlas.tasks.store import TaskStore
+from atlas.tools import get_tool
+from atlas.tools.paths import workspace_args
+
+
+@pytest.fixture
+def world(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "notes").mkdir(parents=True)
+    (ws / "shared").mkdir()
+    settings = Settings(workspace=ws, state_dir=tmp_path / "state")
+    store = TaskStore(settings)
+    task = store.start(store.propose("T", "g", folders=["shared"]).id)
+    own = settings.tasks_dir / task.id
+    return settings, task_settings(settings, folders_for(settings, task)), own, ws
+
+
+def verdict(settings, name, args, home):
+    return decide(get_tool(name), workspace_args(name, args, home), settings)[0]
+
+
+def test_writes_inside_the_task_folders_run_without_asking(world):
+    base, ts, own, ws = world
+    assert verdict(ts, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"
+    assert verdict(ts, "fs_write", {"path": str(ws / "shared" / "a.txt"), "content": "x"}, own) == "allow"
+    assert verdict(ts, "fs_mkdir", {"path": "sub"}, own) == "allow"
+    # The same write from a normal chat still asks, as before.
+    assert verdict(base, "fs_write", {"path": str(own / "r.md"), "content": "x"}, ws) == "ask"
+
+
+@pytest.mark.parametrize("name, args", [
+    ("fs_write", {"path": "../../notes/n.md", "content": "x"}),
+    ("fs_write", {"path": "{ws}/notes/n.md", "content": "x"}),
+    ("fs_move", {"src": "report.md", "dst": "{ws}/notes/report.md"}),
+    ("fs_delete", {"path": "{ws}/notes"}),
+    ("fs_mkdir", {"path": "{ws}/new"}),
+    ("shell_run", {"command": "echo x > {ws}/notes/n.md"}),
+    ("shell_run", {"command": "cd .. && cd .. && echo x > notes/n.md"}),
+    ("shell_run", {"command": "cp report.md {ws}/notes/"}),
+])
+def test_writes_anywhere_else_ask(world, name, args):
+    base, ts, own, ws = world
+    filled = {k: v.replace("{ws}", str(ws)) if isinstance(v, str) else v for k, v in args.items()}
+    assert verdict(ts, name, filled, own) in ("ask", "deny")
+    assert verdict(ts, name, filled, own) != "allow"
+
+
+def test_the_deny_list_and_protected_files_still_win_inside_a_task(world):
+    base, ts, own, ws = world
+    assert verdict(ts, "fs_write", {"path": str(ws / "MEMORY.md"), "content": "x"}, own) == "deny"
+    ts2 = task_settings(base.model_copy(update={"policy": base.policy.model_copy(
+        update={"deny_paths": [own / "secret"]})}), [str(own)])
+    assert verdict(ts2, "fs_write", {"path": "secret/x", "content": "x"}, own) == "deny"
+
+
+def test_reads_follow_the_normal_rules(world):
+    base, ts, own, ws = world
+    assert verdict(ts, "fs_read", {"path": str(ws / "notes")}, own) == verdict(base, "fs_read", {"path": str(ws / "notes")}, ws)
+
+
+def test_two_writers_of_one_file_take_turns(tmp_path):
+    target = tmp_path / "same.txt"
+    order = []
+
+    def slow():
+        with writing(target):
+            order.append("a-start")
+            time.sleep(0.3)
+            order.append("a-end")
+
+    t = threading.Thread(target=slow)
+    t.start()
+    time.sleep(0.05)
+    with writing(target):
+        order.append("b")
+    t.join()
+    assert order == ["a-start", "a-end", "b"] and held() == []
+
+
+def test_a_writer_that_waits_too_long_gets_a_plain_error(tmp_path):
+    target = tmp_path / "busy.txt"
+    with writing(target):
+        result = []
+        t = threading.Thread(target=lambda: result.append(_try(target)))
+        t.start()
+        t.join()
+    assert "being written by another task" in result[0]
+
+
+def _try(target):
+    try:
+        with writing(target, wait=0.1):
+            return "got it"
+    except PathBusy as exc:
+        return str(exc)
+
+
+def test_fs_write_never_leaves_a_half_written_file(world):
+    from atlas.tools.files import fs_write
+
+    base, ts, own, ws = world
+    big = "x" * 2_000_000
+    threads = [threading.Thread(target=fs_write, args=(str(own / "f.txt"), big, True)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (own / "f.txt").read_text() == big and not list(own.glob(".*atlas-writing"))
