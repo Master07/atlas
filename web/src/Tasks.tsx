@@ -56,7 +56,7 @@ export function Tasks({ tick }: { tick: number }) {
         {t.state === 'waiting' && <p><a href="#approvals">Answer it in Waiting for you</a></p>}
         <div class="task-actions">
           {t.session_id && <a href={'#chat/' + t.session_id}>Open conversation</a>}
-          <button onClick={() => act(api.stopTask(t.id))}>Stop</button>
+          <StopButton id={t.id} act={act} />
         </div>
       </article>)}
     </section>
@@ -78,6 +78,14 @@ export function Tasks({ tick }: { tick: number }) {
       </article>)}
     </section>
   </div>;
+}
+
+function StopButton({ id, act }: { id: string; act: (w: Promise<unknown>) => Promise<unknown> }) {
+  // A model reply already being written can't be cut off, so a stop can take a few seconds to land.
+  const [stopping, setStopping] = useState(false);
+  return <button disabled={stopping} onClick={() => { setStopping(true); void act(api.stopTask(id)); }}>
+    {stopping ? 'Stopping…' : 'Stop'}
+  </button>;
 }
 
 function TaskHeading({ task: t }: { task: Task }) {

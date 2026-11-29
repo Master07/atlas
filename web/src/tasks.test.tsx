@@ -56,6 +56,7 @@ test('a running task shows progress and Stop; a finished one its report; refusal
   expect(r.getByText('Answer it in Waiting for you')).toBeTruthy();
   expect(r.container.querySelector('strong')?.textContent).toBe('October');
   fireEvent.click(r.getByText('Stop'));
+  expect(r.getByText('Stopping…')).toBeTruthy();
   await waitFor(() => expect(r.getByRole('alert').textContent).toBe('This task already finished'));
   expect(stop).toHaveBeenCalledWith('bbbbbbbbbbbb');
   expect(r.getByText('Resume…')).toBeTruthy();

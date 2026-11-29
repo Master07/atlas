@@ -23,10 +23,12 @@ NO_ANSWER = "No answer in time, so the task stopped"
 def _first_message(task: Task, home) -> str:
     return (
         f"Background task: {task.title}\n\nGoal: {task.goal}\n\n"
-        "You're working on this in the background while the user does other things. Write any files in your own "
-        f"folder ({home}) unless the goal says otherwise; writing anywhere else needs the user's OK, and they may "
-        "be slow to answer. Stay within the goal. When you're done, reply with a short report: what you did, what "
-        "you found or made (with file paths), and anything left for the user."
+        "You're working on this in the background while the user does other things. Your own folder already "
+        f"exists: {home}. Relative paths start there. Write any files there unless the goal says otherwise; writing "
+        "anywhere else needs the user's OK, and they may be slow to answer. Stay within the goal, and use a saved "
+        f"routine only if the goal asks for it. You have at most {task.limits['steps']} steps (tool calls), so go "
+        "straight to the work. When you're done, reply with a short report: what you did, what you found or made "
+        "(with file paths), and anything left for the user."
     )
 
 

@@ -143,12 +143,13 @@ class Agent:
         return True
 
     def _finish_stopped(self) -> str:
-        """End a run the user stopped. The history stays valid: every tool call has a result."""
-        self.messages.append({"role": "assistant", "content": STOPPED_REPLY})
+        """End a run the user (or a task's limit) stopped. The history stays valid: every tool call has a result."""
+        reply = f"Stopped: {self.stop_reason}." if self.stop_reason else STOPPED_REPLY
+        self.messages.append({"role": "assistant", "content": reply})
         self.store.save(self.session_id, self.messages)
-        self._emit("message", role="assistant", text=STOPPED_REPLY, message_index=len(self.messages) - 1)
-        self._emit("done", reply=STOPPED_REPLY, stopped=True)
-        return STOPPED_REPLY
+        self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
+        self._emit("done", reply=reply, stopped=True)
+        return reply
 
     def _emit(self, kind: str, **data) -> None:
         try:
@@ -238,7 +239,7 @@ class Agent:
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
                     record.update(reason=self.stop_reason or "stopped by the user before it ran")
-                    result = STOPPED_BEFORE
+                    result = f"STOPPED before this ran: {self.stop_reason}." if self.stop_reason else STOPPED_BEFORE
                 else:
                     result = self._execute_guarded(name, args, call_id)
         finally:

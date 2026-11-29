@@ -130,6 +130,7 @@ def test_the_step_limit_stops_a_task_with_a_report_of_how_far_it_got(world):
     runner.close()
     task = store.get(t)
     assert task.reason == "Step limit reached (3 steps)" and task.steps == 3
+    assert task.report == "Stopped: Step limit reached (3 steps)."  # not "at your request"
 
 
 def test_the_time_limit_stops_a_long_command(world):
