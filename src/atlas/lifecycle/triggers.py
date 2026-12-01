@@ -13,13 +13,11 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 from pathlib import Path
 
 from . import suspension
 
 _lock = threading.Lock()
-_blocked: dict[str, deque] = {}
 _spend_cache: dict[str, tuple[float, float, bool]] = {}  # folder → (checked at, spend, complete)
 SPEND_TTL = 30.0
 
@@ -124,32 +122,39 @@ def note_blocked(settings, what: str) -> bool:
     from .._filelock import exclusive_lock
 
     cfg = settings.lifecycle
-    if cfg.blocked_window <= 0 or cfg.blocked_limit <= 0 or suspension.is_suspended(settings):
+    if cfg.blocked_window <= 0 or cfg.blocked_limit <= 0:
         return False
     now = time.time()
     path = _blocked_file(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
+        if suspension.is_suspended(settings):
+            return False
         try:
-            recent = [t for t in json.loads(path.read_text(encoding="utf-8")) if isinstance(t, (int, float))]
+            recent = [t for t in json.loads(path.read_text(encoding="utf-8"))
+                      if isinstance(t, (int, float)) and not isinstance(t, bool)]
         except (OSError, ValueError):
             recent = []
         recent = [t for t in recent if now - t <= cfg.blocked_window] + [now]
         fire = len(recent) >= cfg.blocked_limit
         path.write_text(json.dumps([] if fire else recent), encoding="utf-8")
-    if fire:
-        minutes = cfg.blocked_window / 60
-        suspension.suspend(settings, f"{cfg.blocked_limit} actions were blocked within {minutes:g} minutes; "
-                                     "something may be steering Atlas", by="trigger", trigger="blocked")
+        if fire:  # inside the lock: a refusal at the same moment elsewhere sees the suspension, not a fresh count
+            minutes = cfg.blocked_window / 60
+            suspension.suspend(settings, f"{cfg.blocked_limit} actions were blocked within {minutes:g} minutes; "
+                                         "something may be steering Atlas", by="trigger", trigger="blocked")
     return fire
 
 
 def reset(settings) -> None:
-    with _lock:
-        _blocked.pop(_folder(settings), None)
+    from .._filelock import exclusive_lock
+
+    path = _blocked_file(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The same lock as note_blocked: a count being written in another process can't come back after a resume.
+    with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
         _spend_cache.pop(_folder(settings), None)
         try:
-            _blocked_file(settings).unlink()
+            path.unlink()
         except OSError:
             pass
 

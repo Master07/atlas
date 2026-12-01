@@ -103,10 +103,14 @@ class TaskRunner:
             self.stop(task_id, f"You declined {cfg.task_denial_limit} of its requests within "
                                f"{cfg.task_denial_window / 60:g} minutes")
 
-    def _stop_queued(self) -> None:
-        """A suspension stops queued tasks too; the user resumes each one after resuming Atlas."""
+    def _stop_queued(self, before: float | None = None) -> None:
+        """A suspension stops queued tasks too; the user resumes each one after resuming Atlas. With `before`, only
+        tasks queued before then (a quick suspend-and-resume elsewhere doesn't stop tasks started since)."""
         with self.store._lock:
             for task in self.store.list():
+                queued_at = (task.extra or {}).get("queued_at", task.created)
+                if before is not None and queued_at >= before:
+                    continue
                 if task.state == "queued" and task.id not in self._threads:
                     self._publish(self.store.update(task.id, state="stopped", reason=SUSPENDED, ended=time.time()))
 
