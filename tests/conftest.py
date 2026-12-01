@@ -46,3 +46,25 @@ def _fresh_registered_secrets():
     reset_known_secrets()
     yield
     reset_known_secrets()
+
+
+@pytest.fixture
+def fastest():
+    """Time `fn(*args)` up to `tries` times and return the fastest run, in seconds.
+
+    Speed checks guard against blow-ups (the bugs they were written for took seconds, not milliseconds). On a busy
+    machine one run can be slow by chance; a real blow-up is slow every time. Stops early once a run is under
+    `under`, when given. See Build_Learnings.md 3.6."""
+    import time
+
+    def run(fn, *args, tries: int = 3, under: float | None = None) -> float:
+        best = float("inf")
+        for _ in range(tries):
+            started = time.perf_counter()
+            fn(*args)
+            best = min(best, time.perf_counter() - started)
+            if under is not None and best < under:
+                break
+        return best
+
+    return run

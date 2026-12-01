@@ -416,6 +416,10 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** check `uptime` before trusting any timing failure. Re-run timing failures alone, and on a quiet
   machine, before calling one a regression. Record the load next to the result. Better still, schedule heavy jobs
   from different projects so they don't overlap.
+- **Then (December):** even at a load average near 5, three speed checks failed once each in a week of gate runs
+  (a ratio of 3.5x, and 0.201 s against 0.2 s). Each check now keeps the fastest of up to three runs (the
+  `fastest` fixture in `tests/conftest.py`, or three fresh processes). A blow-up is slow every time, so it still
+  fails; one unlucky run doesn't. Write new speed checks the same way.
 
 ### 3.7 A sandbox written where it can't run is untested
 - **What happened:** the builder wrote the macOS `sandbox-exec` profile in a sandbox where `sandbox-exec` itself

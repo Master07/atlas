@@ -571,17 +571,14 @@ def test_a1_full_auto_allowlist_does_not_auto_allow_repro(monkeypatch) -> None:
         ("powershell -c " + '"' * 20) * 150,
     ],
 )
-def test_a1_long_quote_heavy_command_stays_fast(command: str) -> None:
+def test_a1_long_quote_heavy_command_stays_fast(command: str, fastest) -> None:
     """The splitter and segment rules are linear. Times only the danger match:
     the rest of decide() (path tokens) has its own known cost on long commands,
     recorded as a follow-up. Before A1 this step took up to ~160 ms here."""
-    import time
-
     from atlas.platform import current
 
-    t0 = time.perf_counter()
-    current().dangerous_shell_match(command)
-    assert time.perf_counter() - t0 < 0.05, len(command)
+    elapsed = fastest(current().dangerous_shell_match, command, under=0.05)
+    assert elapsed < 0.05, (len(command), elapsed)
 
 
 @pytest.mark.parametrize(
