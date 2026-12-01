@@ -136,6 +136,8 @@ class Agent:
         stop = self.stop_event
         if stop is None:
             return self.client.chat(messages, specs)
+        if stop.is_set():
+            return None  # stopped while the request was being built: don't start it
         done, box = threading.Event(), {}
         client, settings, session_id = self.client, self.settings, self.session_id
 
@@ -148,14 +150,21 @@ class Agent:
                 done.set()
 
         threading.Thread(target=call, name="atlas-model-call", daemon=True).start()
+        def record_late():
+            done.wait()
+            if "reply" in box:
+                record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
+                from ..lifecycle.triggers import check_budget
+                check_budget(settings, client, box["reply"])  # trigger A counts the late reply too
+
         while not done.wait(0.05):
             if stop.is_set():
-                def record_late():
-                    done.wait()
-                    if "reply" in box:
-                        record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
                 threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
                 return None
+        if stop.is_set():
+            # Stopped just as the reply (or an error) came in: the stop wins, so the run ends as stopped.
+            threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+            return None
         if "error" in box:
             raise box["error"]
         return box["reply"]

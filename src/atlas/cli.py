@@ -34,6 +34,7 @@ from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
 from atlas.providers.errors import report_unexpected, sanitize
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
+from atlas.lifecycle.suspension import Suspended
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
 def _safe_display(value):
@@ -1173,6 +1174,9 @@ def maintain_memory(
         raise typer.Exit(1)
     try:
         text = distill(client, settings, days)
+    except Suspended as exc:
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except ModelError as exc:
         console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
@@ -1333,6 +1337,9 @@ def triage(
         raise typer.Exit(1)
     try:
         result = run_triage(client, text, target, settings=settings)
+    except Suspended as exc:
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except ModelError as exc:
         console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)

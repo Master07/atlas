@@ -65,6 +65,8 @@ def build_prompt(settings: Settings, notes: str) -> list[dict]:
 
 
 def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
+    from .lifecycle.suspension import ensure_running
+    ensure_running(settings)  # no model call while suspended (L1)
     notes = recent_notes(settings.workspace, days)
     if not notes.strip():
         return None
@@ -216,6 +218,9 @@ def resolve_proposal_approval(
     memory proposal could not be applied. Every surface (CLI, Telegram)
     settles through here so none can skip the hash checks.
     """
+    from .lifecycle.suspension import is_suspended
+    if decision == "allow" and is_suspended(settings):
+        return False, "Atlas is suspended; resume it before approving changes to its memory."
     if not job_approvals.resolve(settings, approval_id, decision):
         return False, None
     record = job_approvals.get(settings, approval_id) or {}

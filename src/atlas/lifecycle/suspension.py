@@ -28,6 +28,15 @@ class SuspensionError(ValueError):
     """A plain-English reason a suspend or resume was refused."""
 
 
+class Suspended(RuntimeError):
+    """Raised by work that runs outside the agent (memory upkeep, triage) when Atlas is suspended."""
+
+
+def ensure_running(settings) -> None:
+    if is_suspended(settings):
+        raise Suspended(message(settings))
+
+
 @dataclass
 class Suspension:
     suspended: bool = False

@@ -71,6 +71,9 @@ def build_triage_prompt(report: str, target: str | None = None) -> list[dict]:
 
 
 def triage(client: LLMClient, report: str, target: str | None = None, settings=None) -> str:
+    if settings is not None:
+        from .lifecycle.suspension import ensure_running
+        ensure_running(settings)  # no model call while suspended (L1)
     response = client.chat(build_triage_prompt(report, target), [])
     if settings is not None:
         from .usage import record

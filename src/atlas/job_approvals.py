@@ -170,7 +170,12 @@ def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0
                     if record.get("id") == approval_id and record.get("status") == PENDING:
                         record["status"] = "withdrawn"
             _mutate(settings, withdraw)
-            return "withdrawn"
+            if status(settings, approval_id) == "withdrawn":
+                _emit(settings, "approval_resolved", {"id": approval_id, "decision": "withdrawn"})
+                return "withdrawn"
+            current = status(settings, approval_id)  # answered at the same moment: the answer stands
+            if current in {"allow", "deny"}:
+                return current
         time.sleep(min(poll, 1.0))
 
     def expire(records: list[dict]) -> None:

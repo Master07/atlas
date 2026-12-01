@@ -135,3 +135,105 @@ def test_resetting_the_blocked_count_waits_for_a_writer(settings, monkeypatch):
     triggers.reset(settings)
     assert sum(1 for p in seen if p.endswith(".lifecycle-blocked.lock")) == 2
     assert not triggers._blocked_file(settings).exists()
+
+
+def test_memory_upkeep_and_triage_make_no_model_call_while_suspended(settings):
+    from atlas.memory_maintenance import distill
+    from atlas.triage import triage
+
+    class Counter:
+        calls = 0
+
+        def chat(self, messages, tools):
+            Counter.calls += 1
+            return LLMResponse(text="x")
+
+    (settings.workspace / "memory").mkdir()
+    (settings.workspace / "memory" / time.strftime("%Y-%m-%d.md")).write_text("a note")
+    sus.suspend(settings, "quiet", by="cockpit")
+    with pytest.raises(sus.Suspended):
+        distill(Counter(), settings)
+    with pytest.raises(sus.Suspended):
+        triage(Counter(), "report", settings=settings)
+    assert Counter.calls == 0
+
+
+def test_a_memory_change_cant_be_approved_while_suspended(settings):
+    from atlas import job_approvals
+    from atlas.memory_maintenance import resolve_proposal_approval
+
+    approval_id = job_approvals.request(settings, "memory", {}, "a proposal", 60)
+    sus.suspend(settings, "quiet", by="cockpit")
+    resolved, refusal = resolve_proposal_approval(settings, approval_id, "allow")
+    assert not resolved and "suspended" in refusal and job_approvals.status(settings, approval_id) == "pending"
+
+
+def test_a_job_suspended_while_it_runs_logs_and_sends_nothing(settings, monkeypatch):
+    import atlas.scheduler as scheduler
+    from atlas.agent.runner import AgentRunner
+
+    sent = []
+    monkeypatch.setattr(scheduler, "deliver", lambda s, text: sent.append(text))
+
+    class SuspendsMidRun(Sleeper):
+        def chat(self, messages, tools):
+            sus.suspend(settings, "mid-job", by="terminal")
+            return LLMResponse(text="job done")
+
+    runner = AgentRunner(Agent(SuspendsMidRun([]), settings, SessionStore(settings.db_path), all_tools(),
+                               echo=lambda _: None, confirm_fn=lambda _q: True, interactive=False, surface="job"))
+    scheduler.run_job(runner, settings, "nightly", instruction="tidy")
+    assert sent == [] and not (settings.state_dir / "jobs.log").exists()
+
+
+def test_a_jobs_approval_is_withdrawn_after_a_quick_suspend_and_resume(settings, monkeypatch):
+    import atlas.scheduler as scheduler
+    from atlas import job_approvals
+    from atlas.approvals import Confirmation
+
+    monkeypatch.setattr(scheduler, "deliver", lambda s, text: None)
+    out = []
+    t = threading.Thread(target=lambda: out.append(scheduler.job_confirm(
+        settings, Confirmation(tool="fs_write", question="Write?", args={"path": "x"}))))
+    t.start()
+    assert until(lambda: job_approvals.list_pending(settings))
+    sus.suspend(settings, "blink", by="terminal")
+    sus.resume(settings, "over", by="cockpit")
+    t.join(5)
+    assert out == [False] and job_approvals.list_pending(settings) == []
+
+
+def test_telegram_handles_updates_side_by_side(settings, monkeypatch):
+    from types import SimpleNamespace
+
+    import atlas.interfaces.telegram as telegram
+    from atlas.config import TelegramConfig
+
+    s = settings.model_copy(update={"telegram": TelegramConfig(enabled=True, allow_users=[111])})
+    monkeypatch.setattr(telegram, "get_secret", lambda *a, **k: "dummy")
+    monkeypatch.setattr(telegram, "_build_agent", lambda settings: SimpleNamespace(new_session=lambda: None))
+    app = telegram.build_application(s)
+    assert app.update_processor.max_concurrent_updates > 1
+
+
+def test_a_stop_before_the_request_starts_makes_no_model_call(settings):
+    model = Sleeper([])
+    a = agent(settings, model)
+    a.stop_event = threading.Event()
+    a.stop_event.set()
+    assert a._chat([{"role": "user", "content": "hi"}], []) is None and model.chats == 0
+
+
+def test_a_stop_wins_over_an_error_that_arrives_at_the_same_moment(settings):
+    from atlas.providers.errors import ModelError
+
+    a = agent(settings, Sleeper([]))
+    a.stop_event = threading.Event()
+
+    class Fails:
+        def chat(self, messages, tools):
+            a.stop_event.set()
+            raise ModelError("provider_error", "The provider failed.")
+
+    a.client = Fails()
+    assert a._chat([{"role": "user", "content": "hi"}], []) is None
