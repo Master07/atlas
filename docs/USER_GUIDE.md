@@ -157,6 +157,24 @@ your **Start**, with limits you can change first (time, steps, spending cap, ext
 in its own folder (`workspace/tasks/<id>/`); anywhere else it asks, and its requests show in **Waiting for you**
 with the task's name. Its last reply is its report. Full guide: `docs/tasks/TASKS.md`.
 
+### Suspending Atlas
+One switch stops everything Atlas is doing: **Suspend Atlas** at the bottom of the cockpit's menu,
+`atlas suspend --reason "…"` in a terminal, or `/suspend <reason>` on Telegram. Running commands end at once, waiting
+requests are withdrawn, background tasks stop, and scheduled jobs don't run. Nothing is deleted, and you can still
+read everything in the cockpit.
+
+Resuming needs you at this computer, with a reason: the banner's **Resume Atlas** in the cockpit, or
+`atlas resume --reason "…"`. It can't be resumed from Telegram, or by anything Atlas reads. `atlas status` shows
+which it is, and this month's spend.
+
+Atlas also suspends itself when:
+- **this month's estimated spend reaches the budget** (`[lifecycle] monthly_budget_usd`, $20 by default; a warning
+  shows at 80%). After you resume, it carries on until the spend grows by another quarter of the budget;
+- **5 actions are blocked within 10 minutes** by the policy or the shell sandbox, which suggests something is
+  steering it.
+
+A background task also stops on its own if you press **Don't allow** 5 times within 10 minutes for it.
+
 ---
 
 ## 4. Safety model

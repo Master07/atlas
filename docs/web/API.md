@@ -126,6 +126,17 @@ task. Events: `task` (the task record, on every change) and `task_finished` (`{i
 without a session ID. Approvals from a task carry `task_id` and `task_title`, and their `expires_at` uses the task's
 wait (24 hours by default).
 
+## Suspend (lifecycle L1)
+
+| Route | What it does |
+|---|---|
+| `GET /api/lifecycle` | `{suspended, since, reason, by, trigger, history, budget:{budget_usd, spend_usd, complete, warn, reached}}` |
+| `POST /api/lifecycle/suspend` | `{reason}`: suspend Atlas; everything running stops |
+| `POST /api/lifecycle/resume` | `{reason}`: resume; 400 without a reason |
+
+While suspended, `POST /api/sessions/{sid}/run`, `POST /api/tasks/{id}/start` and `/resume` answer 423 with the plain
+message; reading stays open. A `lifecycle` event (no session ID) carries the new state.
+
 ## Event stream
 
 SSE frames: `id: <integer>`, `event: <kind>`, `data: <JSON envelope>`, blank line.

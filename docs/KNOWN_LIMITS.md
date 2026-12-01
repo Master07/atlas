@@ -132,6 +132,19 @@ Last updated 2026-11-29.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
 - **No phone or Telegram control yet:** P5b and P5c.
 
+## Suspend (lifecycle L1)
+- **A model reply already being written can't be cut off.** A suspension stops the next step at once, and a running
+  command within 2 seconds, but a model call in progress finishes first (and its reply is dropped).
+- **Another process notices within about half a second.** `atlas suspend` in a terminal is seen by a running cockpit,
+  Telegram bot or scheduler through a watcher that checks the record twice a second.
+- **The budget is an estimate** from token counts and the price table; models with no price aren't counted.
+- **Shell sandbox refusals are recognised by their message** ("Operation not permitted"), so a program that prints
+  that for another reason counts as blocked too.
+- **Scheduled-job approvals waiting in the job queue** aren't withdrawn by a suspension; the job stops when it
+  carries on.
+- **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
+  tokens too.
+
 ## Shell sandbox (`policy.shell_sandbox`)
 - **Standard mode leaves your other credential folders to the approval policy.** `~/.ssh`, `~/.aws`, `gh`'s login
   and the keychains are refused by the system only in **strict** mode, because macOS's sandbox can't make an

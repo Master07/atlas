@@ -49,6 +49,10 @@ cost: the task carries on, and its row says the estimate is incomplete. Local mo
   leave `atlas web` running. After a restart, tasks that were working show "Stopped by restart" and can be resumed; tasks you started that
   were still queued start by themselves.
 
+## When Atlas is suspended
+Suspending Atlas stops every running, waiting and queued task ("Atlas was suspended"), and nothing starts until you
+resume Atlas. Then resume each task yourself.
+
 ## Settings (`config.toml`)
 ```toml
 [tasks]

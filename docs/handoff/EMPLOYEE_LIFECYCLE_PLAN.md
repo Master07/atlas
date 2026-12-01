@@ -47,6 +47,7 @@ What's missing is the employee as a thing with a start, an owner, an end date an
 ---
 
 ## L1. Suspend
+*Built (brief: `L1_SUSPEND_PROMPT.md`), for one Atlas; the firm-wide switch comes with P6.*
 - **One switch per employee, and one for the whole firm.** Suspending:
   - stops running tasks and commands;
   - cancels scheduled jobs and withdraws pending approvals;
