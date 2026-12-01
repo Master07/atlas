@@ -134,3 +134,34 @@ def test_voice_records_transcribes_and_speaks_nothing_while_suspended(settings, 
     sus.suspend(settings, "quiet please", by="cockpit")
     voice.run_voice(settings)
     assert calls == []
+
+
+def test_a_scheduled_jobs_waiting_approval_is_withdrawn_on_suspension(settings):
+    import threading as _t
+    import time as _time
+
+    from atlas import job_approvals
+
+    approval_id = job_approvals.request(settings, "fs_write", {"path": "x"}, "asks", 60)
+    out = []
+    t = _t.Thread(target=lambda: out.append(job_approvals.wait(
+        settings, approval_id, 60, poll=0.05, cancelled=lambda: sus.is_suspended(settings))))
+    t.start()
+    _time.sleep(0.2)
+    sus.suspend(settings, "stop the job", by="cockpit")
+    t.join(3)
+    assert out == ["withdrawn"] and job_approvals.status(settings, approval_id) == "withdrawn"
+
+
+def test_telegram_handles_suspend_while_a_message_is_still_running(settings, monkeypatch):
+    from types import SimpleNamespace
+
+    import atlas.interfaces.telegram as telegram
+    from atlas.config import TelegramConfig
+
+    s = settings.model_copy(update={"telegram": TelegramConfig(enabled=True, allow_users=[111])})
+    monkeypatch.setattr(telegram, "get_secret", lambda *a, **k: "dummy")
+    monkeypatch.setattr(telegram, "_build_agent", lambda settings: SimpleNamespace(new_session=lambda: None))
+    app = telegram.build_application(s)
+    messages = [h for group in app.handlers.values() for h in group if type(h).__name__ == "MessageHandler"]
+    assert messages and all(h.block is False for h in messages)

@@ -343,8 +343,10 @@ def build_application(settings: Settings):
             )
 
         def confirm(conf) -> bool:
+            # The run's own stop signal: a suspension (L1) withdraws this request at once.
             return broker.decide(
-                "telegram", conf, notify=notify, requester=str(chat_id)
+                "telegram", conf, notify=notify, requester=str(chat_id),
+                stop=getattr(runner.agent, "stop_event", None),
             )
 
         # An exact trigger phrase runs its skill directly, without asking
@@ -425,6 +427,9 @@ def build_application(settings: Settings):
         MessageHandler(
             filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
             on_message,
+            # Don't hold up other updates while Atlas works: /suspend and the approval buttons must get through
+            # during a long run (a second message meanwhile gets "busy").
+            block=False,
         )
     )
     app.add_error_handler(on_error)
