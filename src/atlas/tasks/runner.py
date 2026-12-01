@@ -63,8 +63,10 @@ class TaskRunner:
 
     # --- control ----------------------------------------------------------------------------------------------
     def start(self) -> None:
+        from ..lifecycle.suspension import when_suspended
         for task in self.store.recover_after_restart():
             self._publish(task)
+        when_suspended(self.settings, self._stop_queued)
         self._dispatcher = threading.Thread(target=self._dispatch, name="atlas-tasks", daemon=True)
         self._dispatcher.start()
 
@@ -84,6 +86,13 @@ class TaskRunner:
                 task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
                 self._publish(task)
         return self.store.get(task_id)
+
+    def _stop_queued(self) -> None:
+        """A suspension stops queued tasks too; the user resumes each one after resuming Atlas."""
+        with self.store._lock:
+            for task in self.store.list():
+                if task.state == "queued" and task.id not in self._threads:
+                    self._publish(self.store.update(task.id, state="stopped", reason=SUSPENDED, ended=time.time()))
 
     def running(self) -> set[str]:
         with self._slots:
@@ -105,7 +114,8 @@ class TaskRunner:
     def _start_queued(self) -> None:
         from ..lifecycle.suspension import is_suspended
         if is_suspended(self.settings):
-            return  # nothing starts while Atlas is suspended (L1); queued tasks wait for the resume
+            self._stop_queued()  # nothing starts while Atlas is suspended (L1)
+            return
         queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
         for task in sorted(queued, key=lambda t: (t.started or t.created)):
             with self._slots:

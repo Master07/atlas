@@ -773,10 +773,24 @@ class Agent:
                     return True
         return False
 
+    def _working(self):
+        """While a run works: a stop signal of its own if nobody gave it one (the terminal, Telegram, jobs), and
+        registered so a suspension (L1), from this process or another, can stop it."""
+        from ..lifecycle.suspension import running
+        if self.stop_event is None or getattr(self, "_own_stop", False):
+            self.stop_event = threading.Event()
+            self._own_stop = True
+            self.stop_reason = None
+        return running(self)
+
     def run(self, user_text: str) -> str:
         refused = self._refuse_suspended_run(user_text)
         if refused is not None:
             return refused
+        with self._working():
+            return self._run(user_text)
+
+    def _run(self, user_text: str) -> str:
         if self.session_id is None:
             self.new_session()
 
@@ -802,6 +816,10 @@ class Agent:
         refused = self._refuse_suspended_run(user_text)
         if refused is not None:
             return refused
+        with self._working():
+            return self._run_triggered_skill(user_text, skill_name, inputs)
+
+    def _run_triggered_skill(self, user_text: str, skill_name: str, inputs: dict | None = None) -> str:
         if self.session_id is None:
             self.new_session()
 

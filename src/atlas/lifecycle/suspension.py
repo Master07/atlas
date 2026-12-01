@@ -132,6 +132,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
                                                              reason=reason)])[-HISTORY_MAX:])
         _write(settings, record)
     _audit(settings, "suspended", by, trigger)
+    stop_running(settings, record)  # this process at once; other processes through their watchers
     for callback in list(_listeners):
         try:
             callback(record)
@@ -167,3 +168,86 @@ def _lock_file(settings):
 
     Path(settings.state_dir).mkdir(parents=True, exist_ok=True)
     return exclusive_lock(Path(settings.state_dir) / ".suspension.lock")
+
+
+# --- Stopping what's running (L1 section 3) ----------------------------------------------------------------------
+# Agents register while they run. A watcher thread per state folder notices a suspension, whichever process made it
+# (`atlas suspend` in a terminal while the cockpit runs), and stops every running agent of that folder: the same
+# Stop as the user's, so a running command ends at once and a waiting approval is withdrawn.
+import weakref  # noqa: E402
+
+_running: "weakref.WeakSet" = weakref.WeakSet()
+_watchers: dict[str, threading.Thread] = {}
+_extra: dict[str, list] = {}
+WATCH_INTERVAL = 0.5
+
+
+def stop_running(settings, record: Suspension | None = None) -> int:
+    """Stop every running agent of this state folder now. Returns how many were stopped."""
+    reason = message(settings)
+    folder = str(Path(settings.state_dir).resolve())
+    stopped = 0
+    for agent in list(_running):
+        try:
+            if str(Path(agent.settings.state_dir).resolve()) != folder or agent.stop_event is None:
+                continue
+            agent.stop_reason = reason
+            agent.stop_event.set()
+            stopped += 1
+        except Exception:  # noqa: BLE001 - one odd agent must not keep the others running
+            continue
+    for callback in list(_extra.get(folder, [])):
+        try:
+            callback()
+        except Exception:  # noqa: BLE001
+            pass
+    return stopped
+
+
+def when_suspended(settings, callback) -> None:
+    """Also call `callback()` when this state folder is suspended (the task queue, for one)."""
+    _extra.setdefault(str(Path(settings.state_dir).resolve()), []).append(callback)
+    watch(settings)
+
+
+def watch(settings) -> None:
+    """Start (once per state folder) the thread that stops running work when Atlas is suspended."""
+    folder = str(Path(settings.state_dir).resolve())
+    with _lock:
+        if folder in _watchers and _watchers[folder].is_alive():
+            return
+        thread = threading.Thread(target=_watch_loop, args=(settings,), name="atlas-suspension-watch", daemon=True)
+        _watchers[folder] = thread
+    thread.start()
+
+
+def _watch_loop(settings) -> None:
+    was = is_suspended(settings)
+    if was:
+        stop_running(settings)
+    while True:
+        time.sleep(WATCH_INTERVAL)
+        try:
+            now = is_suspended(settings)
+        except Exception:  # noqa: BLE001
+            continue
+        if now and not was:
+            stop_running(settings)
+        was = now
+
+
+class running:
+    """`with running(agent):` while an agent works, so a suspension can stop it."""
+
+    def __init__(self, agent) -> None:
+        self.agent = agent
+
+    def __enter__(self):
+        _running.add(self.agent)
+        watch(self.agent.settings)
+        if is_suspended(self.agent.settings):
+            stop_running(self.agent.settings)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        _running.discard(self.agent)

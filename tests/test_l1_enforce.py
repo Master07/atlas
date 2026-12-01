@@ -105,4 +105,5 @@ def test_a_background_task_is_refused_while_suspended(settings):
     runner.start()
     time.sleep(0.5)
     runner.close()
-    assert model.chats == 0 and store.get(t).state == "queued"  # the queue doesn't start tasks while suspended
+    assert model.chats == 0  # the queue doesn't start tasks while suspended
+    assert store.get(t).state == "stopped" and store.get(t).reason == "Atlas was suspended"
