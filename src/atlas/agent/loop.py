@@ -129,6 +129,37 @@ class Agent:
         self._proposal_override: Skill | None = None
         self._audit_stack = []
 
+    def _chat(self, messages, specs):
+        """One model call. With a stop signal, it runs in a helper thread so Stop (or a suspension) ends the run at
+        once instead of waiting for the reply; then this returns None, and the abandoned reply is only recorded for
+        cost when it arrives."""
+        stop = self.stop_event
+        if stop is None:
+            return self.client.chat(messages, specs)
+        done, box = threading.Event(), {}
+        client, settings, session_id = self.client, self.settings, self.session_id
+
+        def call():
+            try:
+                box["reply"] = client.chat(messages, specs)
+            except BaseException as exc:  # noqa: BLE001 - handed back to the caller below
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=call, name="atlas-model-call", daemon=True).start()
+        while not done.wait(0.05):
+            if stop.is_set():
+                def record_late():
+                    done.wait()
+                    if "reply" in box:
+                        record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
+                threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+                return None
+        if "error" in box:
+            raise box["error"]
+        return box["reply"]
+
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
@@ -868,12 +899,15 @@ class Agent:
                 if self._stopped() or self._guard_stops("model"):
                     return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
-                response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                response = self._chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                if response is None:
+                    # Stopped (or suspended) while the model was still answering: the run ends now; the late reply
+                    # is dropped when it arrives (its cost is still recorded), and no tool runs.
+                    return self._finish_stopped()
                 record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
                 from ..lifecycle.triggers import check_budget
                 check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
                 if self._stopped():
-                    # A model call can't be interrupted; its reply is dropped, and no tool runs.
                     return self._finish_stopped()
 
                 if response.tool_calls:

@@ -149,3 +149,24 @@ def _alive(pid):
         return True
     except ProcessLookupError:
         return False
+
+
+def test_stop_doesnt_wait_for_a_slow_model_reply(settings):
+    gate = threading.Event()
+
+    class Slow(Sleeper):
+        def chat(self, messages, tools):
+            gate.wait(30)
+            return LLMResponse(text="late answer", tool_calls=[])
+
+    a = agent(settings, Slow([]))
+    done = threading.Event()
+    threading.Thread(target=lambda: (a.run("think hard"), done.set()), daemon=True).start()
+    time.sleep(0.3)
+    began = time.monotonic()
+    sus.suspend(settings, "now", by="cockpit")
+    assert done.wait(2) and time.monotonic() - began < 2
+    assert a.messages[-1]["content"].startswith("Stopped: Atlas is suspended")
+    gate.set()  # the late reply arrives afterwards and changes nothing
+    time.sleep(0.2)
+    assert a.messages[-1]["content"].startswith("Stopped: Atlas is suspended")
