@@ -153,3 +153,42 @@ def test_auto_approval_never_lets_a_task_write_outside_its_folders(world, auto):
     ]:
         assert verdict(scoped, name, args, own) != "allow", (name, args)
     assert verdict(scoped, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"  # its own folder
+
+
+def test_the_users_own_auto_folders_dont_widen_a_task(world):
+    base, ts, own, ws = world
+    base.policy.paths = {str(ws): "auto", str(ws / "notes"): "auto", str(ws / "private"): "deny"}
+    scoped = task_settings(base, folders_for(base, TaskStore(base).list()[0]))
+    assert verdict(base, "fs_write", {"path": f"{ws}/notes/x.txt", "content": "x"}, ws) == "allow"  # a chat: auto
+    assert verdict(scoped, "fs_write", {"path": f"{ws}/notes/x.txt", "content": "x"}, own) == "ask"
+    assert verdict(scoped, "fs_write", {"path": f"{ws}/private/x.txt", "content": "x"}, own) == "deny"
+    assert verdict(scoped, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"
+
+
+def test_a_planted_link_at_the_old_temporary_name_isnt_followed(world):
+    from atlas.tools.files import fs_write
+
+    base, ts, own, ws = world
+    victim = ws / "notes" / "victim.txt"
+    victim.write_text("keep me")
+    (own / ".report.md.atlas-writing").symlink_to(victim)
+    fs_write(str(own / "report.md"), "new content", True)
+    assert victim.read_text() == "keep me" and (own / "report.md").read_text() == "new content"
+
+
+def test_moving_into_a_folder_locks_the_file_actually_written(world, monkeypatch):
+    import atlas.tasks.locks as locks
+    from atlas.tools.files import fs_move
+
+    base, ts, own, ws = world
+    (own / "a.txt").write_text("x")
+    seen = []
+    real = locks.writing
+
+    def spy(*paths, **kw):
+        seen.extend(str(p) for p in paths)
+        return real(*paths, **kw)
+
+    monkeypatch.setattr(locks, "writing", spy)
+    fs_move(str(own / "a.txt"), str(ws / "shared"))
+    assert str(ws / "shared" / "a.txt") in seen and (ws / "shared" / "a.txt").exists()

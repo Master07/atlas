@@ -13,7 +13,9 @@ from ..config import Settings
 
 
 def task_settings(settings: Settings, folders: list[str]) -> Settings:
-    paths = dict(settings.policy.paths)
+    # The user's own "auto" folder rules are for chats they watch; in a task they become "ask" (deny stays deny),
+    # so only the task's own folders are written without asking (Codex review, 2026-12-01).
+    paths = {k: ("ask" if v == "auto" else v) for k, v in settings.policy.paths.items()}
     for root in settings.allowed_roots():
         paths.setdefault(str(root), "ask")
         paths.setdefault(os.path.realpath(root), "ask")
