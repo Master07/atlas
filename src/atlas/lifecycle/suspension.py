@@ -89,7 +89,7 @@ def message(settings) -> str:
     s = status(settings)
     why = f" ({s.reason})" if s.reason else ""
     return (f"Atlas is suspended{why}. Nothing runs until you resume it in the cockpit or with "
-            "`atlas resume --reason \"…\"` in a terminal.")
+            "atlas resume --reason \"…\" in a terminal.")
 
 
 def _write(settings, record: Suspension) -> None:
@@ -144,7 +144,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
 def resume(settings, reason: str, *, by: str) -> Suspension:
     """Resume Atlas: only a person at this computer, with a reason."""
     if by not in RESUME_FROM:
-        raise SuspensionError("Atlas can only be resumed at this computer: in the cockpit, or with `atlas resume`")
+        raise SuspensionError("Atlas can only be resumed at this computer: in the cockpit, or with atlas resume in a terminal")
     if os.environ.get("ATLAS_RUNNING_COMMAND"):
         raise SuspensionError("A command Atlas runs can't resume it; a person resumes Atlas")
     reason = _clean(reason)

@@ -502,6 +502,14 @@ Each entry: what happened, the lesson, and how to apply it next time.
   tools it may use, in the tool list and the prompt alike: a description of a tool it can't call is an invitation
   to go looking for it.
 
+### 4.7 Never change the code while the gate is testing it
+- **What happened:** during L1, review fixes were committed while the full gate was running. The macOS tests had run
+  on the old code and passed; the Linux tests ran minutes later on the new code and failed. The new check after an
+  approval counted each step twice against a task's step limit. The mixed result looked like a Linux-only flake, but
+  it was a real bug in the newest code.
+- **Apply:** start the gate only on a commit, and leave that worktree alone until it finishes; work in another
+  worktree meanwhile. A pass counts only for the commit it started on.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

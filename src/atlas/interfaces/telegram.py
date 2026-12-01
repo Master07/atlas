@@ -144,7 +144,7 @@ def approval_keyboard(tool_name: str, approval_id: str = "pending", *, kind: str
 
 
 RESUME_REFUSAL = ("Atlas can't be resumed from Telegram. Resume it at your computer: in the cockpit, or with "
-                  "`atlas resume --reason \"…\"` in a terminal.")
+                  "atlas resume --reason \"…\" in a terminal.")
 
 
 def suspend_reply(settings: Settings, words: list[str]) -> str:
@@ -157,7 +157,7 @@ def suspend_reply(settings: Settings, words: list[str]) -> str:
     except SuspensionError as exc:
         return str(exc)
     return (f"Atlas is suspended: {record.reason}. Everything it was doing has stopped. "
-            "Resume it at your computer (cockpit or `atlas resume`).")
+            "Resume it at your computer (the cockpit, or atlas resume in a terminal).")
 
 
 def is_authorized(user_id: int | None, settings: Settings) -> bool:
