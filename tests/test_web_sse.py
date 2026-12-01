@@ -80,3 +80,65 @@ def test_browser_event_stream_with_cookie_and_no_origin(client):
     assert _events_status(app, [(b'cookie', cookie), same, (b'origin', b'null')]) == 403
     assert _events_status(app, [same]) == 401
     assert not app.state.bus.subscribers
+
+
+def test_server_stops_promptly_with_an_open_event_stream(tmp_path, monkeypatch):
+    """Ctrl-C must stop `atlas web` even while a browser tab holds /api/events open."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from atlas.config import Settings
+    from atlas.interfaces import web
+
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    servers = []
+    real_startup = uvicorn.Server.startup
+
+    async def startup(self, sockets=None):
+        servers.append(self)
+        await real_startup(self, sockets=sockets)
+
+    monkeypatch.setattr(uvicorn.Server, "startup", startup)
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    settings.workspace.mkdir()
+    settings.web.host = "127.0.0.1"
+    settings.web.port = 0
+    ports = []
+    thread = threading.Thread(target=web.run_web, args=(settings,),
+                              kwargs={"on_listening": ports.append}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not (servers and servers[0].started) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert servers and servers[0].started, "server did not start"
+    port = ports[0]
+
+    stream = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        stream.sendall((f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        "Authorization: Bearer test-secret\r\n\r\n").encode())
+        received = b""
+        while b": connected" not in received:
+            chunk = stream.recv(4096)
+            assert chunk, "stream closed before connecting"
+            received += chunk
+        assert b"200 OK" in received
+
+        started = time.monotonic()
+        servers[0].should_exit = True  # what the first Ctrl-C does
+        thread.join(5)
+        assert not thread.is_alive(), "server still running 5 s after being asked to stop"
+        assert time.monotonic() - started < 5
+        # The stream ended cleanly: the server closed the connection.
+        stream.settimeout(2)
+        rest = b""
+        while chunk := stream.recv(4096):
+            rest += chunk
+    finally:
+        stream.close()
+        if thread.is_alive():
+            servers[0].force_exit = True
+            thread.join(5)
