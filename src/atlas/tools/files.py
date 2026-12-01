@@ -141,10 +141,10 @@ def fs_move(src: str, dst: str) -> str:
     from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
-    # Moving into an existing folder writes folder/<name>: lock that file, the one actually written.
-    target = d / s.name if d.is_dir() else d
+    # Moving into an existing folder writes folder/<name>: lock that file too, whichever it turns out to be (the
+    # folder could appear between the check and the move).
     try:
-        with writing(s, d, target):
+        with writing(s, d, d / s.name):
             if not s.exists():
                 return f"ERROR no such path: {s}"
             d.parent.mkdir(parents=True, exist_ok=True)

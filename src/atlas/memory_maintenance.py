@@ -65,12 +65,17 @@ def build_prompt(settings: Settings, notes: str) -> list[dict]:
 
 
 def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
+    from .lifecycle.suspension import ensure_running
+    ensure_running(settings)  # no model call while suspended (L1)
     notes = recent_notes(settings.workspace, days)
     if not notes.strip():
         return None
     response = client.chat(build_prompt(settings, notes), [])
     from .usage import record
+    from .lifecycle.triggers import check_budget
     record(settings, client, response, source="memory")
+    check_budget(settings, client, response)  # trigger A counts this call like any other (L1)
+    ensure_running(settings)  # suspended while the model answered: nothing is written or proposed
     text = (response.text or "").strip()
     return text or None
 
@@ -153,6 +158,8 @@ def propose_unattended(settings: Settings, proposal: str) -> str:
     entry point for ``--unattended`` and for any scheduler/heartbeat path
     that runs maintenance.
     """
+    from .lifecycle.suspension import ensure_running
+    ensure_running(settings)  # nothing is staged while Atlas is suspended (L1)
     current, memory_sha = _read_current(settings)
     path = proposal_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,9 +209,16 @@ def settle_proposal_approval(
         return str(exc)
     if memory_sha != record.get("memory_sha256"):
         return "MEMORY.md changed since the proposal was raised; refusing to apply"
-    save(settings, proposal)
+    from .lifecycle.suspension import Suspended
+    try:
+        save(settings, proposal)
+    except Suspended:  # suspended a moment after you allowed it: MEMORY.md stays as it was
+        return "Atlas was suspended before the change was made; nothing was written"
     path.unlink(missing_ok=True)
     return None
+
+
+SUSPENDED_REFUSAL = "Atlas is suspended; resume it before allowing anything."
 
 
 def resolve_proposal_approval(
@@ -216,6 +230,9 @@ def resolve_proposal_approval(
     memory proposal could not be applied. Every surface (CLI, Telegram)
     settles through here so none can skip the hash checks.
     """
+    from .lifecycle.suspension import is_suspended
+    if decision == "allow" and is_suspended(settings):
+        return False, SUSPENDED_REFUSAL
     if not job_approvals.resolve(settings, approval_id, decision):
         return False, None
     record = job_approvals.get(settings, approval_id) or {}
@@ -223,6 +240,8 @@ def resolve_proposal_approval(
 
 
 def save(settings: Settings, text: str) -> Path:
+    from .lifecycle.suspension import ensure_running
+    ensure_running(settings)  # MEMORY.md isn't changed while Atlas is suspended (L1)
     path = settings.memory_file
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text.rstrip() + "\n", encoding="utf-8", newline="")

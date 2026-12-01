@@ -200,7 +200,8 @@ def run_job(
     skill: str | None = None,
     inputs: dict | None = None,
 ) -> str:
-    from .lifecycle.suspension import is_suspended, message
+    from .lifecycle.suspension import is_suspended, message, status
+    began = status(settings).count
     if is_suspended(settings):
         return message(settings)  # skipped while suspended (L1): nothing runs, logs or sends
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
@@ -209,17 +210,22 @@ def run_job(
     else:
         reply = runner.run(instruction or "")
     reply = redact_secrets(reply)
+    if is_suspended(settings) or status(settings).count != began:
+        return reply  # suspended while it ran, even if resumed since (L1): nothing is logged or sent
     _log_line(settings.state_dir / "jobs.log", f"[{name}] {reply}", settings.log_max_bytes)
     deliver(settings, f"[{name}] {reply}")
     return reply
 
 
 def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
-    from .lifecycle.suspension import is_suspended, message
+    from .lifecycle.suspension import is_suspended, message, status
+    began = status(settings).count
     if is_suspended(settings):
         return message(settings)  # skipped while suspended (L1)
     runner.reset()
     reply = redact_secrets(runner.run(heartbeat_prompt(settings)))
+    if is_suspended(settings) or status(settings).count != began:
+        return reply  # suspended while it ran, even if resumed since (L1)
     if should_surface(reply):
         _log_line(settings.state_dir / "heartbeat.log", reply, settings.log_max_bytes)
         deliver(settings, reply)
@@ -228,6 +234,12 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
 
 def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
     """Queue an approval, notify, and block the job until resolved or timed out."""
+    from .lifecycle.suspension import is_suspended, status
+    # Before anything is queued or sent: while suspended no request goes out at all (L1), and a suspend and resume
+    # between here and the answer still withdraws it.
+    started_count = status(settings).count
+    if is_suspended(settings):
+        return False
     approval_id = queue_request(
         settings,
         confirmation.tool,
@@ -257,9 +269,9 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         f"Approve: atlas approvals allow {approval_id}\n"
         f"Deny:    atlas approvals deny {approval_id}",
     )
-    from .lifecycle.suspension import is_suspended
-    return queue_wait(settings, approval_id, settings.approval_timeout,
-                      cancelled=lambda: is_suspended(settings)) == "allow"
+    # Withdrawn when Atlas is suspended, or was suspended and resumed again since the request (L1).
+    return queue_wait(settings, approval_id, settings.approval_timeout, poll=0.25,
+                      cancelled=lambda: is_suspended(settings) or status(settings).count > started_count) == "allow"
 
 
 def build_scheduler(settings: Settings, agent: Agent | None = None):

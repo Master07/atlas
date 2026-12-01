@@ -31,10 +31,16 @@ test('a proposal shows its limits, lets you change them, and starts only with St
   }));
 });
 
-test('a proposal made from outside content is marked', async () => {
+test('a proposal made from outside content is marked, and Start asks again', async () => {
   vi.spyOn(api, 'tasks').mockResolvedValue({ tasks: [{ ...base, outside: true }], max_running: 4 });
+  const start = vi.spyOn(api, 'startTask').mockResolvedValue({ ...base, state: 'queued' });
   const r = render(<Tasks tick={0} />);
   await waitFor(() => expect(r.getByRole('note').textContent).toContain('Suggested after reading outside content'));
+  fireEvent.click(r.getByText('Start'));
+  expect(start).not.toHaveBeenCalled();
+  expect(r.getByRole('group', { name: 'Check before starting' }).textContent).toContain('suggested after Atlas read outside content');
+  fireEvent.click(r.getByText('Start anyway'));
+  await waitFor(() => expect(start).toHaveBeenCalled());
 });
 
 test('a running task shows progress and Stop; a finished one its report; refusals show plainly', async () => {

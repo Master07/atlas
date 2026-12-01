@@ -135,11 +135,13 @@ def test_the_step_limit_stops_a_task_with_a_report_of_how_far_it_got(world):
 
 
 def test_the_time_limit_stops_a_long_command(world):
-    world.policy.auto_approve = ["shell_run"]
-    store, runner, _ = build(world, Script(lambda g: [("shell_run", {"command": "sleep 30", "timeout": 60})]))
+    # A task's shell commands always ask (auto-approve doesn't apply in a task); the time limit pauses while it waits.
+    store, runner, broker = build(world, Script(lambda g: [("shell_run", {"command": "sleep 30", "timeout": 60})]))
     t = store.start(store.propose("Sleeper", "sleep").id).id
     store.update(t, limits={"minutes": 0.02, "steps": 10, "spend_usd": 1.0})  # 1.2 seconds, below the bounds
     runner.start()
+    assert until(lambda: broker.list_pending())
+    broker.resolve(broker.list_pending()[0]["id"], "allow")
     began = time.monotonic()
     assert until(lambda: store.get(t).state == "stopped", 10)
     runner.close()
@@ -159,10 +161,11 @@ def test_the_spending_cap_stops_a_task(world):
 
 
 def test_stop_ends_a_running_command_within_two_seconds(world):
-    world.policy.auto_approve = ["shell_run"]
-    store, runner, _ = build(world, Script(lambda g: [("shell_run", {"command": "sleep 30", "timeout": 60})]))
+    store, runner, broker = build(world, Script(lambda g: [("shell_run", {"command": "sleep 30", "timeout": 60})]))
     t = store.start(store.propose("Sleeper", "sleep").id).id
     runner.start()
+    assert until(lambda: broker.list_pending())  # a task's commands always ask
+    broker.resolve(broker.list_pending()[0]["id"], "allow")
     assert until(lambda: store.get(t).last_step == "shell_run")
     time.sleep(0.3)
     began = time.monotonic()
@@ -346,12 +349,14 @@ def test_an_expired_request_stops_its_task_without_waiting_for_a_place(world):
             return [("fs_write", {"path": notes, "content": "x"})]
         return [("shell_run", {"command": "sleep 5", "timeout": 30})]
 
-    world.policy.auto_approve = ["shell_run"]
-    store, runner, _ = build(world, Script(plan))
+    store, runner, broker = build(world, Script(plan))
     asker = store.start(store.propose("Asker", "write").id).id
     runner.start()
     assert until(lambda: store.get(asker).state == "waiting")
     busy = store.start(store.propose("Busy", "sleep").id).id
-    assert until(lambda: store.get(busy).state == "running")
+    # Busy's command asks too (a task's commands always do); allow it, so Busy holds the only running place.
+    assert until(lambda: any(p["task_title"] == "Busy" for p in broker.list_pending()))
+    broker.resolve(next(p for p in broker.list_pending() if p["task_title"] == "Busy")["id"], "allow")
+    assert until(lambda: store.get(busy).state == "running" and store.get(busy).last_step == "shell_run")
     assert until(lambda: store.get(asker).state == "stopped", 3)  # while Busy still holds the only place
     runner.close()

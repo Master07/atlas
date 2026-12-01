@@ -34,6 +34,7 @@ from atlas.providers import PROVIDERS, ModelError, ProviderError, build_client
 from atlas.providers.errors import report_unexpected, sanitize
 from atlas.secrets import get_secret, set_secret, source_of, _known_secret_names
 from atlas.tools import all_tools, tool_reason
+from atlas.lifecycle.suspension import Suspended
 
 app = typer.Typer(add_completion=False, help="Atlas — a personal computer-control agent.")
 def _safe_display(value):
@@ -1173,6 +1174,9 @@ def maintain_memory(
         raise typer.Exit(1)
     try:
         text = distill(client, settings, days)
+    except Suspended as exc:
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except ModelError as exc:
         console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)
@@ -1206,6 +1210,9 @@ def maintain_memory(
     if unattended:
         try:
             approval_id = propose_unattended(settings, proposal)
+        except Suspended as exc:
+            console.print(str(exc), style="red", markup=False, highlight=False)
+            raise typer.Exit(1)
         except (MemoryProposalError, OSError) as exc:
             console.print(f"[red]cannot stage the proposal: {escape(str(exc))}[/red]")
             raise typer.Exit(1)
@@ -1219,7 +1226,11 @@ def maintain_memory(
     if not yes and not typer.confirm("Update MEMORY.md?", default=False):
         console.print("Not updated.")
         return
-    path = save(settings, proposal)
+    try:
+        path = save(settings, proposal)
+    except Suspended as exc:  # suspended while you read the diff
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     console.print(f"[green]Updated[/green] {path}")
 
 
@@ -1253,6 +1264,9 @@ def _resolve_job_approval(approval_id: str, decision: str) -> None:
 
     settings = load_settings()
     resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
+        console.print(f"[red]{escape(refusal)}[/red]")
+        raise typer.Exit(1)
     if not resolved:
         console.print(f"[red]No pending approval with id {approval_id}.[/red]")
         raise typer.Exit(1)
@@ -1333,6 +1347,9 @@ def triage(
         raise typer.Exit(1)
     try:
         result = run_triage(client, text, target, settings=settings)
+    except Suspended as exc:
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     except ModelError as exc:
         console.print(sanitize(exc.message), style="red", markup=False, highlight=False)
         raise typer.Exit(1)

@@ -42,9 +42,9 @@ def writing(*paths, wait: float | None = None):
     held = []
     stop = _stop_signal()
     try:
+        give_up = time.monotonic() + (WAIT if wait is None else wait)  # one wait for all the paths together
         for key, lock in zip(keys, locks):
-            give_up = time.monotonic() + (WAIT if wait is None else wait)
-            while not lock.acquire(timeout=0.05):
+            while not lock.acquire(timeout=max(0.0, min(0.05, give_up - time.monotonic()))):
                 if stop is not None and stop.is_set():
                     raise Stopped("STOPPED before this ran: it was stopped while waiting for the file")
                 if time.monotonic() >= give_up:

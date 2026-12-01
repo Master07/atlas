@@ -20,8 +20,9 @@ def task_settings(settings: Settings, folders: list[str]) -> Settings:
         paths.setdefault(str(root), "ask")
         paths.setdefault(os.path.realpath(root), "ask")
     for folder in folders:
-        paths[str(folder)] = "auto"
-        paths[os.path.realpath(folder)] = "auto"
+        for key in (str(folder), os.path.realpath(folder)):
+            if paths.get(key) != "deny":  # a folder you deny stays denied
+                paths[key] = "auto"
     # Auto-approval of tools that can write is the user's choice for a chat they're watching, not for a task working
     # on its own: a shell command names no folder the policy can check, so auto-approving it would let a task write
     # anywhere. In a task those tools fall back to asking, except inside the task's own folders (found by the

@@ -56,6 +56,9 @@ AFTER_APPROVAL = "after-approval"
 #: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
 #: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
+# Tools whose results are Atlas's own words, not text from outside: proposing a task echoes the task back, and that
+# echo must not make the next proposal look like it came from a page or a file.
+OWN_RESULTS = frozenset({"task_propose"})
 #: The reply that ends a run the user stopped.
 STOPPED_REPLY = "Stopped at your request."
 
@@ -136,6 +139,8 @@ class Agent:
         stop = self.stop_event
         if stop is None:
             return self.client.chat(messages, specs)
+        if stop.is_set():
+            return None  # stopped while the request was being built: don't start it
         done, box = threading.Event(), {}
         client, settings, session_id = self.client, self.settings, self.session_id
 
@@ -148,17 +153,33 @@ class Agent:
                 done.set()
 
         threading.Thread(target=call, name="atlas-model-call", daemon=True).start()
+        def record_late():
+            done.wait()
+            if "reply" in box:
+                record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
+                from ..lifecycle.triggers import check_budget
+                check_budget(settings, client, box["reply"])  # trigger A counts the late reply too
+
         while not done.wait(0.05):
             if stop.is_set():
-                def record_late():
-                    done.wait()
-                    if "reply" in box:
-                        record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
                 threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
                 return None
+        if stop.is_set():
+            # Stopped just as the reply (or an error) came in: the stop wins, so the run ends as stopped.
+            threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+            return None
         if "error" in box:
             raise box["error"]
         return box["reply"]
+
+    def _conversation_outside(self) -> str:
+        """Outside text for the whole conversation. After a restart, or when the cockpit reopens the conversation in
+        a fresh agent, it's rebuilt from the saved tool results, so a page read before still counts."""
+        if not self._outside_text:
+            results = [m.get("content") or "" for m in self.messages
+                       if m.get("role") == "tool" and m.get("name") not in OWN_RESULTS]
+            self._outside_text = "\n".join(r for r in results if not r.startswith(NOT_OK))[-65536:]
+        return self._outside_text
 
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
@@ -294,7 +315,8 @@ class Agent:
             # Outside text from the whole conversation, not just this turn: a page read earlier still counts.
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
                               unattended=not self.interactive,
-                              outside_record=(self._outside_text + "\n" + self._tool_result_record)[-131072:])
+                              outside_record=(self._conversation_outside() + "\n"
+                                              + self._tool_result_record)[-131072:])
             with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
@@ -309,7 +331,7 @@ class Agent:
         if stream.sandbox is not None:
             record["shell_sandbox"] = stream.sandbox
             from ..lifecycle.triggers import note_blocked, sandbox_refused
-            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result)):
+            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result), stream.sandbox):
                 note_blocked(self.settings, name)  # trigger B (L1): the sandbox refused a file
         sandbox_metadata = {}
         if name.startswith("learned_"):
@@ -328,7 +350,7 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
-        if not result.startswith(NOT_OK):
+        if not result.startswith(NOT_OK) and name not in OWN_RESULTS:
             self._outside_text = (self._outside_text + "\n" + result)[-65536:]
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(NOT_OK),
@@ -547,6 +569,11 @@ class Agent:
         # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.
         if self._stopped() or self._guard_stops(AFTER_APPROVAL):
             reason = (self.stop_reason or "stopped by you").rstrip(".")
+            if self._audit_stack:
+                self._audit_stack[-1].update(verdict="deny", reason="stopped after approval")
+            if browser_review is not None and name in _BROWSER_ACT_TOOLS:
+                from ..browser.engine import engine_for
+                engine_for(self.settings).forget(str(args.get("ref", "")))  # as for a declined one: it can't be reused
             return f"STOPPED before this ran: {reason}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):

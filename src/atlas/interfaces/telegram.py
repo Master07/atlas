@@ -296,7 +296,9 @@ def build_application(settings: Settings):
         resolved, refusal = await asyncio.to_thread(
             resolve_proposal_approval, settings, context_args[0], decision
         )
-        if not resolved:
+        if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
+            await _send(update.message, refusal)
+        elif not resolved:
             await _send(update.message, "No such pending approval.")
         elif refusal is not None:
             await _send(update.message,
@@ -410,7 +412,9 @@ def build_application(settings: Settings):
         text = await asyncio.to_thread(skills_command, skill_store, context.args)
         await _send(update.effective_message, text)
 
-    app = Application.builder().token(token).build()
+    # Updates are handled side by side, so /suspend and the approval buttons are never held up by a command that
+    # waits (a long run, or /reset waiting for one) (L1).
+    app = Application.builder().token(token).concurrent_updates(True).build()
     app.add_handler(CommandHandler("skills", on_skills))
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("reset", on_reset))

@@ -28,6 +28,15 @@ class SuspensionError(ValueError):
     """A plain-English reason a suspend or resume was refused."""
 
 
+class Suspended(RuntimeError):
+    """Raised by work that runs outside the agent (memory upkeep, triage) when Atlas is suspended."""
+
+
+def ensure_running(settings) -> None:
+    if is_suspended(settings):
+        raise Suspended(message(settings))
+
+
 @dataclass
 class Suspension:
     suspended: bool = False
@@ -60,11 +69,16 @@ def on_change(callback) -> None:
 
 def status(settings) -> Suspension:
     p = path(settings)
-    try:
-        mtime = p.stat().st_mtime_ns
-    except FileNotFoundError:
-        return Suspension()
     key = str(p)
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        with _lock:
+            _cache.pop(key, None)
+        return Suspension()
+    # Change time, size and file identity together: a rewrite within one timestamp tick still shows (it's a new
+    # file, put in place with a rename).
+    mtime = (st.st_mtime_ns, st.st_size, st.st_ino)
     with _lock:
         cached = _cache.get(key)
         if cached and cached[0] == mtime:
@@ -96,9 +110,18 @@ def message(settings) -> str:
 def _write(settings, record: Suspension) -> None:
     p = path(settings)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.writing")
-    tmp.write_text(json.dumps(asdict(record), indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".writing", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(asdict(record), indent=1))
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     with _lock:
         _cache.pop(str(p), None)
 
@@ -132,7 +155,19 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
         record = Suspension(suspended=True, since=now, reason=reason, by=by, trigger=trigger, count=current.count + 1,
                             history=(current.history + [dict(action="suspend", at=now, by=by, trigger=trigger,
                                                              reason=reason)])[-HISTORY_MAX:])
-        _write(settings, record)
+        # Before the write: this process's watcher, seeing the new record, needn't stop things again (and must not
+        # stop work started after a quick suspend and resume).
+        folder = str(Path(settings.state_dir).resolve())
+        before = _seen.get(folder)
+        _seen[folder] = record.count
+        try:
+            _write(settings, record)
+        except BaseException:
+            if before is None:
+                _seen.pop(folder, None)
+            else:
+                _seen[folder] = before
+            raise
     _audit(settings, "suspended", by, trigger, reason)
     stop_running(settings, record)  # this process at once; other processes through their watchers
     for callback in list(_listeners):
@@ -188,17 +223,22 @@ import weakref  # noqa: E402
 _running: "weakref.WeakSet" = weakref.WeakSet()
 _watchers: dict[str, threading.Thread] = {}
 _extra: dict[str, list] = {}
+_seen: dict[str, int] = {}  # per state folder: the suspension count this process has already acted on
 WATCH_INTERVAL = 0.5
 
 
-def stop_running(settings, record: Suspension | None = None) -> int:
-    """Stop every running agent of this state folder now. Returns how many were stopped."""
-    reason = message(settings)
+def stop_running(settings, record: Suspension | None = None, *, before: float | None = None) -> int:
+    """Stop every running agent of this state folder now (only those that started before `before`, when given:
+    work started after a quick suspend-and-resume isn't touched). Returns how many were stopped."""
+    # Already resumed (`before` given): "is suspended" would be wrong by the time anyone reads it.
+    reason = message(settings) if before is None else "Atlas was suspended"
     folder = str(Path(settings.state_dir).resolve())
     stopped = 0
     for agent in list(_running):
         try:
             if str(Path(agent.settings.state_dir).resolve()) != folder or agent.stop_event is None:
+                continue
+            if before is not None and getattr(agent, "_started_at", 0.0) >= before:
                 continue
             agent.stop_reason = reason
             agent.stop_event.set()
@@ -207,14 +247,15 @@ def stop_running(settings, record: Suspension | None = None) -> int:
             continue
     for callback in list(_extra.get(folder, [])):
         try:
-            callback()
+            callback(before)
         except Exception:  # noqa: BLE001
             pass
     return stopped
 
 
 def when_suspended(settings, callback) -> None:
-    """Also call `callback()` when this state folder is suspended (the task queue, for one)."""
+    """Also call `callback(before)` when this state folder is suspended (the task queue, for one). `before` is the
+    suspension's time when it was already resumed, else None."""
     _extra.setdefault(str(Path(settings.state_dir).resolve()), []).append(callback)
     watch(settings)
 
@@ -237,22 +278,37 @@ def watch(settings) -> None:
     thread.start()
 
 
+def _last_suspended_at(record: Suspension) -> float | None:
+    times = [h.get("at") for h in record.history if h.get("action") == "suspend" and isinstance(h.get("at"), (int, float))]
+    return max(times) if times else record.since
+
+
 def _watch_loop(settings) -> None:
+    folder = str(Path(settings.state_dir).resolve())
     first = status(settings)
-    seen = first.count
+    _seen.setdefault(folder, first.count)
+    damaged_handled = False
     if first.suspended:
         stop_running(settings)
+        damaged_handled = first.trigger == "damaged-record"
     while True:
         time.sleep(WATCH_INTERVAL)
         try:
             now = status(settings)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a read problem changes nothing; try again next time
             continue
-        # A new suspension since the last look, even one already resumed (a quick suspend-and-resume in another
-        # process): what was running then is stopped, as if this process had seen it.
-        if now.count > seen:
-            stop_running(settings)
-        seen = now.count
+        if now.trigger == "damaged-record":
+            # An unreadable record counts as suspended: stop what's running once (the record has no count).
+            if not damaged_handled:
+                stop_running(settings)
+                damaged_handled = True
+            continue
+        damaged_handled = False
+        if now.count > _seen.get(folder, 0):
+            # A new suspension since the last look. Still suspended: stop everything. Already resumed (a quick
+            # suspend-and-resume in another process): stop only what was running then, not work started since.
+            stop_running(settings, before=None if now.suspended else _last_suspended_at(now))
+        _seen[folder] = now.count
 
 
 class running:
@@ -262,6 +318,7 @@ class running:
         self.agent = agent
 
     def __enter__(self):
+        self.agent._started_at = time.time()
         _running.add(self.agent)
         watch(self.agent.settings)
         if is_suspended(self.agent.settings):

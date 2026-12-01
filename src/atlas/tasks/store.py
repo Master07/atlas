@@ -118,6 +118,10 @@ def check_folders(settings: Settings, folders: list[str] | None) -> list[str]:
             raise TaskError(f"{raw} is on the deny list, or holds something that is")
         if not path.is_dir():
             raise TaskError(f"{raw} isn't an existing folder; create it first, or leave it out")
+        from ..safety.policy import _folder_mode
+        denied_rules = [Path(os.path.realpath(k)) for k, v in settings.policy.paths.items() if v == "deny"]
+        if _folder_mode(path, settings.policy.paths) == "deny" or any(_within(d, path) for d in denied_rules):
+            raise TaskError(f"{raw} is, or holds, a folder your settings deny")
         if any(_within(path, p) or _within(p, path) for p in protected):
             raise TaskError(f"{raw} is, or holds, a protected file (skills, memory, persona or logs)")
         if str(path) not in out:
@@ -241,12 +245,14 @@ class TaskStore:
                     changed.append(self._save(task))
         return changed
 
-    def resume(self, task_id: str) -> Task:
-        """The user's Resume for a stopped task: back in the queue, same conversation, same limits."""
+    def resume(self, task_id: str, limits: dict | None = None) -> Task:
+        """The user's Resume for a stopped task: back in the queue, same conversation, its limits or new ones."""
         with self._lock:
             task = self.get(task_id)
             if task.state != "stopped":
                 raise TaskError(f"only a stopped task can be resumed (this one is {task.state})")
+            if limits is not None:
+                task.limits = check_limits(self.settings, limits)
             task.state, task.reason, task.ended = "queued", "", None
             task.extra = {**(task.extra or {}), "queued_at": time.time()}
             return self._save(task)

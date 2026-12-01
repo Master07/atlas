@@ -64,12 +64,40 @@ def _limits(memory_ceiling=MEMORY_BYTES):
 STOPPED = 'STOPPED by you.'
 
 
+class _Clock:
+    """The 30 s wall clock. It stops while the user is being asked to approve a ctx call, so the time a
+    person takes to answer (in a background task, possibly hours) doesn't count against the tool."""
+
+    def __init__(self, seconds):
+        self._lock = threading.Lock()
+        self._at = time.monotonic() + seconds
+        self._frozen = None  # seconds left, while paused
+        self._pauses = 0
+
+    def left(self):
+        with self._lock:
+            return self._frozen if self._pauses else self._at - time.monotonic()
+
+    def pause(self):
+        with self._lock:
+            if not self._pauses:
+                self._frozen = self._at - time.monotonic()
+            self._pauses += 1
+
+    def resume(self):
+        with self._lock:
+            self._pauses -= 1
+            if not self._pauses:
+                self._at = time.monotonic() + self._frozen
+                self._frozen = None
+
+
 def _get_or_stop(replies, deadline, user_stop):
     """A reply from the ctx worker, ('stopped', None) on Stop, or queue.Empty at the deadline."""
     while True:
         if user_stop is not None and user_stop.is_set():
             return 'stopped', None
-        remaining = deadline - time.monotonic()
+        remaining = deadline.left()
         if remaining <= 0:
             raise queue.Empty
         try:
@@ -102,6 +130,8 @@ def _cap(text):
 
 
 def _request(message, permissions, settings, confirm, session_id, record, deadline):
+    if not isinstance(deadline, _Clock):  # a plain monotonic time
+        deadline = _Clock(deadline - time.monotonic())
     if not isinstance(message, dict) or set(message) != {'op', 'args'}:
         raise ValueError('invalid request shape')
     op, args = message['op'], message['args']
@@ -137,7 +167,7 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
         if argv[0] not in permissions['programs']:
             return 'DENIED by manifest: program'
         args = {'command': ' '.join([argv[0], *(quote_shell_value(a, effective_platform()) for a in argv[1:])]),
-                'timeout': max(1, int(deadline - time.monotonic()))}
+                'timeout': max(1, int(deadline.left()))}
     args = workspace_args(name, args, settings.workspace)
 
     def authorize(url_args):
@@ -186,9 +216,14 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
                                   'in_workspace': in_workspace, 'content': mask_everything(content)[:2000],
                                   'content_truncated': len(content) > 2000,
                                   'session_id': session_id, **taint})
-            if not confirm(preview):
+            deadline.pause()  # the person's thinking time isn't the tool's running time
+            try:
+                approved = confirm(preview)
+            finally:
+                deadline.resume()
+            if not approved:
                 return 'Tool not approved (declined or blocked by policy).'
-        if time.monotonic() >= deadline:
+        if deadline.left() <= 0:
             return 'ERROR wall clock limit exceeded'
         from ..lifecycle.suspension import is_suspended, message
         if is_suspended(settings):  # suspended while it waited for the answer (L1): the operation doesn't run
@@ -206,7 +241,7 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
         from ..tools.web import runner_fetch
         return runner_fetch(args['url'], method='POST' if op == 'http.post' else 'GET',
                             data=args.get('data', ''), authorize=authorize,
-                            timeout=max(.01, deadline - time.monotonic()))
+                            timeout=max(.01, deadline.left()))
     return invoke(tool, args)
 
 
@@ -255,7 +290,7 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
         job = None
         stderr = bytearray()
         threads = []
-        deadline = time.monotonic() + WALL_SECONDS
+        deadline = _Clock(WALL_SECONDS)
         call = streaming.current()
         user_stop = call.stop if call is not None else None
         events = queue.Queue(maxsize=8)
@@ -341,7 +376,7 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
 
             def write_first():
                 try:
-                    if not ready.wait(max(.01, deadline - time.monotonic())):
+                    if not ready.wait(max(.01, deadline.left())):
                         return
                     proc.stdin.write(first)
                     proc.stdin.flush()
@@ -358,7 +393,7 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
                     return STOPPED  # the cleanup below kills the child's process group
                 if memory_exceeded.is_set():
                     return 'ERROR memory limit exceeded (512 MB)'
-                remaining = deadline - time.monotonic()
+                remaining = deadline.left()
                 if remaining <= 0:
                     return 'ERROR wall clock limit exceeded (30 s)'
                 try:
@@ -435,7 +470,7 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
                 threads.append(writer)
                 writer.start()
                 try:
-                    if not sent.get(timeout=max(.01, deadline - time.monotonic())):
+                    if not sent.get(timeout=max(.01, deadline.left())):
                         return 'ERROR child exited mid-request'
                 except queue.Empty:
                     return 'ERROR wall clock limit exceeded (30 s)'

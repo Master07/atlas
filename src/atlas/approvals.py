@@ -262,6 +262,17 @@ class ApprovalBroker:
                 return False
         return True
 
+    def withdraw_session(self, session_id: str) -> int:
+        """Decline every request still waiting from this conversation (a task that ended). Returns how many."""
+        withdrawn = 0
+        with self._lock:
+            for approval in self._pending.values():
+                if approval.confirmation.session_id == session_id and approval.decision is None:
+                    approval.decision = "deny"
+                    approval.event.set()
+                    withdrawn += 1
+        return withdrawn
+
     def clear_session(self, session_id: str) -> None:
         with self._lock:
             prefix = f"{session_id}:"
