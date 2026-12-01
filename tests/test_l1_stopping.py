@@ -170,3 +170,18 @@ def test_stop_doesnt_wait_for_a_slow_model_reply(settings):
     gate.set()  # the late reply arrives afterwards and changes nothing
     time.sleep(0.2)
     assert a.messages[-1]["content"].startswith("Stopped: Atlas is suspended")
+
+
+@posix
+def test_a_quick_suspend_and_resume_from_another_process_still_stops_running_work(settings):
+    model = Sleeper([("shell_run", {"command": "echo $$ > pid; sleep 30", "timeout": 60})])
+    a = agent(settings, model)
+    done = threading.Event()
+    threading.Thread(target=lambda: (a.run("go"), done.set()), daemon=True).start()
+    assert until(lambda: (settings.workspace / "pid").exists())
+    time.sleep(sus.WATCH_INTERVAL + 0.1)  # the watcher has looked; now suspend and resume between two looks
+    script = ("from atlas.config import Settings; from atlas.lifecycle import suspension as s; "
+              f"st = Settings(workspace={str(settings.workspace)!r}, state_dir={str(settings.state_dir)!r}); "
+              "s.suspend(st, 'blink', by='terminal'); s.resume(st, 'blink over', by='cockpit')")
+    subprocess.run([sys.executable, "-c", script], check=True, env={**os.environ, "PYTHONPATH": "src"})
+    assert done.wait(5)

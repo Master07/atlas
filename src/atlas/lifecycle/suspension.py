@@ -36,6 +36,7 @@ class Suspension:
     by: str = ""           # "cockpit", "terminal", "telegram", or "trigger"
     trigger: str = ""      # "budget", "blocked", … when a trigger did it
     history: list[dict] = field(default_factory=list)
+    count: int = 0         # suspensions so far: a watcher that missed a quick suspend-and-resume still sees it rose
 
     def public(self) -> dict:
         out = asdict(self)
@@ -127,7 +128,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
         if current.suspended:
             return current
         now = time.time()
-        record = Suspension(suspended=True, since=now, reason=reason, by=by, trigger=trigger,
+        record = Suspension(suspended=True, since=now, reason=reason, by=by, trigger=trigger, count=current.count + 1,
                             history=(current.history + [dict(action="suspend", at=now, by=by, trigger=trigger,
                                                              reason=reason)])[-HISTORY_MAX:])
         _write(settings, record)
@@ -157,7 +158,7 @@ def resume(settings, reason: str, *, by: str) -> Suspension:
         if current.trigger == "budget":
             from .triggers import month_spend
             entry["spend_usd"] = round(month_spend(settings, fresh=True)[0], 6)  # where trigger A re-arms from
-        record = Suspension(suspended=False, history=(current.history + [entry])[-HISTORY_MAX:])
+        record = Suspension(suspended=False, history=(current.history + [entry])[-HISTORY_MAX:], count=current.count)
         _write(settings, record)
     _audit(settings, "resumed", by, "")
     from .triggers import reset
@@ -229,18 +230,21 @@ def watch(settings) -> None:
 
 
 def _watch_loop(settings) -> None:
-    was = is_suspended(settings)
-    if was:
+    first = status(settings)
+    seen = first.count
+    if first.suspended:
         stop_running(settings)
     while True:
         time.sleep(WATCH_INTERVAL)
         try:
-            now = is_suspended(settings)
+            now = status(settings)
         except Exception:  # noqa: BLE001
             continue
-        if now and not was:
+        # A new suspension since the last look, even one already resumed (a quick suspend-and-resume in another
+        # process): what was running then is stopped, as if this process had seen it.
+        if now.count > seen:
             stop_running(settings)
-        was = now
+        seen = now.count
 
 
 class running:
