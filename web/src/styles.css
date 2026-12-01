@@ -1057,3 +1057,11 @@ dd pre {
 .new-task { display: grid; gap: 8px; }
 .approval-task { margin: 0; font-size: .85rem; font-weight: 600; }
 .task-banner { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line, #d8dde3); margin-bottom: 8px; }
+
+/* Suspend (lifecycle L1) */
+.suspend-banner { display: grid; gap: 8px; padding: 12px 14px; border-radius: 8px; border: 2px solid var(--danger, #b3261e); margin-bottom: 10px; }
+.suspend-banner p { margin: 0; }
+.suspend-banner label, .suspend-form label { display: grid; gap: 4px; font-size: .85rem; }
+.budget-banner { padding: 8px 12px; border-radius: 8px; border: 1px solid var(--warn, #9a6400); margin-bottom: 8px; }
+.suspend-form { display: grid; gap: 6px; }
+button.suspend, button.danger { border-color: var(--danger, #b3261e); color: var(--danger, #b3261e); }

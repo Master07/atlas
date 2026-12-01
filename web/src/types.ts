@@ -176,3 +176,13 @@ export interface Task {
   last_step: string;
   outside: boolean;
 }
+
+// Suspend (lifecycle L1).
+export interface LifecycleState {
+  suspended: boolean;
+  since: number | null;
+  reason: string;
+  by: string;
+  trigger: string;
+  budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean };
+}

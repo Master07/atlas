@@ -1,4 +1,4 @@
-import type { Envelope, Message, ToolEvent, Approval, LiveOutput, BrowserState } from './types';
+import type { Envelope, Message, ToolEvent, Approval, LiveOutput, BrowserState, LifecycleState } from './types';
 export interface Live {
   completed: Approval[];
   timeline: Record<string, Envelope[]>;
@@ -17,6 +17,8 @@ export interface Live {
   // Background tasks (P5a): bumped on every task change, and the latest task that ended.
   taskTick: number;
   taskFinished: { id: string; title: string; state: string; reason: string } | null;
+  // Suspend (lifecycle L1): the latest state the server announced.
+  lifecycle: LifecycleState | null;
 }
 // How much live output a card keeps: the newest 16 KB.
 export const LIVE_LIMIT = 16384;
@@ -67,7 +69,8 @@ export const initial: Live = {
   output: {},
   browser: null,
   taskTick: 0,
-  taskFinished: null
+  taskFinished: null,
+  lifecycle: null
 };
 export function reduce(s: Live, e: Envelope): Live {
   if (e.kind === 'reconnected') {
@@ -117,6 +120,9 @@ export function reduce(s: Live, e: Envelope): Live {
   }
   if (e.kind === 'browser_state') {
     n.browser = d as unknown as BrowserState;
+  }
+  if (e.kind === 'lifecycle') {
+    n.lifecycle = d as unknown as LifecycleState;
   }
   if (e.kind === 'task') {
     n.taskTick = (s.taskTick || 0) + 1;
@@ -204,7 +210,7 @@ export function connect(
     };
     const kinds = [
       'run_started', 'message', 'tool_start', 'tool_output', 'tool_end', 'skill_start', 'skill_end', 'browser_state',
-      'task', 'task_finished', 'approval', 'approval_resolved', 'done', 'error', 'lagged'
+      'task', 'task_finished', 'lifecycle', 'approval', 'approval_resolved', 'done', 'error', 'lagged'
     ];
     for (const kind of kinds) source.addEventListener(kind, event => {
       if (stopped) return;
