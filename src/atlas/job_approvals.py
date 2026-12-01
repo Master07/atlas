@@ -164,6 +164,8 @@ def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0
         current = status(settings, approval_id)
         if current in {"allow", "deny"}:
             return current
+        if current != PENDING:  # expired or withdrawn elsewhere, or gone: nothing more will come
+            return current if current in {"expired", "withdrawn"} else "expired"
         if cancelled is not None and cancelled():
             def withdraw(records: list[dict]) -> None:
                 for record in records:
@@ -176,6 +178,8 @@ def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0
             current = status(settings, approval_id)  # answered at the same moment: the answer stands
             if current in {"allow", "deny"}:
                 return current
+            if current != PENDING:
+                return "expired"
         time.sleep(min(poll, 1.0))
 
     def expire(records: list[dict]) -> None:
@@ -184,4 +188,8 @@ def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0
                 record["status"] = "expired"
 
     _mutate(settings, expire)
+    current = status(settings, approval_id)
+    if current in {"allow", "deny"}:  # answered at the last moment: the answer stands
+        return current
+    _emit(settings, "approval_resolved", {"id": approval_id, "decision": "expired"})
     return "expired"

@@ -155,9 +155,20 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
         record = Suspension(suspended=True, since=now, reason=reason, by=by, trigger=trigger, count=current.count + 1,
                             history=(current.history + [dict(action="suspend", at=now, by=by, trigger=trigger,
                                                              reason=reason)])[-HISTORY_MAX:])
-        _write(settings, record)
+        # Before the write: this process's watcher, seeing the new record, needn't stop things again (and must not
+        # stop work started after a quick suspend and resume).
+        folder = str(Path(settings.state_dir).resolve())
+        before = _seen.get(folder)
+        _seen[folder] = record.count
+        try:
+            _write(settings, record)
+        except BaseException:
+            if before is None:
+                _seen.pop(folder, None)
+            else:
+                _seen[folder] = before
+            raise
     _audit(settings, "suspended", by, trigger, reason)
-    _seen[str(Path(settings.state_dir).resolve())] = record.count  # this process's watcher needn't do it again
     stop_running(settings, record)  # this process at once; other processes through their watchers
     for callback in list(_listeners):
         try:
@@ -219,7 +230,8 @@ WATCH_INTERVAL = 0.5
 def stop_running(settings, record: Suspension | None = None, *, before: float | None = None) -> int:
     """Stop every running agent of this state folder now (only those that started before `before`, when given:
     work started after a quick suspend-and-resume isn't touched). Returns how many were stopped."""
-    reason = message(settings)
+    # Already resumed (`before` given): "is suspended" would be wrong by the time anyone reads it.
+    reason = message(settings) if before is None else "Atlas was suspended"
     folder = str(Path(settings.state_dir).resolve())
     stopped = 0
     for agent in list(_running):

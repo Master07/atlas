@@ -56,6 +56,9 @@ AFTER_APPROVAL = "after-approval"
 #: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
 #: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
+# Tools whose results are Atlas's own words, not text from outside: proposing a task echoes the task back, and that
+# echo must not make the next proposal look like it came from a page or a file.
+OWN_RESULTS = frozenset({"task_propose"})
 #: The reply that ends a run the user stopped.
 STOPPED_REPLY = "Stopped at your request."
 
@@ -173,7 +176,8 @@ class Agent:
         """Outside text for the whole conversation. After a restart, or when the cockpit reopens the conversation in
         a fresh agent, it's rebuilt from the saved tool results, so a page read before still counts."""
         if not self._outside_text:
-            results = [m.get("content") or "" for m in self.messages if m.get("role") == "tool"]
+            results = [m.get("content") or "" for m in self.messages
+                       if m.get("role") == "tool" and m.get("name") not in OWN_RESULTS]
             self._outside_text = "\n".join(r for r in results if not r.startswith(NOT_OK))[-65536:]
         return self._outside_text
 
@@ -346,7 +350,7 @@ class Agent:
         from ..audit import write
         write(self.settings, record, args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
-        if not result.startswith(NOT_OK):
+        if not result.startswith(NOT_OK) and name not in OWN_RESULTS:
             self._outside_text = (self._outside_text + "\n" + result)[-65536:]
         raw = redact_secrets(result).encode("utf-8")
         self._emit("tool_end", call_id=call_id, ok=not result.startswith(NOT_OK),
@@ -567,6 +571,9 @@ class Agent:
             reason = (self.stop_reason or "stopped by you").rstrip(".")
             if self._audit_stack:
                 self._audit_stack[-1].update(verdict="deny", reason="stopped after approval")
+            if browser_review is not None and name in _BROWSER_ACT_TOOLS:
+                from ..browser.engine import engine_for
+                engine_for(self.settings).forget(str(args.get("ref", "")))  # as for a declined one: it can't be reused
             return f"STOPPED before this ran: {reason}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):

@@ -18,6 +18,9 @@ from pathlib import Path
 from . import suspension
 
 _lock = threading.Lock()
+# Trigger B's own lock. Never `_lock`: a resume holds the suspension lock and then takes `_lock` (for the
+# month's spend), while trigger B holds its lock and then suspends; sharing one lock could deadlock the two.
+_blocked_lock = threading.Lock()
 _spend_cache: dict[str, tuple[float, float, bool]] = {}  # folder → (checked at, spend, complete)
 SPEND_TTL = 30.0
 
@@ -127,7 +130,7 @@ def note_blocked(settings, what: str) -> bool:
     now = time.time()
     path = _blocked_file(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
+    with _blocked_lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
         if suspension.is_suspended(settings):
             return False
         try:
@@ -151,8 +154,9 @@ def reset(settings) -> None:
     path = _blocked_file(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     # The same lock as note_blocked: a count being written in another process can't come back after a resume.
-    with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
+    with _lock:
         _spend_cache.pop(_folder(settings), None)
+    with _blocked_lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
         try:
             path.unlink()
         except OSError:

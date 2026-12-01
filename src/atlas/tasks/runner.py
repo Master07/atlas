@@ -132,8 +132,9 @@ class TaskRunner:
             self._quit.wait(self.tick)
 
     def _start_queued(self) -> None:
-        from ..lifecycle.suspension import is_suspended
-        if is_suspended(self.settings):
+        from ..lifecycle.suspension import status
+        now = status(self.settings)
+        if now.suspended:
             self._stop_queued()  # nothing starts while Atlas is suspended (L1)
             return
         queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
@@ -143,7 +144,7 @@ class TaskRunner:
                     return
                 self._running.add(task.id)
             self._stops[task.id] = threading.Event()
-            thread = threading.Thread(target=self._run, args=(task.id,), name=f"atlas-task-{task.id}", daemon=True)
+            thread = threading.Thread(target=self._run, args=(task.id, now.count), name=f"atlas-task-{task.id}", daemon=True)
             self._threads[task.id] = thread
             thread.start()
 
@@ -166,10 +167,10 @@ class TaskRunner:
     def _publish(self, task: Task) -> None:
         self.on_event("task", task.public(), None)
 
-    def _run(self, task_id: str) -> None:
+    def _run(self, task_id: str, count: int | None = None) -> None:
         stop = self._stops[task_id]
         try:
-            self._run_task(task_id, stop)
+            self._run_task(task_id, stop, count)
         except Exception:  # noqa: BLE001 - a broken task fails alone
             self._finish(task_id, "failed", reason="Something went wrong inside Atlas; see the logs")
         finally:
@@ -178,7 +179,13 @@ class TaskRunner:
             self._threads.pop(task_id, None)
             self._reasons.pop(task_id, None)
 
-    def _run_task(self, task_id: str, stop: threading.Event) -> None:
+    def _run_task(self, task_id: str, stop: threading.Event, count: int | None = None) -> None:
+        from ..lifecycle.suspension import status
+        if count is not None and status(self.settings).count != count:
+            # Suspended (and maybe resumed already) between its dispatch and now: it was queued before the
+            # suspension, so it stops like every other queued task (L1).
+            self._reasons.setdefault(task_id, SUSPENDED)
+            stop.set()
         task = self.store.claim(task_id)
         if task is None or stop.is_set():  # stopped before it began
             if task is not None:
@@ -259,15 +266,18 @@ class TaskRunner:
                 self._release(task_id)
                 self._publish(self.store.update(task_id, state="waiting"))
                 return
-            if clock["paused_at"] is not None:
-                clock["deadline"] += time.monotonic() - clock["paused_at"]
-                clock["paused_at"] = None
-            if finished.is_set():
-                return  # an answer to a request outliving its task (a learned tool's inner request): nothing to do
-            if outcome == "timeout" or stop.is_set():
-                return  # it stops next; no need to wait for a running place first
-            if self._acquire(task_id, stop):
-                self._publish(self.store.update(task_id, state="running"))
+            try:
+                if finished.is_set():
+                    return  # an answer to a request outliving its task (a learned tool's inner request)
+                if outcome == "timeout" or stop.is_set():
+                    return  # it stops next; no need to wait for a running place first
+                if self._acquire(task_id, stop):
+                    self._publish(self.store.update(task_id, state="running"))
+            finally:
+                # The clock restarts only once it can work again: waiting for a running place isn't working time.
+                if clock["paused_at"] is not None:
+                    clock["deadline"] += time.monotonic() - clock["paused_at"]
+                    clock["paused_at"] = None
 
         def confirm(conf) -> bool:
             conf.session_id = session_id
@@ -277,7 +287,8 @@ class TaskRunner:
                 conf.question = conf.question.replace(f"({FOLDER_ASKS})", f"({OUTSIDE_FOLDER})")
             allowed = self.broker.decide("web", conf, stop=stop, timeout=self.settings.tasks.approval_wait,
                                          on_wait=on_wait)
-            if getattr(conf, "approval_decision", None) == "deny" and not stop.is_set():
+            # A request withdrawn because its task ended isn't your Don't allow, so it doesn't count.
+            if getattr(conf, "approval_decision", None) == "deny" and not stop.is_set() and not finished.is_set():
                 self._note_denial(task_id)  # trigger C (L1): your Don't allows for this task
             if getattr(conf, "approval_decision", None) == "timeout":
                 hours = self.settings.tasks.approval_wait / 3600

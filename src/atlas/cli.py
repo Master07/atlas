@@ -1210,6 +1210,9 @@ def maintain_memory(
     if unattended:
         try:
             approval_id = propose_unattended(settings, proposal)
+        except Suspended as exc:
+            console.print(str(exc), style="red", markup=False, highlight=False)
+            raise typer.Exit(1)
         except (MemoryProposalError, OSError) as exc:
             console.print(f"[red]cannot stage the proposal: {escape(str(exc))}[/red]")
             raise typer.Exit(1)
@@ -1223,7 +1226,11 @@ def maintain_memory(
     if not yes and not typer.confirm("Update MEMORY.md?", default=False):
         console.print("Not updated.")
         return
-    path = save(settings, proposal)
+    try:
+        path = save(settings, proposal)
+    except Suspended as exc:  # suspended while you read the diff
+        console.print(str(exc), style="red", markup=False, highlight=False)
+        raise typer.Exit(1)
     console.print(f"[green]Updated[/green] {path}")
 
 
@@ -1257,6 +1264,9 @@ def _resolve_job_approval(approval_id: str, decision: str) -> None:
 
     settings = load_settings()
     resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
+        console.print(f"[red]{escape(refusal)}[/red]")
+        raise typer.Exit(1)
     if not resolved:
         console.print(f"[red]No pending approval with id {approval_id}.[/red]")
         raise typer.Exit(1)

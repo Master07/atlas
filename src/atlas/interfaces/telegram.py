@@ -296,7 +296,9 @@ def build_application(settings: Settings):
         resolved, refusal = await asyncio.to_thread(
             resolve_proposal_approval, settings, context_args[0], decision
         )
-        if not resolved:
+        if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
+            await _send(update.message, refusal)
+        elif not resolved:
             await _send(update.message, "No such pending approval.")
         elif refusal is not None:
             await _send(update.message,

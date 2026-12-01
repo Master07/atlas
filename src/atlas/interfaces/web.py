@@ -560,6 +560,9 @@ def build_app(
                 raise HTTPException(404, "no such pending approval")
             if body.decision == "session":
                 raise HTTPException(400, "job approvals cannot be session granted")
+            from ..lifecycle.suspension import is_suspended
+            if body.decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
+                raise HTTPException(423, memory_maintenance.SUSPENDED_REFUSAL)
             if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
                 resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, body.decision)
                 if refusal or not resolved:
@@ -585,6 +588,7 @@ def build_app(
                 from ..agent.prompts import build_system_prompt
                 selected.agent.messages = [{"role": "system", "content": build_system_prompt(settings, selected.agent.tools)}]
                 selected.agent._ended = False
+                selected.agent._outside_text = ""  # a fresh conversation: earlier pages and files no longer count
                 store.save(default_id, selected.agent.messages)
             else:
                 selected.reset()
