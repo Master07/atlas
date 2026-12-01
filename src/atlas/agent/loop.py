@@ -130,11 +130,35 @@ class Agent:
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
+    def _suspended(self) -> str | None:
+        """The plain message when Atlas is suspended (lifecycle L1), else None."""
+        from ..lifecycle.suspension import is_suspended, message
+        return message(self.settings) if is_suspended(self.settings) else None
+
+    def _refuse_suspended_run(self, user_text: str) -> str | None:
+        """A run that starts while Atlas is suspended: recorded, answered plainly, and no model call is made."""
+        reply = self._suspended()
+        if reply is None:
+            return None
+        if self.session_id is None:
+            self.new_session()
+        self._emit("run_started")
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": reply})
+        self.store.save(self.session_id, self.messages)
+        self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
+        self._emit("done", reply=reply, suspended=True)
+        return reply
+
     def _guard_stops(self, what: str) -> bool:
-        """True when a task limit says stop before `what` (P5a); the stop works like the user's Stop."""
-        if self.guard is None:
-            return False
-        reason = self.guard(what)
+        """True when Atlas is suspended (L1) or a task limit says stop before `what` (P5a); the stop works like
+        the user's Stop."""
+        reason = self._suspended()
+        if reason is not None:
+            self.stop_reason = reason
+        elif self.guard is not None:
+            reason = self.guard(what)
         if reason is None:
             return False
         self.stop_reason = self.stop_reason or reason
@@ -145,7 +169,7 @@ class Agent:
 
     def _finish_stopped(self) -> str:
         """End a run the user (or a task's limit) stopped. The history stays valid: every tool call has a result."""
-        reply = f"Stopped: {self.stop_reason}." if self.stop_reason else STOPPED_REPLY
+        reply = f"Stopped: {self.stop_reason.rstrip('.')}." if self.stop_reason else STOPPED_REPLY
         self.messages.append({"role": "assistant", "content": reply})
         self.store.save(self.session_id, self.messages)
         self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
@@ -240,7 +264,8 @@ class Agent:
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
                     record.update(reason=self.stop_reason or "stopped by the user before it ran")
-                    result = f"STOPPED before this ran: {self.stop_reason}." if self.stop_reason else STOPPED_BEFORE
+                    result = (f"STOPPED before this ran: {self.stop_reason.rstrip('.')}." if self.stop_reason
+                              else STOPPED_BEFORE)
                 else:
                     result = self._execute_guarded(name, args, call_id)
         finally:
@@ -749,6 +774,9 @@ class Agent:
         return False
 
     def run(self, user_text: str) -> str:
+        refused = self._refuse_suspended_run(user_text)
+        if refused is not None:
+            return refused
         if self.session_id is None:
             self.new_session()
 
@@ -771,6 +799,9 @@ class Agent:
         Runs ``skill_use`` through the normal gate first, then lets the model
         answer with the result — the same as if the model had chosen the skill.
         """
+        refused = self._refuse_suspended_run(user_text)
+        if refused is not None:
+            return refused
         if self.session_id is None:
             self.new_session()
 

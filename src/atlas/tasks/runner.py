@@ -18,6 +18,7 @@ from .scope import folders_for, home_dir, task_settings
 from .store import FINISHED, Task, TaskStore
 
 NO_ANSWER = "No answer in time, so the task stopped"
+SUSPENDED = "Atlas was suspended"
 FOLDER_ASKS = "folder policy requires confirmation"
 OUTSIDE_FOLDER = "this is outside the task's own folder"
 
@@ -102,6 +103,9 @@ class TaskRunner:
             self._quit.wait(self.tick)
 
     def _start_queued(self) -> None:
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):
+            return  # nothing starts while Atlas is suspended (L1); queued tasks wait for the resume
         queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
         for task in sorted(queued, key=lambda t: (t.started or t.created)):
             with self._slots:
@@ -230,7 +234,10 @@ class TaskRunner:
         from ..usage import session_cost
         cost, complete = session_cost(self.settings, session_id, since=task.created)
         self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
-        if stop.is_set():
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):
+            self._finish(task_id, "stopped", reason=SUSPENDED, report=reply)
+        elif stop.is_set():
             reason = self._reasons.get(task_id) or agent.stop_reason or "Stopped by you"
             self._finish(task_id, "stopped", reason=reason, report=reply)
         elif agent.ended_by == "turns":
