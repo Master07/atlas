@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from contextlib import contextmanager
 
 WAIT = 30.0
@@ -16,6 +17,16 @@ _locks: dict[str, threading.Lock] = {}
 
 class PathBusy(RuntimeError):
     pass
+
+
+class Stopped(PathBusy):
+    """The call was stopped (Stop, a suspension, a task limit) while it waited for the lock: nothing is written."""
+
+
+def _stop_signal():
+    from ..tools.streaming import current
+    call = current()
+    return call.stop if call is not None else None
 
 
 def _key(path) -> str:
@@ -29,11 +40,18 @@ def writing(*paths, wait: float | None = None):
     with _guard:
         locks = [_locks.setdefault(k, threading.Lock()) for k in keys]
     held = []
+    stop = _stop_signal()
     try:
         for key, lock in zip(keys, locks):
-            if not lock.acquire(timeout=WAIT if wait is None else wait):
-                raise PathBusy(f"{key} is being written by another task; try again in a moment")
+            give_up = time.monotonic() + (WAIT if wait is None else wait)
+            while not lock.acquire(timeout=0.05):
+                if stop is not None and stop.is_set():
+                    raise Stopped("STOPPED before this ran: it was stopped while waiting for the file")
+                if time.monotonic() >= give_up:
+                    raise PathBusy(f"{key} is being written by another task; try again in a moment")
             held.append(lock)
+        if stop is not None and stop.is_set():
+            raise Stopped("STOPPED before this ran: it was stopped while waiting for the file")
         yield
     finally:
         for lock in reversed(held):

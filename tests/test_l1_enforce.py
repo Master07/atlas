@@ -135,3 +135,19 @@ def test_a_suspended_job_or_heartbeat_sends_and_logs_nothing(settings, monkeypat
     scheduler.run_heartbeat(runner, settings)
     assert sent == [] and not (settings.state_dir / "jobs.log").exists()
     assert not (settings.state_dir / "heartbeat.log").exists()
+
+
+def test_stop_pressed_while_an_approval_waited_wins_over_the_approval(settings):
+    import threading as _t
+
+    target = settings.workspace / "y.txt"
+    a = agent(settings, Model(calls=[("fs_write", {"path": str(target), "content": "x"})]))
+    a.stop_event = _t.Event()
+
+    def stop_then_allow(_conf):
+        a.stop_event.set()  # Stop and Allow arrive together
+        return True
+
+    a.confirm_detail_fn = stop_then_allow
+    a.run("write it")
+    assert not target.exists()

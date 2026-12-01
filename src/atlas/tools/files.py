@@ -78,7 +78,7 @@ def fs_read(path: str) -> str:
     risk="confirm",
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     f = _p(path)
     try:
@@ -104,6 +104,8 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
                 except OSError:
                     pass
                 raise
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"
     return f"wrote {len(content)} chars to {f}"
@@ -136,7 +138,7 @@ def fs_mkdir(path: str) -> str:
     risk="confirm",
 )
 def fs_move(src: str, dst: str) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
     # Moving into an existing folder writes folder/<name>: lock that file, the one actually written.
@@ -147,6 +149,8 @@ def fs_move(src: str, dst: str) -> str:
                 return f"ERROR no such path: {s}"
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"
     return f"moved {s} -> {d}"
@@ -183,7 +187,7 @@ def fs_search(pattern: str, root: str = ".") -> str:
     risk="confirm",
 )
 def fs_delete(path: str) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     p = _p(path)
     try:
@@ -191,5 +195,7 @@ def fs_delete(path: str) -> str:
             if not p.exists():
                 return f"ERROR no such path: {p}"
             return platform.current().trash(p)
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"

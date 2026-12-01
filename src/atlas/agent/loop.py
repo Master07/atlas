@@ -51,6 +51,8 @@ def _names_site(text: str, site: str) -> bool:
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
+#: What the limit guard is asked just before an approved tool runs: time and suspension only, no new step.
+AFTER_APPROVAL = "after-approval"
 #: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
 #: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
@@ -508,15 +510,11 @@ class Agent:
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
 
-        suspended = self._suspended()
-        if suspended is not None:
-            # Suspended while this waited for an answer (L1): an approval given meanwhile doesn't let it run. Only
-            # the suspension is checked here; a task's limits were checked (and its step counted) before.
-            self.stop_reason = suspended
-            if self.stop_event is None:
-                self.stop_event = threading.Event()
-            self.stop_event.set()
-            return f"STOPPED before this ran: {suspended.rstrip('.')}."
+        # Whatever happened while this waited for an answer, an approval given meanwhile doesn't let it run: Stop,
+        # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.
+        if self._stopped() or self._guard_stops(AFTER_APPROVAL):
+            reason = (self.stop_reason or "stopped by you").rstrip(".")
+            return f"STOPPED before this ran: {reason}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):
             from ..approvals import input_lines

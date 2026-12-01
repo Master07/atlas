@@ -192,3 +192,26 @@ def test_moving_into_a_folder_locks_the_file_actually_written(world, monkeypatch
     monkeypatch.setattr(locks, "writing", spy)
     fs_move(str(own / "a.txt"), str(ws / "shared"))
     assert str(ws / "shared" / "a.txt") in seen and (ws / "shared" / "a.txt").exists()
+
+
+def test_a_write_waiting_for_a_lock_is_dropped_when_stopped(world):
+    from atlas.tools.files import fs_write
+    from atlas.tools.streaming import CallStream, call_stream
+
+    base, ts, own, ws = world
+    target = own / "contended.txt"
+    stream = CallStream()
+    out = []
+    with writing(target):
+        t = threading.Thread(target=lambda: out.append(_write_in(stream, fs_write, target)))
+        t.start()
+        time.sleep(0.2)
+        stream.stop.set()  # Stop (or a suspension) while it waits for the file
+        t.join(2)
+    assert out and out[0].startswith("STOPPED") and not target.exists()
+
+
+def _write_in(stream, fs_write, target):
+    from atlas.tools.streaming import call_stream
+    with call_stream(stream):
+        return fs_write(str(target), "late", True)

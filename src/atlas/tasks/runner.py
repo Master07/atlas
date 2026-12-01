@@ -208,6 +208,8 @@ class TaskRunner:
         def guard(what: str) -> str | None:
             if time.monotonic() >= deadline:
                 return f"Time limit reached ({limits['minutes']:g} minutes)"
+            if what == "after-approval":
+                return None  # the step was counted before the approval
             if what == "model":
                 from ..usage import session_cost
                 cost, complete = session_cost(self.settings, session_id, since=task.created)
