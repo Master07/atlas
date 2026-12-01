@@ -285,13 +285,7 @@ def build_app(
         if suspension.is_suspended(settings):
             raise HTTPException(423, suspension.message(settings))
         _, limits = _limits(body or {})
-        task_id = _task_id(task_id)
-        if limits is not None:
-            from ..tasks.store import check_limits
-            if tasks.get(task_id).state != "stopped":
-                raise TaskError("only a stopped task can be resumed")
-            tasks.update(task_id, limits=check_limits(settings, limits))
-        task = tasks.resume(task_id)
+        task = tasks.resume(_task_id(task_id), limits=limits)  # checked and changed in one step
         bus.publish("task", task.public(), None)
         return redact_payload(task.public())
 

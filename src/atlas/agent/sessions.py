@@ -39,6 +39,7 @@ class SessionManager:
             agent = getattr(entry['runner'], 'agent', None)
             if agent is not None:
                 agent.stop_event = entry['stop']
+                agent.stop_reason = None  # a reason from an earlier run (a suspension) mustn't label this one
             return entry['runner']
 
     def stop(self, sid):

@@ -119,6 +119,10 @@ function LimitFields({ limits, onChange, prefix }: {
 function Proposal({ task: t, act }: { task: Task; act: (w: Promise<unknown>) => Promise<unknown> }) {
   const [limits, setLimits] = useState<TaskLimits>(t.limits);
   const [folders, setFolders] = useState(t.folders.join('\n'));
+  const [checking, setChecking] = useState(false);
+  const start = () => act(api.startTask(t.id, {
+    limits, folders: folders.split('\n').map(f => f.trim()).filter(Boolean)
+  }));
   return <article class="task proposal">
     <TaskHeading task={t} />
     {t.outside && <p class="task-warning" role="note">Suggested after reading outside content (a page, file or
@@ -130,12 +134,15 @@ function Proposal({ task: t, act }: { task: Task; act: (w: Promise<unknown>) => 
       <textarea id={'p-' + t.id + '-folders'} rows={2} value={folders}
         onInput={e => setFolders((e.target as HTMLTextAreaElement).value)} />
     </label>
-    <div class="task-actions">
-      <button class="primary" onClick={() => act(api.startTask(t.id, {
-        limits, folders: folders.split('\n').map(f => f.trim()).filter(Boolean)
-      }))}>Start</button>
+    {checking ? <div class="task-actions" role="group" aria-label="Check before starting">
+      <p class="task-warning">This task was suggested after Atlas read outside content. Is the goal above really
+        what you want?</p>
+      <button class="primary" onClick={start}>Start anyway</button>
+      <button onClick={() => setChecking(false)}>Cancel</button>
+    </div> : <div class="task-actions">
+      <button class="primary" onClick={() => (t.outside ? setChecking(true) : void start())}>Start</button>
       <button onClick={() => act(api.discardTask(t.id))}>Discard</button>
-    </div>
+    </div>}
   </article>;
 }
 

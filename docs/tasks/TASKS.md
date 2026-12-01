@@ -28,7 +28,7 @@ Atlas can work on things in the background while you chat, each within limits yo
 | Tasks running at once | 4 | `tasks.max_running` |
 
 A task stops when it reaches a limit, and its report says how far it got. Steps and cost add up across resumes;
-the time limit counts from each start or resume. After its last step, a task gets one more model reply to write
+the time limit counts working time from each start or resume, and pauses while the task waits for your answer. After its last step, a task gets one more model reply to write
 its report, but no more tools. A model with no price counts as unknown
 cost: the task carries on, and its row says the estimate is incomplete. Local models cost nothing.
 

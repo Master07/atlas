@@ -123,8 +123,8 @@ Last updated 2026-11-29.
 ## Background tasks (P5a)
 - **Tasks run only while `atlas web` runs.** Starting Atlas at login (`atlas service install`) is in the backlog.
   After a restart, working tasks show "Stopped by restart" and wait for you to resume them.
-- **Most shell commands in a task ask.** A command is allowed without asking only when every path it names is in the
-  task's folders; commands that name no path (`python3 x.py`, `curl …`) ask, like in chat.
+- **Every shell command in a task asks,** even one that names only files in the task's own folder: the policy can't
+  confirm what a command will write, so a task never runs one unasked (and auto-approve doesn't apply in a task).
 - **A move to another disk isn't all-at-once:** it's a copy, then a delete, so a reader could see a half-copied file.
 - **Shell writes aren't locked.** File-tool writes take a lock on the file; a command's writes aren't known in
   advance, so two tasks running commands on the same file can still clash.
@@ -141,8 +141,6 @@ Last updated 2026-11-29.
 - **The budget is an estimate** from token counts and the price table; models with no price aren't counted.
 - **Shell sandbox refusals are recognised by their message** ("Operation not permitted"), so a program that prints
   that for another reason counts as blocked too.
-- **Scheduled-job approvals waiting in the job queue** aren't withdrawn by a suspension; the job stops when it
-  carries on.
 - **With the shell sandbox off** (`policy.shell_sandbox = "off"`), a command you approve could delete the suspension
   record, which ends the suspension. In standard and strict modes the state folder is hidden from commands. A
   command Atlas runs can't resume it through `atlas resume` or the Python API (it has no terminal, and it's marked).
@@ -153,6 +151,12 @@ Last updated 2026-11-29.
   reused the number.
 - **With the shell sandbox off or unavailable,** a command you approve can call Atlas's own Python code directly
   (resume, or start a task). The shell sandbox is what keeps commands away from Atlas's state.
+- **An abandoned model call can still retry once with the provider** (some providers are retried without the
+  temperature setting); the reply is dropped either way.
+- **Shell commands inside Atlas's own learned tools** aren't counted by the blocked-actions trigger when the sandbox
+  refuses them (policy refusals there are counted).
+- **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
+  it at that moment isn't held back.
 - **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
   tokens too.
 

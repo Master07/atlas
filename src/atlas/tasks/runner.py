@@ -185,6 +185,7 @@ class TaskRunner:
                 self._finish(task_id, "stopped", reason=self._reasons.get(task_id) or "Stopped by you")
             return
         resuming = task.session_id is not None
+        self._denials.pop(task_id, None)  # trigger C counts afresh for each start or resume
         session_id = task.session_id or self.new_session()
         task = self.store.update(task_id, session_id=session_id, started=task.started or time.time(), reason="")
         self._publish(task)
@@ -210,11 +211,17 @@ class TaskRunner:
         began = time.monotonic()
         steps_before = task.steps
         limits = task.limits
-        deadline = began + limits["minutes"] * 60.0
+        # The time limit counts working time: it pauses while the task waits for your answer (the wait has its own,
+        # longer limit), and resumes when you answer.
+        clock = {"deadline": began + limits["minutes"] * 60.0, "paused_at": None}
         state = {"steps": steps_before}
+        finished = threading.Event()
+
+        def out_of_time() -> bool:
+            return clock["paused_at"] is None and time.monotonic() >= clock["deadline"]
 
         def guard(what: str) -> str | None:
-            if time.monotonic() >= deadline:
+            if out_of_time():
                 return f"Time limit reached ({limits['minutes']:g} minutes)"
             if what == "after-approval":
                 return None  # the step was counted before the approval
@@ -235,18 +242,31 @@ class TaskRunner:
 
         agent.guard = guard
         # A timer for a command still running when the time is up: Stop ends it (its whole process group).
-        timer = threading.Timer(max(0.0, deadline - time.monotonic()), lambda: (
-            self._reasons.setdefault(task_id, f"Time limit reached ({limits['minutes']:g} minutes)"), stop.set()))
-        timer.daemon = True
+        def time_keeper():
+            # Stops a command still running when the time is up (Stop ends its whole process group).
+            while not finished.wait(0.2):
+                if out_of_time():
+                    self._reasons.setdefault(task_id, f"Time limit reached ({limits['minutes']:g} minutes)")
+                    stop.set()
+                    return
+
+        timer = threading.Thread(target=time_keeper, name=f"atlas-task-clock-{task_id}", daemon=True)
         timer.start()
 
         def on_wait(waiting: bool, outcome: str | None = None) -> None:
             if waiting:
+                clock["paused_at"] = time.monotonic()
                 self._release(task_id)
                 self._publish(self.store.update(task_id, state="waiting"))
-            elif outcome == "timeout" or stop.is_set():
+                return
+            if clock["paused_at"] is not None:
+                clock["deadline"] += time.monotonic() - clock["paused_at"]
+                clock["paused_at"] = None
+            if finished.is_set():
+                return  # an answer to a request outliving its task (a learned tool's inner request): nothing to do
+            if outcome == "timeout" or stop.is_set():
                 return  # it stops next; no need to wait for a running place first
-            elif self._acquire(task_id, stop):
+            if self._acquire(task_id, stop):
                 self._publish(self.store.update(task_id, state="running"))
 
         def confirm(conf) -> bool:
@@ -269,7 +289,10 @@ class TaskRunner:
             text = _resume_message(task) if resuming else _first_message(task, agent.home_dir)
             reply = runner.run(text, confirm_detail_fn=confirm, block=False)
         finally:
-            timer.cancel()
+            finished.set()
+            # Any request of this task still waiting (a learned tool's inner request can outlive its call) is
+            # withdrawn, so a late answer can't touch a finished task.
+            self.broker.withdraw_session(session_id)
         from ..usage import session_cost
         cost, complete = session_cost(self.settings, session_id, since=task.created)
         self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)

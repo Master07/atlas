@@ -169,6 +169,14 @@ class Agent:
             raise box["error"]
         return box["reply"]
 
+    def _conversation_outside(self) -> str:
+        """Outside text for the whole conversation. After a restart, or when the cockpit reopens the conversation in
+        a fresh agent, it's rebuilt from the saved tool results, so a page read before still counts."""
+        if not self._outside_text:
+            results = [m.get("content") or "" for m in self.messages if m.get("role") == "tool"]
+            self._outside_text = "\n".join(r for r in results if not r.startswith(NOT_OK))[-65536:]
+        return self._outside_text
+
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
@@ -303,7 +311,8 @@ class Agent:
             # Outside text from the whole conversation, not just this turn: a page read earlier still counts.
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
                               unattended=not self.interactive,
-                              outside_record=(self._outside_text + "\n" + self._tool_result_record)[-131072:])
+                              outside_record=(self._conversation_outside() + "\n"
+                                              + self._tool_result_record)[-131072:])
             with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
@@ -318,7 +327,7 @@ class Agent:
         if stream.sandbox is not None:
             record["shell_sandbox"] = stream.sandbox
             from ..lifecycle.triggers import note_blocked, sandbox_refused
-            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result)):
+            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result), stream.sandbox):
                 note_blocked(self.settings, name)  # trigger B (L1): the sandbox refused a file
         sandbox_metadata = {}
         if name.startswith("learned_"):
@@ -556,6 +565,8 @@ class Agent:
         # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.
         if self._stopped() or self._guard_stops(AFTER_APPROVAL):
             reason = (self.stop_reason or "stopped by you").rstrip(".")
+            if self._audit_stack:
+                self._audit_stack[-1].update(verdict="deny", reason="stopped after approval")
             return f"STOPPED before this ran: {reason}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):

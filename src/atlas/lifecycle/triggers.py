@@ -162,6 +162,8 @@ def reset(settings) -> None:
 SANDBOX_REFUSALS = ("Operation not permitted", "operation not permitted")
 
 
-def sandbox_refused(result: str) -> bool:
-    """A shell result where the operating system's sandbox refused a file."""
-    return any(s in result for s in SANDBOX_REFUSALS)
+def sandbox_refused(result: str, label: str = "") -> bool:
+    """A shell result where the operating system's sandbox refused a file. Linux's bubblewrap makes protected files
+    read-only, so its refusal reads differently."""
+    signs = SANDBOX_REFUSALS + (("Read-only file system",) if "bubblewrap" in label else ())
+    return any(s in result for s in signs)
