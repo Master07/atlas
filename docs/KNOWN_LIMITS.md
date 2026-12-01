@@ -125,6 +125,7 @@ Last updated 2026-11-29.
   After a restart, working tasks show "Stopped by restart" and wait for you to resume them.
 - **Most shell commands in a task ask.** A command is allowed without asking only when every path it names is in the
   task's folders; commands that name no path (`python3 x.py`, `curl …`) ask, like in chat.
+- **A move to another disk isn't all-at-once:** it's a copy, then a delete, so a reader could see a half-copied file.
 - **Shell writes aren't locked.** File-tool writes take a lock on the file; a command's writes aren't known in
   advance, so two tasks running commands on the same file can still clash.
 - **The spending cap is an estimate,** from token counts and the price table, checked before each model call: one
@@ -133,8 +134,8 @@ Last updated 2026-11-29.
 - **No phone or Telegram control yet:** P5b and P5c.
 
 ## Suspend (lifecycle L1)
-- **A model reply already being written can't be cut off.** A suspension stops the next step at once, and a running
-  command within 2 seconds, but a model call in progress finishes first (and its reply is dropped).
+- **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
+  dropped when it arrives, but the provider still finishes (and charges for) that one reply.
 - **Another process notices within about half a second.** `atlas suspend` in a terminal is seen by a running cockpit,
   Telegram bot or scheduler through a watcher that checks the record twice a second.
 - **The budget is an estimate** from token counts and the price table; models with no price aren't counted.
@@ -147,6 +148,11 @@ Last updated 2026-11-29.
   command Atlas runs can't resume it through `atlas resume` or the Python API (it has no terminal, and it's marked).
 - **The budget trigger doesn't count models with no price,** so a model missing from the price table can't trip it;
   `atlas status` and the cockpit say when the month's estimate is incomplete.
+- **Programs a finished command left running in the background** (`server &`) aren't stopped by a suspension:
+  only commands still running are. Stopping their whole process group later could hit an unrelated program that
+  reused the number.
+- **With the shell sandbox off or unavailable,** a command you approve can call Atlas's own Python code directly
+  (resume, or start a task). The shell sandbox is what keeps commands away from Atlas's state.
 - **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
   tokens too.
 
