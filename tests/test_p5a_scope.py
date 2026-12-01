@@ -135,3 +135,21 @@ def test_fs_write_keeps_permissions_and_writes_through_symlinks(tmp_path):
     link.symlink_to(script)
     fs_write(str(link), "through", True)
     assert link.is_symlink() and script.read_text() == "through"
+
+
+@pytest.mark.parametrize("auto", [["shell_run", "fs_write", "fs_move"], "full-auto"])
+def test_auto_approval_never_lets_a_task_write_outside_its_folders(world, auto):
+    base, ts, own, ws = world
+    if auto == "full-auto":
+        base.policy.mode, base.policy.shell_allowlist = "full-auto", ["echo", "cp", "sh"]
+    else:
+        base.policy.auto_approve = auto
+    scoped = task_settings(base, folders_for(base, TaskStore(base).list()[0]))
+    for name, args in [
+        ("shell_run", {"command": f"echo x > {ws}/notes/n.md"}),
+        ("shell_run", {"command": "cd .. && cd .. && echo x > notes/n.md"}),
+        ("fs_write", {"path": f"{ws}/notes/n.md", "content": "x"}),
+        ("fs_move", {"src": "a.txt", "dst": f"{ws}/notes/a.txt"}),
+    ]:
+        assert verdict(scoped, name, args, own) != "allow", (name, args)
+    assert verdict(scoped, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"  # its own folder
