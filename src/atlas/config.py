@@ -191,6 +191,16 @@ class TaskLimits(BaseModel):
     spend_usd: float = 1.0
 
 
+class LifecycleConfig(BaseModel):
+    """Suspend (lifecycle L1): the automatic triggers."""
+    monthly_budget_usd: float = 20.0   # trigger A: this month's estimated spend; 0 turns it off
+    budget_warn_at: float = 0.8        # a warning at this share of the budget
+    blocked_limit: int = 5             # trigger B: refusals by the policy or the shell sandbox…
+    blocked_window: float = 600.0      # …within this many seconds; 0 turns it off
+    task_denial_limit: int = 5         # trigger C: your Don't allows for one background task…
+    task_denial_window: float = 600.0  # …within this many seconds; 0 turns it off
+
+
 class TasksConfig(BaseModel):
     """Background tasks (P5a): how many run at once, how long an approval waits, and the defaults."""
     max_running: int = 4
@@ -235,6 +245,7 @@ class Settings(BaseModel):
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     usage: UsageConfig = Field(default_factory=UsageConfig)
     tasks: TasksConfig = Field(default_factory=TasksConfig)
+    lifecycle: LifecycleConfig = Field(default_factory=LifecycleConfig)
     approval_timeout: float = 300.0
     # Scheduled jobs may request confirmation instead of declining outright; resolve with
     # `atlas approvals allow|deny <id>` or the Telegram /approve|/deny commands.
