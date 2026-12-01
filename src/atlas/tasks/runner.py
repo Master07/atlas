@@ -72,9 +72,13 @@ class TaskRunner:
         self._dispatcher.start()
 
     def close(self) -> None:
+        from ..lifecycle.suspension import forget
         self._quit.set()
+        forget(self.settings, self._stop_queued)
         for task_id in list(self._stops):
             self.stop(task_id, "Atlas is shutting down")
+        if self._dispatcher is not None:
+            self._dispatcher.join(2)
 
     def stop(self, task_id: str, reason: str = "Stopped by you") -> Task:
         event = self._stops.get(task_id)
@@ -232,10 +236,12 @@ class TaskRunner:
         timer.daemon = True
         timer.start()
 
-        def on_wait(waiting: bool) -> None:
+        def on_wait(waiting: bool, outcome: str | None = None) -> None:
             if waiting:
                 self._release(task_id)
                 self._publish(self.store.update(task_id, state="waiting"))
+            elif outcome == "timeout" or stop.is_set():
+                return  # it stops next; no need to wait for a running place first
             elif self._acquire(task_id, stop):
                 self._publish(self.store.update(task_id, state="running"))
 

@@ -109,21 +109,34 @@ def check_budget(settings, client=None, response=None) -> bool:
     return True
 
 
+def _blocked_file(settings) -> Path:
+    return Path(settings.state_dir) / "lifecycle-blocked.json"
+
+
 def note_blocked(settings, what: str) -> bool:
-    """Trigger B: one action refused by the policy or the sandbox. True when it suspended Atlas."""
+    """Trigger B: one action refused by the policy or the sandbox. True when it suspended Atlas.
+
+    The count is kept in the state folder, so refusals in the cockpit, Telegram and the scheduler add up, and a
+    resume in any of them starts it again.
+    """
+    import json
+
+    from .._filelock import exclusive_lock
+
     cfg = settings.lifecycle
     if cfg.blocked_window <= 0 or cfg.blocked_limit <= 0 or suspension.is_suspended(settings):
         return False
-    now = time.monotonic()
-    key = _folder(settings)
-    with _lock:
-        recent = _blocked.setdefault(key, deque())
-        recent.append(now)
-        while recent and now - recent[0] > cfg.blocked_window:
-            recent.popleft()
+    now = time.time()
+    path = _blocked_file(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
+        try:
+            recent = [t for t in json.loads(path.read_text(encoding="utf-8")) if isinstance(t, (int, float))]
+        except (OSError, ValueError):
+            recent = []
+        recent = [t for t in recent if now - t <= cfg.blocked_window] + [now]
         fire = len(recent) >= cfg.blocked_limit
-        if fire:
-            recent.clear()
+        path.write_text(json.dumps([] if fire else recent), encoding="utf-8")
     if fire:
         minutes = cfg.blocked_window / 60
         suspension.suspend(settings, f"{cfg.blocked_limit} actions were blocked within {minutes:g} minutes; "
@@ -135,6 +148,10 @@ def reset(settings) -> None:
     with _lock:
         _blocked.pop(_folder(settings), None)
         _spend_cache.pop(_folder(settings), None)
+        try:
+            _blocked_file(settings).unlink()
+        except OSError:
+            pass
 
 
 SANDBOX_REFUSALS = ("Operation not permitted", "operation not permitted")

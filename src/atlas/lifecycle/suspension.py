@@ -219,6 +219,13 @@ def when_suspended(settings, callback) -> None:
     watch(settings)
 
 
+def forget(settings, callback) -> None:
+    """Undo `when_suspended` (a task queue that shuts down)."""
+    callbacks = _extra.get(str(Path(settings.state_dir).resolve()), [])
+    if callback in callbacks:
+        callbacks.remove(callback)
+
+
 def watch(settings) -> None:
     """Start (once per state folder) the thread that stops running work when Atlas is suspended."""
     folder = str(Path(settings.state_dir).resolve())

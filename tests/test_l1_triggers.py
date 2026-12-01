@@ -167,3 +167,17 @@ def test_c_five_denials_stop_that_task_only(settings):
     runner.close()
     assert store.get(t).reason == "You declined 5 of its requests within 10 minutes"
     assert not sus.is_suspended(settings)  # Atlas itself carries on
+
+
+def test_b_refusals_in_different_processes_add_up(settings):
+    import os
+    import subprocess
+    import sys
+
+    for _ in range(3):
+        triggers.note_blocked(settings, "fs_write")
+    script = ("from atlas.config import Settings; from atlas.lifecycle import triggers as t; "
+              f"st = Settings(workspace={str(settings.workspace)!r}, state_dir={str(settings.state_dir)!r}); "
+              "[t.note_blocked(st, 'fs_write') for _ in range(2)]")
+    subprocess.run([sys.executable, "-c", script], check=True, env={**os.environ, "PYTHONPATH": "src"})
+    assert sus.status(settings).trigger == "blocked"

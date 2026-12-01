@@ -334,3 +334,24 @@ def test_the_queue_runs_in_the_order_you_pressed_start(world):
     assert until(lambda: all(store.get(i).state == "done" for i in (a.id, b.id)))
     runner.close()
     assert order == ["Background task: Newer", "Background task: Older"]
+
+
+def test_an_expired_request_stops_its_task_without_waiting_for_a_place(world):
+    world.tasks.max_running = 1
+    world.tasks.approval_wait = 0.4
+    notes = str(world.workspace / "notes" / "n.md")
+
+    def plan(goal):
+        if "Asker" in goal:
+            return [("fs_write", {"path": notes, "content": "x"})]
+        return [("shell_run", {"command": "sleep 5", "timeout": 30})]
+
+    world.policy.auto_approve = ["shell_run"]
+    store, runner, _ = build(world, Script(plan))
+    asker = store.start(store.propose("Asker", "write").id).id
+    runner.start()
+    assert until(lambda: store.get(asker).state == "waiting")
+    busy = store.start(store.propose("Busy", "sleep").id).id
+    assert until(lambda: store.get(busy).state == "running")
+    assert until(lambda: store.get(asker).state == "stopped", 3)  # while Busy still holds the only place
+    runner.close()
