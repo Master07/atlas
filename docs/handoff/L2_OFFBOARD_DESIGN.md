@@ -1,11 +1,11 @@
 # L2 Offboard: design
 
 Part of the employee lifecycle (`EMPLOYEE_LIFECYCLE_PLAN.md`). Written 2 December 2026, before the testing pause,
-and revised the same day after an outside review (15 findings on the design; all are addressed below). Built after
-the pause. A full brief follows once this is agreed.
+and revised the same day after two rounds of outside review (the second judged it sound enough to build from; its
+remaining points are folded in below). Built after the pause. A full brief follows once this is agreed.
 
 **The goal:** when an Atlas employee's work ends, remove it completely and prove it. Afterwards, no key it held
-still works, nothing it scheduled still runs, nothing of it is left on the machine, and a certificate says what was
+still works (apart from keys you mark "kept" for your own use), nothing it scheduled still runs, nothing of it is left on the machine, and a certificate says what was
 deleted, what was kept, and for how long.
 
 **The rule:** offboarding never reports "done" unless every check has passed. Until then, the employee stays
@@ -19,9 +19,10 @@ install** now, and is written so L3 can run it per employee later.
 stays accurate about (locks, rotated logs, database sidecars, quarantined files). So:
 - **The config and state folders** are exported (except what's excluded below) and then deleted entirely, apart
   from the audit logs, which move to the records folder. That covers **every candidate location**, not only the
-  current one: `$ATLAS_CONFIG`, an `atlas.toml` in the folder it was started from, and the older locations Atlas
-  still falls back to (`~/Library/Application Support/atlas` on macOS; `%LOCALAPPDATA%\atlas\atlas` and
-  `%APPDATA%\atlas` on Windows). Otherwise a leftover older folder would quietly bring the employee back on the
+  current one: `$ATLAS_CONFIG`, an `atlas.toml` and `.env` in the folder it was started from or its parents, and
+  the older locations Atlas still falls back to (`~/Library/Application Support/atlas` on macOS;
+  `%LOCALAPPDATA%\atlas\atlas`, `%APPDATA%\atlas`, `~/.config/atlas` and `~/.local/state/atlas` on Windows; the
+  old `~/CommandCode/atlas/workspace`). Otherwise a leftover older folder would quietly bring the employee back on the
   next start.
 - **The workspace** is different, because you may keep your own files there (next section).
 
@@ -38,14 +39,20 @@ stays accurate about (locks, rotated logs, database sidecars, quarantined files)
 | Atlas's browser | `state/browser/` (cookies, sign-ins, site grants, screenshots) | deleted, **never exported** |
 | Scheduled jobs | `jobs` in the settings | removed with the settings; checked for (step 7) |
 | Running work | the cockpit, the scheduler, the Telegram bot, the voice loop, Atlas's browser, helper tools, task threads, commands | stopped and checked (step 2) |
-| Things outside Atlas's folders | files written in other allowed folders; launch agents, cron lines and other start-up entries its commands created; system permissions it was given | listed; removed by offboarding where recorded, else by you (step 7) |
+| Temporary files | Atlas's temporary folders (`atlas-tool-*`, `atlas-voice-*`, `atlas-stt-*`) and editor temp files, which a forced stop can leave behind | deleted; checked for |
+| Things outside Atlas's folders | files written in other allowed folders; launch agents, cron lines, git hooks and other start-up entries its commands created; system permissions it was given | listed; removed by offboarding where recorded, else by you (step 7) |
 
 ### Your files in the workspace
 **Atlas doesn't know today which files it wrote.** The audit log deliberately keeps no paths or contents, and it
 rotates. So L2 starts by building a **file record** (L2b): every file Atlas's tools create, change, move or
 delete, in the workspace or any other allowed folder, including learned tools' file writes and screenshots. Each
-entry says whether the file **existed before Atlas touched it**. The record is append-only and protected, like the
-suspension record.
+entry says whether the file **existed before Atlas touched it**, and identifies the file (its file ID and checksum
+when Atlas wrote it). The record is append-only and protected, like the suspension record.
+- **A move carries the file's history:** moving a file you owned keeps it yours at its new name.
+- **Deletes are recorded too,** so a file Atlas created and deleted, which you later made again, isn't Atlas's:
+  offboarding deletes a file only if it is still the one Atlas created (same file ID, or same checksum).
+- **"Changed while Atlas worked"** means changed after Atlas's first start, which L2a starts recording (an
+  install date in the state folder, copied into the frozen plan).
 
 Offboarding then:
 - deletes Atlas's own folders, and files **Atlas created**;
@@ -66,11 +73,14 @@ Atlas's; the keys, and which you'll have to revoke yourself; the human checklist
 until you've seen it.
 
 **1. Freeze the plan, then suspend for good.** First, the plan is written to the records folder as
-`offboarding.json`, with every resolved path, folder, port and key *name* (never a key value), and each stage's
-state. This file is what every later stage reads, so a crash, a restart or a deleted settings file can't make a
+`offboarding.json`, with this install's ID, every resolved path, folder, port and key *name* (never a key value),
+each stage's state, and a status ("in progress" or "complete"). If the records folder isn't the default one, a
+small pointer to it is written in the default place (`~/AtlasRecords/current-offboarding`), so a re-run finds it
+after the settings are gone. This file is what every later stage reads, so a crash, a restart or a deleted settings file can't make a
 re-run check the wrong places. Then Atlas is suspended (L1) with the reason "offboarding".
-- `resume` is refused while an offboarding record exists, in the records folder or the state folder, **from every
-  surface** (the cockpit and the terminal alike), and says why.
+- `resume` is refused while **this install** has an offboarding **in progress**, **from every surface** (the cockpit
+  and the terminal alike), and says why. A completed offboarding doesn't block a fresh install later: that install
+  has a different ID.
 - The records folder and both copies of the record are protected (see "Zero trust").
 
 **2. Stop everything that runs.** Suspension stops work, not programs: the cockpit, the scheduler and the Telegram
@@ -78,16 +88,20 @@ bot keep running, idle. This step:
 - unloads Atlas's start-up entries first (launch agents, systemd user units, Task Scheduler jobs), so nothing
   restarts what's stopped;
 - closes Atlas's browser;
-- stops every Atlas process and its children (by executable, command line and working folder, not only by name),
-  first politely, then by force;
-- checks that the cockpit's port (the one in the frozen plan) is closed.
+- stops every Atlas process and its children, matched by what it is (Atlas's own executable and command line,
+  the browser with Atlas's profile, process IDs Atlas recorded), never by working folder alone, which would also
+  catch your own shells and editors; offboarding never stops itself or the terminal running it;
+- checks that the cockpit's port is closed: the one in the frozen plan, and any port a running `atlas web` was
+  started with (`--port`), read from the running process before it's stopped.
 
 **3. Revoke and test every key.** Atlas can't list the keychain, so from L2b on it keeps an index of key *names*
 whenever a key is set; the plan uses that index, the known names, and the names in the settings and `.env` files.
 For each key:
 - **Keys Atlas can revoke itself** (connector tokens, from L3 on): revoke at the tool, then use the key once more.
-  It must be refused as unauthorised (HTTP 401, or the tool's equivalent). "Forbidden" (403), a timeout or a network
-  error is **not** proof: the step fails and says so.
+  It must be refused as unauthorised: HTTP 401, or the provider's own "invalid key" answer, checked per provider
+  from the raw response (some answer 400 with an invalid-key code; Atlas's usual error categories lump 401 and 403
+  together, so they aren't used here). "Forbidden" (403), a timeout or a network error is **not** proof: the step
+  fails and says so.
 - **Keys only you can revoke** (the model provider key, the Telegram bot token): Atlas says where to revoke each one
   (the provider's key page; BotFather's `/revoke`) and waits. Then it tests the key with one harmless call that
   needs a valid key (for Telegram, `getMe`), which must be refused as unauthorised.
@@ -106,9 +120,12 @@ set up. **Rule for L3:** a connector without a working revoke, revoke test and a
 - the deliverables (task folders and reports), memory, persona, skills, settings, conversations, logs and the
   audit logs;
 - a manifest of every file with its size and checksum;
-- no key: `.env` files and keychain items are left out, and every known key value is removed from the exported
-  files before they're packed. (Older logs already show keys as `[redacted]`; that's fine.)
-- no files from Atlas's browser; links are never followed (a link is recorded as a link).
+- no key: `.env` files and keychain items are left out. Every known key value, and anything shaped like a key
+  (Atlas's existing key-shape masking), is removed from exported text. The databases (conversations, tasks) are
+  exported as scrubbed text files, not copied, since a database file can keep deleted rows. (Older logs already
+  show keys as `[redacted]`; that's fine.)
+- no files from Atlas's browser; links are never followed (a link is recorded as a link), and a file with more
+  than one hard link is listed rather than copied.
 
 The archive is written to a temporary name, checked against its manifest, then renamed. Its checksum and the
 manifest's go into the frozen plan.
@@ -116,13 +133,14 @@ manifest's go into the frozen plan.
 **6. Wipe.** Right before deleting anything, the archive is checked again against the checksums in the frozen
 plan. Then offboarding deletes what the plan listed, and only that:
 - every keychain item and `.env` entry in the key list;
-- the config and state folders, every candidate location, after moving both audit logs to the records folder;
+- the config and state folders, every candidate location, after moving both audit logs to the records folder (a
+  move that's already done, with the checksum in the frozen plan, counts as done on a re-run);
 - Atlas's folders and the files it created in the workspace and other allowed folders.
 
 Deletion never follows a link or a Windows junction: it removes the link itself. Files aren't sent to the trash
 (the export is the copy). Deleting a missing file counts as done, so a re-run can finish a half-done wipe. While
-offboarding runs, Atlas writes its own error log to the records folder, so it doesn't recreate the state folder
-it just deleted.
+offboarding runs, Atlas writes its own error log to the records folder, set before anything else is logged, so it
+doesn't recreate the state folder it just deleted.
 
 **7. Prove nothing is left.** Driven entirely by the frozen plan; must pass before offboarding counts as done.
 - **Files:** none of the deleted paths exist, in any candidate location; none of the files Atlas created remains.
@@ -132,13 +150,18 @@ it just deleted.
 - **Processes:** nothing running from Atlas's executable, folders or recorded process IDs; the recorded port is
   closed.
 - **Start-up entries:** no launch agent, cron line, `at` job, login item, systemd unit, autostart entry, Task
-  Scheduler job, Run key or Startup-folder item that Atlas's commands created (L2b records them) or that names an
-  Atlas path or command.
+  Scheduler job, Run key, Startup-folder item or git hook (in the workspace and allowed folders) that Atlas's
+  commands created (L2b records them) or that names an Atlas path or command.
+- **Temporary files:** none of Atlas's temporary folders remain.
 - **A checklist for you,** because Atlas can't check or undo them itself: the macOS privacy permissions it was
-  given (Accessibility, Automation, Screen Recording, Full Disk Access), files it moved to the trash earlier, and
+  given (Accessibility, Automation, Screen Recording, Full Disk Access, Microphone), files it moved to the trash
+  earlier, and
   downloaded tool caches (the browser engine, speech models) if nothing else uses them.
 
 A failure names the leftover and what to do about it, and offboarding stays unfinished.
+
+**Known limit:** a program that an earlier approved command started in the background, detached and under another
+name, isn't recognisable as Atlas's unless L2b recorded it. The certificate says so.
 
 **8. The certificate.** A plain-English page and a matching machine-readable file in the records folder, each
 written to a temporary name and then renamed:
@@ -159,7 +182,10 @@ with L3's decision on signatures.
 - **Retention:** each record has a delete-by date (1 year by default; your decision below). `atlas records purge`
   deletes expired records and logs each deletion in the purge ledger, which is kept.
 - **The audit log gets a hash chain** before L2c: each line carries the checksum of the one before, so a changed
-  or missing line shows. The certificate's checksums of both files in full cover the rest.
+  or missing line shows. Atlas's processes (cockpit, scheduler, bot, terminal) all write to it, so each write
+  holds a file lock across reading the last checksum, appending and rotating. When the log rotates, the new file's
+  first line carries the old file's last checksum, and the frozen plan records the first checksum it saw, so the
+  chain can be checked from there. The certificate's checksums of both files in full cover the rest.
 
 ## Zero trust: what must be impossible
 Each of these gets a test that fails before it's built.
@@ -172,7 +198,12 @@ Each of these gets a test that fails before it's built.
   - the cockpit only **shows** offboarding status. It can't start or advance it: a command Atlas runs could reach
     the cockpit with its token on macOS, where the keychain is reachable.
   - Starting offboarding asks for a one-time code read from the terminal itself (`/dev/tty`, or the console on
-    Windows), not just "is this a terminal" and an environment marker, both of which a command can fake.
+    Windows). That stops piped and accidental runs; it is not a boundary against a command that can open its own
+    terminal. The boundary is the shell sandbox hiding Atlas's state and the records folder, and the policy
+    refusing those commands.
+  - The records folder is created when Atlas first starts (L2a), so the Linux sandbox, which can only hide places
+    that exist, hides it from the start. Every lifecycle file is added to the policy's list of protected names, so
+    a script naming them is refused too.
 - Offboarding never reports done while a key not marked "kept" still works, a process still runs, a start-up
   entry it recorded is still there, or a file it created is still in place.
 - Offboarding never deletes a file it didn't list in the plan, never a file that existed before Atlas changed it,
@@ -210,8 +241,8 @@ protection needs a separate operating-system user per employee (L3).
 - The Linux and Windows columns above, during their own testing.
 
 ## Build order (after the pause)
-1. **L2a:** the plan view, the frozen plan and offboarding record, `resume` refusing on every surface, and the
-   protections in "Zero trust".
+1. **L2a:** the plan view, the frozen plan and offboarding record, `resume` refusing on every surface, the install
+   ID and date, the records folder, and the protections in "Zero trust".
 2. **L2b:** the file record, the key-name index, and recording start-up entries that Atlas's commands create (a
    snapshot of the start-up locations before and after each command). Also: Atlas's browser and helper tools stop
    on suspension.
