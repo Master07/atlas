@@ -242,7 +242,7 @@ def test_confirm_step_in_skill_job_is_queued_never_run(
 
     monkeypatch.setattr(scheduler, "build_client", lambda *a, **k: ScriptedClient([]))
     monkeypatch.setattr(scheduler, "deliver", lambda _s, _t: False)
-    monkeypatch.setattr(scheduler, "queue_wait", lambda _s, _i, _t: "deny")
+    monkeypatch.setattr(scheduler, "queue_wait", lambda _s, _i, _t, **kw: "deny")
     settings = _settings(tmp_path, job_approvals=True)
     settings.approval_timeout = 5.0
     note = settings.workspace / "note.txt"

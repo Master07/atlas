@@ -131,6 +131,7 @@ def test_voice_records_transcribes_and_speaks_nothing_while_suspended(settings, 
     monkeypatch.setattr(voice, "transcribe_file", lambda *a, **k: calls.append("transcribe") or "hello")
     monkeypatch.setattr(voice, "speak_text", lambda *a, **k: calls.append("speak"))
     monkeypatch.setattr(voice, "build_client", lambda *a, **k: Client(), raising=False)
+    monkeypatch.setattr(voice, "check_voice", lambda s: None)  # no microphone tools needed (Linux CI has no ffmpeg)
     sus.suspend(settings, "quiet please", by="cockpit")
     voice.run_voice(settings)
     assert calls == []
