@@ -1002,6 +1002,12 @@ def jobs_list() -> None:
     console.print(table)
 
 
+def _at_terminal() -> bool:
+    """A person typing at a terminal; a command run by Atlas, or any script, has no terminal for its input."""
+    import sys
+    return sys.stdin.isatty()
+
+
 def _when(ts) -> str:
     import time as _time
     return _time.strftime("%d %b %Y, %H:%M", _time.localtime(ts)) if ts else "unknown"
@@ -1027,6 +1033,11 @@ def resume(reason: str = typer.Option(..., "--reason", "-r", help="Why it's safe
     """Resume Atlas after a suspension. Background tasks it stopped stay stopped; resume them yourself."""
     from atlas.lifecycle.suspension import SuspensionError, resume as do_resume
 
+    if not _at_terminal():
+        # A person types this at a terminal; a command run by Atlas (or any script) has no terminal.
+        console.print("[red]atlas resume needs a person at a terminal. Run it yourself, or resume in the cockpit."
+                      "[/red]")
+        raise typer.Exit(1)
     settings = load_settings()
     try:
         do_resume(settings, reason, by="terminal")

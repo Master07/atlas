@@ -193,6 +193,9 @@ class TaskRunner:
             agent.messages[0] = {"role": "system",
                                  "content": build_system_prompt(scoped, agent._current_tools(), skills=False)}
         agent.stop_event = stop
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):  # suspended between its start and now (L1)
+            stop.set()
         # The task's own step limit governs, not the chat's turn limit: enough turns to use every step, then report.
         agent.max_turns = max(agent.max_turns, task.limits["steps"] + 2)
         agent.ended_by = None

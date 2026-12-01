@@ -34,6 +34,7 @@ def test_terminal_suspend_status_resume(settings, monkeypatch):
 
     monkeypatch.setattr(cli, "load_settings", lambda: settings)
     run = CliRunner()
+    monkeypatch.setattr(cli, "_at_terminal", lambda: True)  # a person at a terminal
     out = run.invoke(cli.app, ["suspend", "--reason", "lunch"])
     assert out.exit_code == 0 and "Atlas is suspended" in out.output and sus.status(settings).by == "terminal"
     assert "Suspended" in run.invoke(cli.app, ["status"]).output
@@ -84,3 +85,30 @@ def test_cockpit_lifecycle_needs_the_login(cockpit):
     assert anon.post("/api/lifecycle/suspend", json={"reason": "x"}).status_code == 401
     assert anon.post("/api/lifecycle/resume", json={"reason": "x"}).status_code == 401
     assert c.get("/api/lifecycle").json()["budget"]["budget_usd"] == 20
+
+
+def test_atlas_resume_without_a_terminal_is_refused(settings, monkeypatch):
+    import atlas.cli as cli
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    sus.suspend(settings, "stop", by="cockpit")
+    out = CliRunner().invoke(cli.app, ["resume", "--reason", "a script says so"])
+    assert out.exit_code == 1 and "needs a person at a terminal" in out.output and sus.is_suspended(settings)
+
+
+def test_a_command_atlas_runs_cant_resume_it(settings):
+    import sys
+
+    from atlas.browser.actions import using_settings
+    from atlas.tools.shell import shell_run
+
+    settings.policy.shell_sandbox = "off"  # even with the sandbox off
+    sus.suspend(settings, "stop", by="cockpit")
+    script = ("from atlas.config import Settings; from atlas.lifecycle import suspension as s; "
+              f"s.resume(Settings(workspace={str(settings.workspace)!r}, state_dir={str(settings.state_dir)!r}), "
+              "'the model says so', by='terminal')")
+    import os
+    env_path = os.pathsep.join([os.path.abspath("src"), os.environ.get("PYTHONPATH", "")])
+    with using_settings(settings):
+        out = shell_run(f"PYTHONPATH={env_path} {sys.executable} -c \"{script}\"", cwd=str(settings.workspace))
+    assert "can't resume it" in out and sus.is_suspended(settings)

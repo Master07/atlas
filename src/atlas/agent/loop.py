@@ -508,6 +508,9 @@ class Agent:
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
 
+        if self._guard_stops(name):
+            # Suspended while this waited for an answer (L1): an approval given meanwhile doesn't let it run.
+            return f"STOPPED before this ran: {(self.stop_reason or 'stopped').rstrip('.')}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):
             from ..approvals import input_lines

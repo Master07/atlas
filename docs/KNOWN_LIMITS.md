@@ -142,6 +142,11 @@ Last updated 2026-11-29.
   that for another reason counts as blocked too.
 - **Scheduled-job approvals waiting in the job queue** aren't withdrawn by a suspension; the job stops when it
   carries on.
+- **With the shell sandbox off** (`policy.shell_sandbox = "off"`), a command you approve could delete the suspension
+  record, which ends the suspension. In standard and strict modes the state folder is hidden from commands. A
+  command Atlas runs can't resume it through `atlas resume` or the Python API (it has no terminal, and it's marked).
+- **The budget trigger doesn't count models with no price,** so a model missing from the price table can't trip it;
+  `atlas status` and the cockpit say when the month's estimate is incomplete.
 - **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
   tokens too.
 

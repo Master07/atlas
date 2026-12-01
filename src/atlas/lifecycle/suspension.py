@@ -145,6 +145,8 @@ def resume(settings, reason: str, *, by: str) -> Suspension:
     """Resume Atlas: only a person at this computer, with a reason."""
     if by not in RESUME_FROM:
         raise SuspensionError("Atlas can only be resumed at this computer: in the cockpit, or with `atlas resume`")
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        raise SuspensionError("A command Atlas runs can't resume it; a person resumes Atlas")
     reason = _clean(reason)
     with _lock_file(settings):
         current = status(settings)

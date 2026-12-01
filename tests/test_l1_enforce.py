@@ -107,3 +107,31 @@ def test_a_background_task_is_refused_while_suspended(settings):
     runner.close()
     assert model.chats == 0  # the queue doesn't start tasks while suspended
     assert store.get(t).state == "stopped" and store.get(t).reason == "Atlas was suspended"
+
+
+def test_an_approval_given_after_a_suspension_doesnt_run_the_tool(settings):
+    target = settings.workspace / "x.txt"
+
+    def approve_after_suspending(_conf):
+        sus.suspend(settings, "while you were deciding", by="terminal")
+        return True  # the person clicks Allow anyway
+
+    model = Model(calls=[("fs_write", {"path": str(target), "content": "x"})])
+    a = agent(settings, model)
+    a.confirm_detail_fn = approve_after_suspending
+    a.run("write it")
+    assert not target.exists()
+
+
+def test_a_suspended_job_or_heartbeat_sends_and_logs_nothing(settings, monkeypatch):
+    import atlas.scheduler as scheduler
+
+    sent = []
+    monkeypatch.setattr(scheduler, "deliver", lambda s, text: sent.append(text))
+    settings.heartbeat.enabled = True
+    sus.suspend(settings, "holiday", by="cockpit")
+    runner = AgentRunner(agent(settings, Model(), interactive=False, surface="job"))
+    scheduler.run_job(runner, settings, "nightly", instruction="tidy")
+    scheduler.run_heartbeat(runner, settings)
+    assert sent == [] and not (settings.state_dir / "jobs.log").exists()
+    assert not (settings.state_dir / "heartbeat.log").exists()

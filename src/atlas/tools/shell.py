@@ -52,6 +52,9 @@ def _clamp_timeout(timeout: int) -> int:
     return max(1, min(int(timeout), MAX_TIMEOUT))
 
 
+COMMAND_MARK = "ATLAS_RUNNING_COMMAND"
+
+
 def _child_env() -> dict[str, str]:
     """The environment a shell command runs with: Atlas's own, minus Atlas's secrets.
 
@@ -69,8 +72,11 @@ def _child_env() -> dict[str, str]:
     # Registered values only, not key *shapes*: another tool's token (GITHUB_TOKEN, ghp_…)
     # isn't Atlas's to withhold.
     secrets_ = [s for s in _known_secret_snapshot() if len(s) >= 8]
-    return {k: v for k, v in os.environ.items()
-            if k not in names and not any(s in v for s in secrets_)}
+    env = {k: v for k, v in os.environ.items()
+           if k not in names and not any(s in v for s in secrets_)}
+    # Marks a command Atlas runs, so `atlas resume` refuses inside one (lifecycle L1: only a person resumes).
+    env[COMMAND_MARK] = "1"
+    return env
 
 
 @tool(
