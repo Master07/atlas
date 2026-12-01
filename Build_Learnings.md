@@ -425,6 +425,20 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** treat any OS-level boundary the builder couldn't run as unwritten until the lead has run it on that
   OS. Say so in the brief, and budget the lead's time for it.
 
+### 3.8 A test that passes alone can fail in the gate
+- **What happened:** a new test borrowed helpers with `from tests.test_p5a_round3 import ...`. It passed when run
+  on its own from the repository folder. In the gate, every Python run on macOS and Linux stopped with
+  "No module named 'tests'", because the gate doesn't load the tests folder as a package.
+- **Apply:** each test file carries its own helpers, or they go in `conftest.py`. Before the gate, run a new file
+  with `--import-mode=importlib` to catch this in seconds instead of minutes.
+
+### 3.9 Isolating a test's home folder also hides what's installed there
+- **What happened:** the harness suites ran with a throwaway `HOME`, so they couldn't touch the real Atlas
+  settings. The browser suite then failed: Playwright looks for its browser under `HOME`, and found none. It
+  looked like an Atlas failure, but it was the setup.
+- **Apply:** when you swap `HOME`, point tools at what they need read-only (`PLAYWRIGHT_BROWSERS_PATH` for the
+  browser). Read a suite's failure message before counting it against the code.
+
 ---
 
 ## 4. Shell and policy engineering
