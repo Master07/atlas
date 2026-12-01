@@ -1,0 +1,86 @@
+"""L1 section 5: suspend and resume from the terminal, the cockpit and Telegram."""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from atlas.config import Settings
+from atlas.interfaces.web import build_app
+from atlas.lifecycle import suspension as sus
+from atlas.providers.base import LLMResponse
+
+
+class Client:
+    model, base_url = "test-model", "http://127.0.0.1:11434"
+
+    def __init__(self):
+        self.chats = 0
+
+    def chat(self, messages, tools):
+        self.chats += 1
+        return LLMResponse(text="hi", tool_calls=[])
+
+
+@pytest.fixture
+def settings(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    return Settings(workspace=ws, state_dir=tmp_path / "state")
+
+
+def test_terminal_suspend_status_resume(settings, monkeypatch):
+    import atlas.cli as cli
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    run = CliRunner()
+    out = run.invoke(cli.app, ["suspend", "--reason", "lunch"])
+    assert out.exit_code == 0 and "Atlas is suspended" in out.output and sus.status(settings).by == "terminal"
+    assert "Suspended" in run.invoke(cli.app, ["status"]).output
+    assert run.invoke(cli.app, ["resume", "--reason", " "]).exit_code == 1  # a reason is required
+    assert run.invoke(cli.app, ["resume", "--reason", "back"]).exit_code == 0 and not sus.is_suspended(settings)
+    assert "Running" in run.invoke(cli.app, ["status"]).output
+
+
+def test_telegram_can_suspend_but_never_resume(settings):
+    from atlas.interfaces.telegram import RESUME_REFUSAL, suspend_reply
+
+    assert "Atlas is suspended: on the bus" in suspend_reply(settings, ["on", "the", "bus"])
+    assert sus.status(settings).by == "telegram"
+    assert "can't be resumed from Telegram" in RESUME_REFUSAL
+    with pytest.raises(sus.SuspensionError):
+        sus.resume(settings, "ok", by="telegram")
+
+
+@pytest.fixture
+def cockpit(settings, monkeypatch):
+    client = Client()
+    monkeypatch.setattr("atlas.interfaces.web.build_client", lambda *a, **k: client)
+    app = build_app(settings)
+    with TestClient(app, base_url="http://127.0.0.1:8765",
+                    headers={"Authorization": "Bearer " + app.state.auth.token}) as c:
+        yield app, c, client
+
+
+def test_cockpit_suspend_refuses_runs_and_resumes_with_a_reason(cockpit, settings):
+    app, c, client = cockpit
+    sid = c.post("/api/sessions").json()["id"]
+    r = c.post("/api/lifecycle/suspend", json={"reason": "checking something"})
+    assert r.status_code == 200 and r.json()["suspended"] and r.json()["by"] == "cockpit"
+    run = c.post(f"/api/sessions/{sid}/run", json={"text": "hello"})
+    assert run.status_code == 423 and "Atlas is suspended (checking something)" in run.json()["detail"]
+    t = c.post("/api/tasks", json={"title": "T", "goal": "g"}).json()
+    assert c.post(f"/api/tasks/{t['id']}/start").status_code == 423
+    assert c.get(f"/api/sessions/{sid}").status_code == 200  # reading still works
+    assert c.post("/api/lifecycle/resume", json={}).status_code == 400
+    assert c.post("/api/lifecycle/resume", json={"reason": "all good"}).json()["suspended"] is False
+    assert c.post(f"/api/sessions/{sid}/run", json={"text": "hello"}).status_code == 202
+    assert any(e["kind"] == "lifecycle" for e in app.state.bus.ring)
+
+
+def test_cockpit_lifecycle_needs_the_login(cockpit):
+    app, c, client = cockpit
+    anon = TestClient(app, base_url="http://127.0.0.1:8765")
+    assert anon.post("/api/lifecycle/suspend", json={"reason": "x"}).status_code == 401
+    assert anon.post("/api/lifecycle/resume", json={"reason": "x"}).status_code == 401
+    assert c.get("/api/lifecycle").json()["budget"]["budget_usd"] == 20

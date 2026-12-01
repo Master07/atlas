@@ -143,6 +143,23 @@ def approval_keyboard(tool_name: str, approval_id: str = "pending", *, kind: str
     return InlineKeyboardMarkup([buttons])
 
 
+RESUME_REFUSAL = ("Atlas can't be resumed from Telegram. Resume it at your computer: in the cockpit, or with "
+                  "`atlas resume --reason \"…\"` in a terminal.")
+
+
+def suspend_reply(settings: Settings, words: list[str]) -> str:
+    """/suspend <reason>: suspending works from anywhere (lifecycle L1)."""
+    from ..lifecycle.suspension import SuspensionError, suspend
+
+    reason = " ".join(words).strip() or "Suspended from Telegram"
+    try:
+        record = suspend(settings, reason, by="telegram")
+    except SuspensionError as exc:
+        return str(exc)
+    return (f"Atlas is suspended: {record.reason}. Everything it was doing has stopped. "
+            "Resume it at your computer (cockpit or `atlas resume`).")
+
+
 def is_authorized(user_id: int | None, settings: Settings) -> bool:
     return user_id is not None and user_id in settings.telegram.allow_users
 
@@ -234,7 +251,8 @@ def build_application(settings: Settings):
             return
         await _send(update.message,
             "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session\n"
-            "/pending — scheduled-job approvals\n/approve <id> · /deny <id>"
+            "/pending — scheduled-job approvals\n/approve <id> · /deny <id>\n"
+            "/suspend <reason> — stop everything Atlas is doing"
         )
 
     async def on_reset(update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -248,6 +266,16 @@ def build_application(settings: Settings):
             return
         names = ", ".join(t.name for t in all_tools())
         await _send(update.message, names)
+
+    async def on_suspend(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        await _send(update.message, await asyncio.to_thread(suspend_reply, settings, list(context.args or [])))
+
+    async def on_resume(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _authorized(update):
+            return
+        await _send(update.message, RESUME_REFUSAL)
 
     async def on_pending(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
@@ -386,6 +414,8 @@ def build_application(settings: Settings):
     app.add_handler(CommandHandler("reset", on_reset))
     app.add_handler(CommandHandler("tools", on_tools))
     app.add_handler(CommandHandler("pending", on_pending))
+    app.add_handler(CommandHandler("suspend", on_suspend))
+    app.add_handler(CommandHandler("resume", on_resume))
     app.add_handler(CommandHandler("approve", on_approve))
     app.add_handler(CommandHandler("deny", on_deny))
     app.add_handler(CallbackQueryHandler(on_approval))

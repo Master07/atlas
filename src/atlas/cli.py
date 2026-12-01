@@ -1002,6 +1002,59 @@ def jobs_list() -> None:
     console.print(table)
 
 
+def _when(ts) -> str:
+    import time as _time
+    return _time.strftime("%d %b %Y, %H:%M", _time.localtime(ts)) if ts else "unknown"
+
+
+@app.command()
+def suspend(reason: str = typer.Option(..., "--reason", "-r", help="Why, in a few words.")) -> None:
+    """Suspend Atlas: everything it's doing stops, and nothing runs until you resume it."""
+    from atlas.lifecycle.suspension import SuspensionError, suspend as do_suspend
+
+    settings = load_settings()
+    try:
+        record = do_suspend(settings, reason, by="terminal")
+    except SuspensionError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[bold]Atlas is suspended[/bold] since {_when(record.since)}: {escape(record.reason)}")
+    console.print("Resume it with [bold]atlas resume --reason \"…\"[/bold] or in the cockpit.")
+
+
+@app.command()
+def resume(reason: str = typer.Option(..., "--reason", "-r", help="Why it's safe to carry on.")) -> None:
+    """Resume Atlas after a suspension. Background tasks it stopped stay stopped; resume them yourself."""
+    from atlas.lifecycle.suspension import SuspensionError, resume as do_resume
+
+    settings = load_settings()
+    try:
+        do_resume(settings, reason, by="terminal")
+    except SuspensionError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print("[bold]Atlas is running again.[/bold]")
+
+
+@app.command()
+def status() -> None:
+    """Whether Atlas is suspended, and this month's spend against the budget."""
+    from atlas.lifecycle.suspension import status as suspension_status
+    from atlas.lifecycle.triggers import budget_status
+
+    settings = load_settings()
+    s = suspension_status(settings)
+    if s.suspended:
+        who = f"the {s.trigger} trigger" if s.by == "trigger" else f"you ({s.by})"
+        console.print(f"[bold red]Suspended[/bold red] since {_when(s.since)} by {who}: {escape(s.reason)}")
+    else:
+        console.print("[bold green]Running[/bold green]")
+    b = budget_status(settings)
+    if b["budget_usd"] > 0:
+        note = "" if b["complete"] else " (some models have no price, so this is incomplete)"
+        console.print(f"This month: ${b['spend_usd']:.2f} of the ${b['budget_usd']:g} budget{note}")
+
+
 @app.command()
 def schedule() -> None:
     """Run scheduled jobs and the heartbeat (blocks)."""
