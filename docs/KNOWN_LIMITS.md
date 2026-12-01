@@ -130,6 +130,8 @@ Last updated 2026-11-29.
   advance, so two tasks running commands on the same file can still clash.
 - **The spending cap is an estimate,** from token counts and the price table, checked before each model call: one
   model call can take a task a little past its cap. A model with no price isn't counted.
+- **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
+  it at that moment isn't held back.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
 - **No phone or Telegram control yet:** P5b and P5c.
 
@@ -139,8 +141,9 @@ Last updated 2026-11-29.
 - **Another process notices within about half a second.** `atlas suspend` in a terminal is seen by a running cockpit,
   Telegram bot or scheduler through a watcher that checks the record twice a second.
 - **The budget is an estimate** from token counts and the price table; models with no price aren't counted.
-- **Shell sandbox refusals are recognised by their message** ("Operation not permitted"), so a program that prints
-  that for another reason counts as blocked too.
+- **Shell sandbox refusals are recognised by their message** ("Operation not permitted" on macOS, and also
+  "Read-only file system" from bubblewrap on Linux), so a program that prints that for another reason counts as
+  blocked too.
 - **With the shell sandbox off** (`policy.shell_sandbox = "off"`), a command you approve could delete the suspension
   record, which ends the suspension. In standard and strict modes the state folder is hidden from commands. A
   command Atlas runs can't resume it through `atlas resume` or the Python API (it has no terminal, and it's marked).
@@ -151,12 +154,12 @@ Last updated 2026-11-29.
   reused the number.
 - **With the shell sandbox off or unavailable,** a command you approve can call Atlas's own Python code directly
   (resume, or start a task). The shell sandbox is what keeps commands away from Atlas's state.
+- **A running command gets about 2 seconds to end** after Stop or a suspension; then its whole process group is
+  killed.
 - **An abandoned model call can still retry once with the provider** (some providers are retried without the
   temperature setting); the reply is dropped either way.
 - **Shell commands inside Atlas's own learned tools** aren't counted by the blocked-actions trigger when the sandbox
   refuses them (policy refusals there are counted).
-- **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
-  it at that moment isn't held back.
 - **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
   tokens too.
 

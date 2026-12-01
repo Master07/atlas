@@ -83,7 +83,7 @@ The layers work independently, so one mistake doesn't add up to a disaster:
 
   | Limit | Value |
   |---|---|
-  | Wall-clock time | 30 s (the whole process tree is killed) |
+  | Wall-clock time | 30 s, not counting time spent waiting for your OK (the whole process tree is killed) |
   | CPU time | 20 s |
   | Memory | 512 MB |
   | `ctx` requests per run | 200 |
