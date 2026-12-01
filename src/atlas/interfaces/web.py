@@ -213,7 +213,7 @@ def build_app(
     def _limits(body: dict):
         limits = body.get("limits")
         if limits is not None and not isinstance(limits, dict):
-            raise TaskError("limits must be minutes, steps and spend_usd")
+            raise TaskError("The limits must be a time in minutes, a number of steps and a spending cap")
         folders = body.get("folders")
         if folders is not None and not (isinstance(folders, list) and all(isinstance(f, str) for f in folders)):
             raise TaskError("folders must be a list of paths")

@@ -291,8 +291,10 @@ class Agent:
         try:
             from ..browser.actions import using_settings
             from ..tasks.context import CallPlace, at
+            # Outside text from the whole conversation, not just this turn: a page read earlier still counts.
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
-                              unattended=not self.interactive, outside_record=self._tool_result_record)
+                              unattended=not self.interactive,
+                              outside_record=(self._outside_text + "\n" + self._tool_result_record)[-131072:])
             with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.

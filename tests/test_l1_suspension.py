@@ -58,7 +58,8 @@ def test_suspend_and_resume_are_in_the_audit_log(settings):
     rows = [json.loads(l) for l in (settings.state_dir / "audit.jsonl").read_text().splitlines()]
     assert [r["verdict"] for r in rows] == ["suspended", "resumed"]
     assert rows[0]["reason"] == "policy: lifecycle suspended" and rows[0]["surface"] == "trigger"
-    assert "private reason text" not in (settings.state_dir / "audit.jsonl").read_text()
+    assert rows[0]["trigger"] == "budget" and rows[0]["lifecycle_reason"] == "private reason text"
+    assert rows[1]["lifecycle_reason"] == "fine" and rows[1]["trigger"] is None
 
 
 def test_listeners_hear_suspend_and_resume(settings):

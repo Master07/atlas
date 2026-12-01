@@ -203,6 +203,7 @@ class TaskStore:
             task.limits = check_limits(self.settings, task.limits if limits is None else limits)
             own_folder(self.settings, task.id).mkdir(parents=True, exist_ok=True)
             task.state = "queued"
+            task.extra = {**(task.extra or {}), "queued_at": time.time()}  # the queue runs in Start order
             return self._save(task)
 
     def claim(self, task_id: str) -> Task | None:
@@ -247,4 +248,5 @@ class TaskStore:
             if task.state != "stopped":
                 raise TaskError(f"only a stopped task can be resumed (this one is {task.state})")
             task.state, task.reason, task.ended = "queued", "", None
+            task.extra = {**(task.extra or {}), "queued_at": time.time()}
             return self._save(task)

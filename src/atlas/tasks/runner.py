@@ -129,7 +129,7 @@ class TaskRunner:
             self._stop_queued()  # nothing starts while Atlas is suspended (L1)
             return
         queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
-        for task in sorted(queued, key=lambda t: (t.started or t.created)):
+        for task in sorted(queued, key=lambda t: (t.extra or {}).get("queued_at", t.created)):
             with self._slots:
                 if len(self._running) >= self._max():
                     return

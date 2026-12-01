@@ -103,11 +103,12 @@ def _write(settings, record: Suspension) -> None:
         _cache.pop(str(p), None)
 
 
-def _audit(settings, verdict: str, by: str, trigger: str) -> None:
+def _audit(settings, verdict: str, by: str, trigger: str, why: str) -> None:
     from ..audit import write
 
+    # The person's own words (or the trigger's) go in their own field; the shared `reason` keeps its fixed category.
     write(settings, dict(ts=time.time(), session_id=None, surface=by, tool="atlas_" + verdict, verdict=verdict,
-                         reason=f"lifecycle {verdict}" + (f" by trigger {trigger}" if trigger else ""),
+                         reason=f"lifecycle {verdict}", trigger=trigger or None, lifecycle_reason=why,
                          approval=None), {})
 
 
@@ -132,7 +133,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
                             history=(current.history + [dict(action="suspend", at=now, by=by, trigger=trigger,
                                                              reason=reason)])[-HISTORY_MAX:])
         _write(settings, record)
-    _audit(settings, "suspended", by, trigger)
+    _audit(settings, "suspended", by, trigger, reason)
     stop_running(settings, record)  # this process at once; other processes through their watchers
     for callback in list(_listeners):
         try:
@@ -160,7 +161,7 @@ def resume(settings, reason: str, *, by: str) -> Suspension:
             entry["spend_usd"] = round(month_spend(settings, fresh=True)[0], 6)  # where trigger A re-arms from
         record = Suspension(suspended=False, history=(current.history + [entry])[-HISTORY_MAX:], count=current.count)
         _write(settings, record)
-    _audit(settings, "resumed", by, "")
+    _audit(settings, "resumed", by, "", reason)
     from .triggers import reset
     reset(settings)  # trigger B counts again from zero
     for callback in list(_listeners):
