@@ -151,3 +151,34 @@ def test_stop_pressed_while_an_approval_waited_wins_over_the_approval(settings):
     a.confirm_detail_fn = stop_then_allow
     a.run("write it")
     assert not target.exists()
+
+
+def test_a_learned_tools_operation_approved_after_a_suspension_doesnt_run(settings):
+    import time as _time
+
+    from atlas.skills import runner
+
+    target = settings.workspace / "learned.txt"
+    perms = {"write_paths": ["."], "read_paths": ["."], "hosts": [], "programs": []}
+
+    def confirm_after_suspending(_preview):
+        sus.suspend(settings, "mid-tool", by="terminal")
+        return True
+
+    out = runner._request({"op": "fs.write", "args": {"path": str(target), "content": "x"}}, perms, settings,
+                          confirm_after_suspending, "s", "", _time.monotonic() + 30)
+    assert out.startswith("STOPPED before this ran") and not target.exists()
+
+
+def test_refusals_inside_learned_tools_count_towards_the_trigger(settings):
+    import time as _time
+
+    from atlas.lifecycle import triggers
+    from atlas.skills import runner
+
+    triggers.reset(settings)
+    perms = {"write_paths": ["."], "read_paths": ["."], "hosts": [], "programs": []}
+    for _ in range(5):
+        runner._request({"op": "fs.write", "args": {"path": str(settings.workspace / "MEMORY.md"), "content": "x"}},
+                        perms, settings, lambda _p: True, "s", "", _time.monotonic() + 30)
+    assert sus.status(settings).trigger == "blocked"

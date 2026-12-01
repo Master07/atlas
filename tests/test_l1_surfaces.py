@@ -112,3 +112,25 @@ def test_a_command_atlas_runs_cant_resume_it(settings):
     with using_settings(settings):
         out = shell_run(f"PYTHONPATH={env_path} {sys.executable} -c \"{script}\"", cwd=str(settings.workspace))
     assert "can't resume it" in out and sus.is_suspended(settings)
+
+
+def test_voice_records_transcribes_and_speaks_nothing_while_suspended(settings, monkeypatch):
+    import atlas.interfaces.voice as voice
+
+    calls = []
+    answers = iter(["", ""])
+
+    def fake_input(_prompt):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise EOFError
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(voice, "record_until_silence", lambda *a, **k: calls.append("record"))
+    monkeypatch.setattr(voice, "transcribe_file", lambda *a, **k: calls.append("transcribe") or "hello")
+    monkeypatch.setattr(voice, "speak_text", lambda *a, **k: calls.append("speak"))
+    monkeypatch.setattr(voice, "build_client", lambda *a, **k: Client(), raising=False)
+    sus.suspend(settings, "quiet please", by="cockpit")
+    voice.run_voice(settings)
+    assert calls == []

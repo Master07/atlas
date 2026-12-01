@@ -155,6 +155,8 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
                 return 'DENIED by manifest: path'
         decision, reason = decide(tool, url_args, settings)
         if decision == 'deny':
+            from ..lifecycle.triggers import note_blocked
+            note_blocked(settings, name)  # trigger B (L1) counts refusals inside learned tools too
             return 'DENIED by policy: ' + reason
         taint = flags(url_args, record)
         # Match model-call confirmation semantics; tainted safe calls also require review.
@@ -188,6 +190,13 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
                 return 'Tool not approved (declined or blocked by policy).'
         if time.monotonic() >= deadline:
             return 'ERROR wall clock limit exceeded'
+        from ..lifecycle.suspension import is_suspended, message
+        if is_suspended(settings):  # suspended while it waited for the answer (L1): the operation doesn't run
+            return 'STOPPED before this ran: ' + message(settings).rstrip('.') + '.'
+        from ..tools.streaming import current
+        call = current()
+        if call is not None and call.stop.is_set():
+            return 'STOPPED before this ran: stopped by you.'
         return None
 
     denied = authorize(args)
