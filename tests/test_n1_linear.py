@@ -1,6 +1,6 @@
 """Every redaction matcher, including uncapped output, has a linear budget."""
 import gc
-from time import perf_counter, process_time
+from time import process_time
 import pytest
 from atlas.providers import errors
 
@@ -48,18 +48,17 @@ def measure(function, text):
 # The uncached core: redact_secrets() caches per text, so timing it repeatedly on one
 # input would measure the cache, not the matcher.
 @pytest.mark.parametrize('function', [errors.sanitize, errors._redact_secrets_uncached])
-def test_growth_and_absolute_budget(name, function):
+def test_growth_and_absolute_budget(name, function, fastest):
     errors.register_secret('registered-secret-1234')
     try:
         times = [measure(function, INPUTS[name](n * 1024)) for n in (50, 100, 200)]
     finally:
         errors.reset_known_secrets()
-    wall_start = perf_counter()
-    function(INPUTS[name](200 * 1024))
+    wall = fastest(function, INPUTS[name](200 * 1024), under=.5)
     # 200 KB takes about 0.1 s on a developer laptop and up to 0.3 s on a slow CI runner.
     # The quadratic bugs this guards against took 6.7 s and 34 s; the growth check below is
     # the main guard, so the absolute budget only has to rule out those.
-    assert perf_counter() - wall_start < .5
+    assert wall < .5, wall
     assert times[-1] < .5, times
     assert all(b / a < 3 for a, b in zip(times, times[1:])), times
 
@@ -68,7 +67,6 @@ def test_growth_and_absolute_budget(name, function):
 # input would measure the cache, not the matcher.
 @pytest.mark.parametrize('function', [errors.sanitize, errors._redact_secrets_uncached])
 @pytest.mark.parametrize('text', ['a://b:' * 33334, 'eyJ' + 'a-eyJ' * 40000])
-def test_exact_repros(function, text):
-    start = perf_counter()
-    function(text)
-    assert perf_counter() - start < .2
+def test_exact_repros(function, text, fastest):
+    elapsed = fastest(function, text, under=.2)
+    assert elapsed < .2, elapsed

@@ -219,7 +219,8 @@ def test_live_output_redaction_is_linear_on_adversarial_input() -> None:
         return time.process_time() - started
 
     for shape in (lambda n: ["sk-" + "A" * n], lambda n: ["Secret1Val" + "b" * 8] * (n // 18)):
-        small = cost(shape(100_000))
-        large = cost(shape(200_000))
+        # The fastest of three each: one slow run on a busy machine shouldn't look like quadratic growth.
+        small = min(cost(shape(100_000)) for _ in range(3))
+        large = min(cost(shape(200_000)) for _ in range(3))
         assert large < 20.0, large
         assert large <= max(small, 0.05) * 3.5, (small, large)

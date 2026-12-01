@@ -13,8 +13,9 @@ Last updated 2026-11-29.
   Atlas suites run against `main`.
 - **No Validation runners yet.** The nightly field test on real macOS, Windows and Linux machines needs
   self-hosted runners, and none are registered.
-- **Timing tests are unreliable on a loaded machine.** A load average above about 50 fails the redaction and
-  Markdown speed tests. They pass when re-run on a quiet machine. See `Build_Learnings.md` §3.6.
+- **Speed checks can still fail on a very loaded machine.** Each one now keeps the fastest of up to three runs
+  (fresh processes where it matters), so one slow run on a busy machine passes, while a real slowdown, slow every
+  time, still fails. A machine loaded for the whole check can still fail it. See `Build_Learnings.md` §3.6.
 
 ## Cost and tokens (measured 2026-11-28; see the token-saving plan in the roadmap)
 - **The tool list is sent twice on every model call:** once as tool definitions, and again inside the system
