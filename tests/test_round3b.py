@@ -226,12 +226,36 @@ def test_the_suspension_mark_is_set_before_the_record_is_written(settings, monke
 
 
 def test_a_task_suspended_between_dispatch_and_start_stops(tmp_path):
-    from tests.test_p5a_round3 import Script, build
+    from atlas.agent.prompts import build_system_prompt
+    from atlas.agent.runner import AgentRunner
+    from atlas.approvals import ApprovalBroker
+    from atlas.tasks.runner import TaskRunner
+    from atlas.tasks.store import TaskStore
+
+    class Done:
+        model, base_url = "scripted", "http://127.0.0.1:11434"
+
+        def chat(self, messages, tools):
+            return LLMResponse(text="REPORT")
+
+    def build(settings, model):
+        broker = ApprovalBroker(timeout=30, log_path=settings.state_dir / "a.log", allow_mutations=("web",))
+
+        def make_agent(scoped, sid):
+            a = Agent(model, scoped, SessionStore(scoped.db_path), all_tools(), echo=lambda _: None,
+                      confirm_fn=lambda _q: False, surface="web")
+            a.session_id = sid
+            a.messages = [{"role": "system", "content": build_system_prompt(scoped, a.tools)}]
+            return AgentRunner(a)
+
+        store = TaskStore(settings)
+        return store, TaskRunner(settings, store, broker=broker, make_agent=make_agent,
+                                 new_session=SessionStore(settings.db_path).new, tick=0.02), broker
 
     ws = tmp_path / "ws"
     (ws / "notes").mkdir(parents=True)
     world = Settings(workspace=ws, state_dir=tmp_path / "state")
-    store, runner, _broker = build(world, Script(lambda g: []))
+    store, runner, _broker = build(world, Done())
     t = store.start(store.propose("Late", "nothing").id).id
     count = sus.status(world).count
     sus.suspend(world, "quick", by="terminal")
