@@ -139,7 +139,7 @@ def test_c5_job_agent_queues_pending_approval_for_confirm_tool(tmp_path: Path, m
     monkeypatch.setattr(scheduler, "deliver", lambda _s, text: delivered.append(text))
     waited: list[str] = []
     monkeypatch.setattr(
-        scheduler, "queue_wait", lambda _s, approval_id, _t: (waited.append(approval_id), "deny")[1]
+        scheduler, "queue_wait", lambda _s, approval_id, _t, **kw: (waited.append(approval_id), "deny")[1]
     )
     settings = _job_settings(tmp_path)
 

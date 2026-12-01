@@ -11,7 +11,7 @@ def safe_reason(reason, args):
     # Policy messages can interpolate fragments of an argument, not just its
     # whole value. Only fixed categories are shareable; UI approvals retain
     # the full reason. Never persist exception messages here.
-    for category in ('protected', 'deny', 'outside', 'allowlist', 'scope', 'disabled', 'readonly', 'confirm', 'safe', 'auto', 'rejected'):
+    for category in ('lifecycle suspended', 'lifecycle resumed', 'protected', 'deny', 'outside', 'allowlist', 'scope', 'disabled', 'readonly', 'confirm', 'safe', 'auto', 'rejected'):
         if category in reason.lower():
             return 'policy: ' + category
     return 'policy decision'

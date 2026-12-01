@@ -157,12 +157,20 @@ def list_pending(settings: Settings) -> list[dict]:
     ]
 
 
-def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0) -> str:
+def wait(settings: Settings, approval_id: str, timeout: float, poll: float = 1.0, cancelled=None) -> str:
+    """Wait for the user's answer. `cancelled()` true (Atlas was suspended, L1) withdraws the request."""
     deadline = time.time() + max(0.2, float(timeout))
     while time.time() < deadline:
         current = status(settings, approval_id)
         if current in {"allow", "deny"}:
             return current
+        if cancelled is not None and cancelled():
+            def withdraw(records: list[dict]) -> None:
+                for record in records:
+                    if record.get("id") == approval_id and record.get("status") == PENDING:
+                        record["status"] = "withdrawn"
+            _mutate(settings, withdraw)
+            return "withdrawn"
         time.sleep(min(poll, 1.0))
 
     def expire(records: list[dict]) -> None:

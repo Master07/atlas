@@ -3,6 +3,7 @@ import './styles.css';
 import { useEffect, useReducer, useRef, useState } from 'preact/hooks';
 import { Memory, Schedules, Audit, Settings } from './ReadScreens';
 import { Tasks } from './Tasks';
+import { SuspendBanner, SuspendControl } from './Lifecycle';
 import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
@@ -10,7 +11,7 @@ import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
-import type { Approval, BrowserState, Data, Session, Queues, Message } from './types';
+import type { Approval, BrowserState, Data, Session, Queues, Message, LifecycleState } from './types';
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'tasks', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
 const navigation: Record<string, { icon: string; label: string }> = {
@@ -82,6 +83,7 @@ function Cockpit({
   const [policy, setPolicy] = useState<Data>({});
   const [live, dispatch] = useReducer(reduce, initial);
   const [dismissedTask, setDismissedTask] = useState<Record<string, boolean>>({});
+  const [lifecycleAtLoad, setLifecycleAtLoad] = useState<LifecycleState | null>(null);
   const [epoch, setEpoch] = useState(0);
   const [settled, setSettled] = useState<Approval[]>([]);
   const [snapshot, setSnapshot] = useState<{
@@ -153,8 +155,14 @@ function Cockpit({
     read(api.policy(), setPolicy);
     // The banner is extra: if the browser's state can't be read, there's simply no banner.
     void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
+    // Suspend (L1): a trigger, a terminal or Telegram can change it from elsewhere, so check every few seconds.
+    const readLifecycle = () => api.lifecycle().then(state => { if (active) setLifecycleAtLoad(state); })
+      .catch(() => {});
+    void readLifecycle();
+    const lifecycleTimer = setInterval(readLifecycle, 5000);
     return () => {
       active = false;
+      clearInterval(lifecycleTimer);
     };
   }, [epoch, live.reload]);
   useEffect(() => {
@@ -242,6 +250,9 @@ function Cockpit({
       || (a.created_at || 0) - (b.created_at || 0)).map(approvalCard);
   const running = live.running[sid] ?? (snapshot.sid === sid && snapshot.running);
   const browser = live.browser ?? browserAtLoad;
+  useEffect(() => { if (live.lifecycle) setLifecycleAtLoad(live.lifecycle); }, [live.lifecycle]);
+  const lifecycle = lifecycleAtLoad;
+  const lifecycleChanged = (s: LifecycleState) => setLifecycleAtLoad(s);
   const browserCall = (call: () => Promise<BrowserState>) => {
     void call().then(setBrowserAtLoad).catch(fail);
   };
@@ -293,6 +304,7 @@ function Cockpit({
       </a>)}
       </div>
       <footer>
+        <SuspendControl state={lifecycle} onChange={lifecycleChanged} />
         <button onClick={() => api.logout().then(onUnauthorized).catch(fail)}>Log out</button>
       </footer>
     </aside>
@@ -324,6 +336,7 @@ function Cockpit({
         class="warning"
         title="Live updates unavailable"
       >Reconnecting…</p>}
+      <SuspendBanner state={lifecycle} onChange={lifecycleChanged} />
       {live.taskFinished && !dismissedTask[live.taskFinished.id] && <div class="task-banner" role="status">
         <span>
           Task {live.taskFinished.state === 'done' ? 'finished' : live.taskFinished.state}: {live.taskFinished.title}

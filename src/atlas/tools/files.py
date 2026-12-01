@@ -78,7 +78,7 @@ def fs_read(path: str) -> str:
     risk="confirm",
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     f = _p(path)
     try:
@@ -89,11 +89,23 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
             # Written beside the file and moved into place, so a reader never sees half of it. A symlink is
             # written through (as before), and an existing file keeps its permissions.
             real = f.resolve() if f.is_symlink() else f
-            tmp = real.with_name(f".{real.name}.atlas-writing")
-            tmp.write_text(content, encoding="utf-8")
-            if real.exists():
-                os.chmod(tmp, real.stat().st_mode & 0o7777)
-            os.replace(tmp, real)
+            # A new, unpredictable temporary file created exclusively (never through a link someone planted).
+            import tempfile
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{real.name}.", suffix=".atlas-writing", dir=real.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                if real.exists():
+                    os.chmod(tmp_name, real.stat().st_mode & 0o7777)
+                os.replace(tmp_name, real)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"
     return f"wrote {len(content)} chars to {f}"
@@ -126,15 +138,19 @@ def fs_mkdir(path: str) -> str:
     risk="confirm",
 )
 def fs_move(src: str, dst: str) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
+    # Moving into an existing folder writes folder/<name>: lock that file, the one actually written.
+    target = d / s.name if d.is_dir() else d
     try:
-        with writing(s, d):
+        with writing(s, d, target):
             if not s.exists():
                 return f"ERROR no such path: {s}"
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"
     return f"moved {s} -> {d}"
@@ -171,7 +187,7 @@ def fs_search(pattern: str, root: str = ".") -> str:
     risk="confirm",
 )
 def fs_delete(path: str) -> str:
-    from ..tasks.locks import PathBusy, writing
+    from ..tasks.locks import PathBusy, Stopped, writing
 
     p = _p(path)
     try:
@@ -179,5 +195,7 @@ def fs_delete(path: str) -> str:
             if not p.exists():
                 return f"ERROR no such path: {p}"
             return platform.current().trash(p)
+    except Stopped as exc:
+        return str(exc)
     except PathBusy as exc:
         return f"ERROR {exc}"

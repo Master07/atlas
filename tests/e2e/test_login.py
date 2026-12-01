@@ -45,7 +45,8 @@ def test_pasted_token_and_history(page, cockpit, login):
 def test_wrong_token(page, cockpit, method, expected_http_errors):
     expected_http_errors.update((cockpit.base + path, 401) for path in
                                 ('/api/login', '/api/sessions', '/api/approvals',
-                                 '/api/health', '/api/policy', '/api/events', '/api/browser/state'))
+                                 '/api/health', '/api/policy', '/api/events', '/api/browser/state',
+                                 '/api/lifecycle'))
     page.goto(cockpit.base + ('/#token=wrong-e2e' if method == 'fragment' else '/'))
     expect(page.get_by_label('Login token')).to_be_visible()
     if method == 'form':

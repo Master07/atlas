@@ -1,5 +1,6 @@
 import type {
-  Data, Session, Message, Queues, Skill, SkillDetail, UsageSummary, BrowserState, BrowserSite, Task, TaskLimits
+  Data, Session, Message, Queues, Skill, SkillDetail, UsageSummary, BrowserState, BrowserSite, Task, TaskLimits,
+  LifecycleState
 } from './types';
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -79,6 +80,9 @@ export const api = {
     instruction
   }),
   reset: () => request('reset', 'POST'),
+  lifecycle: () => request<LifecycleState>('lifecycle'),
+  suspendAtlas: (reason: string) => request<LifecycleState>('lifecycle/suspend', 'POST', { reason }),
+  resumeAtlas: (reason: string) => request<LifecycleState>('lifecycle/resume', 'POST', { reason }),
   tasks: () => request<{ tasks: Task[]; max_running: number }>('tasks'),
   addTask: (title: string, goal: string) => request<Task>('tasks', 'POST', { title, goal }),
   startTask: (id: string, body: { limits?: TaskLimits; folders?: string[] }) =>

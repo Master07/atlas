@@ -56,7 +56,7 @@ def test_jobs_denied_or_queued(tmp_path, monkeypatch, enabled):
     a, _, seen, ran = setup_call(tmp_path, monkeypatch, interactive=False)
     a.settings.job_approvals = enabled
     monkeypatch.setattr(scheduler, 'deliver', lambda *args: None)
-    monkeypatch.setattr(scheduler, 'queue_wait', lambda *args: 'deny')
+    monkeypatch.setattr(scheduler, 'queue_wait', lambda *args, **kw: 'deny')
     a.confirm_detail_fn = lambda c: scheduler.job_confirm(a.settings, c)
     out = a._execute('learned_spending', {})
     assert out.startswith('Tool not approved' if enabled else 'DENIED')

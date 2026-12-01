@@ -310,3 +310,48 @@ def test_a_task_prompt_and_tool_list_mention_only_what_it_can_use(world):
     for name in ("task_propose", "skill_use", "skill_propose", "skill_forget", "tool_propose"):
         assert name not in seen["tools"] and name not in seen["system"], name
     assert "fs_write" in seen["tools"] and "fs_write" in seen["system"]
+
+
+def test_the_queue_runs_in_the_order_you_pressed_start(world):
+    world.tasks.max_running = 1
+    order = []
+
+    class Recorder(Script):
+        def chat(self, messages, tools):
+            goal = next(m["content"] for m in messages if m["role"] == "user")
+            title = goal.splitlines()[0]
+            if title not in order:
+                order.append(title)
+            return super().chat(messages, tools)
+
+    store, runner, _ = build(world, Recorder(lambda g: [], pause=0.2))
+    a = store.propose("Older", "g")
+    b = store.propose("Newer", "g")
+    store.start(b.id)
+    time.sleep(0.01)
+    store.start(a.id)
+    runner.start()
+    assert until(lambda: all(store.get(i).state == "done" for i in (a.id, b.id)))
+    runner.close()
+    assert order == ["Background task: Newer", "Background task: Older"]
+
+
+def test_an_expired_request_stops_its_task_without_waiting_for_a_place(world):
+    world.tasks.max_running = 1
+    world.tasks.approval_wait = 0.4
+    notes = str(world.workspace / "notes" / "n.md")
+
+    def plan(goal):
+        if "Asker" in goal:
+            return [("fs_write", {"path": notes, "content": "x"})]
+        return [("shell_run", {"command": "sleep 5", "timeout": 30})]
+
+    world.policy.auto_approve = ["shell_run"]
+    store, runner, _ = build(world, Script(plan))
+    asker = store.start(store.propose("Asker", "write").id).id
+    runner.start()
+    assert until(lambda: store.get(asker).state == "waiting")
+    busy = store.start(store.propose("Busy", "sleep").id).id
+    assert until(lambda: store.get(busy).state == "running")
+    assert until(lambda: store.get(asker).state == "stopped", 3)  # while Busy still holds the only place
+    runner.close()

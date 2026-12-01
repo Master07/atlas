@@ -200,6 +200,9 @@ def run_job(
     skill: str | None = None,
     inputs: dict | None = None,
 ) -> str:
+    from .lifecycle.suspension import is_suspended, message
+    if is_suspended(settings):
+        return message(settings)  # skipped while suspended (L1): nothing runs, logs or sends
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
     if skill is not None:
         reply = _run_skill_job(runner, settings, name, skill, inputs or {})
@@ -212,6 +215,9 @@ def run_job(
 
 
 def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
+    from .lifecycle.suspension import is_suspended, message
+    if is_suspended(settings):
+        return message(settings)  # skipped while suspended (L1)
     runner.reset()
     reply = redact_secrets(runner.run(heartbeat_prompt(settings)))
     if should_surface(reply):
@@ -251,7 +257,9 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         f"Approve: atlas approvals allow {approval_id}\n"
         f"Deny:    atlas approvals deny {approval_id}",
     )
-    return queue_wait(settings, approval_id, settings.approval_timeout) == "allow"
+    from .lifecycle.suspension import is_suspended
+    return queue_wait(settings, approval_id, settings.approval_timeout,
+                      cancelled=lambda: is_suspended(settings)) == "allow"
 
 
 def build_scheduler(settings: Settings, agent: Agent | None = None):

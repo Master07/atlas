@@ -1,0 +1,162 @@
+"""Automatic suspension triggers (lifecycle L1).
+
+- **A. Monthly budget:** this month's estimated spend reaches ``lifecycle.monthly_budget_usd``. A warning shows at
+  ``budget_warn_at`` of it. After a resume, A fires again only when the spend grows by another quarter of the budget,
+  or next month.
+- **B. Repeated blocked actions:** ``blocked_limit`` actions refused by the policy or the shell sandbox within
+  ``blocked_window`` seconds, across every conversation and task of this Atlas.
+- **C** (your denials for one background task) lives in the task runner: it stops that task, not Atlas.
+
+Canary and evaluation triggers come later (L4, L6).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from . import suspension
+
+_lock = threading.Lock()
+_blocked: dict[str, deque] = {}
+_spend_cache: dict[str, tuple[float, float, bool]] = {}  # folder → (checked at, spend, complete)
+SPEND_TTL = 30.0
+
+
+def _folder(settings) -> str:
+    return str(Path(settings.state_dir).resolve())
+
+
+def _month_start(now: float | None = None) -> float:
+    t = time.localtime(now if now is not None else time.time())
+    return time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+
+
+def month_spend(settings, *, fresh: bool = False) -> tuple[float, bool]:
+    """This month's estimated spend, cached for 30 seconds: (dollars, complete)."""
+    from ..usage import _cost, _rows, price_for
+
+    key = _folder(settings)
+    with _lock:
+        cached = _spend_cache.get(key)
+        if cached and not fresh and time.monotonic() - cached[0] < SPEND_TTL:
+            return cached[1], cached[2]
+    total, complete = 0.0, True
+    for row, _ts, counts in _rows(settings, _month_start()):
+        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts)
+        if cost is None:
+            complete = False
+        else:
+            total += cost
+    with _lock:
+        _spend_cache[key] = (time.monotonic(), total, complete)
+    return total, complete
+
+
+def budget_status(settings) -> dict:
+    """For the cockpit: the budget, this month's spend, and whether to warn."""
+    budget = float(settings.lifecycle.monthly_budget_usd)
+    spend, complete = month_spend(settings)
+    return {"budget_usd": budget, "spend_usd": round(spend, 4), "complete": complete,
+            "warn": budget > 0 and spend >= budget * settings.lifecycle.budget_warn_at,
+            "reached": budget > 0 and spend >= _threshold(settings)}
+
+
+def _threshold(settings) -> float:
+    """Where A fires: the budget, or after a resume past it, a quarter of the budget more than the spend then."""
+    budget = float(settings.lifecycle.monthly_budget_usd)
+    record = suspension.status(settings)
+    rearm = [h for h in record.history if h.get("action") == "resume" and h.get("after") == "budget"
+             and h.get("at", 0) >= _month_start() and isinstance(h.get("spend_usd"), (int, float))]
+    if rearm:
+        return max(budget, rearm[-1]["spend_usd"] + budget / 4)
+    return budget
+
+
+def add_call(settings, client, response) -> None:
+    """Add one model call's cost to the cached month total, so the cap holds call by call between full reads."""
+    from ..usage import _cost, is_local, price_for
+
+    counts = getattr(response, "usage", None)
+    if counts is None:
+        return
+    cost = _cost(price_for(settings, str(getattr(client, "model", "") or "")),
+                 is_local(getattr(client, "base_url", None)),
+                 counts.input_tokens, counts.cached_input_tokens, counts.output_tokens)
+    key = _folder(settings)
+    with _lock:
+        cached = _spend_cache.get(key)
+        if cached is not None:
+            _spend_cache[key] = (cached[0], cached[1] + (cost or 0.0), cached[2] and cost is not None)
+
+
+def check_budget(settings, client=None, response=None) -> bool:
+    """Trigger A, after a model call. True when it suspended Atlas."""
+    budget = float(settings.lifecycle.monthly_budget_usd)
+    if budget <= 0 or suspension.is_suspended(settings):
+        return False
+    if response is not None:
+        add_call(settings, client, response)
+    spend, _ = month_spend(settings)
+    if spend < _threshold(settings):
+        return False
+    spend, _ = month_spend(settings, fresh=True)
+    if spend < _threshold(settings):
+        return False
+    suspension.suspend(settings, f"This month's estimated spend reached ${spend:.2f}, past the ${budget:g} budget",
+                       by="trigger", trigger="budget")
+    return True
+
+
+def _blocked_file(settings) -> Path:
+    return Path(settings.state_dir) / "lifecycle-blocked.json"
+
+
+def note_blocked(settings, what: str) -> bool:
+    """Trigger B: one action refused by the policy or the sandbox. True when it suspended Atlas.
+
+    The count is kept in the state folder, so refusals in the cockpit, Telegram and the scheduler add up, and a
+    resume in any of them starts it again.
+    """
+    import json
+
+    from .._filelock import exclusive_lock
+
+    cfg = settings.lifecycle
+    if cfg.blocked_window <= 0 or cfg.blocked_limit <= 0 or suspension.is_suspended(settings):
+        return False
+    now = time.time()
+    path = _blocked_file(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock, exclusive_lock(path.with_name(".lifecycle-blocked.lock")):
+        try:
+            recent = [t for t in json.loads(path.read_text(encoding="utf-8")) if isinstance(t, (int, float))]
+        except (OSError, ValueError):
+            recent = []
+        recent = [t for t in recent if now - t <= cfg.blocked_window] + [now]
+        fire = len(recent) >= cfg.blocked_limit
+        path.write_text(json.dumps([] if fire else recent), encoding="utf-8")
+    if fire:
+        minutes = cfg.blocked_window / 60
+        suspension.suspend(settings, f"{cfg.blocked_limit} actions were blocked within {minutes:g} minutes; "
+                                     "something may be steering Atlas", by="trigger", trigger="blocked")
+    return fire
+
+
+def reset(settings) -> None:
+    with _lock:
+        _blocked.pop(_folder(settings), None)
+        _spend_cache.pop(_folder(settings), None)
+        try:
+            _blocked_file(settings).unlink()
+        except OSError:
+            pass
+
+
+SANDBOX_REFUSALS = ("Operation not permitted", "operation not permitted")
+
+
+def sandbox_refused(result: str) -> bool:
+    """A shell result where the operating system's sandbox refused a file."""
+    return any(s in result for s in SANDBOX_REFUSALS)

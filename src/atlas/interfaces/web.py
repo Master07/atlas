@@ -213,11 +213,46 @@ def build_app(
     def _limits(body: dict):
         limits = body.get("limits")
         if limits is not None and not isinstance(limits, dict):
-            raise TaskError("limits must be minutes, steps and spend_usd")
+            raise TaskError("The limits must be a time in minutes, a number of steps and a spending cap")
         folders = body.get("folders")
         if folders is not None and not (isinstance(folders, list) and all(isinstance(f, str) for f in folders)):
             raise TaskError("folders must be a list of paths")
         return folders, limits
+
+    # --- Suspend (lifecycle L1) ---------------------------------------------------------------------------------
+    from ..lifecycle import suspension
+    from ..lifecycle.triggers import budget_status
+
+    @app.exception_handler(suspension.SuspensionError)
+    async def suspension_refused(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    def lifecycle_state() -> dict:
+        return redact_payload({**suspension.status(settings).public(), "budget": budget_status(settings)})
+
+    def _reason(body: dict | None) -> str:
+        reason = (body or {}).get("reason")
+        if not isinstance(reason, str):
+            raise suspension.SuspensionError("Say why, in a few words")
+        return reason
+
+    @app.get("/api/lifecycle")
+    def lifecycle():
+        return lifecycle_state()
+
+    @app.post("/api/lifecycle/suspend")
+    def suspend_atlas(body: dict | None = None):
+        suspension.suspend(settings, _reason(body), by="cockpit")
+        state = lifecycle_state()
+        bus.publish("lifecycle", state, None)
+        return state
+
+    @app.post("/api/lifecycle/resume")
+    def resume_atlas(body: dict | None = None):
+        suspension.resume(settings, _reason(body), by="cockpit")
+        state = lifecycle_state()
+        bus.publish("lifecycle", state, None)
+        return state
 
     @app.get("/api/tasks")
     def list_tasks():
@@ -235,6 +270,8 @@ def build_app(
     @app.post("/api/tasks/{task_id}/start")
     def start_task(task_id: str, body: dict | None = None):
         folders, limits = _limits(body or {})
+        if suspension.is_suspended(settings):
+            raise HTTPException(423, suspension.message(settings))
         task = tasks.start(_task_id(task_id), folders=folders, limits=limits)
         bus.publish("task", task.public(), None)
         return redact_payload(task.public())
@@ -245,6 +282,8 @@ def build_app(
 
     @app.post("/api/tasks/{task_id}/resume")
     def resume_task(task_id: str, body: dict | None = None):
+        if suspension.is_suspended(settings):
+            raise HTTPException(423, suspension.message(settings))
         _, limits = _limits(body or {})
         task_id = _task_id(task_id)
         if limits is not None:
@@ -325,6 +364,8 @@ def build_app(
         if task_session_active(sid):
             raise HTTPException(409, "This conversation belongs to a background task; you can read it, and resume "
                                      "the task on Background tasks")
+        if suspension.is_suspended(settings):
+            raise HTTPException(423, suspension.message(settings))
         return {"run_id": manager.start(sid, text, execute)}
 
     @app.post("/api/sessions/{sid}/stop")

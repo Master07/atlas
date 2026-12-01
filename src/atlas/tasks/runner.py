@@ -18,6 +18,7 @@ from .scope import folders_for, home_dir, task_settings
 from .store import FINISHED, Task, TaskStore
 
 NO_ANSWER = "No answer in time, so the task stopped"
+SUSPENDED = "Atlas was suspended"
 FOLDER_ASKS = "folder policy requires confirmation"
 OUTSIDE_FOLDER = "this is outside the task's own folder"
 
@@ -56,21 +57,28 @@ class TaskRunner:
         self._running: set[str] = set()  # tasks holding a slot
         self._stops: dict[str, threading.Event] = {}
         self._reasons: dict[str, str] = {}
+        self._denials: dict[str, list[float]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._quit = threading.Event()
         self._dispatcher: threading.Thread | None = None
 
     # --- control ----------------------------------------------------------------------------------------------
     def start(self) -> None:
+        from ..lifecycle.suspension import when_suspended
         for task in self.store.recover_after_restart():
             self._publish(task)
+        when_suspended(self.settings, self._stop_queued)
         self._dispatcher = threading.Thread(target=self._dispatch, name="atlas-tasks", daemon=True)
         self._dispatcher.start()
 
     def close(self) -> None:
+        from ..lifecycle.suspension import forget
         self._quit.set()
+        forget(self.settings, self._stop_queued)
         for task_id in list(self._stops):
             self.stop(task_id, "Atlas is shutting down")
+        if self._dispatcher is not None:
+            self._dispatcher.join(2)
 
     def stop(self, task_id: str, reason: str = "Stopped by you") -> Task:
         event = self._stops.get(task_id)
@@ -83,6 +91,24 @@ class TaskRunner:
                 task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
                 self._publish(task)
         return self.store.get(task_id)
+
+    def _note_denial(self, task_id: str) -> None:
+        cfg = self.settings.lifecycle
+        if cfg.task_denial_window <= 0 or cfg.task_denial_limit <= 0:
+            return
+        now = time.monotonic()
+        recent = [t for t in self._denials.get(task_id, []) if now - t <= cfg.task_denial_window] + [now]
+        self._denials[task_id] = recent
+        if len(recent) >= cfg.task_denial_limit:
+            self.stop(task_id, f"You declined {cfg.task_denial_limit} of its requests within "
+                               f"{cfg.task_denial_window / 60:g} minutes")
+
+    def _stop_queued(self) -> None:
+        """A suspension stops queued tasks too; the user resumes each one after resuming Atlas."""
+        with self.store._lock:
+            for task in self.store.list():
+                if task.state == "queued" and task.id not in self._threads:
+                    self._publish(self.store.update(task.id, state="stopped", reason=SUSPENDED, ended=time.time()))
 
     def running(self) -> set[str]:
         with self._slots:
@@ -102,8 +128,12 @@ class TaskRunner:
             self._quit.wait(self.tick)
 
     def _start_queued(self) -> None:
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):
+            self._stop_queued()  # nothing starts while Atlas is suspended (L1)
+            return
         queued = [t for t in self.store.list() if t.state == "queued" and t.id not in self._threads]
-        for task in sorted(queued, key=lambda t: (t.started or t.created)):
+        for task in sorted(queued, key=lambda t: (t.extra or {}).get("queued_at", t.created)):
             with self._slots:
                 if len(self._running) >= self._max():
                     return
@@ -167,6 +197,9 @@ class TaskRunner:
             agent.messages[0] = {"role": "system",
                                  "content": build_system_prompt(scoped, agent._current_tools(), skills=False)}
         agent.stop_event = stop
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):  # suspended between its start and now (L1)
+            stop.set()
         # The task's own step limit governs, not the chat's turn limit: enough turns to use every step, then report.
         agent.max_turns = max(agent.max_turns, task.limits["steps"] + 2)
         agent.ended_by = None
@@ -179,6 +212,8 @@ class TaskRunner:
         def guard(what: str) -> str | None:
             if time.monotonic() >= deadline:
                 return f"Time limit reached ({limits['minutes']:g} minutes)"
+            if what == "after-approval":
+                return None  # the step was counted before the approval
             if what == "model":
                 from ..usage import session_cost
                 cost, complete = session_cost(self.settings, session_id, since=task.created)
@@ -201,10 +236,12 @@ class TaskRunner:
         timer.daemon = True
         timer.start()
 
-        def on_wait(waiting: bool) -> None:
+        def on_wait(waiting: bool, outcome: str | None = None) -> None:
             if waiting:
                 self._release(task_id)
                 self._publish(self.store.update(task_id, state="waiting"))
+            elif outcome == "timeout" or stop.is_set():
+                return  # it stops next; no need to wait for a running place first
             elif self._acquire(task_id, stop):
                 self._publish(self.store.update(task_id, state="running"))
 
@@ -216,6 +253,8 @@ class TaskRunner:
                 conf.question = conf.question.replace(f"({FOLDER_ASKS})", f"({OUTSIDE_FOLDER})")
             allowed = self.broker.decide("web", conf, stop=stop, timeout=self.settings.tasks.approval_wait,
                                          on_wait=on_wait)
+            if getattr(conf, "approval_decision", None) == "deny" and not stop.is_set():
+                self._note_denial(task_id)  # trigger C (L1): your Don't allows for this task
             if getattr(conf, "approval_decision", None) == "timeout":
                 hours = self.settings.tasks.approval_wait / 3600
                 self._reasons.setdefault(task_id, f"{NO_ANSWER} ({hours:g} hours)")
@@ -230,7 +269,10 @@ class TaskRunner:
         from ..usage import session_cost
         cost, complete = session_cost(self.settings, session_id, since=task.created)
         self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
-        if stop.is_set():
+        from ..lifecycle.suspension import is_suspended
+        if is_suspended(self.settings):
+            self._finish(task_id, "stopped", reason=SUSPENDED, report=reply)
+        elif stop.is_set():
             reason = self._reasons.get(task_id) or agent.stop_reason or "Stopped by you"
             self._finish(task_id, "stopped", reason=reason, report=reply)
         elif agent.ended_by == "turns":

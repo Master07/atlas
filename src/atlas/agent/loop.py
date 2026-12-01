@@ -51,6 +51,8 @@ def _names_site(text: str, site: str) -> bool:
 NOT_OK = ("ERROR", "DENIED", "Tool not approved", "STOPPED")
 #: The result of a call that Stop kept from starting.
 STOPPED_BEFORE = "STOPPED by you before this ran."
+#: What the limit guard is asked just before an approved tool runs: time and suspension only, no new step.
+AFTER_APPROVAL = "after-approval"
 #: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
 #: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
@@ -127,14 +129,69 @@ class Agent:
         self._proposal_override: Skill | None = None
         self._audit_stack = []
 
+    def _chat(self, messages, specs):
+        """One model call. With a stop signal, it runs in a helper thread so Stop (or a suspension) ends the run at
+        once instead of waiting for the reply; then this returns None, and the abandoned reply is only recorded for
+        cost when it arrives."""
+        stop = self.stop_event
+        if stop is None:
+            return self.client.chat(messages, specs)
+        done, box = threading.Event(), {}
+        client, settings, session_id = self.client, self.settings, self.session_id
+
+        def call():
+            try:
+                box["reply"] = client.chat(messages, specs)
+            except BaseException as exc:  # noqa: BLE001 - handed back to the caller below
+                box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=call, name="atlas-model-call", daemon=True).start()
+        while not done.wait(0.05):
+            if stop.is_set():
+                def record_late():
+                    done.wait()
+                    if "reply" in box:
+                        record_usage(settings, client, box["reply"], source="chat", session_id=session_id)
+                threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+                return None
+        if "error" in box:
+            raise box["error"]
+        return box["reply"]
+
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
 
+    def _suspended(self) -> str | None:
+        """The plain message when Atlas is suspended (lifecycle L1), else None."""
+        from ..lifecycle.suspension import is_suspended, message
+        return message(self.settings) if is_suspended(self.settings) else None
+
+    def _refuse_suspended_run(self, user_text: str) -> str | None:
+        """A run that starts while Atlas is suspended: recorded, answered plainly, and no model call is made."""
+        reply = self._suspended()
+        if reply is None:
+            return None
+        if self.session_id is None:
+            self.new_session()
+        self._emit("run_started")
+        self._emit("message", role="user", text=user_text, message_index=len(self.messages))
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": reply})
+        self.store.save(self.session_id, self.messages)
+        self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
+        self._emit("done", reply=reply, suspended=True)
+        return reply
+
     def _guard_stops(self, what: str) -> bool:
-        """True when a task limit says stop before `what` (P5a); the stop works like the user's Stop."""
-        if self.guard is None:
-            return False
-        reason = self.guard(what)
+        """True when Atlas is suspended (L1) or a task limit says stop before `what` (P5a); the stop works like
+        the user's Stop."""
+        reason = self._suspended()
+        if reason is not None:
+            self.stop_reason = reason
+        elif self.guard is not None:
+            reason = self.guard(what)
         if reason is None:
             return False
         self.stop_reason = self.stop_reason or reason
@@ -145,7 +202,7 @@ class Agent:
 
     def _finish_stopped(self) -> str:
         """End a run the user (or a task's limit) stopped. The history stays valid: every tool call has a result."""
-        reply = f"Stopped: {self.stop_reason}." if self.stop_reason else STOPPED_REPLY
+        reply = f"Stopped: {self.stop_reason.rstrip('.')}." if self.stop_reason else STOPPED_REPLY
         self.messages.append({"role": "assistant", "content": reply})
         self.store.save(self.session_id, self.messages)
         self._emit("message", role="assistant", text=reply, message_index=len(self.messages) - 1)
@@ -234,13 +291,16 @@ class Agent:
         try:
             from ..browser.actions import using_settings
             from ..tasks.context import CallPlace, at
+            # Outside text from the whole conversation, not just this turn: a page read earlier still counts.
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
-                              unattended=not self.interactive, outside_record=self._tool_result_record)
+                              unattended=not self.interactive,
+                              outside_record=(self._outside_text + "\n" + self._tool_result_record)[-131072:])
             with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
                     record.update(reason=self.stop_reason or "stopped by the user before it ran")
-                    result = f"STOPPED before this ran: {self.stop_reason}." if self.stop_reason else STOPPED_BEFORE
+                    result = (f"STOPPED before this ran: {self.stop_reason.rstrip('.')}." if self.stop_reason
+                              else STOPPED_BEFORE)
                 else:
                     result = self._execute_guarded(name, args, call_id)
         finally:
@@ -248,6 +308,9 @@ class Agent:
             self._audit_stack.pop()
         if stream.sandbox is not None:
             record["shell_sandbox"] = stream.sandbox
+            from ..lifecycle.triggers import note_blocked, sandbox_refused
+            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result)):
+                note_blocked(self.settings, name)  # trigger B (L1): the sandbox refused a file
         sandbox_metadata = {}
         if name.startswith("learned_"):
             sandbox_metadata = {
@@ -417,6 +480,8 @@ class Agent:
         decision, reason = decide(tool_obj, args, self.settings.for_surface(self.surface if self.interactive else "job"))
         self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
+            from ..lifecycle.triggers import note_blocked
+            note_blocked(self.settings, name)  # trigger B (L1)
             return f"DENIED by policy: {reason}"
         if decision == "ask":
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
@@ -478,6 +543,11 @@ class Agent:
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
 
+        # Whatever happened while this waited for an answer, an approval given meanwhile doesn't let it run: Stop,
+        # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.
+        if self._stopped() or self._guard_stops(AFTER_APPROVAL):
+            reason = (self.stop_reason or "stopped by you").rstrip(".")
+            return f"STOPPED before this ran: {reason}."
         self._turn_tools.append(name)
         if name.startswith("learned_"):
             from ..approvals import input_lines
@@ -748,7 +818,24 @@ class Agent:
                     return True
         return False
 
+    def _working(self):
+        """While a run works: a stop signal of its own if nobody gave it one (the terminal, Telegram, jobs), and
+        registered so a suspension (L1), from this process or another, can stop it."""
+        from ..lifecycle.suspension import running
+        if self.stop_event is None or getattr(self, "_own_stop", False):
+            self.stop_event = threading.Event()
+            self._own_stop = True
+            self.stop_reason = None
+        return running(self)
+
     def run(self, user_text: str) -> str:
+        refused = self._refuse_suspended_run(user_text)
+        if refused is not None:
+            return refused
+        with self._working():
+            return self._run(user_text)
+
+    def _run(self, user_text: str) -> str:
         if self.session_id is None:
             self.new_session()
 
@@ -771,6 +858,13 @@ class Agent:
         Runs ``skill_use`` through the normal gate first, then lets the model
         answer with the result — the same as if the model had chosen the skill.
         """
+        refused = self._refuse_suspended_run(user_text)
+        if refused is not None:
+            return refused
+        with self._working():
+            return self._run_triggered_skill(user_text, skill_name, inputs)
+
+    def _run_triggered_skill(self, user_text: str, skill_name: str, inputs: dict | None = None) -> str:
         if self.session_id is None:
             self.new_session()
 
@@ -807,10 +901,15 @@ class Agent:
                 if self._stopped() or self._guard_stops("model"):
                     return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
-                response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                response = self._chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                if response is None:
+                    # Stopped (or suspended) while the model was still answering: the run ends now; the late reply
+                    # is dropped when it arrives (its cost is still recorded), and no tool runs.
+                    return self._finish_stopped()
                 record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                from ..lifecycle.triggers import check_budget
+                check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
                 if self._stopped():
-                    # A model call can't be interrupted; its reply is dropped, and no tool runs.
                     return self._finish_stopped()
 
                 if response.tool_calls:

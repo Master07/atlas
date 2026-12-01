@@ -135,3 +135,83 @@ def test_fs_write_keeps_permissions_and_writes_through_symlinks(tmp_path):
     link.symlink_to(script)
     fs_write(str(link), "through", True)
     assert link.is_symlink() and script.read_text() == "through"
+
+
+@pytest.mark.parametrize("auto", [["shell_run", "fs_write", "fs_move"], "full-auto"])
+def test_auto_approval_never_lets_a_task_write_outside_its_folders(world, auto):
+    base, ts, own, ws = world
+    if auto == "full-auto":
+        base.policy.mode, base.policy.shell_allowlist = "full-auto", ["echo", "cp", "sh"]
+    else:
+        base.policy.auto_approve = auto
+    scoped = task_settings(base, folders_for(base, TaskStore(base).list()[0]))
+    for name, args in [
+        ("shell_run", {"command": f"echo x > {ws}/notes/n.md"}),
+        ("shell_run", {"command": "cd .. && cd .. && echo x > notes/n.md"}),
+        ("fs_write", {"path": f"{ws}/notes/n.md", "content": "x"}),
+        ("fs_move", {"src": "a.txt", "dst": f"{ws}/notes/a.txt"}),
+    ]:
+        assert verdict(scoped, name, args, own) != "allow", (name, args)
+    assert verdict(scoped, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"  # its own folder
+
+
+def test_the_users_own_auto_folders_dont_widen_a_task(world):
+    base, ts, own, ws = world
+    base.policy.paths = {str(ws): "auto", str(ws / "notes"): "auto", str(ws / "private"): "deny"}
+    scoped = task_settings(base, folders_for(base, TaskStore(base).list()[0]))
+    assert verdict(base, "fs_write", {"path": f"{ws}/notes/x.txt", "content": "x"}, ws) == "allow"  # a chat: auto
+    assert verdict(scoped, "fs_write", {"path": f"{ws}/notes/x.txt", "content": "x"}, own) == "ask"
+    assert verdict(scoped, "fs_write", {"path": f"{ws}/private/x.txt", "content": "x"}, own) == "deny"
+    assert verdict(scoped, "fs_write", {"path": "report.md", "content": "x"}, own) == "allow"
+
+
+def test_a_planted_link_at_the_old_temporary_name_isnt_followed(world):
+    from atlas.tools.files import fs_write
+
+    base, ts, own, ws = world
+    victim = ws / "notes" / "victim.txt"
+    victim.write_text("keep me")
+    (own / ".report.md.atlas-writing").symlink_to(victim)
+    fs_write(str(own / "report.md"), "new content", True)
+    assert victim.read_text() == "keep me" and (own / "report.md").read_text() == "new content"
+
+
+def test_moving_into_a_folder_locks_the_file_actually_written(world, monkeypatch):
+    import atlas.tasks.locks as locks
+    from atlas.tools.files import fs_move
+
+    base, ts, own, ws = world
+    (own / "a.txt").write_text("x")
+    seen = []
+    real = locks.writing
+
+    def spy(*paths, **kw):
+        seen.extend(str(p) for p in paths)
+        return real(*paths, **kw)
+
+    monkeypatch.setattr(locks, "writing", spy)
+    fs_move(str(own / "a.txt"), str(ws / "shared"))
+    assert str(ws / "shared" / "a.txt") in seen and (ws / "shared" / "a.txt").exists()
+
+
+def test_a_write_waiting_for_a_lock_is_dropped_when_stopped(world):
+    from atlas.tools.files import fs_write
+    from atlas.tools.streaming import CallStream, call_stream
+
+    base, ts, own, ws = world
+    target = own / "contended.txt"
+    stream = CallStream()
+    out = []
+    with writing(target):
+        t = threading.Thread(target=lambda: out.append(_write_in(stream, fs_write, target)))
+        t.start()
+        time.sleep(0.2)
+        stream.stop.set()  # Stop (or a suspension) while it waits for the file
+        t.join(2)
+    assert out and out[0].startswith("STOPPED") and not target.exists()
+
+
+def _write_in(stream, fs_write, target):
+    from atlas.tools.streaming import call_stream
+    with call_stream(stream):
+        return fs_write(str(target), "late", True)

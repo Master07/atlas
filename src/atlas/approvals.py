@@ -228,11 +228,13 @@ class ApprovalBroker:
                 notify(approval)
             if on_wait is not None:
                 on_wait(True)
+            completed = False
             try:
                 completed = self._wait(approval, stop, timeout)
             finally:
                 if on_wait is not None:
-                    on_wait(False)
+                    # Tell the caller how it ended: a request that timed out doesn't need to run anything.
+                    on_wait(False, approval.decision if completed and approval.decision else "timeout")
         finally:
             with self._lock:
                 self._pending.pop(approval.id, None)

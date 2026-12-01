@@ -146,6 +146,10 @@ def run_voice(settings: Settings) -> None:
                 )
             except EOFError:
                 break
+            from ..lifecycle.suspension import is_suspended, message
+            if is_suspended(settings):  # nothing is recorded, transcribed or spoken while suspended (L1)
+                print(message(settings))
+                continue
             wav.unlink(missing_ok=True)
             record_until_silence(
                 str(wav),
@@ -156,6 +160,10 @@ def run_voice(settings: Settings) -> None:
             )
             if not wav.exists() or wav.stat().st_size == 0:
                 print("ERROR recording failed (check Microphone permission for your terminal).")
+                continue
+            if is_suspended(settings):  # suspended while recording: the recording isn't used
+                wav.unlink(missing_ok=True)
+                print(message(settings))
                 continue
             text = transcribe_file(str(wav), settings.voice.stt_model)
             if text.startswith("ERROR"):
@@ -176,7 +184,8 @@ def run_voice(settings: Settings) -> None:
                 continue
             reply = respond(agent, settings, text)
             print(f"atlas: {reply}")
-            speak_text(reply, settings.voice.tts_backend, settings.voice.tts_voice or None)
+            if not is_suspended(settings):
+                speak_text(reply, settings.voice.tts_backend, settings.voice.tts_voice or None)
     finally:
         agent.end_session()
         shutil.rmtree(workdir, ignore_errors=True)

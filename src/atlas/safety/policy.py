@@ -188,6 +188,8 @@ def _protected_paths(settings: Settings) -> list[Path]:
         # when state_dir sits inside the workspace.
         state / SKILLS_STATE_FILENAME,
         state / JOB_APPROVALS_FILENAME,
+        # Whether Atlas is suspended (lifecycle L1): only a person resumes it, never a tool.
+        state / "suspension.json",
     ]
 
 

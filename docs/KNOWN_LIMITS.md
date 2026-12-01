@@ -125,12 +125,36 @@ Last updated 2026-11-29.
   After a restart, working tasks show "Stopped by restart" and wait for you to resume them.
 - **Most shell commands in a task ask.** A command is allowed without asking only when every path it names is in the
   task's folders; commands that name no path (`python3 x.py`, `curl …`) ask, like in chat.
+- **A move to another disk isn't all-at-once:** it's a copy, then a delete, so a reader could see a half-copied file.
 - **Shell writes aren't locked.** File-tool writes take a lock on the file; a command's writes aren't known in
   advance, so two tasks running commands on the same file can still clash.
 - **The spending cap is an estimate,** from token counts and the price table, checked before each model call: one
   model call can take a task a little past its cap. A model with no price isn't counted.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
 - **No phone or Telegram control yet:** P5b and P5c.
+
+## Suspend (lifecycle L1)
+- **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
+  dropped when it arrives, but the provider still finishes (and charges for) that one reply.
+- **Another process notices within about half a second.** `atlas suspend` in a terminal is seen by a running cockpit,
+  Telegram bot or scheduler through a watcher that checks the record twice a second.
+- **The budget is an estimate** from token counts and the price table; models with no price aren't counted.
+- **Shell sandbox refusals are recognised by their message** ("Operation not permitted"), so a program that prints
+  that for another reason counts as blocked too.
+- **Scheduled-job approvals waiting in the job queue** aren't withdrawn by a suspension; the job stops when it
+  carries on.
+- **With the shell sandbox off** (`policy.shell_sandbox = "off"`), a command you approve could delete the suspension
+  record, which ends the suspension. In standard and strict modes the state folder is hidden from commands. A
+  command Atlas runs can't resume it through `atlas resume` or the Python API (it has no terminal, and it's marked).
+- **The budget trigger doesn't count models with no price,** so a model missing from the price table can't trip it;
+  `atlas status` and the cockpit say when the month's estimate is incomplete.
+- **Programs a finished command left running in the background** (`server &`) aren't stopped by a suspension:
+  only commands still running are. Stopping their whole process group later could hit an unrelated program that
+  reused the number.
+- **With the shell sandbox off or unavailable,** a command you approve can call Atlas's own Python code directly
+  (resume, or start a task). The shell sandbox is what keeps commands away from Atlas's state.
+- **No connectors to revoke yet.** When Atlas gets work-tool connectors (Jira, Slack), a suspension will revoke their
+  tokens too.
 
 ## Shell sandbox (`policy.shell_sandbox`)
 - **Standard mode leaves your other credential folders to the approval policy.** `~/.ssh`, `~/.aws`, `gh`'s login
