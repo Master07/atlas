@@ -151,10 +151,15 @@ def resume(settings, reason: str, *, by: str) -> Suspension:
         if not current.suspended:
             raise SuspensionError("Atlas isn't suspended")
         now = time.time()
-        record = Suspension(suspended=False, history=(current.history + [dict(
-            action="resume", at=now, by=by, reason=reason, after=current.trigger or current.by)])[-HISTORY_MAX:])
+        entry = dict(action="resume", at=now, by=by, reason=reason, after=current.trigger or current.by)
+        if current.trigger == "budget":
+            from .triggers import month_spend
+            entry["spend_usd"] = round(month_spend(settings, fresh=True)[0], 6)  # where trigger A re-arms from
+        record = Suspension(suspended=False, history=(current.history + [entry])[-HISTORY_MAX:])
         _write(settings, record)
     _audit(settings, "resumed", by, "")
+    from .triggers import reset
+    reset(settings)  # trigger B counts again from zero
     for callback in list(_listeners):
         try:
             callback(record)

@@ -273,6 +273,9 @@ class Agent:
             self._audit_stack.pop()
         if stream.sandbox is not None:
             record["shell_sandbox"] = stream.sandbox
+            from ..lifecycle.triggers import note_blocked, sandbox_refused
+            if not stream.sandbox.startswith(("off", "unavailable")) and sandbox_refused(str(result)):
+                note_blocked(self.settings, name)  # trigger B (L1): the sandbox refused a file
         sandbox_metadata = {}
         if name.startswith("learned_"):
             sandbox_metadata = {
@@ -442,6 +445,8 @@ class Agent:
         decision, reason = decide(tool_obj, args, self.settings.for_surface(self.surface if self.interactive else "job"))
         self._audit_stack[-1].update(verdict=decision, reason=reason)
         if decision == "deny":
+            from ..lifecycle.triggers import note_blocked
+            note_blocked(self.settings, name)  # trigger B (L1)
             return f"DENIED by policy: {reason}"
         if decision == "ask":
             arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
@@ -858,6 +863,8 @@ class Agent:
                 # The model sees the conversation with every registered secret masked.
                 response = self.client.chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
                 record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                from ..lifecycle.triggers import check_budget
+                check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
                 if self._stopped():
                     # A model call can't be interrupted; its reply is dropped, and no tool runs.
                     return self._finish_stopped()

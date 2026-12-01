@@ -57,6 +57,7 @@ class TaskRunner:
         self._running: set[str] = set()  # tasks holding a slot
         self._stops: dict[str, threading.Event] = {}
         self._reasons: dict[str, str] = {}
+        self._denials: dict[str, list[float]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._quit = threading.Event()
         self._dispatcher: threading.Thread | None = None
@@ -86,6 +87,17 @@ class TaskRunner:
                 task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
                 self._publish(task)
         return self.store.get(task_id)
+
+    def _note_denial(self, task_id: str) -> None:
+        cfg = self.settings.lifecycle
+        if cfg.task_denial_window <= 0 or cfg.task_denial_limit <= 0:
+            return
+        now = time.monotonic()
+        recent = [t for t in self._denials.get(task_id, []) if now - t <= cfg.task_denial_window] + [now]
+        self._denials[task_id] = recent
+        if len(recent) >= cfg.task_denial_limit:
+            self.stop(task_id, f"You declined {cfg.task_denial_limit} of its requests within "
+                               f"{cfg.task_denial_window / 60:g} minutes")
 
     def _stop_queued(self) -> None:
         """A suspension stops queued tasks too; the user resumes each one after resuming Atlas."""
@@ -230,6 +242,8 @@ class TaskRunner:
                 conf.question = conf.question.replace(f"({FOLDER_ASKS})", f"({OUTSIDE_FOLDER})")
             allowed = self.broker.decide("web", conf, stop=stop, timeout=self.settings.tasks.approval_wait,
                                          on_wait=on_wait)
+            if getattr(conf, "approval_decision", None) == "deny" and not stop.is_set():
+                self._note_denial(task_id)  # trigger C (L1): your Don't allows for this task
             if getattr(conf, "approval_decision", None) == "timeout":
                 hours = self.settings.tasks.approval_wait / 3600
                 self._reasons.setdefault(task_id, f"{NO_ANSWER} ({hours:g} hours)")
