@@ -387,6 +387,8 @@ P3a and P3b are implemented; the complete contract and route/guard table are in 
 | **P2d Installers** (parked until after P3 + Validation, decided 2026-11-26) | macOS signed + notarized `.pkg` (and a Homebrew tap), Windows signed installer (`.msi` via WiX, plus winget manifest), Linux `.deb` + install script; `atlas service install` (launchd / Task Scheduler / systemd user unit) pulled forward from P4; installer tests in fresh VMs | clean install, upgrade and uninstall pass in fresh VMs of each OS; no SmartScreen/Gatekeeper warnings on signed builds |
 | P4 (see `docs/handoff/P4_PLAN.md`) | **P4a, level-3 generated tools: built 2026-11-28** (§2.5). Still to come: Windows Graph To Do, WSL shell backend; **voice/audio/notification/service layer** (`platform.speak`/`record_audio`/`notify`/`service_install`, `faster-whisper`, `sounddevice`, `soco`, `atlas service`) — deferred out of P1 | — |
 
+What's left of these phases is listed in `docs/handoff/LEFTOVERS.md`.
+
 Order matters: P2 depends on P1's protected-path list; P3 depends on P2's skills API. Packaging (P2d) waits until the tool has been validated on real machines, so installers ship a version that has proven itself.
 
 ---
