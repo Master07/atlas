@@ -276,6 +276,26 @@ class Agent:
         self.session_id = session_id
         self._outside_text = ""
         self.messages = messages
+        self.restore_loaded_groups()
+
+    def restore_loaded_groups(self) -> None:
+        """Groups that tools_more loaded earlier in this conversation stay loaded when it is reopened (a resumed
+        session, or a cockpit runner rebuilt after an idle one was dropped). Only Atlas's own successful tools_more
+        results count, and a group switched off since stays off."""
+        from ..tools.groups import group_for_tool
+
+        loaded: set[str] = set()
+        for m in self.messages:
+            if not isinstance(m, dict) or m.get("role") != "tool" or m.get("name") != "tools_more":
+                continue
+            content = m.get("content")
+            prefix = "Now available for this conversation: "
+            if isinstance(content, str) and content.startswith(prefix):
+                for tool_name in content[len(prefix):].split(", "):
+                    group = group_for_tool(tool_name.strip())
+                    if group is not None and self._group_allowed(group):
+                        loaded.add(group)
+        self._loaded_groups = loaded
 
     def _find_tool(self, name: str) -> Tool | None:
         return next((t for t in self._current_tools() if t.name == name), None)
@@ -429,6 +449,9 @@ class Agent:
         from ..tools.groups import group_for_tool as _gft, hidden_groups as _hg
         _group = _gft(name)
         if _group is not None and _group in _hg(self.settings) and _group not in self._loaded_groups:
+            # Audited as a denial. Not counted as a blocked action (L1 trigger B): the model asking for a tool it
+            # can't see yet isn't an attempt at something forbidden.
+            self._audit_stack[-1].update(verdict="deny", reason="deny: offered on request, group not loaded")
             return f"DENIED: {name} isn't offered yet. Call tools_more with group \"{_group}\" first, then call {name} again."
         from ..tools.paths import workspace_args
         args = workspace_args(name, args, self.home_dir or self.settings.workspace)

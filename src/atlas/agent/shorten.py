@@ -18,9 +18,11 @@ def shorten_messages(messages: list[dict], keep_full_turns: int, old_output_char
             # Only plain text is shortened, and only when cutting actually makes it shorter.
             if isinstance(content, str) and len(content) > max(limit_trigger, old_output_chars):
                 n = len(content)
-                copy["content"] = (
+                short = (
                     content[:old_output_chars]
                     + f"\n[earlier output shortened to save space: {n} characters; run the tool again if you need it]"
                 )
+                if len(short) < n:
+                    copy["content"] = short
         out.append(copy)
     return out

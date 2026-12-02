@@ -296,8 +296,9 @@ class Settings(BaseModel):
             data = dict(data)
             section = dict(data.pop("model"))
             name = section.pop("name", None)
-            if name is not None:
-                data["model"] = name
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError('the [model] section needs name = "..." (the model to use, for example "gpt-5-mini")')
+            data["model"] = name
             merged = dict(data.get("model_options") or {})
             merged.update(section)
             data["model_options"] = merged

@@ -102,6 +102,7 @@ def _default_runner(settings: Settings, session_id: str | None = None) -> AgentR
         from ..agent.prompts import build_system_prompt
         agent.session_id = session_id
         agent.messages = store.load(session_id) or [{"role": "system", "content": build_system_prompt(settings, agent.tools)}]
+        agent.restore_loaded_groups()
         store.save(session_id, agent.messages)
     return AgentRunner(agent)
 

@@ -243,7 +243,6 @@ send Atlas an image; describe what you see instead.
 
 ```toml
 provider = "ollama"
-model = "llama3.2"                    # or use name = "..." inside [model] below, not both
 approval_timeout = 300
 job_approvals = false
 
@@ -271,8 +270,11 @@ enabled = true                      # token counts per model call; never content
 input = 0.25
 cached_input = 0.025
 output = 2.0
+cache_write = 0.3125                  # optional: cache-write price per million tokens (default 1.25x input)
 
-[model]
+[model]                               # older files may say model = "llama3.2" at the top instead; that still works,
+                                      # but a file can't have both
+name = "llama3.2"
 reasoning_effort = "low"              # optional: low | medium | high; leave out to use the model's default.
                                       # OpenAI sends it as reasoning_effort, Claude as output_config.effort;
                                       # other providers ignore it (atlas doctor says so).
@@ -291,9 +293,6 @@ note_days = 2                         # today and yesterday; 0 leaves daily note
 
 [persona]
 max_chars = 6000                      # per persona file (SOUL.md, IDENTITY.md, USER.md)
-
-[usage.prices."gpt-5-mini"]
-cache_write = 0.3125                  # optional: cache-write price per million tokens (default 1.25x input)
 
 [voice]
 input_device = "0"
