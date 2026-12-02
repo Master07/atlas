@@ -8,7 +8,9 @@
 #
 #   scripts/agy-contained.sh <workdir> [agy arguments...]
 #
-# <workdir> must be a throwaway copy under /tmp (for example a `git worktree add --detach /tmp/agy-x main`).
+# <workdir> must be a throwaway copy, either under /tmp or inside an `atlas-work/reviews` folder on an external
+# drive (for example `git worktree add --detach /Volumes/<drive>/atlas-work/reviews/agy-x main`). Only that one
+# folder is opened: the rest of every external drive stays unreadable.
 # Inside the cage:
 #   mode:    always `--mode accept-edits`: agy may edit files in the workdir, and every command needs a permission
 #            that nobody is there to give. Any other mode, or a flag that skips permissions, is refused.
@@ -43,9 +45,19 @@ for arg in "$@"; do
   esac
 done
 work="$(cd "$work" && pwd -P)"
+# A folder inside .../atlas-work/reviews/ on an external drive is also allowed (the owner keeps work off the
+# internal disk). Exactly one level: /Volumes/<drive>/atlas-work/reviews/<name>, never the reviews folder itself,
+# so the cage can't be pointed at a whole drive or at other work kept on it.
 case "$work" in
-  /private/tmp/*) ;;
-  *) echo "agy-contained: the workdir must be a throwaway folder under /tmp (got $work)" >&2; exit 2 ;;
+  /private/tmp/?*) ;;
+  /Volumes/*/atlas-work/reviews/?*)
+    rest="${work#/Volumes/}"; rest="${rest#*/}"
+    case "$rest" in
+      atlas-work/reviews/*/*) echo "agy-contained: use a folder directly inside atlas-work/reviews (got $work)" >&2; exit 2 ;;
+      atlas-work/reviews/?*) ;;
+      *) echo "agy-contained: atlas-work must sit at the top of the drive (got $work)" >&2; exit 2 ;;
+    esac ;;
+  *) echo "agy-contained: the workdir must be a throwaway folder under /tmp or in atlas-work/reviews on an external drive (got $work)" >&2; exit 2 ;;
 esac
 
 cockpit_running() {  # a listening process whose command line is `atlas web`
