@@ -2,6 +2,8 @@ from __future__ import annotations
 from ..providers.errors import redact_secrets
 
 import asyncio
+import re
+import time
 
 from ..agent import Agent
 from ..agent.runner import AgentBusy, AgentRunner
@@ -164,6 +166,183 @@ def is_authorized(user_id: int | None, settings: Settings) -> bool:
     return user_id is not None and user_id in settings.telegram.allow_users
 
 
+# --- background tasks from the paired chat (P5c) ---------------------------------------------------------
+#
+# The paired chat is a private chat whose user is allowed, so the chat id is
+# the user's own id. The task commands and their buttons work only there.
+
+PAIRED_CHAT_REPLY = "Use this in your private chat with Atlas"
+_TASK_ID = re.compile(r"[a-f0-9]{12}")
+_TASK_PREFIX = re.compile(r"[a-f0-9]+")
+
+#: How each state reads in a reply, the way the Tasks screen names it.
+TASK_STATE_LABELS = {
+    "proposed": "proposed",
+    "queued": "queued",
+    "running": "running",
+    "waiting": "waiting for you",
+    "done": "done",
+    "stopped": "stopped",
+    "failed": "failed",
+    "discarded": "discarded",
+}
+
+
+def _state_label(state: str) -> str:
+    return TASK_STATE_LABELS.get(state, state)
+
+
+def _chat_type_name(chat) -> str:
+    kind = getattr(chat, "type", None)
+    kind = getattr(kind, "value", kind)
+    return str(kind).lower() if kind is not None else ""
+
+
+def is_paired_chat(chat, user_id: int | None, settings: Settings) -> bool:
+    """True only in the allowed user's own private chat."""
+    if not is_authorized(user_id, settings) or chat is None:
+        return False
+    return _chat_type_name(chat) == "private" and getattr(chat, "id", None) == user_id
+
+
+def tasks_text(store) -> str:
+    """The /tasks list: at most 20, newest first, never cleared or discarded ones."""
+    tasks = sorted(store.list(), key=lambda t: t.created, reverse=True)[:20]
+    if not tasks:
+        return "No background tasks yet."
+    lines = []
+    for task in tasks:
+        line = f"{task.id} — {task.title} — {_state_label(task.state)}"
+        if task.state == "running" and task.last_step:
+            line += f" — last step: {task.last_step}"
+        if task.state == "proposed" and not (task.extra or {}).get("from_telegram"):
+            line += " — start it from the cockpit"
+        if task.state == "queued":
+            line += " — it will run when the cockpit is open"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def propose_from_telegram(store, goal) -> object:
+    """`/task <goal>`: one inert proposal, from Telegram, with the defaults.
+
+    The length is checked before any store call; the title is the goal's
+    first line, cut to the title limit. Written once, at creation, before
+    the runner knows the task, so marking it in `extra` is safe here."""
+    from ..tasks.store import GOAL_MAX, TITLE_MAX, TaskError
+
+    if not isinstance(goal, str) or not goal.strip():
+        raise TaskError("Say what the task should do, for example: /task tidy my Downloads folder")
+    goal = goal.strip()
+    if len(goal) > GOAL_MAX:
+        raise TaskError(f"That goal is too long (at most {GOAL_MAX} characters). Shorten it and try again.")
+    title = " ".join(goal.splitlines()[0].split())[:TITLE_MAX].rstrip()
+    return store.propose(title, goal, folders=None, limits=None, outside=False,
+                         extra={"from_telegram": True})
+
+
+def proposal_text(task, settings: Settings) -> str:
+    from ..tasks.store import own_folder
+
+    limits = task.limits
+    return (
+        f"Proposed: {task.title}\n"
+        f"Limits: {limits['minutes']:g} minutes, {limits['steps']} steps, ${limits['spend_usd']:g} cap\n"
+        f"Folder: {own_folder(settings, task.id)}\n"
+        "It won't run until you press Start."
+    )
+
+
+def task_keyboard(task_id: str):
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("Start", callback_data=f"task:start:{task_id}"),
+        InlineKeyboardButton("Discard", callback_data=f"task:discard:{task_id}"),
+    ]])
+
+
+def start_from_telegram(store, settings: Settings, task_id) -> str:
+    """The Start button: the same checks as the Tasks screen's Start, and
+    only for a task Telegram itself proposed. Never adds folders or limits."""
+    from ..tasks.store import TaskError
+
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        return "That task id doesn't look right."
+    from ..lifecycle.suspension import is_suspended, message
+
+    if is_suspended(settings):
+        return message(settings)
+    try:
+        task = store.get(task_id)
+    except KeyError:
+        return "That task isn't there any more."
+    if not (task.extra or {}).get("from_telegram"):
+        return "Start it from the cockpit."
+    if task.state != "proposed":
+        return f"That task can't be started now — it's {_state_label(task.state)}."
+    try:
+        started = store.start(task_id)
+    except TaskError as exc:
+        return str(exc)
+    return f"Started: {started.title}\nIt's queued — it will run when the cockpit is open."
+
+
+def discard_from_telegram(store, task_id) -> str:
+    from ..tasks.store import TaskError
+
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        return "That task id doesn't look right."
+    try:
+        task = store.get(task_id)
+    except KeyError:
+        return "That task isn't there any more."
+    try:
+        discarded = store.discard(task_id)
+    except TaskError:
+        return f"That task can't be discarded now — it's {_state_label(task.state)}. Stop it instead if it's running."
+    return f"Discarded: {discarded.title}"
+
+
+def resolve_task(store, prefix) -> tuple[object | None, str | None]:
+    """A 12-character id, or a unique prefix of at least 4. Checked before any lookup."""
+    if not isinstance(prefix, str):
+        return None, "That task id doesn't look right."
+    prefix = prefix.strip().lower()
+    if len(prefix) < 4:
+        return None, "Use at least the first 4 characters of the task id."
+    if len(prefix) > 12 or not _TASK_PREFIX.fullmatch(prefix):
+        return None, "That task id doesn't look right."
+    matches = [t for t in store.list(include_cleared=True) if t.id.startswith(prefix)]
+    if not matches:
+        return None, "No task with that id."
+    if len(matches) > 1:
+        ids = ", ".join(t.id for t in matches)
+        return None, f"That matches more than one task ({ids}). Use more of the id."
+    return matches[0], None
+
+
+def stop_from_telegram(store, prefix) -> str:
+    """`/stop <id>`: a queued task stops at once; a busy one is asked through
+    its own table, so the runner — not this process — ends it."""
+    task, problem = resolve_task(store, prefix)
+    if problem is not None:
+        return problem
+    if task.state == "proposed":
+        return "That task hasn't started yet. Discard it from its proposal, or in the cockpit."
+    if task.state in ("done", "stopped", "failed"):
+        return f"That task is already {_state_label(task.state)}."
+    if task.state == "discarded":
+        return "That task was already discarded."
+    if task.state == "queued":
+        store.clear_stop_request(task.id)
+        store.update(task.id, state="stopped", reason="Stopped from Telegram", ended=time.time())
+        return f"Stopped: {task.title}"
+    # running or waiting: the runner reads the request on its next pass.
+    store.request_stop(task.id, "Stopped from Telegram")
+    return f"Stopping: {task.title} — it will stop in a moment."
+
+
 def validate_telegram(settings: Settings) -> str | None:
     """Return a human-readable problem string, or None if the bot can start."""
     if not settings.telegram.enabled:
@@ -238,6 +417,10 @@ def build_application(settings: Settings):
         max_log_bytes=settings.log_max_bytes,
     )
 
+    from ..tasks.store import TaskStore
+
+    task_store = TaskStore(settings)
+
     async def _authorized(update) -> bool:
         user = update.effective_user
         if not is_authorized(user.id if user else None, settings):
@@ -246,14 +429,103 @@ def build_application(settings: Settings):
             return False
         return True
 
+    async def _paired(update) -> bool:
+        """The task commands and buttons work only in the paired chat."""
+        user = update.effective_user
+        user_id = user.id if user else None
+        if not is_authorized(user_id, settings):
+            if update.effective_message is not None:
+                await _send(update.effective_message, "Not authorized.")
+            return False
+        if not is_paired_chat(update.effective_chat, user_id, settings):
+            if update.effective_message is not None:
+                await _send(update.effective_message, PAIRED_CHAT_REPLY)
+            return False
+        return True
+
+    async def _paired_button(update) -> bool:
+        query = update.callback_query
+        user = update.effective_user
+        user_id = user.id if user else None
+        if not is_authorized(user_id, settings):
+            if query is not None:
+                await query.answer("Not authorized.", show_alert=True)
+            return False
+        if not is_paired_chat(update.effective_chat, user_id, settings):
+            if query is not None:
+                await query.answer(PAIRED_CHAT_REPLY, show_alert=True)
+            return False
+        return True
+
+    def _message(update):
+        return update.effective_message if update.effective_message is not None else update.message
+
     async def on_start(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
         await _send(update.message,
             "Atlas ready. Send an instruction.\n/tools — list tools\n/reset — new session\n"
             "/pending — scheduled-job approvals\n/approve <id> · /deny <id>\n"
+            "/tasks — list background tasks\n/task <goal> — propose a background task\n"
+            "/stop <id> — stop a background task\n"
             "/suspend <reason> — stop everything Atlas is doing"
         )
+
+    async def on_tasks(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _paired(update):
+            return
+        await _send(_message(update), await asyncio.to_thread(tasks_text, task_store))
+
+    async def on_task(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _paired(update):
+            return
+        from ..tasks.store import TaskError
+
+        goal = " ".join(context.args or []).strip()
+        if not goal:
+            message = _message(update)
+            raw = (getattr(message, "text", "") or "").strip()
+            goal = raw.split(None, 1)[1].strip() if raw.startswith("/task") and len(raw.split(None, 1)) > 1 else ""
+        try:
+            task = await asyncio.to_thread(propose_from_telegram, task_store, goal)
+        except TaskError as exc:
+            await _send(_message(update), str(exc))
+            return
+        await _send(_message(update), proposal_text(task, settings), reply_markup=task_keyboard(task.id))
+
+    async def on_stop(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await _paired(update):
+            return
+        args = list(context.args or [])
+        if not args:
+            message = _message(update)
+            raw = (getattr(message, "text", "") or "").strip()
+            args = raw.split()[1:] if raw.startswith("/stop") else []
+        if not args:
+            await _send(_message(update), "Usage: /stop <id> — the task's id, or at least its first 4 characters")
+            return
+        await _send(_message(update), await asyncio.to_thread(stop_from_telegram, task_store, args[0]))
+
+    async def on_task_button(update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        # Anything that isn't exactly the expected shape is ignored.
+        parts = (query.data or "").split(":")
+        if len(parts) != 3 or parts[0] != "task" or parts[1] not in ("start", "discard") \
+                or not _TASK_ID.fullmatch(parts[2]):
+            await query.answer()
+            return
+        if not await _paired_button(update):
+            return
+        if parts[1] == "start":
+            text = await asyncio.to_thread(start_from_telegram, task_store, settings, parts[2])
+        else:
+            text = await asyncio.to_thread(discard_from_telegram, task_store, parts[2])
+        await query.answer()
+        chat = update.effective_chat
+        if chat is not None:
+            await _send(context.bot, text, chat_id=chat.id)
 
     async def on_reset(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
@@ -372,6 +644,9 @@ def build_application(settings: Settings):
 
     async def on_approval(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
+        if (query.data or "").startswith("task:"):
+            await on_task_button(update, context)
+            return
         user = update.effective_user
         if not is_authorized(user.id if user else None, settings):
             await query.answer("Not authorized.", show_alert=True)
@@ -424,6 +699,9 @@ def build_application(settings: Settings):
     app.add_handler(CommandHandler("resume", on_resume))
     app.add_handler(CommandHandler("approve", on_approve))
     app.add_handler(CommandHandler("deny", on_deny))
+    app.add_handler(CommandHandler("tasks", on_tasks))
+    app.add_handler(CommandHandler("task", on_task))
+    app.add_handler(CommandHandler("stop", on_stop))
     app.add_handler(CallbackQueryHandler(on_approval))
     # Edits are ignored outright: re-running a turn or trigger on an edited
     # message would repeat it. Only genuine new text messages reach the handler.
