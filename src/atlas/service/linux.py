@@ -134,8 +134,9 @@ def install_linux(settings, *, runner: Runner, home: Path, executable: str,
         if old is not None:
             runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
         raise ServiceError(
-            "Atlas couldn't put the new file for starting at login in "
-            "place, so it started the old service again.") from None
+            "Atlas couldn't put the new file for starting at login in place, "
+            + ("so it started the old service again." if old is not None
+               else "so nothing was set to start at login.")) from None
     runner(["systemctl", "--user", "daemon-reload"])
     code, _out = runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
     if code != 0:

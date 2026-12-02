@@ -591,3 +591,29 @@ def test_unit_and_task_hold_no_secrets(tmp_path, monkeypatch, _fake_keyring) -> 
         assert b"tok-HIDDENHIDDENHIDDEN99" not in raw
         assert b"key-HIDDENHIDDENHIDDEN" not in raw
         assert b"ATLAS_WEB_TOKEN" not in raw
+
+
+@pytest.mark.parametrize("platform_name", ["linux", "win32"])
+def test_a_failed_replace_on_a_first_install_doesnt_claim_an_old_service(tmp_path, monkeypatch,
+                                                                         platform_name) -> None:
+    import os
+
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+
+    target = _unit_path(home) if platform_name == "linux" else _xml_path(settings)
+    real_replace = os.replace
+
+    def bad_replace(src, dst):
+        if Path(dst) == target:
+            raise OSError("replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", bad_replace)
+    with pytest.raises(ServiceError) as caught:
+        _install(settings, FakeRunner(), home, platform_name)
+    message = str(caught.value)
+    assert "old" not in message
+    assert "nothing was set to start at login" in message

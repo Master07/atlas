@@ -146,8 +146,9 @@ def install_windows(settings, *, runner: Runner, home: Path, executable: str,
         if old is not None:
             runner(["schtasks", "/Run", "/TN", TASK_NAME])
         raise ServiceError(
-            "Atlas couldn't put the new file for starting at login in "
-            "place, so it started the old task again.") from None
+            "Atlas couldn't put the new file for starting at login in place, "
+            + ("so it started the old task again." if old is not None
+               else "so nothing was set to start at login.")) from None
     code, _out = runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
     if code != 0:
         if old is not None:
