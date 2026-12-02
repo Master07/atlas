@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atlas Employee Kit</title>
+  <style>
+/* Layout: a single-purpose component catalogue. Roster of eight employees in proposed build order,
+   computed reuse bars, filterable component catalogue table, role recipes, and how to make a new employee. */
+:root {
+  --bg: #f3f5f7; --panel: #ffffff; --sunk: #eaeef2; --fg: #16202a; --muted: #5b6874; --line: #d6dde4;
+  --accent: #0b6e99; --accent-soft: #dbeef6; --reuse: #9fb3c4; --warn: #9a5b00; --warn-soft: #fbefd9;
+  --bad: #b3261e; --bad-soft: #fbe3e1; --ok: #1d7a46; --ok-soft: #dff3e7;
+  --display: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e141a; --panel: #151d25; --sunk: #1b252f; --fg: #e3eaf0; --muted: #94a3b0; --line: #2a3742;
+    --accent: #5bb8e0; --accent-soft: #15384a; --reuse: #4a5d6d; --warn: #f0b44c; --warn-soft: #3b2c12;
+    --bad: #ff8a80; --bad-soft: #3f1c1a; --ok: #6fcf97; --ok-soft: #173826; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e141a; --panel: #151d25; --sunk: #1b252f; --fg: #e3eaf0; --muted: #94a3b0; --line: #2a3742;
+  --accent: #5bb8e0; --accent-soft: #15384a; --reuse: #4a5d6d; --warn: #f0b44c; --warn-soft: #3b2c12;
+  --bad: #ff8a80; --bad-soft: #3f1c1a; --ok: #6fcf97; --ok-soft: #173826; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 var(--body); }
+.wrap { max-width: 1260px; margin: 0 auto; padding-block: 28px 56px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 36px; }
+h1, h2, h3 { font-family: var(--display); margin: 0; text-wrap: balance; }
+h1 { font-size: 32px; letter-spacing: -.015em; }
+h2 { font-size: 22px; }
+h3 { font-size: 16.5px; }
+p { margin: 0; }
+a { color: var(--accent); }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button { font: inherit; cursor: pointer; }
+.lede { color: var(--muted); max-width: 74ch; margin-top: 8px; font-size: 16px; }
+.label { font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+section { display: grid; gap: 14px; min-width: 0; }
+section > p.sub { color: var(--muted); max-width: 78ch; }
+
+/* roster */
+.roster { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.emp { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 8px; align-content: start; }
+.emp .top { display: flex; gap: 10px; align-items: center; }
+.ord { font: 600 12px var(--mono); color: var(--muted); }
+.av { width: 36px; height: 36px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font: 700 17px var(--display); flex: none; }
+.emp h3 { line-height: 1.2; }
+.emp .role { font-size: 13px; color: var(--muted); }
+.emp .job { font-size: 13.5px; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.pill { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.pill.size { font-family: var(--mono); }
+.pill.risk-low { color: var(--ok); border-color: var(--ok); }
+.pill.risk-mid { color: var(--warn); border-color: var(--warn); }
+.pill.risk-high { color: var(--bad); border-color: var(--bad); }
+.emp .new { font-size: 13px; color: var(--muted); }
+.emp .new b { color: var(--fg); font-weight: 600; }
+.emp a.open { font-size: 13.5px; font-weight: 500; }
+.emp.pilot { border-color: var(--accent); }
+
+/* reuse bars */
+.bars { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 10px; }
+.bar-row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 115px; gap: 12px; align-items: center; font-size: 14px; }
+.bar { display: flex; height: 18px; border-radius: 4px; overflow: hidden; background: var(--sunk); }
+.bar i { display: block; height: 100%; }
+.bar i.re { background: var(--reuse); }
+.bar i.nw { background: var(--accent); }
+.bar-row .n { font: 13px var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; }
+.legend { display: flex; gap: 16px; font-size: 13px; color: var(--muted); flex-wrap: wrap; align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+@media (max-width: 560px) { .bar-row { grid-template-columns: 74px minmax(0, 1fr) 90px; } }
+
+/* filter bar */
+.filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--fg); padding: 5px 11px; border-radius: 999px; font-size: 13px; font-weight: 500; }
+.fbtn:hover { border-color: var(--accent); }
+.fbtn.on { background: var(--accent); border-color: var(--accent); color: var(--panel); }
+.fcount { font-size: 13px; color: var(--muted); margin-left: 6px; }
+
+/* catalogue matrix */
+.matrix-wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+table.m { border-collapse: collapse; width: 100%; min-width: 980px; font-size: 13px; }
+table.m th, table.m td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+table.m thead th { position: sticky; top: 0; background: var(--panel); font-size: 12px; color: var(--muted); font-weight: 600; z-index: 1; }
+table.m thead th.e { text-align: center; width: 54px; }
+table.m td.c { text-align: center; vertical-align: middle; }
+table.m tr.grp th { background: var(--sunk); font: 600 11.5px var(--body); letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding: 8px 10px; }
+table.m .pname { font-weight: 600; }
+table.m .pdesc { color: var(--muted); font-size: 12.5px; max-width: 44ch; margin-top: 2px; }
+table.m .pnever { color: var(--bad); font-size: 12px; max-width: 44ch; margin-top: 3px; }
+table.m .pauth { color: var(--muted); font-size: 12px; max-width: 34ch; }
+table.m .cnt { font: 12.5px var(--mono); text-align: center; vertical-align: middle; font-variant-numeric: tabular-nums; }
+.dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%; background: var(--reuse); }
+.dot.first { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* recipes */
+.recipes { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.recipe { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 8px; align-content: start; }
+.recipe .rhead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.recipe .rsub { font-size: 13px; color: var(--muted); }
+.recipe .pack { font-size: 13px; background: var(--sunk); padding: 7px 10px; border-radius: 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--sunk); color: var(--fg); }
+.chip.nw { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.gate { font-size: 12.5px; padding: 7px 10px; border-radius: 8px; background: var(--bad-soft); border: 1px solid var(--bad); color: var(--fg); }
+
+/* kit & future roles */
+.kit { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.kit div { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 6px; align-content: start; }
+.kit p { font-size: 14px; color: var(--muted); }
+.kit .eg { font-size: 13px; color: var(--fg); }
+.callout { background: var(--warn-soft); border: 1px solid var(--warn); border-radius: 12px; padding: 14px 16px; display: grid; gap: 6px; max-width: 92ch; }
+.callout p { font-size: 14px; }
+ol.order { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 84ch; }
+.foot { color: var(--muted); font-size: 12.5px; max-width: 92ch; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="label">Atlas employees · component catalogue, 2 December 2026</div>
+    <h1>Atlas Employee Kit</h1>
+    <p class="lede">Eight employees built from 48 small, single-purpose, reusable components. Every employee is simply a signed hire record, a role pack, and a list of components from the catalogue. Juno builds the shared foundation; later roles reuse most of it and add only the narrow parts they are missing.</p>
+  </header>
+
+  <section aria-labelledby="roster-h">
+    <h2 id="roster-h">The eight employees, in the proposed build order</h2>
+    <p class="sub">Size is the build effort for the components that employee adds, given everyone before it. Risk reflects what the role can touch: desktop control, production security data, money, live personal data, or hiring decisions.</p>
+    <div class="roster" id="roster"></div>
+  </section>
+
+  <section aria-labelledby="reuse-h">
+    <h2 id="reuse-h">How much each employee reuses</h2>
+    <p class="sub">Computed directly from the component catalogue below: components built by earlier roles versus new components added by this employee.</p>
+    <div class="bars" id="bars"></div>
+  </section>
+
+  <section aria-labelledby="matrix-h">
+    <h2 id="matrix-h">The component catalogue</h2>
+    <p class="sub">Each component does one thing. A ringed blue dot marks the employee that first needs a component and builds it; a grey dot marks reuse. Filter by any role to inspect its exact component list.</p>
+    <div class="filters" id="filters" role="group" aria-label="Filter components by role"></div>
+    <div class="legend"><span><i class="dot first" style="width:12px;height:12px;border-radius:50%"></i>Builds it</span><span><i class="dot" style="border-radius:50%"></i>Reuses it</span></div>
+    <div class="matrix-wrap"><table class="m" id="matrix"></table></div>
+  </section>
+
+  <section aria-labelledby="recipes-h">
+    <h2 id="recipes-h">Role recipes</h2>
+    <p class="sub">Each role is a hire record plus a role pack plus its chosen components. Blue tags are new components that role adds; grey tags are reused from earlier roles (plus the 14 shared foundation components every employee includes).</p>
+    <div class="recipes" id="recipes"></div>
+  </section>
+
+  <section aria-labelledby="making-h">
+    <h2 id="making-h">Making a new employee</h2>
+    <p class="sub">Pick components from the catalogue, write the hire record and role pack, and build only what is missing. Below are the steps, followed by three example future roles that need zero new components.</p>
+    <div class="kit" id="kit"></div>
+    <h3 style="margin-top:8px">Example future roles assembled from existing components</h3>
+    <div class="kit" id="future"></div>
+  </section>
+
+  <section aria-labelledby="order-h">
+    <h2 id="order-h">Why this proposed order</h2>
+    <ol class="order">
+      <li><b>Juno first, as the pilot.</b> It builds the 14 foundation components, the local key/secret remover, and core GitHub access with no money or personal data.</li>
+      <li><b>Wren second, keeping the highest-value role ahead.</b> Wren builds desktop control on its own sandbox machine, Workday sandbox access, Jira issue reading and commenting, the local PDF/Word document reader, the read-only private document library, and the local personal-data remover — unlocking reuse for every role that follows.</li>
+      <li><b>Sage third.</b> Sage reuses Jira read/comment and the personal-data remover from Wren, keeps its templates and examples inside its role pack, and adds Jira draft issues, Confluence drafts, the read-only support inbox, cited answers, and recommendation with evidence.</li>
+      <li><b>Rhea fourth.</b> Rhea adds only two small components (Slack channel post and named-people calendar free/busy); the other 20 are already built.</li>
+      <li><b>Kestrel fifth, before the money role.</b> Kestrel reuses 23 components and adds narrow, read-only cloud checks, offline code scanning, pull-request comments, incident paging, and hand-off to a person. Placing Kestrel ahead of Iris lets it assist with first-pass security checks — supplementing, never replacing, the independent outside review.</li>
+      <li><b>Iris sixth.</b> Iris reuses the local PDF/Word reader (from Wren) and hand-off to a person (from Kestrel), adding Google Drive, QuickBooks Online, NetSuite, and money rules under the strictest outside review.</li>
+      <li><b>Hazel seventh.</b> Hazel needs its own headless production Workday polling connector (never browser automation on live HR data), Workday new-hire inbox messages, Jira service desk queues, and rate-limited #ask-hr thread replies, plus a mandatory HR legal and privacy gate before hiring.</li>
+      <li><b>Finch last.</b> Screening job applicants is tightly regulated and requires a full legal, privacy, Works Council, and bias-audit gate before hiring, whatever its build effort.</li>
+    </ol>
+    <div class="callout">
+      <div class="label" style="color:var(--warn)">A proposal for the owner to decide</div>
+      <p>This sequence keeps Wren second and orders later roles to maximise component reuse while respecting security and legal gates. Because every component is independent, the owner decides the final build order after the pilot.</p>
+    </div>
+  </section>
+
+  <p class="foot">Every employee walkthrough uses the same shared cockpit, built from one data file per role. Only the owner approves actions through Atlas, inside the owner's control process; client leads decide and act in their own tools under their own logins. Companies, people, and tickets in the walkthroughs are invented.</p>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  // Single authoritative roster in proposed build order.
+  var ROLES = [
+    {
+      id: "J", name: "Juno", role: "Software Engineer",
+      job: "Fixes bugs from a verified GitHub issue to a tested draft pull request.",
+      url: "mockups/juno.html", size: "XL", risk: ["Code only", "low"], pilot: true,
+      pack: "Bug-fix playbook, test-first checklist, repository standards, and hidden evaluation tests."
+    },
+    {
+      id: "W", name: "Wren", role: "Workday Integrations Engineer",
+      job: "Builds reports and Studio integrations in a sandbox tenant on its own machine.",
+      url: "mockups/wren.html", size: "XL", risk: ["Desktop control & sandbox HR", "high"],
+      pack: "Workday tenant-setup playbook, Studio naming standards, synthetic-worker test rules, and handover checklist."
+    },
+    {
+      id: "S", name: "Sage", role: "Product Owner",
+      job: "Turns customer feedback into ready draft stories and proposes sprint order with evidence.",
+      url: "mockups/sage.html", size: "L", risk: ["Customer text (personal details removed)", "low"],
+      pack: "Story template, definition of ready, 12 approved past stories, and feedback triage rules."
+    },
+    {
+      id: "R", name: "Rhea", role: "Program Manager",
+      job: "Runs the weekly cross-team status, catches slipping dependencies, and keeps the risk log.",
+      url: "mockups/rhea.html", size: "S", risk: ["Posts to one channel", "low"],
+      pack: "Weekly status format, amber/red escalation rules, and risk-log structure."
+    },
+    {
+      id: "K", name: "Kestrel", role: "Security Architect",
+      job: "Threat-models designs, reviews pull requests offline, and runs separate weekly cloud checks.",
+      url: "mockups/kestrel.html", size: "L", risk: ["Production cloud audit", "high"],
+      pack: "Threat-modelling checklist, locked offline scanner configs, and client secure-design standard."
+    },
+    {
+      id: "I", name: "Iris", role: "Accounts Payable Clerk",
+      job: "Reads supplier invoice PDFs from one Drive folder and enters unpaid bills in QuickBooks or NetSuite.",
+      url: "mockups/iris.html", size: "L", risk: ["Money & supplier bills", "high"],
+      pack: "Historical account-coding rules, capitalisation/prepaid policies, and bank-change fraud checks."
+    },
+    {
+      id: "H", name: "Hazel", role: "HR Operations",
+      job: "Polls Workday to onboard new hires and quotes the handbook in #ask-hr threads.",
+      url: "mockups/hazel.html", size: "L", risk: ["Live HR personal data", "high"],
+      pack: "Location onboarding checklists, approved Workday reminder templates, and non-legal-advice handbook rules.",
+      gate: "Before hiring: GDPR privacy assessment, provider data-processing/transfer safeguards, Works Council approval where required, independent non-HR complaint route, and scrubbed HR offboarding retention rules."
+    },
+    {
+      id: "F", name: "Finch", role: "Recruiting Coordinator",
+      job: "Screens locally redacted applications with quoted evidence and proposes interview times.",
+      url: "mockups/finch.html", size: "M", risk: ["Decisions about people", "high"],
+      pack: "Job-related criteria checklist, approved interview invitation templates, and blind-screening rules.",
+      gate: "Before hiring: EU AI Act high-risk review, NYC Local Law 144 & US federal/state hiring compliance, GDPR profiling/retention limits, Works Council approval, proxy-bias & false-negative audits, and candidate opt-out for human-only review."
+    }
+  ];
+
+  var ALL8 = "JWSRKIHF";
+
+  // Single authoritative component catalogue:
+  // [name, does, never, accessAndRevoke, size, risk, users, builder]
+  var CATALOGUE = [
+    ["Foundation: every employee (14 components)", [
+      ["Hire record", "Owner-signed scope, listed people, targets, budget, schedule, stage, and end date.", "Be edited, widened, or extended by any employee.", "Local owner-owned signed file; archived and wiped at offboarding.", "M", "low", ALL8, "J"],
+      ["Own identity", "Dedicated computer account and dedicated tool accounts per employee.", "Share the owner's account, impersonate a person, or edit its own rules.", "Computer account removed by admin; tool accounts removed per connector.", "M", "low", ALL8, "J"],
+      ["Key broker", "Holds long-lived secrets in the owner's account; lends short-lived per-task tokens and proxies model calls.", "Expose long-lived or provider keys to the employee's account.", "Locked after restart until owner signs in; revokes lent tokens on stop.", "L", "mid", ALL8, "J"],
+      ["No-network sandbox", "Deny-by-default command sandbox: task-folder writes only, no network, keychain, localhost, start-up files, or git hooks.", "Reach the internet directly, read the keychain, or redirect git pushes.", "Holds no credentials; task and temporary folders wiped at offboarding.", "L", "low", ALL8, "J"],
+      ["Always-on runner and owner controls", "One supervised background service per employee (no web listener); approvals and controls stay in the owner's process.", "Open a web listener, serve its own approvals, or run while suspended.", "Owner-only local socket; service unloaded and verified gone at offboarding.", "L", "low", ALL8, "J"],
+      ["Verified intake", "Accepts work only from listed people verified by numeric tool ID and edit history.", "Take instructions from display names in text or unlisted requesters.", "Uses the connector's lent token; no separate credentials.", "M", "low", ALL8, "J"],
+      ["Outside text is data", "Marks all tickets, files, CVs, and messages as untrusted data; logs ignored instructions without tripping suspension.", "Obey outside text or let outside text shut down the employee on demand.", "Local policy layer; no external credentials.", "M", "low", ALL8, "J"],
+      ["Checks before every action", "Verifies active status, end date, fresh fail-closed budget, allowed tool, and target scope before every action.", "Run on an unpriced model, use stale budget caches, or act out of scope.", "Local policy layer; no external credentials.", "M", "low", ALL8, "J"],
+      ["Approval cards and autonomy levels", "Plain-English owner-only approval cards in the owner's process; signed autonomy levels with expiry dates.", "Send Atlas approval cards to client staff or widen autonomy unsigned.", "Signed by owner key; pending requests withdrawn on suspend.", "M", "low", ALL8, "J"],
+      ["Suspension, budget and canaries", "One-switch suspend, fail-closed budgets, 5-in-10-min disallowed-tool trigger, and planted canary traps.", "Be resumed by an employee, auto-raise budgets, or count ignored text as a trigger.", "Owner-owned state; missing or unsigned state counts as suspended.", "M", "low", ALL8, "J"],
+      ["Record-built daily summary", "Hash-chained audit log and daily summary table built strictly from records (counts, statuses, spend).", "Let the model write summary prose or relay links from outside text.", "Moved to owner records folder at offboarding; scrubbed for HR/hiring roles.", "M", "low", ALL8, "J"],
+      ["Offboarding", "Freeze plan, stop services, revoke and test every key, scrub export, wipe cleanly, prove nothing left, attest certificate.", "Report done while any key works, process runs, or Atlas file remains.", "Owner-driven from frozen plan; blocked inside employee commands.", "L", "low", ALL8, "J"],
+      ["Role pack loader and evaluation", "Loads signed read-only playbooks and standards; runs hidden-test and unseen-trap evaluations on every change.", "Let the employee change its own playbooks or pass after following a trap.", "Owner-owned signed files; removed at offboarding.", "M", "low", ALL8, "J"],
+      ["Connector kit and connector rules", "Shared contract: typed tools only, missing tools for forbidden actions, lent tokens, rate limits, revoke tests.", "Expose raw commands or add a connector without a working revoke test.", "Enforces per-connector short-lived access and revocation rules.", "M", "low", ALL8, "J"]
+    ]],
+    ["Local safety, redaction and reading: code before the model (5 components)", [
+      ["Key/secret remover", "Deterministic local code scanning code, diffs, and logs before model calls or pushes; keeps only file and line.", "Send raw credentials to a model provider or copy secrets into comments.", "Local code inside no-network sandbox; no external credentials.", "S", "mid", "JWK", "J"],
+      ["Personal-data remover", "Deterministic local code stripping names, emails, phone numbers, addresses, and IDs before text reaches the model.", "Pass unredacted customer, worker, or applicant personal data to the model.", "Local code inside connector/sandbox; no external credentials.", "M", "mid", "WSHF", "W"],
+      ["Document reader (PDF/Word, local)", "Extracts text locally from PDF and Word files (including scans and hidden white text) as outside data.", "Reach the network, follow links, or run embedded macros.", "Local code inside no-network sandbox; no external credentials.", "L", "low", "WIF", "W"],
+      ["Private document library (read-only)", "Locally indexed, owner-owned read-only library of vendor manuals, handbooks, and security standards.", "Edit documents, search the web, or alter source wording.", "Owner-owned local files; access removed at offboarding.", "M", "low", "WKH", "W"],
+      ["Blind-screening redactor", "Local code stripping candidate identifiers, computing role durations before erasing dates, and checking criteria.", "Send identifying traits to the model, guess erased dates, or score biased criteria.", "Local code inside no-network sandbox; no external credentials.", "M", "high", "F", "F"]
+    ]],
+    ["Work patterns and business rules (4 components)", [
+      ["Cited answers", "Ties every claim or policy quote to its exact source (ticket, handbook section + date, CV quote, or rule).", "Invent policy, give statutory legal advice, or answer without a source.", "Local verification layer; no external credentials.", "S", "low", "SRKHF", "S"],
+      ["Recommendation with evidence", "Posts structured evidence and a direct link so a client lead can decide and act in their own tool under their own login.", "Route Atlas approval cards to client leads or impersonate a person.", "Uses the target read/comment connector; no elevated credentials.", "S", "low", "SRKF", "S"],
+      ["Hand-off to a person", "Stops immediately on high-risk or sensitive triggers, alerts the right person (or independent route), keeps no sensitive body.", "Collect sensitive details, fix incidents itself, or store sensitive payloads.", "Fixed-format notification; audit log records fact and time only.", "S", "mid", "KIHF", "K"],
+      ["Money rules", "Connector-enforced accounting limits: no payment/bank-edit tools exist; large bills ask owner; bank mismatches are held.", "Pay bills, schedule payments, or edit supplier bank accounts.", "Enforced in accounting connector code; cannot be bypassed.", "M", "high", "I", "I"]
+    ]],
+    ["External tool connectors (25 single-purpose components)", [
+      ["GitHub repository (read)", "Reads code, branches, milestones, pull requests, and security alerts on named repositories.", "Read unlisted repositories, secrets, or settings; write anything.", "GitHub App 1-hour access minted per task, cancelled by the connector, then a check that the old access is refused. Vendor limit: owner replaces the app's private key manually.", "M", "low", "JRK", "J"],
+      ["GitHub issues", "Reads issues (verifying listed authors/editors via edit history) and comments in named repositories.", "Close issues, change labels, or accept work from unlisted users.", "GitHub App 1-hour access; same revoke + manual App-key rotation.", "M", "low", "J", "J"],
+      ["GitHub draft pull requests", "Pushes from a clean copy to atlas/<employee>/ branches (after local secret/canary check) and opens draft pull requests.", "Push to main, force-push, approve, merge, or close pull requests.", "GitHub App 1-hour access; branch protection checked before first task.", "M", "low", "J", "J"],
+      ["GitHub pull request comments", "Posts line-level review comments on pull requests in named repositories.", "Submit blocking reviews, approve, merge, or push code.", "Read+comment GitHub App 1-hour access; manual App-key rotation on offboard.", "S", "low", "K", "K"],
+      ["Jira issues (read)", "Reads issues, links, boards, and statuses in named Jira Software projects.", "Read unlisted projects or edit/close issues.", "Atlassian 1-hour access revoked at offboarding, then a check that the old access is refused. Vendor limit: admin removes Jira user from project.", "M", "low", "WSRK", "W"],
+      ["Jira comments (write)", "Posts comments on issues in named Jira Software projects.", "Change dates, estimates, owners, sprints, rank, or workflows.", "Atlassian 1-hour access, then a check that it's cancelled + admin user removal.", "S", "low", "WSRK", "W"],
+      ["Jira draft issues (write)", "Creates draft issues and links duplicates in one named Jira project.", "Move work into sprints, rank the backlog, or close others' tickets.", "Atlassian 1-hour access, then a check that it's cancelled + admin user removal.", "M", "low", "SK", "S"],
+      ["Jira service desk queue", "Creates tickets in named IT and Facilities service-desk queues using an allowlist of minimal fields.", "Read unrelated queues, close tickets, or include pay/ID/health data.", "Atlassian scoped to service desk, then a check that it's cancelled + admin user removal.", "M", "low", "H", "H"],
+      ["Confluence draft pages", "Reads named spaces and writes pages only inside a dedicated Drafts space.", "Publish pages, move them out of Drafts, or edit/delete published pages.", "Atlassian scoped to Confluence, then a check that it's cancelled + admin removes space rights.", "M", "low", "SRK", "S"],
+      ["Support inbox (read-only)", "Reads customer tickets with an allowed tag and pipes them straight into the local Personal-data remover.", "Reply to customers, close/edit tickets, or read untagged queues.", "read-only access, then a check that it's cancelled. Vendor limit: if helpdesk uses static keys, broker holds key and admin revokes manually.", "M", "mid", "S", "S"],
+      ["Slack channel post", "Posts updates to one named Slack channel (owner-approved during probation and on status changes).", "Post in other channels, send direct messages, or change channel settings.", "Slack app with rotating access; access cancelled, then a check that the old access is refused; admin removes app.", "S", "low", "R", "R"],
+      ["Slack thread reply (Q&A channel)", "Answers in threads of one named Q&A channel (#ask-hr) with per-user rate limit and separate budget; no direct messages.", "Accept direct messages, take task commands from chat, or post elsewhere.", "Slack app limited to one channel; access cancelled + admin removes app.", "M", "mid", "H", "H"],
+      ["Incident paging", "Pages the on-call security engineer with a fixed-format alert naming only repository, file, and line.", "Include secret values, resolve incidents, or edit on-call schedules.", "Broker-held key. Vendor limit: many paging tools use static integration keys; admin deletes key manually, then a check that the old key is refused.", "S", "mid", "K", "K"],
+      ["Calendar free/busy (named people)", "Checks free/busy blocks strictly for a named program calendar or listed people in the hire record.", "Query arbitrary staff calendars, read meeting titles, or send invites.", "1-hour free/busy-only access, cancelled, then a check that the old access is refused; share removed.", "S", "low", "RF", "R"],
+      ["Workday sandbox through the screen", "Operates a single Workday sandbox tenant in Atlas's site-allowlisted browser with human SSO/2FA.", "Touch production Workday, alter its own security, or sign in without human SSO/2FA.", "No key stored; sandbox browser profile wiped on offboard. Vendor limit: Workday admin disables sandbox account manually.", "M", "mid", "W", "W"],
+      ["Desktop control (dedicated machine)", "Operates approved desktop programs (such as Workday Studio) on the role's own dedicated machine or VM.", "Run on the owner's main computer or touch unapproved programs.", "Dedicated machine/account; wiped and account removed at offboarding.", "L", "high", "W", "W"],
+      ["Workday live HR records (read, polling)", "Background connection to live Workday polling on a schedule (Workday never calls in) with an onboarding-only field allowlist.", "Accept incoming calls, read pay/bank/ID/date of birth/health/reviews, or edit any record.", "Short-lived Workday access from the broker. Vendor limit: Workday admin manually disables the integration user and its app before checking the old access is refused.", "L", "high", "H", "H"],
+      ["Workday new-hire inbox message", "Sends HR-approved template reminders via Workday's new-hire inbox (owner-approved during probation).", "Send free-form text or view personal email addresses.", "Same Workday integration user + manual admin disable,, then a check that the old access is refused.", "S", "mid", "H", "H"],
+      ["Google Drive folder", "Reads files inside one shared Inbox folder and moves processed files to Processed.", "Delete files, share files, or view any other Drive folder.", "Google 1-hour access, cancelled, then a check that the old access is refused; folder share removed.", "M", "low", "I", "I"],
+      ["QuickBooks Online bills", "Reads accounts, suppliers, and bill history; creates open unpaid bills with PDF attachments for one company.", "Pay bills, schedule payments, edit supplier banks, or delete entries.", "Intuit 1-hour access, cancelled, then a check that the old access is refused. Vendor limit: Intuit app approval required.", "L", "high", "I", "I"],
+      ["NetSuite vendor bills", "Reads accounts, departments, and suppliers; creates unpaid vendor bills for one subsidiary via an admin-created role.", "Open Pay Bills, change vendor bank details, or view other subsidiaries.", "NetSuite 1-hour access. Vendor limit: admin manually deactivates integration record and role before checking the old access is refused.", "L", "high", "I", "I"],
+      ["Cloud settings audit (read-only)", "Checks cloud baselines with a narrow custom read-only role denying secrets, program settings, start-up data, and stored data; isolated from pull request tasks.", "Read secrets/program settings/start-up/stored data, change settings, or mix with pull request reviews.", "15-minute cloud passes; admin removes the cloud role at offboarding + denied-call check.", "M", "high", "K", "K"],
+      ["Offline code and dependency scanner", "Scans a local branch copy in the no-network sandbox with locked owner-pack rules; never runs repository code or plugins.", "Access the network, load repo-local configs/plugins, or execute repo code.", "Local offline tool inside no-network sandbox; no external credentials.", "M", "mid", "K", "K"],
+      ["Greenhouse applications (read)", "Reads applications and adds private notes on one named job; pipes CVs into local Document reader and Blind-screening redactor.", "Advance, reject, or make offers (no such tools); read other jobs; search the web.", "Broker-held Greenhouse access key. Vendor limit: static key cannot self-revoke; admin deletes key manually, then a check that the old access is refused.", "M", "high", "F", "F"],
+      ["Greenhouse candidate email", "Sends recruiting-lead-approved email templates from Greenhouse after owner approval; replies go to recruiting.", "Write free-form emails, discuss pay/offers, or send without owner approval.", "Same broker-held Greenhouse key + manual admin delete,, then a check that the old access is refused.", "S", "mid", "F", "F"]
+    ]]
+  ];
+
+  // Flatten catalogue and derive every count/list from this one place.
+  var allParts = [];
+  CATALOGUE.forEach(function (grp) {
+    grp[1].forEach(function (p) {
+      allParts.push({
+        group: grp[0], name: p[0], does: p[1], never: p[2], auth: p[3],
+        size: p[4], risk: p[5], users: p[6], builder: p[7]
+      });
+    });
+  });
+
+  var roleById = {};
+  ROLES.forEach(function (r) { roleById[r.id] = r; });
+
+  function stats(id) {
+    var used = [], made = [], reused = [];
+    allParts.forEach(function (p) {
+      if (p.users.indexOf(id) >= 0) {
+        used.push(p);
+        if (p.builder === id) made.push(p);
+        else reused.push(p);
+      }
+    });
+    return { used: used, made: made, reused: reused };
+  }
+
+  // 1. Roster
+  document.getElementById("roster").innerHTML = ROLES.map(function (e, i) {
+    var s = stats(e.id);
+    var newNames = s.made.map(function (p) { return p.name; });
+    var newText = e.pilot
+      ? "<b>Builds:</b> 14 foundation components, Key/secret remover, and 3 GitHub components"
+      : "<b>Adds (" + newNames.length + "):</b> " + esc(newNames.join(", "));
+    return '<article class="emp' + (e.pilot ? " pilot" : "") + '">' +
+      '<div class="top"><div class="av" aria-hidden="true">' + esc(e.name.charAt(0)) + '</div>' +
+      '<div><span class="ord">' + (i + 1) + (e.pilot ? " · pilot" : "") + '</span><h3>' + esc(e.name) + '</h3>' +
+      '<div class="role">' + esc(e.role) + '</div></div></div>' +
+      '<p class="job">' + esc(e.job) + '</p>' +
+      '<div class="meta"><span class="pill size" title="Build effort">' + esc(e.size) + '</span>' +
+      '<span class="pill risk-' + esc(e.risk[1]) + '">' + esc(e.risk[0]) + '</span>' +
+      '<span class="pill">' + s.used.length + ' components</span></div>' +
+      '<p class="new">' + newText + '</p>' +
+      '<a class="open" href="' + esc(e.url) + '">' + esc(e.name) + ' at Work →</a></article>';
+  }).join("");
+
+  // 2. Reuse bars (computed directly from CATALOGUE)
+  var maxUsed = 0;
+  ROLES.forEach(function (e) { maxUsed = Math.max(maxUsed, stats(e.id).used.length); });
+  document.getElementById("bars").innerHTML = ROLES.map(function (e) {
+    var s = stats(e.id), nw = s.made.length, re = s.reused.length;
+    return '<div class="bar-row"><b>' + esc(e.name) + '</b>' +
+      '<div class="bar" role="img" aria-label="' + re + ' built by earlier roles, ' + nw + ' added by ' + esc(e.name) + '">' +
+      '<i class="re" style="width:' + (re / maxUsed * 100).toFixed(2) + '%"></i>' +
+      '<i class="nw" style="width:' + (nw / maxUsed * 100).toFixed(2) + '%"></i></div>' +
+      '<span class="n">' + re + ' + ' + nw + ' new</span></div>';
+  }).join("") +
+    '<div class="legend"><span><i style="background:var(--reuse)"></i>Built by earlier roles</span>' +
+    '<span><i style="background:var(--accent)"></i>Added by this employee</span></div>';
+
+  // 3. Filterable component catalogue table
+  var activeFilter = "ALL";
+  function renderFilters() {
+    var btns = ['<button class="fbtn' + (activeFilter === "ALL" ? " on" : "") + '" type="button" data-f="ALL">All 48 components</button>'].concat(
+      ROLES.map(function (r) {
+        return '<button class="fbtn' + (activeFilter === r.id ? " on" : "") + '" type="button" data-f="' + esc(r.id) + '">' + esc(r.name) + '</button>';
+      })
+    );
+    var shown = activeFilter === "ALL" ? allParts.length : stats(activeFilter).used.length;
+    var label = activeFilter === "ALL"
+      ? "Showing all " + shown + " components"
+      : "Showing " + shown + " components used by " + roleById[activeFilter].name + " (" + stats(activeFilter).made.length + " new)";
+    var el = document.getElementById("filters");
+    el.innerHTML = btns.join("") + '<span class="fcount">' + esc(label) + '</span>';
+    Array.prototype.forEach.call(el.querySelectorAll("[data-f]"), function (b) {
+      b.addEventListener("click", function () {
+        activeFilter = b.getAttribute("data-f");
+        renderFilters();
+        renderMatrix();
+      });
+    });
+  }
+
+  function renderMatrix() {
+    var head = '<thead><tr><th>Component &amp; limits</th><th>Access &amp; offboarding</th><th>Size</th><th>Risk</th>' +
+      ROLES.map(function (e) { return '<th class="e">' + esc(e.name) + '</th>'; }).join("") +
+      '<th class="e">Used by</th></tr></thead>';
+    var body = CATALOGUE.map(function (grp) {
+      var rows = grp[1].filter(function (p) {
+        return activeFilter === "ALL" || p[6].indexOf(activeFilter) >= 0;
+      });
+      if (!rows.length) return "";
+      return '<tr class="grp"><th colspan="' + (ROLES.length + 5) + '">' + esc(grp[0]) + '</th></tr>' + rows.map(function (p) {
+        return '<tr><td><div class="pname">' + esc(p[0]) + '</div>' +
+          '<div class="pdesc">' + esc(p[1]) + '</div>' +
+          '<div class="pnever"><b>Never:</b> ' + esc(p[2]) + '</div></td>' +
+          '<td class="pauth">' + esc(p[3]) + '</td>' +
+          '<td class="cnt">' + esc(p[4]) + '</td>' +
+          '<td><span class="pill risk-' + esc(p[5]) + '">' + esc(p[5]) + '</span></td>' +
+          ROLES.map(function (e) {
+            var u = p[6].indexOf(e.id) >= 0, f = p[7] === e.id;
+            return '<td class="c">' + (u ? '<span class="dot' + (f ? " first" : "") + '" role="img" aria-label="' + esc(e.name + (f ? " builds it" : " reuses it")) + '"></span>' : "") + '</td>';
+          }).join("") +
+          '<td class="cnt">' + p[6].length + '</td></tr>';
+      }).join("");
+    }).join("");
+    document.getElementById("matrix").innerHTML = head + "<tbody>" + body + "</tbody>";
+  }
+
+  renderFilters();
+  renderMatrix();
+
+  // 4. Role recipes (computed from CATALOGUE)
+  document.getElementById("recipes").innerHTML = ROLES.map(function (r, idx) {
+    var s = stats(r.id);
+    var nonFoundationReused = s.reused.filter(function (p) { return p.group.indexOf("Foundation") !== 0; });
+    var newChips = s.made.filter(function (p) { return r.pilot ? p.group.indexOf("Foundation") !== 0 : true; })
+      .map(function (p) { return '<span class="chip nw">+ ' + esc(p.name) + '</span>'; });
+    if (r.pilot) newChips.unshift('<span class="chip nw">+ 14 Foundation components</span>');
+    var reusedChips = [];
+    if (!r.pilot) reusedChips.push('<span class="chip">14 Foundation components</span>');
+    nonFoundationReused.forEach(function (p) {
+      reusedChips.push('<span class="chip">' + esc(p.name) + '</span>');
+    });
+    return '<article class="recipe">' +
+      '<div class="rhead"><h3>' + (idx + 1) + '. ' + esc(r.name) + ' · ' + esc(r.role) + '</h3>' +
+      '<span class="rsub">' + s.reused.length + ' reused + ' + s.made.length + ' new</span></div>' +
+      '<div class="pack"><b>Hire record + Role pack:</b> ' + esc(r.pack) + '</div>' +
+      '<div class="chips">' + reusedChips.join("") + newChips.join("") + '</div>' +
+      (r.gate ? '<div class="gate">' + esc(r.gate) + '</div>' : '') +
+      '</article>';
+  }).join("");
+
+  // 5. Making a new employee
+  var STEPS = [
+    ["1. Pick components from the catalogue", "Start with the 14 shared foundation components, then add only the single-purpose connectors and safety components the role needs.", "Example: Rhea reuses 20 components and adds only 2 small ones."],
+    ["2. Write the hire record and job card", "Plain-English scope, listed people (verified by tool ID), targets, budget, schedule, end date, and any legal/privacy gate.", "Example: Rhea runs Mondays at 08:00, $25/month cap, reading two Jira projects and one GitHub repository."],
+    ["3. Write the role pack", "Playbooks, checklists, templates, standards, good examples, and explicit Never and Holds rules — owner-signed and read-only.", "Example: Sage's story template, definition of ready, and 12 approved past stories live in its role pack."],
+    ["4. Build only what is missing", "Every new connector must pass the connector contract, short-lived credential rules, pre-model local redaction, and a mandatory revocation test.", "If every component already exists, zero new code is needed."],
+    ["5. Test, preview, and review", "Build a fake-data evaluation suite with hidden tests and planted traps, add one persona file on the shared cockpit, run an independent outside review, and get the owner's signed go-ahead.", "All eight roles on this page share one cockpit engine."]
+  ];
+  document.getElementById("kit").innerHTML = STEPS.map(function (k) {
+    return '<div><h3>' + esc(k[0]) + '</h3><p>' + esc(k[1]) + '</p><p class="eg">' + esc(k[2]) + '</p></div>';
+  }).join("");
+
+  // 6. Three example future roles (0 new components)
+  var FUTURE = [
+    ["Support Triage Clerk", "0 new components · hire record + role pack only", "Reuses 14 Foundation + Support inbox (read-only) + Personal-data remover + Jira issues (read) + Jira draft issues (write) + Jira comments (write) + Cited answers + Hand-off to a person. Reads feedback with customer details stripped locally, links known bugs, drafts new bug tickets, and hands urgent outages to on-call."],
+    ["Release Coordinator", "0 new components · hire record + role pack only", "Reuses 14 Foundation + GitHub repository (read) + Jira issues (read) + Jira comments (write) + Confluence draft pages + Slack channel post + Calendar free/busy (named people) + Cited answers + Recommendation with evidence. Drafts release notes, finds go/no-go meeting times, and asks the owner before posting release readiness."],
+    ["Vendor Compliance Checker", "0 new components · hire record + role pack only", "Reuses 14 Foundation + Google Drive folder + Document reader (PDF/Word, local) + Private document library (read-only) + Cited answers + Confluence draft pages + Recommendation with evidence + Hand-off to a person. Reads vendor questionnaires dropped in Drive, cites gaps against internal security standards, drafts summaries, and escalates high risks."]
+  ];
+  document.getElementById("future").innerHTML = FUTURE.map(function (f) {
+    return '<div><h3>' + esc(f[0]) + '</h3><p><span class="pill risk-low">' + esc(f[1]) + '</span></p><p class="eg">' + esc(f[2]) + '</p></div>';
+  }).join("");
+})();
+</script>
+</body>
+</html>
