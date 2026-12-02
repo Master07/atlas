@@ -64,6 +64,16 @@ def _check_allowed(settings, euid: int, platform_name: str | None = None) -> Non
         raise ServiceError(problem)
 
 
+def _refuse_control(value: str, what: str) -> None:
+    """A newline or control character in a value another program reads
+    (a login file, a unit, a task file) would be read as new lines or
+    fields there, so the value is refused before anything is written."""
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise ServiceError(
+            f"Atlas can't write the start-at-login file: the {what} has a newline or "
+            "control character in it. Move Atlas or the workspace to a path without one.")
+
+
 def _path_value(executable: str) -> str:
     parts = [os.path.dirname(executable), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     out: list[str] = []
@@ -80,9 +90,11 @@ def _external_drive_warning(executable: str) -> str | None:
     return None
 
 
-def _atomic_write(path: Path, data: bytes, mode: int = 0o644) -> Path:
+def _atomic_write(path: Path, data: bytes, mode: int = 0o644, check=None) -> Path:
     """Write `data` to a temp file in the same folder, then rename it over
-    `path`. Returns the temp path used (already renamed away)."""
+    `path`. When `check` is given it runs on the temp file before the
+    rename, and anything it raises leaves `path` exactly as it was.
+    Returns the temp path used (already renamed away)."""
     import tempfile
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +104,8 @@ def _atomic_write(path: Path, data: bytes, mode: int = 0o644) -> Path:
             handle.write(data)
         if os.name != "nt":
             os.chmod(tmp, mode)
+        if check is not None:
+            check(tmp)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -103,7 +117,7 @@ def _atomic_write(path: Path, data: bytes, mode: int = 0o644) -> Path:
 
 
 def _write_manifest(settings, *, platform_name: str, files: list[Path],
-                    executable: str) -> None:
+                    executable: str, now_fn=None) -> None:
     record = {
         "version": 1,
         "platform": platform_name,
@@ -111,7 +125,7 @@ def _write_manifest(settings, *, platform_name: str, files: list[Path],
         "files": [str(p) for p in files],
         "log": str(log_path(settings)),
         "python": executable,
-        "installed_at": time.time(),
+        "installed_at": (now_fn or time.time)(),
     }
     _atomic_write(manifest_path(settings),
                   json.dumps(record, indent=1).encode("utf-8"))
@@ -145,19 +159,25 @@ def _expected_files(home: Path, settings) -> list[Path]:
             manifest_path(settings)]
 
 
+def _validate_manifest_files(settings, manifest: dict) -> list[Path]:
+    """The recorded files, or a refusal. Checked before the service is
+    stopped, so a record that isn't readable stops and removes nothing."""
+    raw = manifest.get("files")
+    if not isinstance(raw, list) or not raw or any(
+            not isinstance(entry, str) for entry in raw):
+        raise ServiceError(
+            "The service record isn't readable, so nothing was removed. "
+            f"It is at {manifest_path(settings)}.")
+    return [Path(entry) for entry in raw]
+
+
 def _remove_recorded(settings, manifest: dict | None, fallback: list[Path],
                      home: Path) -> list[str]:
     """Remove each recorded file — only an exact file install writes, never
     a link — then the manifest itself. The whole record is checked before
     anything is removed. Returns the lines to show the user."""
     if manifest is not None:
-        raw = manifest.get("files")
-        if not isinstance(raw, list) or not raw or any(
-                not isinstance(entry, str) for entry in raw):
-            raise ServiceError(
-                "The service record isn't readable, so nothing was removed. "
-                f"It is at {manifest_path(settings)}.")
-        files = [Path(entry) for entry in raw]
+        files = _validate_manifest_files(settings, manifest)
     else:
         files = [p for p in fallback if p.exists()]
     expected = set()
@@ -171,6 +191,11 @@ def _remove_recorded(settings, manifest: dict | None, fallback: list[Path],
     for path in files:
         if path.is_symlink():
             decisions.append((path, f"Kept {path}: it is a link, so Atlas won't remove it."))
+            continue
+        if path.parent.name in ("LaunchAgents", "user") and path.parent.is_symlink():
+            # The folder itself is a link: removing through it would delete
+            # a file somewhere else, which is still following a link.
+            decisions.append((path, f"Kept {path}: its folder is a link, so Atlas won't remove it."))
             continue
         try:
             resolved = path.resolve()
@@ -212,6 +237,9 @@ def plist_path(home: Path) -> Path:
 
 
 def build_plist(settings, *, executable: str) -> bytes:
+    _refuse_control(executable, "program path")
+    _refuse_control(str(settings.workspace), "workspace folder")
+    _refuse_control(str(log_path(settings)), "log path")
     data = {
         "Label": LABEL,
         "ProgramArguments": [executable, "-m", "atlas", "service", "run"],
@@ -227,36 +255,26 @@ def build_plist(settings, *, executable: str) -> bytes:
 
 
 def _install_macos(settings, *, runner: Runner, home: Path, executable: str,
-                   uid: int, which) -> list[str]:
+                   uid: int, which, now_fn=None) -> list[str]:
     target = plist_path(home)
     domain = f"gui/{uid}"
-    runner(["launchctl", "bootout", f"{domain}/{LABEL}"])  # not loaded yet is fine (exit 3)
-    import tempfile
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".writing", dir=target.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(build_plist(settings, executable=executable))
-        if os.name != "nt":
-            os.chmod(tmp, 0o644)
+    def check(tmp: str) -> None:
         if which("plutil"):
             code, _out = runner(["/usr/bin/plutil", "-lint", tmp])
             if code != 0:
                 raise ServiceError("The file for starting Atlas at login didn't pass its check, "
                                    "so it wasn't installed.")
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+
+    # Build and check the new file first: a refused or unchecked file must
+    # not stop the service that is already running.
+    _atomic_write(target, build_plist(settings, executable=executable), check=check)
+    runner(["launchctl", "bootout", f"{domain}/{LABEL}"])  # not loaded yet is fine (exit 3)
     code, _out = runner(["launchctl", "bootstrap", domain, str(target)])
     if code != 0:
         raise ServiceError("macOS couldn't start Atlas. The login file was written; "
                            "try `atlas service uninstall`, then install again.")
-    _write_manifest(settings, platform_name="darwin", files=[target], executable=executable)
+    _write_manifest(settings, platform_name="darwin", files=[target], executable=executable, now_fn=now_fn)
     lines = [
         f"Wrote {target}",
         "Atlas will now start when you log in, and keep running in the background.",
@@ -302,8 +320,21 @@ def _status_macos(settings, *, runner: Runner, home: Path, uid: int,
 def install_service(settings, *, runner: Runner | None = None, home: Path | None = None,
                     platform_name: str | None = None, executable: str | None = None,
                     euid: int | None = None, uid: int | None = None,
-                    which=None, username: str | None = None) -> list[str]:
-    """Install the per-user service entry. Returns the lines to show."""
+                    which=None, username: str | None = None,
+                    now_fn=None) -> list[str]:
+    """Install the per-user service entry for this platform.
+
+    It does: build and check the new login file, replace any old service
+    with it, start it, and record what it wrote. It refuses: to run as
+    root, when the cockpit address is not on this computer, and while
+    another Atlas is running. It must never: write a file for the whole
+    machine instead of this user, put a secret or a token in what it
+    writes, stop the old service for a new file it then refuses, or start
+    a second Atlas. Returns the lines to show. Every outside effect has
+    one seam: ``runner`` for the service manager, ``which`` for finding a
+    checking program, ``euid``/``uid``/``username`` for who installs, and
+    ``now_fn`` for the clock.
+    """
     run = runner or default_runner
     home = Path(home) if home is not None else Path.home()
     name = platform_name or effective_platform()
@@ -317,22 +348,34 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     if name == "darwin":
         return _install_macos(settings, runner=run, home=home, executable=executable,
                               uid=current_uid() if uid is None else uid,
-                              which=which or shutil.which)
+                              which=which or shutil.which, now_fn=now_fn)
     if name == "linux":
-        return _install_linux(settings, runner=run, home=home, executable=executable)
+        return _install_linux(settings, runner=run, home=home, executable=executable,
+                              now_fn=now_fn)
     if name == "win32":
         return _install_windows(settings, runner=run, home=home, executable=executable,
-                                username=username)
+                                username=username, now_fn=now_fn)
     raise ServiceError(f"Starting Atlas at login isn't available on {name} yet.")
 
 
 def uninstall_service(settings, *, runner: Runner | None = None, home: Path | None = None,
                       platform_name: str | None = None, uid: int | None = None) -> list[str]:
-    """Stop the service and remove everything install wrote. Returns lines."""
+    """Stop the service and remove everything install wrote.
+
+    It does: stop this machine's service, then remove only the exact files
+    install writes and say what it removed and that it kept the log. It
+    refuses: to act on a record that isn't readable — then it stops and
+    removes nothing. It must never: remove a file install didn't write,
+    follow a link, or take its orders from the record's idea of the
+    platform (the record is a file a program could rewrite; which manager
+    to stop is a fact about this machine). Returns the lines to show.
+    """
     run = runner or default_runner
     home = Path(home) if home is not None else Path.home()
     manifest = _read_manifest(settings)  # raises on a record that isn't JSON
-    name = platform_name or (manifest or {}).get("platform") or effective_platform()
+    if manifest is not None:
+        _validate_manifest_files(settings, manifest)  # before anything is stopped
+    name = platform_name or effective_platform()
     uid = current_uid() if uid is None else uid
     fallback = [plist_path(home), home / ".config" / "systemd" / "user" / UNIT_NAME,
                 Path(settings.state_dir) / "atlas-service-task.xml"]
@@ -357,14 +400,22 @@ def uninstall_service(settings, *, runner: Runner | None = None, home: Path | No
 
 def service_status(settings, *, runner: Runner | None = None, home: Path | None = None,
                    platform_name: str | None = None, uid: int | None = None) -> str:
-    """Plain English: installed or not, running or not, since when, the
+    """The state of the background service, in plain English.
+
+    It does: say installed or not, running or not, since when, the
     cockpit's address, whether Atlas is suspended, and where the log is.
-    Never the login token, never raw service-manager output."""
+    It refuses: nothing — a record it can't read costs it the "since"
+    line, not the whole answer. It must never: show the login token, raw
+    service-manager output, a field name, or JSON.
+    """
     run = runner or default_runner
     home = Path(home) if home is not None else Path.home()
     name = platform_name or effective_platform()
     uid = current_uid() if uid is None else uid
-    manifest = _read_manifest(settings)
+    try:
+        manifest = _read_manifest(settings)
+    except ServiceError:
+        manifest = None  # telling the truth must not fail on a bad record
     if name == "darwin":
         installed, running_text = _status_macos(settings, runner=run, home=home, uid=uid,
                                                 manifest=manifest)
@@ -405,13 +456,12 @@ def unit_path(home: Path) -> Path:
 
 def _systemd_quote(value: str, what: str) -> str:
     """One systemd word in double quotes: backslash and quote escaped, a
-    literal percent doubled so it is not read as a specifier. A newline or
-    other control character would inject lines into the unit, so it refuses."""
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-        raise ServiceError(
-            f"Atlas can't write the start-at-login file: the {what} has a newline or "
-            "control character in it. Move Atlas or the workspace to a path without one.")
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    literal percent doubled so it is not read as a specifier and a dollar
+    doubled so it is not read as a variable. A newline or other control
+    character would inject lines into the unit, so it refuses."""
+    _refuse_control(value, what)
+    escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("%", "%%").replace("$", "$$"))
     return f'"{escaped}"'
 
 
@@ -437,18 +487,20 @@ def build_unit(settings, *, executable: str) -> str:
     )
 
 
-def _install_linux(settings, *, runner: Runner, home: Path, executable: str) -> list[str]:
+def _install_linux(settings, *, runner: Runner, home: Path, executable: str, now_fn=None) -> list[str]:
     target = unit_path(home)
+    # Build the new unit first: a refused unit must not stop the old one.
+    data = build_unit(settings, executable=executable).encode("utf-8")
     # Stop the old process first: `enable --now` alone would leave it running
     # with the old file, so a repeat install must replace it, not stack.
     runner(["systemctl", "--user", "disable", "--now", UNIT_NAME])
-    _atomic_write(target, build_unit(settings, executable=executable).encode("utf-8"))
+    _atomic_write(target, data)
     runner(["systemctl", "--user", "daemon-reload"])
     code, _out = runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
     if code != 0:
         raise ServiceError("systemd couldn't start Atlas. The unit file was written; "
                            "try `atlas service uninstall`, then install again.")
-    _write_manifest(settings, platform_name="linux", files=[target], executable=executable)
+    _write_manifest(settings, platform_name="linux", files=[target], executable=executable, now_fn=now_fn)
     lines = [
         f"Wrote {target}",
         "Atlas will now start when you log in, and keep running in the background.",
@@ -481,6 +533,9 @@ def task_xml_path(settings) -> Path:
 def build_task_xml(settings, *, executable: str, username: str) -> str:
     from xml.sax.saxutils import escape as xml_escape
 
+    _refuse_control(executable, "program path")
+    _refuse_control(str(settings.workspace), "workspace folder")
+    _refuse_control(username, "user name")
     user = xml_escape(username)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -519,15 +574,18 @@ def build_task_xml(settings, *, executable: str, username: str) -> str:
 
 
 def _install_windows(settings, *, runner: Runner, home: Path, executable: str,
-                     username: str | None) -> list[str]:
+                     username: str | None, now_fn=None) -> list[str]:
     import getpass
 
     target = task_xml_path(settings)
+    # Build the new task file first: a refused file must not end the old task.
+    data = build_task_xml(
+        settings, executable=executable,
+        username=username or getpass.getuser()).encode("utf-8")
     # End the old task first: /Create /F replaces the entry but a running
     # task would keep the old program, so a repeat install must restart it.
     runner(["schtasks", "/End", "/TN", TASK_NAME])
-    _atomic_write(target, build_task_xml(
-        settings, executable=executable, username=username or getpass.getuser()).encode("utf-8"))
+    _atomic_write(target, data)
     code, _out = runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
     if code != 0:
         raise ServiceError("Windows couldn't set up Atlas to start at login. "
@@ -536,7 +594,7 @@ def _install_windows(settings, *, runner: Runner, home: Path, executable: str,
     if code != 0:
         raise ServiceError("Windows set up Atlas to start at login but couldn't start it now. "
                            "Try `atlas service uninstall`, then install again.")
-    _write_manifest(settings, platform_name="win32", files=[target], executable=executable)
+    _write_manifest(settings, platform_name="win32", files=[target], executable=executable, now_fn=now_fn)
     return [
         f"Wrote {target} and registered the task",
         "Atlas will now start when you log in, and keep running in the background.",

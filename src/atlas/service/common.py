@@ -101,11 +101,16 @@ Runner = Callable[[list[str]], "tuple[int, str]"]
 
 
 def default_runner(argv: list[str]) -> tuple[int, str]:
-    """The real runner: one service-manager call, output captured."""
+    """The real runner: one service-manager call, output captured.
+
+    A manager that is missing, fails to start, or hangs past the timeout
+    is a failed call ``(1, "")``, never an exception: callers turn a failed
+    call into a plain-English refusal.
+    """
     try:
         proc = subprocess.run(argv, capture_output=True, text=True,  # noqa: S603 - fixed argv from the manage code
                               encoding="utf-8", errors="replace", timeout=60)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return 1, ""
     return proc.returncode, proc.stdout or ""
 

@@ -236,6 +236,58 @@ def test_windows_install_has_no_posix_root_refusal(tmp_path) -> None:
     assert _xml_path(settings).exists()
 
 
+# --- review fixes: build before stopping, literal quoting -------------------
+# security guard: a refused file never stops the service that is running
+
+
+def test_linux_install_builds_the_unit_before_stopping_the_old_process(tmp_path) -> None:
+    from atlas.config import Settings as AtlasSettings
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    before = _unit_path(home).read_bytes()
+    runner = FakeRunner()
+    bad = AtlasSettings(workspace=tmp_path / "bad\nworkspace",
+                        state_dir=settings.state_dir)
+    with pytest.raises(ServiceError):
+        _install(bad, runner, home, "linux")
+    assert runner.calls == []  # disable never ran for a refused unit
+    assert _unit_path(home).read_bytes() == before
+
+
+def test_linux_unit_keeps_a_dollar_sign_literal(tmp_path) -> None:
+    from atlas.service.manage import build_unit
+
+    settings = _settings(tmp_path)
+    text = build_unit(settings, executable="/opt/$HOME/python")
+    assert "/opt/$$HOME/python" in text  # $$ is systemd's literal dollar, not a variable
+
+
+def test_windows_install_refuses_a_newline_before_ending_the_old_task(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    runner = FakeRunner()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "win32", username="al\nex")
+    assert runner.calls == []  # /End never ran for a refused task file
+
+
+def test_windows_task_refuses_a_newline_in_a_path(tmp_path) -> None:
+    from atlas.config import Settings as AtlasSettings
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import build_task_xml
+
+    bad = AtlasSettings(workspace=tmp_path / "bad\nworkspace",
+                        state_dir=tmp_path / "state")
+    with pytest.raises(ServiceError):
+        build_task_xml(bad, executable="/opt/atlas/.venv/bin/python", username="alex")
+
+
 # --- no secrets on either platform (rule 3) ----------------------------------------
 
 

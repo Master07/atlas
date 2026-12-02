@@ -985,7 +985,9 @@ def service_install() -> None:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     for line in lines:
-        console.print(line)
+        # Plain English only: paths and words are shown literally, never
+        # read as console markup.
+        console.print(escape(line))
 
 
 @service_app.command("uninstall")
@@ -1001,15 +1003,21 @@ def service_uninstall() -> None:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
     for line in lines:
-        console.print(line)
+        console.print(escape(line))
 
 
 @service_app.command("status")
 def service_status_command() -> None:
     """Whether Atlas starts at login, whether it's running, and where its log is."""
+    from atlas.service.common import ServiceError
     from atlas.service.manage import service_status
 
-    console.print(service_status(load_settings()))
+    try:
+        text = service_status(load_settings())
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(escape(text))
 
 
 @service_app.command("run")

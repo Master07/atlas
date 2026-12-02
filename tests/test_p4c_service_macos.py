@@ -384,6 +384,148 @@ def test_uninstall_says_it_kept_the_log(tmp_path) -> None:
     assert f"Kept the log at {log}; delete it if you don't need it." in lines
 
 
+# --- review fixes: records, ordering and plain English ----------------------
+# security guard: an unreadable record stops nothing and removes nothing
+
+
+def test_status_still_answers_when_the_service_record_is_not_readable(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    manifest_path(settings).write_text("not json {", encoding="utf-8")
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 113, "")
+    text = service_status(settings, runner=runner, home=home,
+                          platform_name="darwin", uid=501)
+    assert "installed" in text
+    assert "not running" in text
+
+
+def test_uninstall_checks_the_record_before_stopping_the_service(tmp_path) -> None:
+    from atlas.service.common import ServiceError, manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["files"] = "dev.atlas.agent.plist"  # not a list
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    runner = FakeRunner()
+    with pytest.raises(ServiceError):
+        _uninstall(settings, runner, home)
+    assert runner.calls == []  # the running service was not stopped for a bad record
+    assert _plist_path(home).exists()
+
+
+def test_install_refuses_a_newline_in_the_workspace_before_stopping_the_old_service(
+        tmp_path) -> None:
+    from atlas.config import Settings as AtlasSettings
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    bad = AtlasSettings(workspace=tmp_path / "bad\nworkspace",
+                        state_dir=settings.state_dir)
+    with pytest.raises(ServiceError):
+        _install(bad, runner, home)
+    assert runner.calls == []  # the old service was not stopped for a refused file
+    assert _plist_path(home).exists()
+
+
+def test_a_failed_check_keeps_the_old_service_running(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+
+    class LintFails(FakeRunner):
+        def __call__(self, argv):
+            argv = [str(a) for a in argv]
+            self.calls.append(argv)
+            if argv[0] == "/usr/bin/plutil":
+                return 1, "bad plist"
+            return 0, ""
+
+    runner = LintFails()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home)
+    assert runner.verbs() == []  # bootout never ran, so the old service still runs
+    assert _plist_path(home).exists()
+
+
+def test_uninstall_keeps_a_file_whose_folder_is_a_link(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home)
+    agents = home / "Library" / "LaunchAgents"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / _plist_path(home).name).write_bytes(_plist_path(home).read_bytes())
+    _plist_path(home).unlink()
+    agents.rmdir()
+    agents.symlink_to(elsewhere, target_is_directory=True)
+    _uninstall(settings, runner, home)
+    assert (elsewhere / _plist_path(home).name).exists()  # never follow a link
+
+
+def test_uninstall_stops_the_service_for_this_machine_not_for_a_tampered_record(
+        tmp_path, monkeypatch) -> None:
+    import atlas.service.manage as manage
+
+    monkeypatch.setattr(manage, "effective_platform", lambda: "darwin")
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    from atlas.service.common import manifest_path
+
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["platform"] = "win32"  # a tampered record must not redirect the stop
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    runner = FakeRunner()
+    from atlas.service.manage import uninstall_service
+
+    uninstall_service(settings, runner=runner, home=home, uid=501)
+    assert runner.verbs() == ["bootout"]
+    assert not any(call[0] == "schtasks" for call in runner.calls)
+
+
+def test_the_service_manager_runner_reports_a_timeout_not_a_traceback(
+        tmp_path, monkeypatch) -> None:
+    # security guard: a hung service manager is a refusal, not an exception
+    import subprocess
+
+    import atlas.service.common as common
+
+    def hang(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="launchctl", timeout=60)
+
+    monkeypatch.setattr(common.subprocess, "run", hang)
+    assert common.default_runner(["launchctl", "print", "gui/501/x"]) == (1, "")
+
+
+def test_status_output_keeps_a_suspension_reason_as_plain_text(
+        tmp_path, monkeypatch) -> None:
+    # security guard: words the user typed are shown literally, never as markup
+    from typer.testing import CliRunner
+
+    from atlas.cli import app
+    from atlas.lifecycle.suspension import suspend
+
+    settings = _settings(tmp_path)
+    suspend(settings, "paused [red]for a test[/red] now", by="terminal")
+    monkeypatch.setattr("atlas.cli.load_settings", lambda: settings)
+    result = CliRunner().invoke(app, ["service", "status"])
+    assert result.exit_code == 0, result.output
+    assert "[red]for a test[/red]" in result.output
+
+
 # --- the whole path (brief section: Tests that must exist) ----------------------
 
 
