@@ -45,6 +45,16 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 @pytest.fixture(autouse=True)
+def _run_as_an_ordinary_user(monkeypatch):
+    """`service run` refuses root, and a CI container may run the tests as
+    root: unless a test passes its own ``euid``, the service sees an ordinary
+    user, so these tests don't depend on who runs them."""
+    import atlas.service.run as service_run
+
+    monkeypatch.setattr(service_run, "current_euid", lambda: 1000)
+
+
+@pytest.fixture(autouse=True)
 def _restore_logging_state():
     """The whole-path test runs the service, which installs log redaction
     and an error-log path; restore both (and the "atlas" logger) after."""
