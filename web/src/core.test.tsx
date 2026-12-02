@@ -399,7 +399,7 @@ for (const boundary of ['logout', '401']) test(`${boundary} discards A data befo
   await waitFor(() => expect(r.getByText('A secret chat')).toBeTruthy());
   if (boundary === 'logout') {
     fireEvent.click(r.getByRole('button', {
-      name: 'Log out'
+      name: 'Sign out of this browser'
     }));
   } else {
     act(() => {
@@ -422,7 +422,7 @@ for (const boundary of ['logout', '401']) test(`${boundary} discards A data befo
   expect(r.container.textContent).not.toContain('A secret');
 });
 test('sidebar reads independently and retains the last successful sessions on error', async () => {
-  history.replaceState(null, '', '#chat');
+  history.replaceState(null, '', '#history');
   Stream.instances = [];
   vi.stubGlobal('EventSource', Stream);
   const sessions = vi.spyOn(api, 'sessions').mockResolvedValue({
@@ -548,8 +548,8 @@ test('three failed stream attempts show Reconnecting and success clears it', asy
       Stream.instances[n].onerror!();
       await vi.advanceTimersByTimeAsync(1000 * 2 ** n);
     });
-    expect(Boolean(r.queryByText('Reconnecting…'))).toBe(n === 2);
+    expect(Boolean(r.queryByText(/Reconnecting…/))).toBe(n === 2);
   }
   await act(async () => Stream.instances.at(-1)!.onopen!());
-  expect(r.queryByText('Reconnecting…')).toBeNull();
+  expect(r.queryByText(/Reconnecting…/)).toBeNull();
 });
