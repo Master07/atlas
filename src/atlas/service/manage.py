@@ -5,7 +5,7 @@ user unit on Linux, a Task Scheduler task on Windows. Never root, never a
 daemon. Everything the service manager is asked to do goes through the
 injectable runner from `service.common`; install records what it wrote in a
 small manifest in the state folder, written last, and uninstall removes
-only what the manifest records, only inside the expected folders.
+only the exact files install writes, never a link.
 """
 from __future__ import annotations
 
@@ -132,45 +132,52 @@ def _read_manifest(settings) -> dict | None:
     return data
 
 
-def _allowed_roots(home: Path, settings) -> list[Path]:
-    return [
-        home / "Library" / "LaunchAgents",
-        home / ".config" / "systemd" / "user",
-        Path(settings.state_dir),
-    ]
-
-
-def _within(path: Path, roots: list[Path]) -> bool:
-    try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = path
-    for root in roots:
-        try:
-            base = root.resolve()
-        except OSError:
-            base = root
-        if resolved == base or base in resolved.parents:
-            return True
-    return False
+def _expected_files(home: Path, settings) -> list[Path]:
+    """The only files install ever writes, by exact path: one service entry
+    per platform plus the record of the install itself."""
+    return [plist_path(home), unit_path(home), task_xml_path(settings),
+            manifest_path(settings)]
 
 
 def _remove_recorded(settings, manifest: dict | None, fallback: list[Path],
                      home: Path) -> list[str]:
-    """Remove each recorded file (only inside the expected folders), then
-    the manifest itself. Returns the lines to show the user."""
-    lines: list[str] = []
-    files = []
+    """Remove each recorded file — only an exact file install writes, never
+    a link — then the manifest itself. The whole record is checked before
+    anything is removed. Returns the lines to show the user."""
     if manifest is not None:
         raw = manifest.get("files")
-        if isinstance(raw, list):
-            files = [Path(f) for f in raw if isinstance(f, str)]
-    if not files:
+        if not isinstance(raw, list) or not raw or any(
+                not isinstance(entry, str) for entry in raw):
+            raise ServiceError(
+                "The service record isn't readable, so nothing was removed. "
+                f"It is at {manifest_path(settings)}.")
+        files = [Path(entry) for entry in raw]
+    else:
         files = [p for p in fallback if p.exists()]
-    roots = _allowed_roots(home, settings)
+    expected = set()
+    for candidate in _expected_files(home, settings):
+        try:
+            expected.add(candidate.resolve())
+        except OSError:
+            expected.add(candidate)
+    # Decide every entry first; only then remove anything.
+    decisions: list[tuple[Path, str | None]] = []
     for path in files:
-        if not _within(path, roots):
-            lines.append(f"Kept {path}: it is outside the folders Atlas installs into.")
+        if path.is_symlink():
+            decisions.append((path, f"Kept {path}: it is a link, so Atlas won't remove it."))
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved not in expected:
+            decisions.append((path, f"Kept {path}: it is not a file Atlas's install writes."))
+        else:
+            decisions.append((path, None))
+    lines: list[str] = []
+    for path, kept in decisions:
+        if kept is not None:
+            lines.append(kept)
             continue
         try:
             path.unlink()
@@ -179,11 +186,15 @@ def _remove_recorded(settings, manifest: dict | None, fallback: list[Path],
             pass  # already gone: fine
         except OSError:
             lines.append(f"Couldn't remove {path}; remove it yourself if you want it gone.")
-    try:
-        manifest_path(settings).unlink()
-        lines.append(f"Removed {manifest_path(settings)}")
-    except FileNotFoundError:
-        pass
+    record = manifest_path(settings)
+    if record.is_symlink():
+        lines.append(f"Kept {record}: it is a link, so Atlas won't remove it.")
+    else:
+        try:
+            record.unlink()
+            lines.append(f"Removed {record}")
+        except FileNotFoundError:
+            pass
     return lines
 
 

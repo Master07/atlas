@@ -290,6 +290,63 @@ def test_uninstall_refuses_a_path_outside_the_expected_folders(tmp_path) -> None
     assert not _plist_path(home).exists()  # the real file still was
 
 
+def test_uninstall_keeps_another_apps_agent_named_in_a_tampered_manifest(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    other = home / "Library" / "LaunchAgents" / "other-app.plist"
+    other.write_text("someone else's agent", encoding="utf-8")
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["files"] = [str(other)]
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    _uninstall(settings, FakeRunner(), home)
+    assert other.read_text(encoding="utf-8") == "someone else's agent"
+
+
+def test_uninstall_keeps_the_task_database_named_in_a_tampered_manifest(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    database = settings.state_dir / "tasks.db"
+    database.write_text("the task database", encoding="utf-8")
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["files"] = [str(database)]
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    _uninstall(settings, FakeRunner(), home)
+    assert database.read_text(encoding="utf-8") == "the task database"
+
+
+def test_uninstall_refuses_a_symlink_at_an_install_path(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    target = settings.state_dir / "elsewhere.txt"
+    target.write_text("not Atlas's to remove", encoding="utf-8")
+    _plist_path(home).unlink()
+    _plist_path(home).symlink_to(target)
+    _uninstall(settings, FakeRunner(), home)
+    assert _plist_path(home).is_symlink()  # the link itself is kept too
+    assert target.read_text(encoding="utf-8") == "not Atlas's to remove"
+
+
+def test_uninstall_refuses_a_manifest_with_a_bad_file_list(tmp_path) -> None:
+    from atlas.service.common import ServiceError, manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["files"] = "dev.atlas.agent.plist"  # not a list: a record to refuse
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ServiceError):
+        _uninstall(settings, FakeRunner(), home)
+    assert _plist_path(home).exists()  # nothing was removed
+
+
 def test_uninstall_refuses_a_manifest_that_is_not_json(tmp_path) -> None:
     from atlas.service.common import ServiceError, manifest_path
 
