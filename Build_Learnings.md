@@ -215,6 +215,20 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** keep two reviewers for security-sensitive phases (§1.2); start both on the same commit range at once
   and merge their findings into one list before fixing.
 
+### 1.20 Check a cheap agent can run the tests before planning around it
+- **What happened:** a cheaper command-line coding agent was meant to drive test runs. In headless mode it
+  refused every shell command unless all its safety was switched off, which the rules forbid (as for the
+  reviewer's bypass flag).
+- **Apply:** probe a new agent with one harmless test command, input closed, before writing it into a brief; if
+  it needs the bypass, it may only edit files, and the builder or the lead runs the tests.
+
+### 1.21 Don't run the gate while reviewers run tests on the same machine
+- **What happened:** the first gate run of phase 3 failed one frontend test (a timer callback after teardown)
+  while both reviewers were running test suites; the phase changed no frontend code, and the test passed three
+  times alone and in the next full gate.
+- **Apply:** start reviewers after the gate, or rerun a failing check alone before calling it a regression; a
+  pass still counts only for the commit it started on (§4.7).
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
@@ -564,6 +578,17 @@ Each entry: what happened, the lesson, and how to apply it next time.
   it was a real bug in the newest code.
 - **Apply:** start the gate only on a commit, and leave that worktree alone until it finishes; work in another
   worktree meanwhile. A pass counts only for the commit it started on.
+
+### 4.8 A second process on the same store breaks every in-process lock
+- **What happened:** P5c let the Telegram process start and stop tasks that the cockpit's process runs, through
+  the same SQLite file. The store guarded each change with a per-object lock and wrote whole rows, so both
+  reviewers found races the single-process tests couldn't: a stop of a queued task written while the runner
+  claimed it (the task ran on), and two Starts from two processes re-queuing a finished task. The demo, with two
+  real processes, also found a multi-line goal losing its line breaks.
+- **Apply:** when a second process writes a shared store, make each state change one conditional write in the
+  database (`UPDATE … WHERE state = ?`, checking the row count), keep cross-process signals in their own tables
+  instead of the shared row, record deliveries per recipient, and test with two store objects on one file,
+  interleaved. Demo with two real processes, not one.
 
 ## 5. Working with the user
 
