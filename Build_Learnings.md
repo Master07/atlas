@@ -185,6 +185,36 @@ Each entry: what happened, the lesson, and how to apply it next time.
 
 ---
 
+### 1.16 Measure a goal the way its baseline was measured, on the machine that set it
+- **What happened:** the token-saving brief set "the first request at most 60% of 25,540 characters". The
+  builder's size test passed in its sandbox, where fewer tools were available, and it counted the tool
+  definitions as compact JSON while the baseline had used the default spacing. On this Mac, counted the same way,
+  the result was 62.7%.
+- **Apply:** a brief that sets a numeric target names the exact measuring script and the machine it ran on, and
+  the size test uses that script. The lead probes the likely result before setting the target (§1.8), and when a
+  target is missed, says so and records the real number instead of moving the counting.
+
+### 1.17 Headless command-line agents stop on prompts nobody sees
+- **What happened:** in one phase, the reviewer's command sat for its whole run printing "Reading additional input
+  from stdin" because its input was left open, and the second reviewer's command exited at once on a "trust this
+  folder?" question.
+- **Apply:** close input (`< /dev/null`) on every background agent run, pass the tool's own non-interactive
+  trust flag for a folder the lead created, and read the first lines of output a minute in (§1.5) instead of
+  waiting for the end.
+
+### 1.18 A builder that can't commit can't hand over one patch per section
+- **What happened:** the builder's worktree kept its git data on the internal disk, outside its sandbox, so it
+  saved patches instead of commits. It built all sections in one pass, and its per-section patches overlapped,
+  so the lead committed the whole diff at once.
+- **Apply:** give the builder a working copy whose git data it can write (a full clone on the external drive, not
+  a worktree), and have it commit each section there; the lead then cherry-picks the commits and checks the tree.
+
+### 1.19 Two reviewers from different families: overlap and the long tail
+- **What happened:** on the token-saving phase the reviewer and the second reviewer agreed on three of six
+  findings (the two serious ones among them), and each found one the other didn't.
+- **Apply:** keep two reviewers for security-sensitive phases (§1.2); start both on the same commit range at once
+  and merge their findings into one list before fixing.
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
@@ -444,6 +474,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
   browser). Read a suite's failure message before counting it against the code.
 
 ---
+
+### 3.10 A change to CI files must update the tests that guard them
+- **What happened:** making hosted CI start only by hand (#42) changed both workflow files, but two tests that
+  check those files' triggers kept the old expectations. They failed on `main` from then on, and were found
+  only in the next phase's gate.
+- **Apply:** run the full local gate on `main` right after a merge that touches `.github/`, and grep the tests
+  for the workflow file names whenever they change.
 
 ## 4. Shell and policy engineering
 
