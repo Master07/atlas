@@ -1,7 +1,8 @@
 # Atlas employees: implementation plan
 
-Written 2 December 2026, before the testing pause (4 to 18 December), and revised the same day after an outside
-review (8 P1, 6 P2 and 4 P3 findings; all are addressed below). It turns the employee lifecycle plan
+Written 2 December 2026, before the testing pause (4 to 18 December), and revised the same day after two rounds of
+outside review (the second judged it ready for E0; its remaining points are folded into the architecture decisions
+below). It turns the employee lifecycle plan
 (`EMPLOYEE_LIFECYCLE_PLAN.md`) and the three employee mockups (a software engineer on GitHub, an accounts-payable
 clerk on Google Drive, QuickBooks and NetSuite, and a Workday integrations engineer on a sandbox tenant and Workday
 Studio) into an order of work.
@@ -62,21 +63,33 @@ pause (alongside E0) and reviewed like the others.
 - The **owner's** operating-system account owns the hire record, the employee's settings, its role pack, its
   private documents, the employee registry and the records folder. The employee's account can **read** them and
   can't change them: ordinary file permissions do this, whatever the shell sandbox does.
-- The employee's account owns only its working state: its workspace, task folders, conversations and logs.
+- **The records that keep an employee in check are owner-owned too,** readable by the employee and changed only
+  through the owner's control process: the suspension record, the usage records, the blocked-actions count, the
+  audit log, which tasks may start, and the persona, memory and skill files. The employee can only add to a one-way
+  tripwire, which can suspend it but never resume it.
+- **Missing means stopped:** for an employee, a suspension record that is missing or has no valid owner signature
+  counts as suspended. (Today a missing record counts as running.)
+- The employee's account owns only its working files: its task folders, its conversations and its scratch space.
 - **Signatures from the start:** hire records, autonomy widenings, resumes and offboarding are signed with a key
   that lives only in the owner's account (later, optionally, a passkey on the phone). Atlas checks the signature;
   a typed name or "at a terminal" is never enough.
-- **Resume, approvals and owner controls run in the owner's account,** not the employee's. The employee's cockpit
-  has no resume, no approval and no takeover routes; those go through the owner's control process (A2), whose
-  token never exists in the employee's account.
+- **Resume, approvals and owner controls run in the owner's account,** not the employee's: the cockpit, approvals
+  and Telegram live only in the owner's control process (A2), whose token never exists in the employee's
+  account.
 
 **A2. How an employee runs.**
-- **One supervised process per employee,** running headless as the employee's account: tasks, the scheduler,
-  connector checks and summaries in one place, with one store for approvals and events. (Today these are three
-  separate processes.)
+- **One supervised process per employee,** running headless as the employee's account: its tasks, schedule and
+  connector checks. It has **no web listener of its own:** it talks to the owner's control process over a local
+  socket that only those two accounts can open, and that the employee's commands can't reach (A3). Approvals,
+  events and Telegram live in the owner's control process, in one store. (Today the cockpit, scheduler and bot are
+  three separate processes, each with its own approvals.)
 - **Started as a background service** that doesn't need the employee to be logged in: a launch daemon on macOS, a
   lingering systemd service on Linux. Because a login keychain stays locked without a login, **the employee's keys
   come from a broker in the owner's account** (A1), which lends them per task.
+- **Model calls go through the broker too:** the provider key never enters the employee's account, and the
+  broker records spend where the employee can't change it.
+- **After a restart,** the broker stays locked until the owner signs in, and employees wait idle until then. Not
+  having the owner's keys unattended is the point.
 - **An owner control process** in the owner's account: the employee registry, a port for each employee, and
   `atlas emp <name> status|open|suspend|resume|offboard`.
 - **Roles that need a screen** (Atlas's browser with its take-over window, desktop control for Workday Studio) need
@@ -84,22 +97,34 @@ pause (alongside E0) and reviewed like the others.
   Mac. The pilot is headless, so this doesn't block it.
 
 **A3. The employee's sandbox.**
-- **No network by default** for anything the employee runs: commands, tests and learned tools. Only the hosts its
-  connectors need are reachable, through the connector, not from commands.
+- **Deny by default** on macOS, like the sandbox learned tools already use: commands, tests and learned tools may
+  write only in the current task's folder and a temporary folder, and reach no system services beyond the few
+  they need. (The shell sandbox today starts from "allow" and blocks a list.)
+- **No network by default.** Only the hosts its connectors need are reachable, through the connector, not from
+  commands.
 - **No keychain service and no localhost** from commands.
-- **Git safety:** repository hooks never run; `git config` changes refused; tokens are handed to git for one
-  command only and never written to the repository.
+- **No shell start-up files:** commands run in a shell that doesn't read `~/.zshenv` or similar, with git's global
+  and system settings switched off.
+- **Git safety:** the connector pushes from its own clean copy of the repository, with a fixed remote address and
+  hooks, credential helpers and other settings switched off on the command line, so nothing a command wrote into
+  the task's `.git` folder can redirect a push or run code. Tokens are handed to git for one command only and
+  never written to disk.
 - No command runs without asking until this sandbox exists and its harness suite passes.
 
 **A4. Code fixes before the first hire.**
 - A **per-tool allowlist** in the settings, default-deny for employees, enforced both in the tools the model sees and
   in the policy; `web_fetch` off when no hosts are allowed.
-- **Budgets fail closed:** an employee can't be hired or started on a model with no price, and the budget is checked
-  before every action that changes something, not only around model calls.
+- **Budgets fail closed:** an employee can't be hired or started on a model with no price; usage tracking is always
+  on for employees; a model call that reports no token counts is treated as over budget; the budget is checked
+  fresh (not from a 30-second cache) before every action that changes something; and an employee's budget isn't
+  raised automatically after a budget suspension (today the trigger re-arms a quarter higher).
 - **Memory:** `workspace/memory/` becomes protected; for employees, automatic notes are off and daily notes don't go
   into the system prompt.
 - **Outside text:** a goal that came from a connector (an issue, a ticket, an email) marks the whole task as having
-  read outside text.
+  read outside text, saved with the task so it survives a resume, and fed into the same checks that tool results
+  use today.
+- **Settings follow the employee:** tools that read the global settings directly (`web_fetch` today) read the
+  employee's own; `web_search` follows the host allowlist; learned tools fall under the tool allowlist too.
 
 **A5. Which systems, when.**
 
@@ -128,8 +153,10 @@ through the same loop:
 - **Done when:** all three are reviewed and agreed.
 
 ### E1. Offboarding: L2 (L)
-Built from `L2_OFFBOARD_DESIGN.md` (L2a to L2d), **against the A1 layout** (owner-owned records, the employee's
-account, the broker), so it isn't redone in E3.
+Built from `L2_OFFBOARD_DESIGN.md` (L2a to L2d), **updated in E0 for the A1 and A2 layout** (owner-owned records,
+signed decisions, a background service, the broker), so it isn't redone later. E1 builds offboarding with hooks
+for the service, the broker and the operating-system account; the real ones are plugged in and tested in E2b and
+E3b, when they exist.
 - **Why first:** an employee you can't remove completely is the main risk.
 - Offboarding also removes the employee's service (E2), revokes its broker-issued tokens, and, done by a person with
   administrator rights, deletes its operating-system account.
@@ -144,8 +171,14 @@ account, the broker), so it isn't redone in E3.
 - **Done when:** a restart of the machine brings the employee back; a suspension survives a restart; the owner's
   commands work across accounts; offboarding leaves no start-up entry.
 
-### E3. The employee as a thing: L3 core, with the core checks (XL)
-- **A4's code fixes** land first.
+### E3. The employee as a thing: L3 core, with the core checks (XL, in three parts)
+Three separately reviewed parts:
+- **E3a (L):** A4's code fixes, and the A3 sandbox with its harness suite.
+- **E3b (L, with E2b):** the owner's control process, the broker, signing, the background service, `atlas emp`.
+- **E3c (L):** the hire record, the operating-system account, role templates, the core checks, canaries and the
+  provisioning report (below).
+
+What E3 adds:
 - **The hire record:** role, client, owner, the people it takes work from, monthly budget, start and **end date**,
   probation stage. Owner-owned and signed (A1); every change is a new signed entry.
 - **The employee's operating-system account,** created by a person with administrator rights from commands Atlas
@@ -156,7 +189,9 @@ account, the broker), so it isn't redone in E3.
   widen it.
 - **The checks before every action** that don't need a connector (moved here from E5): active, before the end date,
   within budget, tool allowed. Every surface, including queued and scheduled work.
-- **Canary tokens:** a few fake keys and files planted for the employee; touching one suspends it (an L1 trigger).
+- **Canary tokens:** a few fake keys and files planted for the employee. Touching one suspends it at once (a new L1
+  trigger, not counted towards the five blocked actions): a file tool or the policy naming a canary path, or a
+  canary string turning up in a tool's output, a commit, a diff or anything a connector is about to send.
 - **The provisioning report:** every grant and account, and a check that nothing else is reachable. The shell
   sandbox, secret-leak and A3 harness suites run as the new employee.
 - **Done when:** a hire creates an isolated employee from a template; the employee can't read the owner's files,
@@ -173,7 +208,8 @@ account, the broker), so it isn't redone in E3.
 - **Typed tools, not raw commands,** each with a plain-English approval card, checked by the policy before anything
   is sent.
 - **Intake from verified people only:** every part of a request (who opened it, who labelled it, who edited it)
-  must be a listed person, by the tool's numeric user ID. Comments and edits from anyone else are left out and
+  must be a listed person, by the tool's numeric user ID. (For GitHub, edits to an issue's text are only visible
+  through its GraphQL edit history; an issue whose text was edited by anyone else is refused.) Comments and edits from anyone else are left out and
   noted. Requests from unlisted people are dropped, unless the owner turns on proposals for that source, which are
   then rate-limited.
 - **Operations:** the tool's rate limits respected with back-off; checks only fetch what changed; a saved
@@ -215,8 +251,10 @@ account, the broker), so it isn't redone in E3.
   - *probation:* everything that reaches outside the task's folder asks (writes inside it don't);
   - *earned:* only after the A3 sandbox exists: commands inside the task's folder (tests, local git) run without
     asking; pushes, comments and pull requests still ask;
-  - *trusted:* pushes to its own `atlas/<employee>/` branches don't ask, if that repository's workflows don't run
-    on those branches without approval; comments and pull requests still ask.
+  - *trusted:* still asks before every push to a shared repository (GitHub can't hold back workflows that a push
+    starts, and a push can carry anything the employee could read). Pushes without asking are allowed only to a
+    private fork with no automated workflows, after an automatic check of the diff for keys and canaries;
+    comments and pull requests still ask.
 
   Levels are defined per kind of role; roles that handle money never go beyond probation for money actions.
 - **Then the pilot:** practice repository first, then one real repository chosen by the owner.
@@ -240,12 +278,13 @@ starts by resolving the problems recorded in `P4F_PROBES.md` (accessibility perm
 signing the helper app properly). It runs only on the role's own machine or virtual machine (A2).
 
 ### E8. The next roles, one phase per piece
-- **Workday integrations:** (a) the Jira connector; (b) the tenant through Atlas's browser on the role's own machine,
-  sandbox only, with single sign-on and second-factor steps done by a person; (c) Workday Studio through D;
-  (d) private-document reading; (e) the role pack, starting from the owner's existing Workday tenant-setup skill.
-- **Accounts payable:** (a) Google Drive (one folder); (b) QuickBooks Online; (c) NetSuite (a role an administrator
-  creates), each with the vendor's own app-approval steps; (d) reading invoices from PDFs, including scans;
-  (e) **money rules in the connectors:** no payment tools exist, bills over a set amount always ask, supplier bank
+- **Workday integrations:** (a) the Jira connector (L); (b) the tenant through Atlas's browser on the role's own
+  machine, sandbox only, with single sign-on and second-factor steps done by a person (M); (c) Workday Studio
+  through D (M, after D); (d) private-document reading (L); (e) the role pack, starting from the owner's existing
+  Workday tenant-setup skill (M, writing).
+- **Accounts payable:** (a) Google Drive, one folder (M); (b) QuickBooks Online (L); (c) NetSuite, a role an
+  administrator creates (L), each with the vendor's own app-approval steps; (d) reading invoices from PDFs,
+  including scans (L); (e) **money rules in the connectors** (M): no payment tools exist, bills over a set amount always ask, supplier bank
   details can't be changed, and an invoice whose bank account differs from the supplier record is held;
   (f) the strictest outside review of any phase.
 
@@ -261,7 +300,9 @@ exists and is reused.
 | E0 Architecture (A1 to A5), role pack, evaluation design | nothing | now, during the pause |
 | E1 Offboarding (L2) | A1 | after the pause |
 | E2a One process, service | A2 | alongside E1 |
-| E3 Employee as a thing, core checks, A4 fixes (with E2b) | A1 to A5, E1, E2a | after E1 |
+| E3a A4 fixes, A3 sandbox | A3, A4 | after the pause, alongside E1 |
+| E3b Owner control process, broker, signing (with E2b) | A1, A2, E2a | after E3a |
+| E3c Hire record, account, templates, core checks | E1, E3b | after E3b |
 | E4 Connectors and GitHub | E3 | after E3 |
 | E5 Scope checks, daily summary | E4 | with E4 |
 | E7 Role pack loader | E0, E3 | before E6 |
@@ -270,12 +311,14 @@ exists and is reused.
 | E8 Next roles | E6; D for Workday | after the pilot |
 | E9 Review and change | E6 | after the pilot |
 
-The P6 team board and phone control (P5b) build on E2b to E5 and come after the pilot.
+The P6 team board and phone control (P5b) build on E2b to E5 and come after the pilot. `P6_PLAN.md` still assumes
+each employee serves its own cockpit; it will be updated so the board goes through the owner's control process.
 
 ## Decisions for the owner
 1. **The pilot role** (recommended: the software engineer on a practice repository, on macOS).
 2. **Where screen-needing roles run:** a dedicated machine or a virtual machine (A2).
-3. **The pilot's identity at GitHub:** a GitHub App (recommended) or a separate GitHub user account.
+3. **The pilot's identity at GitHub:** a GitHub App (recommended). A separate GitHub user account would need a
+   long-lived token instead of per-task ones, so it gives up lent credentials.
 4. **Who may hire and offboard:** the owner only at first, or named people as well.
 5. **The signing key:** kept in the owner's account (from E3), with a phone passkey later if wanted.
 6. **Probation:** how many real tasks, or how long, before the first widening, and how long each widening lasts.
