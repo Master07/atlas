@@ -220,7 +220,8 @@ Each entry: what happened, the lesson, and how to apply it next time.
   refused every shell command unless all its safety was switched off, which the rules forbid (as for the
   reviewer's bypass flag).
 - **Apply:** probe a new agent with one harmless test command, input closed, before writing it into a brief; if
-  it needs the bypass, it may only edit files, and the builder or the lead runs the tests.
+  it needs the bypass, the owner decides; here the owner allowed it only in a throwaway clone on the external
+  drive, and the lead still re-runs every test it reports.
 
 ### 1.21 Don't run the gate while reviewers run tests on the same machine
 - **What happened:** the first gate run of phase 3 failed one frontend test (a timer callback after teardown)
