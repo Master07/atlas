@@ -46,7 +46,7 @@ def test_wrong_token(page, cockpit, method, expected_http_errors):
     expected_http_errors.update((cockpit.base + path, 401) for path in
                                 ('/api/login', '/api/sessions', '/api/approvals',
                                  '/api/health', '/api/policy', '/api/events', '/api/browser/state',
-                                 '/api/lifecycle'))
+                                 '/api/lifecycle', '/api/tasks'))
     page.goto(cockpit.base + ('/#token=wrong-e2e' if method == 'fragment' else '/'))
     expect(page.get_by_label('Login token')).to_be_visible()
     if method == 'form':
@@ -63,7 +63,7 @@ def test_logout_clears_data_during_relogin(page, cockpit, login):
     login(page)
     new_session(page, 'private prior title')
     expect(page.locator('.message.assistant')).to_contain_text('private prior reply')
-    page.get_by_role('button', name='Log out', exact=True).click()
+    page.get_by_role('button', name='Sign out of this browser', exact=True).click()
     expect(page.get_by_label('Login token')).to_be_visible()
     assert 'private prior' not in page.content()
     held = []
@@ -91,7 +91,7 @@ def test_rotated_token_clears_session(page, cockpit, login, expected_http_errors
     # Any request after the rotation gets 401, and the first one sends the page to the login
     # screen. A background refresh may win that race before the click, so the button can
     # already be gone: both orders are correct, and both must end on the login screen.
-    new_session_button = page.get_by_role('button', name='＋ New conversation', exact=True)
+    new_session_button = page.get_by_role('button', name='New conversation', exact=True)
     try:
         new_session_button.click(timeout=2000)
     except PlaywrightTimeoutError:

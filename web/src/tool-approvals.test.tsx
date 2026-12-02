@@ -18,7 +18,7 @@ for (const kind of ['tool_propose', 'learned_call'] as const) {
     const content = r.container.textContent!;
     expect(content.indexOf('statements')).toBeLessThan(content.indexOf("Atlas's summary"));
     expect(r.queryByText('DO NOT PARSE THIS QUESTION')).toBeNull();
-    expect(r.getByRole('button', {name: kind === 'tool_propose' ? 'Save this tool' : 'Allow this time'})).toBeTruthy();
+    expect(r.getByRole('button', {name: kind === 'tool_propose' ? 'Save this tool' : 'Allow once'})).toBeTruthy();
     expect(r.getByRole('button', {name: kind === 'tool_propose' ? "Don't save" : "Don't allow"})).toBeTruthy();
     expect(r.queryByRole('button', {name: 'Allow for this conversation'})).toBeNull();
     expect(r.container.querySelectorAll('img, a')).toHaveLength(0);

@@ -13,9 +13,9 @@ pytestmark = [pytest.mark.browser,
 
 
 def allow(page, tool='shell_run'):
-    approval = page.get_by_role('article', name='Approval for ' + tool, exact=True)
+    approval = page.locator(f'article.approval[data-tool="{tool}"]')
     expect(approval).to_be_visible()
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    approval.get_by_role('button', name='Allow once', exact=True).click()
 
 
 def test_output_shows_before_the_command_finishes(page, cockpit, login):

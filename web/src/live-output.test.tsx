@@ -84,7 +84,8 @@ test('a running command shows its output verbatim as it arrives, then the final 
   emit(event(2, 'tool_start', { call_id: 'c', tool: 'shell_run', args: { command: 'uv run pytest -q' } }));
   const pane = () => r.container.querySelector('.live-output') as HTMLElement;
   expect(pane()).toBeTruthy();
-  expect(pane().textContent).toContain('Running · 0:00 · uv run pytest -q');
+  expect(pane().textContent).toContain('Running · 0:00');
+  expect(pane().textContent).toContain('uv run pytest -q');
   emit(out(3, 1, 'my_file.txt {"a_b": 1}'));
   emit(out(4, 2, 'Traceback (most recent call last):\n  File "x_y.py", line 1', { stream: 'stderr' }));
   const text = (r.container.querySelector('.live-text') as HTMLElement).textContent;
@@ -141,7 +142,7 @@ test('Stop asks once, shows Stopping…, and goes away when the run ends', async
   expect(r.queryByText('Stopping…')).toBeNull();
   expect(r.getByText('Stopped at your request.')).toBeTruthy();
   // The card says what happened: stopped, not an error.
-  expect(r.container.querySelector('.tool .badge')?.textContent?.trim()).toBe('Stopped');
+  expect(r.container.querySelector('.tool .step-status')?.textContent?.trim()).toBe('stopped');
 });
 
 test('a failed Stop comes back so it can be tried again', async () => {

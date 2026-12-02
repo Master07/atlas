@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { Icon } from './Icons';
 import type { LiveOutput } from './types';
 
 // 42 s → "0:42"; 3,903 s → "1:05:03".
@@ -44,37 +45,59 @@ export function LivePane({
       el.scrollTop = el.scrollHeight;
     }
   }, [output, hidden]);
-  return <section class="live-output" aria-label="Command output as it runs">
-    <header>
-      <span>
-        <span class="badge ask">Running</span>
-        {startedAt !== undefined && <> · <span class="live-time">{elapsed(now - startedAt)}</span></>}
-        {command ? <> · <code>{command}</code></> : afterReload ? ' · a command' : null}
-      </span>
-      <span class="live-actions">
-        <button type="button" aria-expanded={!hidden} onClick={() => setHidden(h => !h)}>
+  const parts = Array.isArray(output?.parts) ? output.parts : [];
+  return <section class="live live-output" aria-label="Command output as it runs">
+    <div class="row between">
+      <div class="row">
+        <span class="tile info"><Icon name="term" /></span>
+        <div>
+          <strong>Running a program</strong>
+          {command
+            ? <div class="muted mono">{command}</div>
+            : afterReload
+              ? <div class="muted">A program started before reload</div>
+              : null}
+        </div>
+      </div>
+      <div class="row">
+        <span class="pill info">
+          Running{startedAt !== undefined && <> · <span class="live-time">{elapsed(now - startedAt)}</span></>}
+        </span>
+        <button
+          type="button"
+          class="btn small"
+          aria-expanded={!hidden}
+          onClick={() => setHidden(h => !h)}
+        >
           {hidden ? 'Show output' : 'Hide output'}
         </button>
-        <button type="button" class="danger" disabled={stopping} onClick={onStop}>
-          {stopping ? 'Stopping…' : 'Stop'}
+        <button
+          type="button"
+          class="btn small danger"
+          disabled={stopping}
+          onClick={onStop}
+        >
+          <Icon name="stop" />{stopping ? 'Stopping…' : 'Stop'}
         </button>
-      </span>
-    </header>
+      </div>
+    </div>
     {!hidden && <>
-      {afterReload && <p class="live-note">Earlier output isn't shown after a reload. New output appears here.</p>}
+      {afterReload && <p class="hint live-note">
+        Earlier output isn't shown after a reload. New output appears here.
+      </p>}
       <pre
         ref={box}
-        class="live-text"
+        class="code live-text"
         onScroll={e => {
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
-      >{output?.parts.map((p, i) => <span key={i} class={p.stream === 'stderr' ? 'live-stderr' : undefined}>
+      >{parts.map((p, i) => <span key={i} class={p.stream === 'stderr' ? 'err live-stderr' : undefined}>
         {p.text}
       </span>)}</pre>
-      {output?.stderr && <p class="live-note">Lines in red came from the command's error output.</p>}
-      {output?.skipped && <p class="live-note">Some output went by too fast to show here.</p>}
-      <p class="live-note">Arrives as it runs. Keeps the last 16 KB, with secrets hidden as usual.</p>
+      {output?.stderr && <p class="hint live-note">Lines in red came from the command's error output.</p>}
+      {output?.skipped && <p class="hint live-note">Some output went by too fast to show here.</p>}
+      <p class="hint live-note">Arrives as it runs. Keeps the last 16 KB, with secrets hidden as usual.</p>
     </>}
   </section>;
 }

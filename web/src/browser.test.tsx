@@ -75,6 +75,8 @@ test('the sites list shows levels in words and removes a site', async () => {
   await waitFor(() => expect(r.container.textContent).toContain('lovable.dev · Read and act'));
   expect(r.container.textContent).toContain('supplier.test · Read');
   fireEvent.click(r.getByLabelText('Remove lovable.dev'));
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(r.getByRole('button', { name: 'Remove lovable.dev' }));
   await waitFor(() => expect(r.container.textContent).not.toContain('lovable.dev'));
   expect(remove).toHaveBeenCalledWith('lovable.dev');
 });
@@ -136,7 +138,7 @@ test('activity chips say Not allowed, hide element references, and name the leve
   const { ToolChip } = await import('./Chat');
   const denied = render(<ToolChip tool={{ call_id: 'a', tool: 'browser_open', args: { url: 'https://x.test/' },
     ok: false, output: "DENIED by policy: Atlas hasn't been allowed to use x.test in its browser." }} />);
-  expect(denied.container.querySelector('.badge')?.textContent?.trim()).toBe('Not allowed');
+  expect(denied.container.querySelector('.step-status')?.textContent?.trim()).toBe('not allowed');
   cleanup();
   const clicked = render(<ToolChip tool={{ call_id: 'b', tool: 'browser_click', args: { ref: 'e13' } }} />);
   expect(clicked.container.querySelector('summary')?.textContent).not.toContain('e13');

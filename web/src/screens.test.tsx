@@ -42,7 +42,7 @@ test('session title and queued preview are literal; memory has no session grant'
   expect(container.textContent).toContain(payload);
   expect(container.textContent).not.toContain('Allow for this conversation');
   expect(getByRole('button', {
-    name: 'Allow'
+    name: 'Save change'
   })).toBeTruthy();
 });
 import { SkillBody } from './Skills';
@@ -145,10 +145,10 @@ test('stale approval reason is shown inline', async () => {
     }}
   />);
   fireEvent.click(r.getByRole('tab', {
-    name: /Jobs/
+    name: /Scheduled jobs/
   }));
   fireEvent.click(r.getByRole('button', {
-    name: 'Allow'
+    name: 'Allow once'
   }));
   await waitFor(() => expect(r.getByRole('alert').textContent).toContain('The proposal changed. Review it again.'));
 });
@@ -200,7 +200,7 @@ test('audit screen loads and displays records', async () => {
   vi.spyOn(api, 'usage').mockResolvedValue({days: 30, total: {calls: 0, input: 0, cached: 0, output: 0, reasoning: 0, cost_usd: 0, cost_complete: true}, by_day: [], models: [], sources: [], sessions: []});
   vi.spyOn(api, 'audit').mockResolvedValue({records: [{tool: 'fs_read', verdict: 'allow'}]});
   const r = render(<Audit />);
-  await waitFor(() => expect(r.getByText('fs_read')).toBeTruthy());
+  await waitFor(() => expect(r.getByText('Reading a file')).toBeTruthy());
 });
 test('settings screen loads the field-test summary', async () => {
   vi.spyOn(api, 'fieldtest').mockResolvedValue({summary: {}, no_results: true});

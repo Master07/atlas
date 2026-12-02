@@ -15,16 +15,16 @@ test('a send finishing in another session cannot clear the current draft', async
   let finish!: (r: {run_id: string}) => void;
   const run = vi.spyOn(api, 'run').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   const r = render(<App />);
-  fireEvent.input(r.getByLabelText('Ask Atlas'), {target: {value: 'A draft'}});
+  fireEvent.input(r.getByLabelText('Message Atlas'), {target: {value: 'A draft'}});
   fireEvent.click(r.getByRole('button', {name: 'Send'}));
   await waitFor(() => expect(run).toHaveBeenCalled());
   await act(async () => {
     history.replaceState(null, '', '#chat/b');
     window.dispatchEvent(new Event('hashchange'));
   });
-  fireEvent.input(r.getByLabelText('Ask Atlas'), {target: {value: 'B draft'}});
+  fireEvent.input(r.getByLabelText('Message Atlas'), {target: {value: 'B draft'}});
   await act(async () => finish({run_id: 'accepted'}));
-  const composer = r.getByLabelText('Ask Atlas') as HTMLTextAreaElement;
+  const composer = r.getByLabelText('Message Atlas') as HTMLTextAreaElement;
   expect(composer.value).toBe('B draft');
   expect(composer.disabled).toBe(false);
 });

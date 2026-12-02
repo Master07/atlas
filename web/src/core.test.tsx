@@ -219,7 +219,7 @@ test('chat preserves live chronology, tool outputs and decisions after snapshot 
     }));
   });
   emit(1, 'run_started', {});
-  expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true);
+  expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).disabled).toBe(true);
   emit(2, 'message', {
     role: 'user',
     text: 'Now',
@@ -271,9 +271,9 @@ test('chat preserves live chronology, tool outputs and decisions after snapshot 
   expect(r.getByText('Full output')).toBeTruthy();
   expect(r.container.textContent!.indexOf('fs_read')).toBeLessThan(r.container.textContent!.indexOf('Finished'));
   fireEvent.click(r.getByRole('button', {
-    name: 'Allow this time'
+    name: 'Allow once'
   }));
-  await waitFor(() => expect(r.getByText('Decision: Allowed this time')).toBeTruthy());
+  await waitFor(() => expect(r.getByText('Decision: Allowed once')).toBeTruthy());
 });
 test('409 composer says session busy and keeps the draft', async () => {
   history.replaceState(null, '', '#chat/s');
@@ -294,7 +294,7 @@ test('409 composer says session busy and keeps the draft', async () => {
   });
   vi.spyOn(api, 'run').mockRejectedValue(new ApiError(409, 'busy'));
   const r = render(<App />);
-  const composer = r.getByLabelText('Ask Atlas');
+  const composer = r.getByLabelText('Message Atlas');
   fireEvent.input(composer, {
     target: {
       value: 'Keep this draft'
@@ -321,7 +321,7 @@ test('memory approval route never treats the tab name as a session id', async ()
   });
   const session = vi.spyOn(api, 'session');
   const r = render(<App />);
-  await waitFor(() => expect(r.getByText('No pending memory approvals.')).toBeTruthy());
+  await waitFor(() => expect(r.getByText('Nothing is waiting for you.')).toBeTruthy());
   expect(session).not.toHaveBeenCalled();
 });
 test('hash and history token navigation consumes credentials without rendering or storage', async () => {
@@ -399,7 +399,7 @@ for (const boundary of ['logout', '401']) test(`${boundary} discards A data befo
   await waitFor(() => expect(r.getByText('A secret chat')).toBeTruthy());
   if (boundary === 'logout') {
     fireEvent.click(r.getByRole('button', {
-      name: 'Log out'
+      name: 'Sign out of this browser'
     }));
   } else {
     act(() => {
@@ -422,7 +422,7 @@ for (const boundary of ['logout', '401']) test(`${boundary} discards A data befo
   expect(r.container.textContent).not.toContain('A secret');
 });
 test('sidebar reads independently and retains the last successful sessions on error', async () => {
-  history.replaceState(null, '', '#chat');
+  history.replaceState(null, '', '#history');
   Stream.instances = [];
   vi.stubGlobal('EventSource', Stream);
   const sessions = vi.spyOn(api, 'sessions').mockResolvedValue({
@@ -472,7 +472,7 @@ test('a failed run shows an Atlas error message in the chat and re-enables the c
     }));
   });
   emit(1, 'run_started', {});
-  expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true);
+  expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).disabled).toBe(true);
   emit(2, 'error', {
     error: "The model provider rejected the request: the API key is missing or invalid. "
       + 'Check your API key with `atlas secrets set OPENAI_API_KEY`.',
@@ -480,7 +480,7 @@ test('a failed run shows an Atlas error message in the chat and re-enables the c
   });
   await waitFor(() => expect(r.getByRole('alert')).toBeTruthy());
   expect(r.getByText(/Check your API key with/)).toBeTruthy();
-  expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(false);
+  expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).disabled).toBe(false);
 });
 test('three identical exchanges retain their distinct saved sequence positions', async () => {
   history.replaceState(null, '', '#chat/s');
@@ -548,8 +548,8 @@ test('three failed stream attempts show Reconnecting and success clears it', asy
       Stream.instances[n].onerror!();
       await vi.advanceTimersByTimeAsync(1000 * 2 ** n);
     });
-    expect(Boolean(r.queryByText('Reconnecting…'))).toBe(n === 2);
+    expect(Boolean(r.queryByText(/Reconnecting…/))).toBe(n === 2);
   }
   await act(async () => Stream.instances.at(-1)!.onopen!());
-  expect(r.queryByText('Reconnecting…')).toBeNull();
+  expect(r.queryByText(/Reconnecting…/)).toBeNull();
 });

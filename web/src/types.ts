@@ -20,7 +20,8 @@ export interface Approval {
   // A background task's request (P5a): which task asked.
   task_id?: string | null;
   task_title?: string;
-  kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation' | 'browser_action' | 'browser_site';
+  kind?: '' | 'tool_propose' | 'learned_call' | 'tool_operation'
+    | 'browser_action' | 'browser_site' | 'memory_proposal';
   // Atlas's own browser (P4e): the page, the outlined screenshot's name, and why it needs care.
   browser_url?: string;
   screenshot?: string;
