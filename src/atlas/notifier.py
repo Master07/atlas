@@ -31,17 +31,36 @@ _FINISHED_TITLES = {
 
 
 def build_notification(title: str, body: str) -> tuple[str, str]:
-    """Mask the whole text first, then cut it, so a secret crossing the cut
-    leaves no fragment the mask would no longer recognise (rule 7)."""
+    """The title and body a notification may show.
+
+    It does: mask the whole text first, then cut it (title 60, body 120),
+    so a secret crossing the cut leaves no fragment the mask would no
+    longer recognise. It must never: carry a report, a goal, step output,
+    approval text, or a job's output — callers build it from Atlas's own
+    words plus at most a task title (rule 7).
+    """
     return redact_secrets(title)[:TITLE_MAX], redact_secrets(body)[:BODY_MAX]
 
 
 class DesktopNotifier:
-    """One pass is `tick()`; tests drive ticks directly, never the clock."""
+    """Desktop notifications for events in the background service.
+
+    It does: on each `tick()`, send one notification per new event (a task
+    finished or waiting, a job approval waiting, the monthly budget
+    warning, a suspension). It refuses: to send anything when desktop
+    notifications are switched off, and to send an event from before it
+    started. It must never: repeat an event after a restart, or show a
+    secret, a report, or other outside text. One pass is `tick()`; tests
+    drive ticks and the clock directly, never the wall clock. Every
+    outside effect has one injected seam: ``notify_fn`` hands a
+    notification to the system, ``budget_status_fn`` reads the budget,
+    and ``now_fn`` reads the clock.
+    """
 
     def __init__(self, settings: Settings, store: TaskStore, *,
                  notify_fn: Callable[[str, str], bool] | None = None,
                  budget_status_fn: Callable | None = None,
+                 now_fn: Callable[[], float] | None = None,
                  interval: float = 3.0) -> None:
         self.settings = settings
         self.store = store
@@ -51,6 +70,7 @@ class DesktopNotifier:
             notify_fn = platform_notify
         self._notify = notify_fn
         self._budget_status = budget_status_fn or _real_budget_status
+        self._now = now_fn or time.time
         self.interval = interval
         self._started_at: float | None = None
         self._suspensions_at_start = 0
@@ -63,13 +83,15 @@ class DesktopNotifier:
         if self.store.is_notified(key):
             return 0
         safe_title, safe_body = build_notification(title, body)
+        # Recorded before the hand-off, even when it then fails or is
+        # skipped: one event is never repeated, a missing program can't
+        # spam the log, and a process that dies mid-hand-off can't make
+        # the restarted service send it again.
+        self.store.mark_notified(key)
         try:
             self._notify(safe_title, safe_body)
         except Exception:  # noqa: BLE001 - one failed notification must not stop the rest
             pass
-        # Recorded even when the OS hand-off failed or was skipped, so one
-        # event is never repeated and a missing program can't spam the log.
-        self.store.mark_notified(key)
         return 1
 
     def _baseline(self, now: float) -> None:
@@ -85,10 +107,15 @@ class DesktopNotifier:
     # -- one pass ------------------------------------------------------------
 
     def tick(self) -> int:
-        """Notify every new event once. Returns how many were sent."""
+        """Notify every new event once. Returns how many were sent.
+
+        It refuses: to send anything when desktop notifications are off.
+        It must never: send an event from before the notifier started, or
+        one it has already recorded as sent.
+        """
         if not self.settings.notifications.desktop:
             return 0
-        now = time.time()
+        now = self._now()
         if self._started_at is None:
             self._baseline(now)
         assert self._started_at is not None
@@ -126,6 +153,10 @@ class DesktopNotifier:
     # -- the loop (only inside `atlas service run`) --------------------------
 
     def run(self, stop: threading.Event | None = None) -> None:
+        """Watch until ``stop`` is set. A failed pass is logged and the
+        watching carries on; an ending by a base exception (for example
+        SystemExit) is the notifier part dying, which the service treats
+        as a dead part and stops for."""
         stop = stop or self._stop
         while not stop.is_set():
             try:

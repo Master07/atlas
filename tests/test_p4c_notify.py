@@ -251,6 +251,84 @@ def test_suspension_notifies_once_and_again_after_resume(tmp_path) -> None:
         assert "test suspension" not in body  # Atlas's own words only
 
 
+# --- review fixes: hand-off failures, seams and recording order -------------
+# security guard: a failed hand-off is a False, never a raised traceback
+
+
+def test_notify_returns_false_when_the_program_times_out() -> None:
+    import subprocess
+
+    from atlas.platform.notify import notify
+
+    def runner(_argv):
+        raise subprocess.TimeoutExpired(cmd="osascript", timeout=15)
+
+    assert notify("Title", "Body", runner=runner, platform_name="darwin") is False
+
+
+def test_notify_returns_false_when_the_runner_fails() -> None:
+    from atlas.platform.notify import notify
+
+    def runner(_argv):
+        raise RuntimeError("the notification program broke")
+
+    assert notify("Title", "Body", runner=runner, platform_name="darwin") is False
+
+
+def test_linux_notify_uses_the_injected_which_check(monkeypatch, caplog) -> None:
+    import importlib
+
+    notify_module = importlib.import_module("atlas.platform.notify")
+    runner = _Runner()
+    with caplog.at_level(logging.WARNING, logger="atlas"):
+        assert notify_module.notify("Title", "Body", runner=runner,
+                                    platform_name="linux",
+                                    which_fn=lambda name: None) is False
+    assert runner.calls == []  # the injected check said there is no program
+
+
+def test_an_event_is_recorded_before_the_notification_is_handed_off(tmp_path) -> None:
+    from atlas.notifier import DesktopNotifier
+    from atlas.tasks.store import TaskStore
+
+    settings = _settings(tmp_path)
+    store = TaskStore(settings)
+    dying = [False]
+
+    def dispatch(title: str, body: str) -> bool:
+        if dying[0]:
+            raise SystemExit("the hand-off died")
+        return True
+
+    notifier = DesktopNotifier(settings, store, notify_fn=dispatch,
+                               budget_status_fn=lambda s: {})
+    notifier.tick()  # baseline
+    task_id = _ended_task(store)
+    ended = store.get(task_id).ended
+    dying[0] = True
+    with pytest.raises(SystemExit):
+        notifier.tick()
+    # Recorded before the hand-off, so a restart never repeats this event.
+    assert store.is_notified(f"task-finished:{task_id}:{ended}")
+
+
+def test_notifier_uses_the_injected_clock_for_the_budget_month(tmp_path) -> None:
+    import datetime
+
+    settings = _settings(tmp_path)
+    sent: list = []
+    moment = [datetime.datetime(2026, 1, 15, tzinfo=datetime.timezone.utc).timestamp()]
+    warn = {"warn": True, "budget_usd": 20.0, "spend_usd": 17.0,
+            "complete": True, "reached": False}
+    notifier, _store = _notifier(settings, sent, budget_status_fn=lambda s: warn,
+                                 now_fn=lambda: moment[0])
+    assert notifier.tick() == 1
+    assert notifier.tick() == 0  # same month, with the injected clock
+    moment[0] = datetime.datetime(2026, 2, 15, tzinfo=datetime.timezone.utc).timestamp()
+    assert notifier.tick() == 1  # a new month is a new warning
+    assert len(sent) == 2
+
+
 def test_notifications_off_means_no_notifications(tmp_path) -> None:
     from atlas.config import NotificationsConfig
 
