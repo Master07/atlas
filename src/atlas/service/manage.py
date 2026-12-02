@@ -47,9 +47,15 @@ def _when(ts: float | None) -> str:
     return time.strftime("%d %b %Y, %H:%M", time.localtime(ts)) if ts else "unknown"
 
 
-def _check_allowed(settings, euid: int) -> None:
-    """Rules 1 and 2, before anything is written or any manager is called."""
-    if os.name != "nt" and hasattr(os, "geteuid") and euid == 0:
+def _check_allowed(settings, euid: int, platform_name: str | None = None) -> None:
+    """Rules 1 and 2, before anything is written or any manager is called.
+
+    Root is a POSIX idea, so the refusal follows the platform being
+    installed for (a simulated install for Windows has no root to refuse),
+    not the OS this process happens to run on.
+    """
+    posix = platform_name != "win32" if platform_name is not None else os.name != "nt"
+    if posix and euid == 0:
         raise ServiceError(
             "Don't run this as root (with sudo): Atlas starts at your login, as yourself. "
             "Run `atlas service install` again as yourself.")
@@ -302,7 +308,7 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     home = Path(home) if home is not None else Path.home()
     name = platform_name or effective_platform()
     executable = executable or sys.executable
-    _check_allowed(settings, current_euid() if euid is None else euid)
+    _check_allowed(settings, current_euid() if euid is None else euid, name)
     if service_lock_held(settings):
         # A hand-started Atlas (or the service itself) is already running:
         # starting another would mean two schedulers and two bots.

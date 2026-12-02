@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import threading
 import time
 from pathlib import Path
 
@@ -404,16 +405,32 @@ def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -
     store = TaskStore(settings)
     task = store.propose("Whole path task", "do the whole path")
     sent: list = []
+    sent_event = threading.Event()
+    baseline_done = threading.Event()
+
+    from atlas.notifier import DesktopNotifier
+
+    real_tick = DesktopNotifier.tick
+
+    def tick(notifier) -> int:
+        result = real_tick(notifier)
+        baseline_done.set()  # the first tick sets the notifier's baseline
+        return result
+
+    monkeypatch.setattr(DesktopNotifier, "tick", tick)
 
     def web_fn(s) -> None:
-        time.sleep(0.3)  # let the notifier's first tick set its baseline
+        assert baseline_done.wait(5)  # hang watchdog only, never a speed check
         store.update(task.id, state="done", ended=time.time())
-        deadline = time.monotonic() + 5
-        while not sent and time.monotonic() < deadline:
-            time.sleep(0.02)
+        assert sent_event.wait(5)
         raise KeyboardInterrupt  # the user stops the cockpit: a clean exit
 
-    assert run_service(settings, web_fn=web_fn, notify_fn=lambda t, b: sent.append((t, b)) or True,
+    def notify(title: str, body: str) -> bool:
+        sent.append((title, body))
+        sent_event.set()
+        return True
+
+    assert run_service(settings, web_fn=web_fn, notify_fn=notify,
                        notifier_interval=0.05) == 0
     assert len(sent) == 1
     assert "Whole path task" in sent[0][1]

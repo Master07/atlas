@@ -227,6 +227,15 @@ def test_windows_status_and_uninstall(tmp_path) -> None:
     assert deletes and "/F" in deletes[0]
 
 
+def test_windows_install_has_no_posix_root_refusal(tmp_path) -> None:
+    # Root is a POSIX idea: the simulated refusal follows the platform being
+    # installed for, not the OS the tests happen to run on.
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", euid=0, username="alex")
+    assert _xml_path(settings).exists()
+
+
 # --- no secrets on either platform (rule 3) ----------------------------------------
 
 
