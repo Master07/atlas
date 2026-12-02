@@ -130,7 +130,8 @@ def test_fs_write_keeps_permissions_and_writes_through_symlinks(tmp_path):
     script.write_text("old")
     os.chmod(script, 0o750)
     fs_write(str(script), "new", True)
-    assert script.read_text() == "new" and stat.S_IMODE(script.stat().st_mode) == 0o750
+    assert script.read_text() == "new"
+    assert os.name == "nt" or stat.S_IMODE(script.stat().st_mode) == 0o750
     link = tmp_path / "link.sh"
     link.symlink_to(script)
     fs_write(str(link), "through", True)

@@ -138,7 +138,7 @@ def test_windows_branch_retries_until_locked(tmp_path: Path, monkeypatch) -> Non
         pass
     modes = [mode for _, mode, _ in fake.calls]
     assert modes == [_FakeMsvcrt.LK_LOCK] * 3 + [_FakeMsvcrt.LK_UNLCK]
-    assert len(sleeps) == 2
+    assert sleeps.count(filelock._RETRY_SECONDS) == 2
 
 
 def test_windows_branch_unlocks_on_exception(tmp_path: Path, monkeypatch) -> None:

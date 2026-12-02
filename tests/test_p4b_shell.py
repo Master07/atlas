@@ -11,6 +11,16 @@ from pathlib import Path
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _real_process_numbers(monkeypatch):
+    """These tests follow processes by their number. On Linux the shell sandbox (bubblewrap) gives commands
+    their own numbering, so a number written by `echo $!` means nothing outside it; run them unsandboxed.
+    test_stop_ends_a_sandboxed_command_for_good covers the sandbox."""
+    if sys.platform.startswith("linux"):
+        from atlas.tools import shell_sandbox
+        monkeypatch.setattr(shell_sandbox, "sandboxed", lambda argv, settings: (argv, "off: test follows pids"))
+
+
 import atlas.tools.shell as shell
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups and signals are POSIX here; Windows uses taskkill")
@@ -149,7 +159,8 @@ def test_stdout_and_stderr_lines_reach_the_stream_labelled() -> None:
 
     seen: list[tuple[str, str]] = []
     with call_stream(CallStream(on_line=lambda s, line: seen.append((s, line)))):
-        out = shell.shell_run("echo out1; echo err1 1>&2; echo out2")
+        out = shell.shell_run("Write-Output out1; [Console]::Error.WriteLine('err1'); Write-Output out2"
+                              if os.name == "nt" else "echo out1; echo err1 1>&2; echo out2")
     assert ("stdout", "out1") in seen and ("stdout", "out2") in seen
     assert ("stderr", "err1") in seen
     assert [line for s, line in seen if s == "stdout"] == ["out1", "out2"]
@@ -168,7 +179,8 @@ def test_concurrent_calls_each_see_only_their_own_lines() -> None:
         stream = CallStream(on_line=lambda s, line: seen[name].append(line))
         barrier.wait()
         with call_stream(stream):
-            shell.shell_run(f"for i in 1 2 3 4 5; do echo {name}$i; sleep 0.05; done")
+            shell.shell_run(f'foreach ($i in 1..5) {{ Write-Output "{name}$i"; Start-Sleep -Milliseconds 50 }}'
+                            if os.name == "nt" else f"for i in 1 2 3 4 5; do echo {name}$i; sleep 0.05; done")
 
     threads = [threading.Thread(target=work, args=(n,)) for n in "ab"]
     for t in threads:
@@ -211,6 +223,7 @@ def test_a_bad_listener_does_not_break_the_command() -> None:
 def test_python_output_is_unbuffered_unless_the_user_chose_otherwise(monkeypatch) -> None:
     py = sys.executable.replace("\\", "/")
     command = f"\"{py}\" -c \"import os; print(os.environ.get('PYTHONUNBUFFERED'))\""
+    command = ("& " if os.name == "nt" else "") + command
     monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
     assert shell.shell_run(command).endswith("\n1")
     monkeypatch.setenv("PYTHONUNBUFFERED", "0")
@@ -224,6 +237,7 @@ def test_python_lines_arrive_while_the_command_runs() -> None:
     arrivals: list[float] = []
     py = sys.executable.replace("\\", "/")
     command = f"\"{py}\" -c \"import time; print('a'); time.sleep(2); print('b')\""
+    command = ("& " if os.name == "nt" else "") + command
     started = time.monotonic()
     with call_stream(CallStream(on_line=lambda s, line: arrivals.append(time.monotonic() - started))):
         out = shell.shell_run(command, timeout=60)
@@ -275,3 +289,15 @@ def test_a_hangup_acts_like_ctrl_c_unless_atlas_was_told_to_ignore_it(monkeypatc
         assert sig.getsignal(sig.SIGHUP) is sig.SIG_IGN
     finally:
         sig.signal(sig.SIGHUP, previous)
+
+
+@posix_only
+def test_stop_ends_a_sandboxed_command_for_good(tmp_path: Path, monkeypatch) -> None:
+    """With the shell sandbox as configured (bubblewrap on Linux, sandbox-exec on macOS): a background child
+    that would write a file two seconds later must never get to, once the call times out."""
+    monkeypatch.undo()  # this one keeps the real sandbox
+    late = tmp_path / "late.txt"
+    out = shell.shell_run(f"(sleep 2; touch '{late}') & echo started; sleep 30", cwd=str(tmp_path), timeout=1)
+    assert "started" in out or out.startswith("ERROR")
+    time.sleep(3)
+    assert not late.exists(), "a background child outlived the timeout"

@@ -393,6 +393,31 @@ def test_native_sandbox_command_shapes(settings, monkeypatch):
     assert adapter.sandbox_command(['python'], settings.workspace)[1] == 'unavailable'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='checks POSIX paths in the Linux bubblewrap command')
+def test_linux_sandbox_binds_back_python_and_host_kept_in_a_home(settings, monkeypatch):
+    # GitHub's Linux runners: uv puts Python under /home/runner and the code is checked out there too.
+    # /home is hidden inside the sandbox, so exactly those two come back, read-only, after the masking.
+    from atlas.skills import runner_sandbox as adapter
+    monkeypatch.setattr(adapter.sys, 'platform', 'linux')
+    monkeypatch.setattr(adapter.shutil, 'which', lambda name: '/usr/bin/bwrap')
+    monkeypatch.setattr(adapter.Path, 'exists', lambda self: str(self) == '/home')
+    monkeypatch.setattr(adapter.Path, 'resolve', lambda self, strict=False: self)
+    monkeypatch.setattr(adapter.os.path, 'realpath', lambda p: str(p))
+    python_home = '/home/runner/.local/share/uv/python/cpython-3.12'
+    monkeypatch.setattr(adapter.sys, 'base_prefix', python_home)
+    host = '/home/runner/work/atlas/atlas/src/atlas/skills/toolhost.py'
+    command, status, _ = adapter.sandbox_command([python_home + '/bin/python3.12', '-I', '-S', host], '/tmp/task')
+    assert status == 'on'
+    pairs = [tuple(command[i:i + 3]) for i in range(len(command) - 2)]
+    assert ('--ro-bind', python_home, python_home) in pairs
+    assert ('--ro-bind', host, host) in pairs
+    masked = command.index('/home', command.index('--tmpfs', command.index('/tmp')))
+    assert command.index(python_home) > masked and command.index(host) > masked
+    # Nothing else from the home comes back: not the home itself, the checkout or the workspace.
+    binds = {command[i + 1] for i, a in enumerate(command) if a == '--ro-bind'}
+    assert binds == {'/', python_home, host}
+
+
 def test_resource_limits(settings, monkeypatch):
     if os.name == 'nt':
         # Windows has no POSIX resource module: inspect the assigned kernel Job.

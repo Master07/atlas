@@ -7,8 +7,19 @@ import threading
 import time
 from pathlib import Path
 
+import sys
 import pytest
 from fastapi.testclient import TestClient
+
+@pytest.fixture(autouse=True)
+def _real_process_numbers(monkeypatch):
+    """These tests follow processes by their number. On Linux the shell sandbox (bubblewrap) gives commands
+    their own numbering, so a number written by `echo $!` means nothing outside it; run them unsandboxed.
+    test_stop_ends_a_sandboxed_command_for_good covers the sandbox."""
+    if sys.platform.startswith("linux"):
+        from atlas.tools import shell_sandbox
+        monkeypatch.setattr(shell_sandbox, "sandboxed", lambda argv, settings: (argv, "off: test follows pids"))
+
 
 from atlas.config import Settings
 from atlas.interfaces.web import build_app

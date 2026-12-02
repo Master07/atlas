@@ -10,8 +10,12 @@ def sandbox_command(command, cwd):
     if sys.platform == 'darwin':
         executable = Path(command[0]).resolve()
         host = Path(command[-1]).resolve()
+        # System libraries only. Since macOS 13 the shared library cache can sit in the OS cryptex
+        # (/System/Volumes/Preboot/Cryptexes/OS, also seen as /System/Cryptexes/OS); without it Python
+        # can be killed at startup (SIGTRAP), as on GitHub's macOS runners.
         reads = {str(Path(sys.base_prefix).resolve()), str(Path(sys.prefix).resolve()), '/System/Library', '/usr/lib',
-                 '/Library/Apple/System/Library', '/private/var/db/dyld', str(executable.parent)}
+                 '/Library/Apple/System/Library', '/private/var/db/dyld', str(executable.parent),
+                 '/System/Volumes/Preboot/Cryptexes/OS', '/System/Cryptexes/OS'}
         real_cwd = Path(os.path.realpath(cwd))
         # Python resolves its own location at startup, which reads each parent
         # folder of the interpreter, the venv and its cwd. Allow those folders
@@ -41,17 +45,25 @@ def sandbox_command(command, cwd):
             # private to the PID namespace; /dev supplies only standard devices.
             args = [binary, '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/',
                     '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+            masked = ['/tmp']
             for home in ('/home', '/root'):
                 if Path(home).exists():
                     args += ['--tmpfs', home]
-            # Recreate the actual cwd after /tmp masking (without a host bind).
-            # Python and the fixed host may themselves live below /tmp. Bind
-            # only these runtime inputs back after masking, never the workspace.
+                    masked.append(home)
+            # Recreate the actual cwd after masking (without a host bind).
+            # Python and the fixed host may themselves live below a masked
+            # folder: uv installs Python under the user's home, and CI checks
+            # the code out there too. Bind only these runtime inputs back,
+            # read-only, never the workspace or anything else in a home.
+            roots = set(masked) | {os.path.realpath(m) for m in masked}
             runtime = str(Path(command[0]).resolve())
             host = str(Path(command[-1]).resolve())
-            for source in {str(Path(sys.base_prefix).resolve()), runtime, host}:
-                if source.startswith('/tmp/'):
+            bound = []
+            for source in sorted({str(Path(sys.base_prefix).resolve()), runtime, host}, key=len):
+                hidden = any(source.startswith(root + '/') for root in roots)
+                if hidden and not any(source.startswith(b + '/') for b in bound):
                     args += ['--ro-bind', source, source]
+                    bound.append(source)
             args += ['--dir', str(cwd), '--chdir', str(cwd), '--', runtime, *command[1:-1], host]
             return args, 'on', 'Linux bubblewrap private namespaces and read-only system'
         return command, 'unavailable', 'bubblewrap is not installed; interpreter boundary and resource limits only'

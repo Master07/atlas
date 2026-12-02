@@ -86,7 +86,7 @@ def test_a_running_task_conversation_cant_be_chatted_into_or_deleted_and_stop_wo
     app, c = cockpit
     t = c.post("/api/tasks", json={"title": "Slow", "goal": "be slow"}).json()
     c.post(f"/api/tasks/{t['id']}/start")
-    assert until(lambda: state(c, t["id"])["state"] == "running")
+    assert until(lambda: state(c, t["id"])["state"] == "running" and state(c, t["id"])["session_id"])
     sid = state(c, t["id"])["session_id"]
     assert c.post(f"/api/sessions/{sid}/run", json={"text": "hi"}).status_code == 409
     assert c.delete(f"/api/sessions/{sid}").status_code == 409

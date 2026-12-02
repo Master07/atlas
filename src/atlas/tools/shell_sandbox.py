@@ -175,6 +175,7 @@ def refuses_without_sandbox(settings, label: str) -> bool:
 def failed_to_start(returncode: int, stderr: str) -> bool:
     """The sandbox itself failed (the command never ran): macOS's sandbox-exec, or bubblewrap on Linux."""
     text = stderr.lstrip().lower()
-    if "execvp()" in text:  # the sandbox started; the program wasn't found
+    # The sandbox started; the program wasn't found (macOS: "execvp() of ...", bubblewrap: "bwrap: execvp ...").
+    if "execvp()" in text or (text.startswith("bwrap: execvp") and "no such file" in text):
         return False
     return (returncode == SANDBOX_FAILED and "sandbox" in text) or (returncode == 1 and text.startswith("bwrap:"))
