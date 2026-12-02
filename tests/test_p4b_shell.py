@@ -256,8 +256,13 @@ def test_commands_still_running_are_stopped_when_atlas_exits(tmp_path: Path) -> 
 
     pidfile = tmp_path / "bg.pid"
     script = (
-        "import threading, time, pathlib\n"
+        "import sys, threading, time, pathlib\n"
         "import atlas.tools.shell as shell\n"
+        # The child is a fresh Python, so the unsandboxed patch above doesn't reach it; on Linux the
+        # sandbox would give `$!` a number only meaningful inside it (3 on GitHub's runners).
+        "if sys.platform.startswith('linux'):\n"
+        "    from atlas.tools import shell_sandbox\n"
+        "    shell_sandbox.sandboxed = lambda argv, settings: (argv, 'off: test follows pids')\n"
         f"pidfile = pathlib.Path({str(pidfile)!r})\n"
         "threading.Thread(target=shell.shell_run, args=(f\"sleep 77 & echo $! > '{pidfile}'; sleep 77\",),\n"
         "                 kwargs={'timeout': 120}, daemon=True).start()\n"

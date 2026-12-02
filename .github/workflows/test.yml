@@ -33,13 +33,17 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies
         run: uv sync
+      - name: macOS sandbox probe (diagnostic)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: uv run python scripts/ci_macos_sandbox_probe.py
       # Playwright browser tests need a browser install; skip them in CI.
       - name: Run tests
         run: uv run pytest -q -m "not browser"
       # A macOS sandbox that blocks something kills the tool silently; the system log names what it blocked.
       - name: macOS sandbox denials (only when tests failed)
         if: failure() && runner.os == 'macOS'
-        run: log show --last 20m --style compact --predicate 'sender == "Sandbox"' | grep -i deny | grep -iE 'python|sandbox-exec' | sed -E 's/^[^]]*\] //' | sort | uniq -c | sort -rn | head -60
+        run: sudo log show --last 20m --style compact --predicate 'sender == "Sandbox"' | grep -i deny | grep -iE 'python|sandbox-exec' | sed -E 's/^[^]]*\] //' | sort | uniq -c | sort -rn | head -60
 
   e2e:
     if: inputs.systems == 'all' || inputs.systems == 'linux'
