@@ -149,6 +149,76 @@ def test_hand_started_commands_refuse_while_the_service_runs(tmp_path, monkeypat
     assert started == []  # nothing started
 
 
+@pytest.mark.parametrize("command", ["web", "schedule", "telegram"])
+def test_hand_started_commands_hold_the_lock_for_their_whole_run(tmp_path, monkeypatch, command) -> None:
+    from typer.testing import CliRunner
+
+    from atlas.cli import app
+    from atlas.config import JobConfig, Settings
+    from atlas.service.common import service_lock_held
+
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state",
+                        jobs=[JobConfig(name="j", cron="0 8 * * *", instruction="do it")])
+    monkeypatch.setattr("atlas.cli.load_settings", lambda: settings)
+    held_during: list[bool] = []
+
+    def fake(*_a, **_k) -> None:
+        held_during.append(service_lock_held(settings))
+
+    monkeypatch.setattr("atlas.interfaces.web.run_web", fake)
+    monkeypatch.setattr("atlas.scheduler.run_scheduler", fake)
+    monkeypatch.setattr("atlas.interfaces.telegram.run_telegram", fake)
+    monkeypatch.setattr("atlas.interfaces.telegram.validate_telegram", lambda s: None)
+    result = CliRunner().invoke(app, [command])
+    assert result.exit_code == 0, result.output
+    assert held_during == [True]  # held for the whole run, not just checked
+    assert service_lock_held(settings) is False  # released when the command ends
+
+
+class _FakeManagerRunner:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv):
+        self.calls.append([str(a) for a in argv])
+        return 0, ""
+
+
+def test_install_refuses_while_another_atlas_holds_the_lock(tmp_path) -> None:
+    from atlas._filelock import try_exclusive_lock
+    from atlas.service.common import ServiceError, lock_path
+    from atlas.service.manage import install_service
+
+    settings = _settings(tmp_path)
+    runner = _FakeManagerRunner()
+    home = tmp_path / "home"
+    with try_exclusive_lock(lock_path(settings)):
+        with pytest.raises(ServiceError, match="already running"):
+            install_service(settings, runner=runner, home=home, platform_name="darwin",
+                            executable="/opt/atlas/.venv/bin/python", euid=1000, uid=501,
+                            which=lambda name: None)
+    assert runner.calls == []  # nothing was started
+    assert not (home / "Library" / "LaunchAgents").exists()
+
+
+def test_web_print_login_works_while_the_service_holds_the_lock(tmp_path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from atlas._filelock import try_exclusive_lock
+    from atlas.cli import app
+    from atlas.service.common import lock_path
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr("atlas.cli.load_settings", lambda: settings)
+    seen: dict = {}
+    monkeypatch.setattr("atlas.interfaces.web.run_web",
+                        lambda s, **kw: seen.update(kw))
+    with try_exclusive_lock(lock_path(settings)):
+        result = CliRunner().invoke(app, ["web", "--print-login"])
+    assert result.exit_code == 0, result.output
+    assert seen.get("print_login") is True  # it only prints the link; no server starts
+
+
 def test_python_m_atlas_is_the_service_entry(tmp_path) -> None:
     """The service files start Atlas as `-m atlas service run`, so that
     entry has to work (checked through a real child process)."""

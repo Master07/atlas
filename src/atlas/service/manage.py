@@ -20,6 +20,7 @@ from pathlib import Path
 from ..lifecycle import suspension
 from ..platform.base import effective_platform
 from .common import (
+    ALREADY_RUNNING,
     LABEL,
     MANIFEST_NAME,
     TASK_NAME,
@@ -33,6 +34,7 @@ from .common import (
     log_path,
     loopback_problem,
     manifest_path,
+    service_lock_held,
 )
 
 _PLIST_NAME = f"{LABEL}.plist"
@@ -283,6 +285,10 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     name = platform_name or effective_platform()
     executable = executable or sys.executable
     _check_allowed(settings, current_euid() if euid is None else euid)
+    if service_lock_held(settings):
+        # A hand-started Atlas (or the service itself) is already running:
+        # starting another would mean two schedulers and two bots.
+        raise ServiceError(ALREADY_RUNNING)
     Path(settings.state_dir).mkdir(parents=True, exist_ok=True)
     if name == "darwin":
         return _install_macos(settings, runner=run, home=home, executable=executable,
@@ -343,6 +349,8 @@ def service_status(settings, *, runner: Runner | None = None, home: Path | None 
         installed, running_text = _status_windows(settings, runner=run, home=home)
     else:
         installed, running_text = False, "not running"
+    if running_text == "not running" and service_lock_held(settings):
+        running_text = "running (started by hand, not by the service manager)"
     lines: list[str] = []
     if installed:
         since = _when(float(manifest["installed_at"])) if manifest and isinstance(
