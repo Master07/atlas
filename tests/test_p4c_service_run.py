@@ -1,0 +1,189 @@
+"""Phase 4c section 2: `atlas service run` (brief rules 2, 3, 9, 10).
+
+Everything is faked: no real cockpit server, scheduler, Telegram bot or
+service manager ever starts.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from atlas.config import Settings
+
+ALREADY_RUNNING = "Atlas is already running in the background"
+
+
+def _settings(tmp_path: Path, **kw) -> Settings:
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state", **kw)
+    return settings
+
+
+# --- loopback only (rule 2) ---------------------------------------------------
+
+
+def test_service_run_refuses_a_non_loopback_host(tmp_path, capsys) -> None:
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    settings.web.host = "0.0.0.0"
+    calls: list = []
+    code = run_service(settings, web_fn=lambda s: calls.append(s))
+    assert code == 1
+    assert calls == []  # nothing started
+    assert "web.host" in capsys.readouterr().out
+
+
+def test_service_run_allows_ipv6_loopback(tmp_path) -> None:
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    settings.web.host = "::1"
+    assert run_service(settings, web_fn=lambda s: None) == 0
+
+
+# --- one Atlas at a time (rule 9) ---------------------------------------------
+
+
+def test_service_run_holds_the_lock_while_it_runs(tmp_path) -> None:
+    from atlas.service.common import service_lock_held
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    seen: list[bool] = []
+
+    def web_fn(s) -> None:
+        seen.append(service_lock_held(s))
+
+    assert run_service(settings, web_fn=web_fn) == 0
+    assert seen == [True]
+    assert service_lock_held(settings) is False
+
+
+def test_service_run_refuses_when_the_lock_is_held(tmp_path, capsys) -> None:
+    from atlas._filelock import try_exclusive_lock
+    from atlas.service.common import lock_path
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    calls: list = []
+    with try_exclusive_lock(lock_path(settings)):
+        code = run_service(settings, web_fn=lambda s: calls.append(s))
+    assert code == 1
+    assert calls == []
+    assert ALREADY_RUNNING in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["web", "schedule", "telegram"])
+def test_hand_started_commands_refuse_while_the_service_runs(tmp_path, monkeypatch, command) -> None:
+    from typer.testing import CliRunner
+
+    from atlas._filelock import try_exclusive_lock
+    from atlas.cli import app
+    from atlas.service.common import lock_path
+
+    started: list = []
+    monkeypatch.setattr("atlas.interfaces.web.run_web", lambda *a, **k: started.append("web"))
+    monkeypatch.setattr("atlas.scheduler.run_scheduler", lambda *a, **k: started.append("schedule"))
+    monkeypatch.setattr("atlas.interfaces.telegram.run_telegram", lambda *a, **k: started.append("telegram"))
+
+    from atlas.config import load_settings
+
+    settings = load_settings()
+    with try_exclusive_lock(lock_path(settings)):
+        result = CliRunner().invoke(app, [command])
+    assert result.exit_code != 0
+    assert ALREADY_RUNNING in result.output
+    assert "atlas service status" in result.output
+    assert started == []  # nothing started
+
+
+# --- no token in what the service logs (rule 3) -------------------------------
+
+
+def test_service_run_never_prints_the_login_token(tmp_path, monkeypatch, capsys) -> None:
+    import socket
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    from atlas.interfaces import web
+    from atlas.providers.errors import register_secret
+    from atlas.service.run import run_service
+
+    secret = "tok-FAKEFAKEFAKEFAKEFAKE1234"
+    register_secret(secret)
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", secret)
+    auth = SimpleNamespace(token=secret)
+    monkeypatch.setattr(web, "build_app",
+                        lambda settings: SimpleNamespace(state=SimpleNamespace(auth=auth)))
+
+    class Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def bind(self, _address):
+            pass
+
+        def getsockname(self):
+            return ("127.0.0.1", 8765)
+
+    class Server:
+        def __init__(self, _config):
+            pass
+
+        def run(self, sockets):
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *_a: Socket())
+    monkeypatch.setattr(uvicorn, "Server", Server)
+
+    settings = _settings(tmp_path)
+    assert run_service(settings) == 0
+    out = capsys.readouterr().out
+    assert secret not in out
+    assert "token=" not in out
+    assert "8765" in out  # the cockpit address, without the token
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes only")
+def test_service_log_file_is_owner_only(tmp_path) -> None:
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    assert run_service(settings, web_fn=lambda s: None) == 0
+    log = settings.state_dir / "service.log"
+    assert log.exists()
+    assert log.stat().st_mode & 0o777 == 0o600
+
+
+# --- a dead component stops the process (rule 10) -----------------------------
+
+
+def _blocking_web(_settings) -> None:
+    threading.Event().wait(10)
+
+
+@pytest.mark.parametrize("which", ["scheduler_fn", "telegram_fn"])
+def test_a_dead_component_stops_the_service(tmp_path, capsys, which) -> None:
+    from atlas.service.run import run_service
+
+    def dead(_settings, _stop) -> None:
+        raise RuntimeError("it broke")
+
+    settings = _settings(tmp_path)
+    kwargs = {"web_fn": _blocking_web, which: dead}
+    started = time.monotonic()
+    code = run_service(settings, **kwargs)
+    elapsed = time.monotonic() - started
+    assert code == 1
+    assert elapsed < 5  # within a few seconds, not at the web server's pace
+    out = capsys.readouterr().out
+    assert "stopped" in out
+    assert "it broke" not in out  # a plain-English line, never the error's own text

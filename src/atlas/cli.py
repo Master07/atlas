@@ -198,6 +198,8 @@ skills_app = typer.Typer(help="Teach, list and manage skills.")
 app.add_typer(skills_app, name="skills")
 jobs_app = typer.Typer(help="List scheduled jobs.")
 app.add_typer(jobs_app, name="jobs")
+service_app = typer.Typer(help="Run Atlas in the background, starting at login.")
+app.add_typer(service_app, name="service")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -951,10 +953,33 @@ def secrets_list() -> None:
     console.print(table)
 
 
+def _refuse_if_service_running(settings) -> None:
+    """One Atlas at a time (phase 4c): a hand-started long-running command
+    refuses while the background service holds the instance lock."""
+    from atlas.service.common import ALREADY_RUNNING, service_lock_held
+
+    if service_lock_held(settings):
+        console.print(f"[red]{ALREADY_RUNNING}[/red]")
+        raise typer.Exit(1)
+
+
+@service_app.command("run")
+def service_run() -> None:
+    """Run Atlas in the background: cockpit, scheduler, Telegram bot and
+    notifications in one process. The service manager starts this."""
+    from atlas.service.run import run_service
+
+    settings = load_settings()
+    code = run_service(settings)
+    if code:
+        raise typer.Exit(code)
+
+
 @app.command()
 def telegram() -> None:
     """Run the Telegram bot (needs Telegram config + a bot token)."""
     settings = load_settings()
+    _refuse_if_service_running(settings)
     from atlas.interfaces.telegram import run_telegram, validate_telegram
 
     problem = validate_telegram(settings)
@@ -1071,6 +1096,7 @@ def status() -> None:
 def schedule() -> None:
     """Run scheduled jobs and the heartbeat (blocks)."""
     settings = load_settings()
+    _refuse_if_service_running(settings)
     from atlas.scheduler import run_scheduler
 
     if not any(j.enabled for j in settings.jobs) and not settings.heartbeat.enabled:
@@ -1113,6 +1139,7 @@ def web(
 ) -> None:
     """Serve the local web cockpit (loopback by default)."""
     settings = load_settings()
+    _refuse_if_service_running(settings)
     if host:
         settings.web.host = host
     if port:

@@ -274,8 +274,7 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
                       cancelled=lambda: is_suspended(settings) or status(settings).count > started_count) == "allow"
 
 
-def build_scheduler(settings: Settings, agent: Agent | None = None):
-    from apscheduler.schedulers.blocking import BlockingScheduler
+def build_scheduler(settings: Settings, agent: Agent | None = None, *, background: bool = False):
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
 
@@ -283,7 +282,14 @@ def build_scheduler(settings: Settings, agent: Agent | None = None):
         agent = _job_agent(settings)
         agent.new_session()
     runner = AgentRunner(agent)
-    scheduler = BlockingScheduler()
+    if background:  # inside `atlas service run`: its own threads, same jobs
+        from apscheduler.schedulers.background import BackgroundScheduler
+
+        scheduler = BackgroundScheduler()
+    else:
+        from apscheduler.schedulers.blocking import BlockingScheduler
+
+        scheduler = BlockingScheduler()
 
     for spec in job_specs(settings):
         if spec.kind == "cron":
