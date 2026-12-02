@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Callable
 
 from ..providers.errors import redact_secrets
-from .common import ALREADY_RUNNING, ServiceError, hold_service_lock, log_path, loopback_problem
+from .common import (
+    ALREADY_RUNNING,
+    ServiceError,
+    current_euid,
+    hold_service_lock,
+    log_path,
+    loopback_problem,
+)
 
 _COMPONENT_NAMES = {
     "scheduler": "the scheduler",
@@ -127,13 +134,20 @@ def run_service(settings, *, web_fn: Callable | None = None,
                 scheduler_fn: Callable | None = None,
                 telegram_fn: Callable | None = None,
                 notify_fn: Callable | None = None,
-                notifier_interval: float = 3.0) -> int:
+                notifier_interval: float = 3.0,
+                euid: int | None = None) -> int:
     """Run the one background process. Returns the process exit code.
 
     The component functions are injectable so tests never start a real
     cockpit, scheduler or bot: ``web_fn(settings)`` blocks in the main
     thread; the others take ``(settings, stop)`` on their own threads.
     """
+    if os.name != "nt" and hasattr(os, "geteuid"):
+        effective_euid = current_euid() if euid is None else euid
+        if effective_euid == 0:
+            print("Don't run this as root (with sudo): Atlas runs at your login, "
+                  "as yourself, not as root.")
+            return 1
     problem = loopback_problem(settings)
     if problem is not None:
         print(redact_secrets(problem))

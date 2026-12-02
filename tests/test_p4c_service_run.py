@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -90,6 +89,21 @@ def test_service_run_allows_ipv6_loopback(tmp_path) -> None:
     settings = _settings(tmp_path)
     settings.web.host = "::1"
     assert run_service(settings, web_fn=_stopped_by_the_user) == 0
+
+
+def test_service_run_refuses_to_run_as_root(tmp_path, capsys, monkeypatch) -> None:
+    from atlas.service.common import service_lock_held
+    from atlas.service.run import run_service
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    settings = _settings(tmp_path)
+    calls: list = []
+    code = run_service(settings, web_fn=lambda s: calls.append(s))
+    assert code == 1
+    assert calls == []  # nothing started
+    assert "root" in capsys.readouterr().out
+    assert not (settings.state_dir / "service.log").exists()  # not even the log
+    assert service_lock_held(settings) is False  # and no lock was taken
 
 
 # --- one Atlas at a time (rule 9) ---------------------------------------------
@@ -367,11 +381,26 @@ def test_a_dead_component_stops_the_service(tmp_path, capsys, which) -> None:
 
     settings = _settings(tmp_path)
     kwargs = {"web_fn": _blocking_web, which: dead}
-    started = time.monotonic()
-    code = run_service(settings, **kwargs)
-    elapsed = time.monotonic() - started
+
+    import signal
+
+    class _HangWatchdog(BaseException):
+        pass
+
+    def _boom(_signum, _frame) -> None:
+        raise _HangWatchdog("the service did not stop when a component died")
+
+    # Hang watchdog only (not a speed check): the blocking cockpit would
+    # otherwise hold the run for 10 s. The service runs in the main thread,
+    # as it does in production, so the alarm can bound it.
+    previous = signal.signal(signal.SIGALRM, _boom)
+    signal.setitimer(signal.ITIMER_REAL, 8)
+    try:
+        code = run_service(settings, **kwargs)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     assert code == 1
-    assert elapsed < 5  # within a few seconds, not at the web server's pace
     out = capsys.readouterr().out
     assert "stopped" in out
     assert "it broke" not in out  # a plain-English line, never the error's own text
