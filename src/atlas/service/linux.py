@@ -8,6 +8,7 @@ systems live in `atlas.service.manage`.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .common import (
@@ -71,22 +72,85 @@ def build_unit(settings, *, executable: str) -> str:
     )
 
 
+def _validate_unit(tmp: str) -> None:
+    """The staged unit, checked before anything is stopped: readable
+    text holding the sections the manager needs."""
+    try:
+        text = Path(tmp).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ServiceError("The new file for starting Atlas at login didn't "
+                           "pass its check, so it wasn't installed.") from None
+    if "[Service]" not in text or "ExecStart=" not in text:
+        raise ServiceError("The new file for starting Atlas at login didn't "
+                           "pass its check, so it wasn't installed.")
+
+
+def _start_old_again(runner: Runner, target: Path, old: bytes | None) -> None:
+    """Put the old unit back (when there was one) and start it again.
+    Best effort: the refusal that follows says what was attempted."""
+    if old is not None:
+        try:
+            atomic_write(target, old)
+        except OSError:
+            pass
+    runner(["systemctl", "--user", "daemon-reload"])
+    if old is not None:
+        runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
+
+
 def install_linux(settings, *, runner: Runner, home: Path, executable: str,
                   now_fn=None) -> list[str]:
     """Write and enable the unit. See `install_service` for the promises
-    every system keeps; here the new unit is built before the old one is
-    stopped, so a refused unit leaves the old service running."""
+    every system keeps; here the new unit is written and checked at a
+    staged path before the old one is stopped, so a failed write leaves
+    the old service running, and a failed replace or start puts the old
+    file back and starts it again."""
     target = unit_path(home)
     data = build_unit(settings, executable=executable).encode("utf-8")
-    # Stop the old process first: `enable --now` alone would leave it running
+    old = target.read_bytes() if target.exists() else None
+    staged = target.with_name(target.name + ".staged")
+    try:
+        atomic_write(staged, data, check=_validate_unit)
+    except ServiceError:
+        raise
+    except OSError:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ServiceError(
+            "Atlas couldn't write the new file for starting at login, so "
+            "nothing was changed and the old service is still as it was."
+            if old is not None else
+            "Atlas couldn't write the file for starting at login, so "
+            "nothing was installed.") from None
+    # Stop the old process: `enable --now` alone would leave it running
     # with the old file, so a repeat install must replace it, not stack.
     runner(["systemctl", "--user", "disable", "--now", UNIT_NAME])
-    atomic_write(target, data)
+    try:
+        os.replace(staged, target)
+    except OSError:
+        runner(["systemctl", "--user", "daemon-reload"])
+        if old is not None:
+            runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
+        raise ServiceError(
+            "Atlas couldn't put the new file for starting at login in "
+            "place, so it started the old service again.") from None
     runner(["systemctl", "--user", "daemon-reload"])
     code, _out = runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
     if code != 0:
-        raise ServiceError("systemd couldn't start Atlas. The unit file was written; "
-                           "try `atlas service uninstall`, then install again.")
+        if old is not None:
+            _start_old_again(runner, target, old)
+            raise ServiceError(
+                "systemd couldn't start Atlas with the new file, so Atlas "
+                "put the old one back and started it again.")
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        runner(["systemctl", "--user", "daemon-reload"])
+        raise ServiceError("systemd couldn't start Atlas. "
+                           "Try `atlas service uninstall`, then install again.")
     write_manifest(settings, platform_name="linux", files=[target],
                    executable=executable, now_fn=now_fn)
     lines = [

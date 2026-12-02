@@ -9,6 +9,7 @@ the three public commands that choose between systems live in
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .common import (
@@ -79,29 +80,94 @@ def build_task_xml(settings, *, executable: str, username: str) -> str:
     )
 
 
+def _validate_task(tmp: str) -> None:
+    """The staged task file, checked before anything is stopped: it
+    must read as the task document it claims to be."""
+    import xml.etree.ElementTree as element_tree
+
+    try:
+        root = element_tree.parse(tmp).getroot()
+    except Exception:  # noqa: BLE001 - any unreadable file fails the check
+        raise ServiceError("The new file for starting Atlas at login didn't "
+                           "pass its check, so it wasn't installed.") from None
+    if not root.tag.endswith("Task"):
+        raise ServiceError("The new file for starting Atlas at login didn't "
+                           "pass its check, so it wasn't installed.")
+
+
+def _register_old_again(runner: Runner, target: Path, old: bytes) -> None:
+    """Put the old task file back, register it, and start it again.
+    Best effort: the refusal that follows says what was attempted."""
+    try:
+        atomic_write(target, old)
+    except OSError:
+        pass
+    runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
+    runner(["schtasks", "/Run", "/TN", TASK_NAME])
+
+
 def install_windows(settings, *, runner: Runner, home: Path, executable: str,
                     username: str | None, now_fn=None) -> list[str]:
     """Write and register the logon task. See `install_service` for the
-    promises every system keeps; here the new task file is built before
-    the old task is ended, so a refused file leaves it running. ``home``
-    is accepted for the shared shape and not used: the task file lives
-    in the state folder."""
+    promises every system keeps; here the new task file is written and
+    checked at a staged path before the old task is ended, so a failed
+    write leaves it running, and a failed replace or start puts the old
+    file back and starts it again. ``home`` is accepted for the shared
+    shape and not used: the task file lives in the state folder."""
     import getpass
 
     target = task_xml_path(settings)
     data = build_task_xml(
         settings, executable=executable,
         username=username or getpass.getuser()).encode("utf-8")
-    # End the old task first: /Create /F replaces the entry but a running
+    old = target.read_bytes() if target.exists() else None
+    staged = target.with_name(target.name + ".staged")
+    try:
+        atomic_write(staged, data, check=_validate_task)
+    except ServiceError:
+        raise
+    except OSError:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ServiceError(
+            "Atlas couldn't write the new file for starting at login, so "
+            "nothing was changed and the old task is still as it was."
+            if old is not None else
+            "Atlas couldn't write the file for starting at login, so "
+            "nothing was installed.") from None
+    # End the old task: /Create /F replaces the entry but a running
     # task would keep the old program, so a repeat install must restart it.
     runner(["schtasks", "/End", "/TN", TASK_NAME])
-    atomic_write(target, data)
+    try:
+        os.replace(staged, target)
+    except OSError:
+        if old is not None:
+            runner(["schtasks", "/Run", "/TN", TASK_NAME])
+        raise ServiceError(
+            "Atlas couldn't put the new file for starting at login in "
+            "place, so it started the old task again.") from None
     code, _out = runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
     if code != 0:
+        if old is not None:
+            _register_old_again(runner, target, old)
+            raise ServiceError(
+                "Windows couldn't set up Atlas with the new file, so Atlas "
+                "put the old one back and started it again.")
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise ServiceError("Windows couldn't set up Atlas to start at login. "
                            "Try `atlas service uninstall`, then install again.")
     code, _out = runner(["schtasks", "/Run", "/TN", TASK_NAME])
     if code != 0:
+        if old is not None:
+            _register_old_again(runner, target, old)
+            raise ServiceError(
+                "Windows couldn't start Atlas with the new file, so Atlas "
+                "put the old one back and started it again.")
         raise ServiceError("Windows set up Atlas to start at login but couldn't start it now. "
                            "Try `atlas service uninstall`, then install again.")
     write_manifest(settings, platform_name="win32", files=[target],

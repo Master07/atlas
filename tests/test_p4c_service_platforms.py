@@ -296,6 +296,159 @@ def test_windows_install_has_no_posix_root_refusal(tmp_path) -> None:
     assert _xml_path(settings).exists()
 
 
+def test_linux_a_failed_write_leaves_the_old_service_running(tmp_path, monkeypatch) -> None:
+    import atlas.service.linux as linux
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    before = _unit_path(home).read_bytes()
+    runner = FakeRunner()
+
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(linux, "atomic_write", boom)
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "linux")
+    assert runner.calls == []  # the old service was never stopped
+    assert _unit_path(home).read_bytes() == before
+
+
+def test_linux_a_failed_replace_puts_the_old_service_back(tmp_path, monkeypatch) -> None:
+    import os
+
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    before = _unit_path(home).read_bytes()
+    target = _unit_path(home)
+    real_replace = os.replace
+
+    def bad_replace(src, dst):
+        if Path(dst) == target:
+            raise OSError("replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", bad_replace)
+    runner = FakeRunner()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "linux")
+    assert _unit_path(home).read_bytes() == before
+    verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
+    assert verbs == ["disable", "daemon-reload", "enable"]  # old one started again
+
+
+def test_linux_a_failed_start_puts_the_old_file_back_and_starts_it(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    before = _unit_path(home).read_bytes()
+
+    class FailFirstEnable(FakeRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enables = 0
+
+        def __call__(self, argv):
+            argv = [str(a) for a in argv]
+            if argv[:3] == ["systemctl", "--user", "enable"]:
+                self.calls.append(argv)
+                self.enables += 1
+                return (1, "") if self.enables == 1 else (0, "")
+            return super().__call__(argv)
+
+    runner = FailFirstEnable()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "linux")
+    assert _unit_path(home).read_bytes() == before
+    verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
+    assert verbs == ["disable", "daemon-reload", "enable",
+                     "daemon-reload", "enable"]  # the second enable restarts the old one
+
+
+def test_windows_a_failed_write_leaves_the_old_task_running(tmp_path, monkeypatch) -> None:
+    import atlas.service.windows as windows
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    before = _xml_path(settings).read_bytes()
+    runner = FakeRunner()
+
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(windows, "atomic_write", boom)
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "win32", username="alex")
+    assert runner.calls == []  # the old task was never ended
+    assert _xml_path(settings).read_bytes() == before
+
+
+def test_windows_a_failed_replace_puts_the_old_task_back(tmp_path, monkeypatch) -> None:
+    import os
+
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    before = _xml_path(settings).read_bytes()
+    target = _xml_path(settings)
+    real_replace = os.replace
+
+    def bad_replace(src, dst):
+        if Path(dst) == target:
+            raise OSError("replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", bad_replace)
+    runner = FakeRunner()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "win32", username="alex")
+    assert _xml_path(settings).read_bytes() == before
+    verbs = [next(a for a in c if a.startswith("/")) for c in runner.calls
+             if c[0] == "schtasks"]
+    assert verbs == ["/End", "/Run"]  # old task started again, never re-created
+
+
+def test_windows_a_failed_start_puts_the_old_file_back_and_starts_it(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    before = _xml_path(settings).read_bytes()
+
+    class FailFirstRun(FakeRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.runs = 0
+
+        def __call__(self, argv):
+            argv = [str(a) for a in argv]
+            if argv[:2] == ["schtasks", "/Run"]:
+                self.calls.append(argv)
+                self.runs += 1
+                return (1, "") if self.runs == 1 else (0, "")
+            return super().__call__(argv)
+
+    runner = FailFirstRun()
+    with pytest.raises(ServiceError):
+        _install(settings, runner, home, "win32", username="alex")
+    assert _xml_path(settings).read_bytes() == before
+    verbs = [next(a for a in c if a.startswith("/")) for c in runner.calls
+             if c[0] == "schtasks"]
+    assert verbs == ["/End", "/Create", "/Run", "/Create", "/Run"]
+
+
 # --- review fixes: build before stopping, literal quoting -------------------
 # security guard: a refused file never stops the service that is running
 
