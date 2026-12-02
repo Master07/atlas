@@ -145,7 +145,8 @@ Last updated 2026-11-29.
 - **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
   it at that moment isn't held back.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
-- **No phone or Telegram control yet:** P5b and P5c.
+- **No cockpit on your phone yet:** P5b. Background tasks can be listed, suggested and stopped from
+  Telegram (P5c), but a task's requests still need your OK in the cockpit's **Waiting for you**.
 
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
