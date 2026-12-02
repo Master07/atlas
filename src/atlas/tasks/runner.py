@@ -85,11 +85,9 @@ class TaskRunner:
         if event is not None:  # its thread exists, even if it hasn't claimed the task yet
             self._reasons.setdefault(task_id, reason)
             event.set()
-        with self.store._lock:
-            task = self.store.get(task_id)
-            if task.state == "queued":
-                task = self.store.update(task_id, state="stopped", reason=reason, ended=time.time())
-                self._publish(task)
+        stopped = self.store.stop_queued(task_id, reason)
+        if stopped is not None:
+            self._publish(stopped)
         return self.store.get(task_id)
 
     def _note_denial(self, task_id: str) -> None:
@@ -106,13 +104,14 @@ class TaskRunner:
     def _stop_queued(self, before: float | None = None) -> None:
         """A suspension stops queued tasks too; the user resumes each one after resuming Atlas. With `before`, only
         tasks queued before then (a quick suspend-and-resume elsewhere doesn't stop tasks started since)."""
-        with self.store._lock:
-            for task in self.store.list():
-                queued_at = (task.extra or {}).get("queued_at", task.created)
-                if before is not None and queued_at >= before:
-                    continue
-                if task.state == "queued" and task.id not in self._threads:
-                    self._publish(self.store.update(task.id, state="stopped", reason=SUSPENDED, ended=time.time()))
+        for task in self.store.list():
+            queued_at = (task.extra or {}).get("queued_at", task.created)
+            if before is not None and queued_at >= before:
+                continue
+            if task.state == "queued" and task.id not in self._threads:
+                stopped = self.store.stop_queued(task.id, SUSPENDED)
+                if stopped is not None:
+                    self._publish(stopped)
 
     def running(self) -> set[str]:
         with self._slots:

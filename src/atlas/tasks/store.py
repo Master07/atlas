@@ -267,13 +267,44 @@ class TaskStore:
             return self._save(task)
 
     def claim(self, task_id: str) -> Task | None:
-        """The runner's start: queued → running in one step. None when it was stopped (or changed) meanwhile."""
+        """The runner's start: queued → running in one conditional step.
+        None when it was stopped (or changed) meanwhile, or when a stop
+        request is pending — exactly one of claim and a queued stop wins."""
         with self._lock:
             task = self.get(task_id)
             if task.state != "queued":
                 return None
             task.state = "running"
-            return self._save(task)
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE tasks SET data = ? WHERE id = ? "
+                    "AND json_extract(data, '$.state') = 'queued' "
+                    "AND NOT EXISTS (SELECT 1 FROM task_stop_requests WHERE task_id = ?)",
+                    (json.dumps(task.public()), task_id, task_id),
+                )
+                if cur.rowcount == 0:
+                    return None
+            return task
+
+    def stop_queued(self, task_id: str, reason: str = "Stopped from Telegram") -> Task | None:
+        """Queued → stopped in one conditional step. None when the task is
+        no longer queued (the claim won, or it already ended)."""
+        with self._lock:
+            task = self.get(task_id)
+            if task.state != "queued":
+                return None
+            task.state = "stopped"
+            task.reason = reason
+            task.ended = time.time()
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE tasks SET data = ? WHERE id = ? "
+                    "AND json_extract(data, '$.state') = 'queued'",
+                    (json.dumps(task.public()), task_id),
+                )
+                if cur.rowcount == 0:
+                    return None
+            return task
 
     def discard(self, task_id: str) -> Task:
         with self._lock:

@@ -323,8 +323,9 @@ def resolve_task(store, prefix) -> tuple[object | None, str | None]:
 
 
 def stop_from_telegram(store, prefix) -> str:
-    """`/stop <id>`: a queued task stops at once; a busy one is asked through
-    its own table, so the runner — not this process — ends it."""
+    """`/stop <id>`: always record a stop request in its own table; this
+    process never writes the task row, so its write cannot race the
+    runner's claim — the runner stops the task on its next pass."""
     task, problem = resolve_task(store, prefix)
     if problem is not None:
         return problem
@@ -334,11 +335,6 @@ def stop_from_telegram(store, prefix) -> str:
         return f"That task is already {_state_label(task.state)}."
     if task.state == "discarded":
         return "That task was already discarded."
-    if task.state == "queued":
-        store.clear_stop_request(task.id)
-        store.update(task.id, state="stopped", reason="Stopped from Telegram", ended=time.time())
-        return f"Stopped: {task.title}"
-    # running or waiting: the runner reads the request on its next pass.
     store.request_stop(task.id, "Stopped from Telegram")
     return f"Stopping: {task.title} — it will stop in a moment."
 

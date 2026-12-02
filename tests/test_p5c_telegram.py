@@ -321,9 +321,10 @@ def test_stop_a_queued_task_stops_it_at_once(store, settings):
     task = tg.propose_from_telegram(store, "do the thing")
     tg.start_from_telegram(store, settings, task.id)
     reply = tg.stop_from_telegram(store, task.id)
-    stopped = store.get(task.id)
-    assert stopped.state == "stopped" and stopped.reason == "Stopped from Telegram"
-    assert "Stopped" in reply
+    # Telegram only records the request; the runner stops it on its next pass.
+    assert store.get(task.id).state == "queued"
+    assert store.pending_stop_requests() == [task.id]
+    assert "Stopping" in reply
 
 
 @pytest.mark.parametrize("state", ["running", "waiting"])
@@ -340,7 +341,8 @@ def test_stop_accepts_a_unique_prefix_of_four(store, settings):
     task = tg.propose_from_telegram(store, "do the thing")
     tg.start_from_telegram(store, settings, task.id)
     tg.stop_from_telegram(store, task.id[:4])
-    assert store.get(task.id).state == "stopped"
+    assert store.pending_stop_requests() == [task.id]
+    assert store.get(task.id).state == "queued"
 
 
 def test_stop_ambiguous_and_unknown_prefixes_say_so(store):
