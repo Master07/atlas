@@ -198,7 +198,7 @@ def _request(message, permissions, settings, confirm, session_id, record, deadli
             if name.startswith('fs_'):
                 resolved = Path(url_args['path']).expanduser().resolve()
                 try:
-                    target = str(resolved.relative_to(settings.workspace.resolve()))
+                    target = resolved.relative_to(settings.workspace.resolve()).as_posix()
                     in_workspace = True
                 except ValueError:
                     target = str(resolved)

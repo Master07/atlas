@@ -149,7 +149,8 @@ def test_stdout_and_stderr_lines_reach_the_stream_labelled() -> None:
 
     seen: list[tuple[str, str]] = []
     with call_stream(CallStream(on_line=lambda s, line: seen.append((s, line)))):
-        out = shell.shell_run("echo out1; echo err1 1>&2; echo out2")
+        out = shell.shell_run("Write-Output out1; [Console]::Error.WriteLine('err1'); Write-Output out2"
+                              if os.name == "nt" else "echo out1; echo err1 1>&2; echo out2")
     assert ("stdout", "out1") in seen and ("stdout", "out2") in seen
     assert ("stderr", "err1") in seen
     assert [line for s, line in seen if s == "stdout"] == ["out1", "out2"]
@@ -168,7 +169,8 @@ def test_concurrent_calls_each_see_only_their_own_lines() -> None:
         stream = CallStream(on_line=lambda s, line: seen[name].append(line))
         barrier.wait()
         with call_stream(stream):
-            shell.shell_run(f"for i in 1 2 3 4 5; do echo {name}$i; sleep 0.05; done")
+            shell.shell_run(f'foreach ($i in 1..5) {{ Write-Output "{name}$i"; Start-Sleep -Milliseconds 50 }}'
+                            if os.name == "nt" else f"for i in 1 2 3 4 5; do echo {name}$i; sleep 0.05; done")
 
     threads = [threading.Thread(target=work, args=(n,)) for n in "ab"]
     for t in threads:
@@ -211,6 +213,7 @@ def test_a_bad_listener_does_not_break_the_command() -> None:
 def test_python_output_is_unbuffered_unless_the_user_chose_otherwise(monkeypatch) -> None:
     py = sys.executable.replace("\\", "/")
     command = f"\"{py}\" -c \"import os; print(os.environ.get('PYTHONUNBUFFERED'))\""
+    command = ("& " if os.name == "nt" else "") + command
     monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
     assert shell.shell_run(command).endswith("\n1")
     monkeypatch.setenv("PYTHONUNBUFFERED", "0")
@@ -224,6 +227,7 @@ def test_python_lines_arrive_while_the_command_runs() -> None:
     arrivals: list[float] = []
     py = sys.executable.replace("\\", "/")
     command = f"\"{py}\" -c \"import time; print('a'); time.sleep(2); print('b')\""
+    command = ("& " if os.name == "nt" else "") + command
     started = time.monotonic()
     with call_stream(CallStream(on_line=lambda s, line: arrivals.append(time.monotonic() - started))):
         out = shell.shell_run(command, timeout=60)

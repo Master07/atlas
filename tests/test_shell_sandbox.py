@@ -103,7 +103,8 @@ def test_the_lists_follow_the_mode(places):
     hidden, read_only = blocked_places(settings)
     assert os.path.realpath(state) in hidden
     assert os.path.realpath(home / ".ssh") not in hidden
-    assert any(p.endswith("/skills") for p in read_only) and any(p.endswith("MEMORY.md") for p in read_only)
+    posix = [p.replace("\\", "/") for p in read_only]
+    assert any(p.endswith("/skills") for p in posix) and any(p.endswith("MEMORY.md") for p in posix)
     strict = settings.model_copy(update={"policy": settings.policy.model_copy(update={"shell_sandbox": "strict"})})
     assert os.path.realpath(home / ".ssh") in blocked_places(strict)[0]
     off = settings.model_copy(update={"policy": settings.policy.model_copy(update={"shell_sandbox": "off"})})
@@ -237,7 +238,8 @@ def test_the_heartbeat_instructions_are_protected(places):
 def test_commands_never_get_atlas_own_input(places):
     settings, ws, state, home = places
     # With Atlas's input inherited, `cat` would read it (or wait on it until the timeout).
-    out = run(settings, "cat; echo done")
+    reads_input = "[Console]::In.ReadToEnd() | Out-Null; Write-Output done" if os.name == "nt" else "cat; echo done"
+    out = run(settings, reads_input)
     assert out.startswith("exit=0") and out.endswith("done")
 
 

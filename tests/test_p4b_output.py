@@ -166,7 +166,8 @@ def test_nothing_streams_after_tool_end(tmp_path: Path) -> None:
 def test_the_terminal_gets_each_line_at_once(tmp_path: Path) -> None:
     printed: list[tuple[str, str]] = []
     events: list = []
-    agent = make_agent(tmp_path, "echo out; echo err 1>&2", events,
+    command = "Write-Output out; [Console]::Error.WriteLine('err')" if os.name == "nt" else "echo out; echo err 1>&2"
+    agent = make_agent(tmp_path, command, events,
                        stream_output=lambda stream, line: printed.append((stream, line)))
     agent.run("go")
     assert ("stdout", "out") in printed and ("stderr", "err") in printed

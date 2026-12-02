@@ -40,7 +40,7 @@ def _sandbox_home(tmp_path: Path, monkeypatch) -> Path:
     disk_state = tmp_path / "disk-state"
     disk_state.mkdir(exist_ok=True)
     cfg = fake_config_dir / "config.toml"
-    cfg.write_text(f'workspace = "{disk_ws}"\nstate_dir = "{disk_state}"\n')
+    cfg.write_text(f"workspace = '{disk_ws}'\nstate_dir = '{disk_state}'\n")
     monkeypatch.setenv("ATLAS_CONFIG", str(cfg))
     return home
 
