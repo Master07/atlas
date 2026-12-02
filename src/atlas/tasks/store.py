@@ -175,6 +175,28 @@ class TaskStore:
                          (task.id, task.created, json.dumps(task.public())))
         return task
 
+    def _conditional_save(self, task: Task, expected_state: str, *, require_no_stop_request: bool = False) -> bool:
+        """Write ``task`` only if the stored row is still in ``expected_state``
+        (and, when asked, no stop request is pending). One conditional
+        UPDATE in SQLite, so exactly one writer wins across processes and a
+        stale snapshot never overwrites a row that has moved on. True when
+        the write took effect."""
+        with self._lock, self._connect() as conn:
+            if require_no_stop_request:
+                cur = conn.execute(
+                    "UPDATE tasks SET data = ? WHERE id = ? "
+                    "AND json_extract(data, '$.state') = ? "
+                    "AND NOT EXISTS (SELECT 1 FROM task_stop_requests WHERE task_id = ?)",
+                    (json.dumps(task.public()), task.id, expected_state, task.id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET data = ? WHERE id = ? "
+                    "AND json_extract(data, '$.state') = ?",
+                    (json.dumps(task.public()), task.id, expected_state),
+                )
+            return cur.rowcount != 0
+
     def get(self, task_id: str) -> Task:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT data FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -254,7 +276,8 @@ class TaskStore:
             return self._save(task)
 
     def start(self, task_id: str, *, folders: list[str] | None = None, limits: dict | None = None) -> Task:
-        """The user's Start: the folders and limits they settled on, then the queue."""
+        """The user's Start: the folders and limits they settled on, then the queue.
+        Proposed -> queued is one conditional write across processes."""
         with self._lock:
             task = self.get(task_id)
             if task.state != "proposed":
@@ -264,7 +287,10 @@ class TaskStore:
             own_folder(self.settings, task.id).mkdir(parents=True, exist_ok=True)
             task.state = "queued"
             task.extra = {**(task.extra or {}), "queued_at": time.time()}  # the queue runs in Start order
-            return self._save(task)
+            if not self._conditional_save(task, "proposed"):
+                current = self.get(task_id)
+                raise TaskError(f"this task is {current.state}, not waiting to be started")
+            return task
 
     def claim(self, task_id: str) -> Task | None:
         """The runner's start: queued → running in one conditional step.
@@ -275,15 +301,8 @@ class TaskStore:
             if task.state != "queued":
                 return None
             task.state = "running"
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "UPDATE tasks SET data = ? WHERE id = ? "
-                    "AND json_extract(data, '$.state') = 'queued' "
-                    "AND NOT EXISTS (SELECT 1 FROM task_stop_requests WHERE task_id = ?)",
-                    (json.dumps(task.public()), task_id, task_id),
-                )
-                if cur.rowcount == 0:
-                    return None
+            if not self._conditional_save(task, "queued", require_no_stop_request=True):
+                return None
             return task
 
     def stop_queued(self, task_id: str, reason: str = "Stopped from Telegram") -> Task | None:
@@ -296,14 +315,8 @@ class TaskStore:
             task.state = "stopped"
             task.reason = reason
             task.ended = time.time()
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "UPDATE tasks SET data = ? WHERE id = ? "
-                    "AND json_extract(data, '$.state') = 'queued'",
-                    (json.dumps(task.public()), task_id),
-                )
-                if cur.rowcount == 0:
-                    return None
+            if not self._conditional_save(task, "queued"):
+                return None
             return task
 
     def discard(self, task_id: str) -> Task:
@@ -312,7 +325,9 @@ class TaskStore:
             if task.state != "proposed":
                 raise TaskError("only a proposed task can be discarded; stop it instead")
             task.state = "discarded"
-            return self._save(task)
+            if not self._conditional_save(task, "proposed"):
+                raise TaskError("only a proposed task can be discarded; stop it instead")
+            return task
 
     def clear(self, task_id: str) -> Task:
         with self._lock:
@@ -333,7 +348,8 @@ class TaskStore:
         return changed
 
     def resume(self, task_id: str, limits: dict | None = None) -> Task:
-        """The user's Resume for a stopped task: back in the queue, same conversation, its limits or new ones."""
+        """The user's Resume for a stopped task: back in the queue, same conversation, its limits or new ones.
+        Stopped -> queued is one conditional write across processes."""
         with self._lock:
             task = self.get(task_id)
             if task.state != "stopped":
@@ -342,4 +358,7 @@ class TaskStore:
                 task.limits = check_limits(self.settings, limits)
             task.state, task.reason, task.ended = "queued", "", None
             task.extra = {**(task.extra or {}), "queued_at": time.time()}
-            return self._save(task)
+            if not self._conditional_save(task, "stopped"):
+                current = self.get(task_id)
+                raise TaskError(f"only a stopped task can be resumed (this one is {current.state})")
+            return task
