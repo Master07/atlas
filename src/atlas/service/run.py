@@ -182,6 +182,7 @@ def run_service(settings, *, web_fn: Callable | None = None,
                 telegram_fn: Callable | None = None,
                 notify_fn: Callable | None = None,
                 notifier_interval: float = 3.0,
+                notifier_now_fn: Callable | None = None,
                 euid: int | None = None) -> int:
     """Run the one background process. Returns the process exit code.
 
@@ -193,7 +194,9 @@ def run_service(settings, *, web_fn: Callable | None = None,
     it returns. The component functions are injectable so tests never start
     a real cockpit, scheduler or bot: ``web_fn(settings)`` blocks in the
     main thread; the others take ``(settings, stop)`` on their own threads.
-    The ``euid`` seam reports who would run it (``-1`` where the system has
+    ``notifier_now_fn`` is the notifier's clock, so a test drives its
+    ticks from one controlled moment instead of the wall clock. The
+    ``euid`` seam reports who would run it (``-1`` where the system has
     no such id, as on Windows, so no root refusal applies there).
     """
     # Root is a POSIX idea: the current id is -1 where there is none, and an
@@ -211,14 +214,15 @@ def run_service(settings, *, web_fn: Callable | None = None,
         with hold_service_lock(settings, role="service"):
             return _run_locked(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
                                telegram_fn=telegram_fn, notify_fn=notify_fn,
-                               notifier_interval=notifier_interval)
+                               notifier_interval=notifier_interval,
+                               notifier_now_fn=notifier_now_fn)
     except ServiceError:
         print(ALREADY_RUNNING)
         return 1
 
 
 def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
-                notifier_interval: float) -> int:
+                notifier_interval: float, notifier_now_fn=None) -> int:
     from ..providers.errors import (
         capture_log_state,
         install_log_redaction,
@@ -235,13 +239,14 @@ def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
     try:
         return _run_locked_body(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
                                 telegram_fn=telegram_fn, notify_fn=notify_fn,
-                                notifier_interval=notifier_interval)
+                                notifier_interval=notifier_interval,
+                                notifier_now_fn=notifier_now_fn)
     finally:
         restore_log_state(log_state)
 
 
 def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
-                     notifier_interval: float) -> int:
+                     notifier_interval: float, notifier_now_fn=None) -> int:
     try:
         from ..secrets import register_known_secrets
 
@@ -284,6 +289,7 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
             from ..tasks.store import TaskStore
 
             notifier = DesktopNotifier(settings, TaskStore(settings), notify_fn=notify_fn,
+                                       now_fn=notifier_now_fn,
                                        interval=notifier_interval)
             threads.append(_run_component("notifier",
                                           lambda s, st: notifier.run(st),

@@ -8,7 +8,6 @@ import json
 import os
 import plistlib
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -589,6 +588,13 @@ def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -
 
     store = TaskStore(settings)
     task = store.propose("Whole path task", "do the whole path")
+    # One controlled clock: the notifier inside the service and the task
+    # ending both read it, so no timestamp in this test is wall-clock.
+    clock_now = [1_700_000_000.0]
+
+    def clock() -> float:
+        return clock_now[0]
+
     sent: list = []
     sent_event = threading.Event()
     baseline_done = threading.Event()
@@ -606,7 +612,8 @@ def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -
 
     def web_fn(s) -> None:
         assert baseline_done.wait(5)  # hang watchdog only, never a speed check
-        store.update(task.id, state="done", ended=time.time())
+        clock_now[0] += 60.0  # the task ends after the notifier's baseline
+        store.update(task.id, state="done", ended=clock())
         assert sent_event.wait(5)
         raise KeyboardInterrupt  # the user stops the cockpit: a clean exit
 
@@ -616,7 +623,7 @@ def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -
         return True
 
     assert run_service(settings, web_fn=web_fn, notify_fn=notify,
-                       notifier_interval=0.05) == 0
+                       notifier_interval=0.05, notifier_now_fn=clock) == 0
     assert len(sent) == 1
     assert "Whole path task" in sent[0][1]
 

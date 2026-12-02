@@ -6,7 +6,6 @@ injected runner or an injected notify function.
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 import pytest
@@ -137,10 +136,27 @@ def test_notification_keeps_an_injection_title_as_plain_data() -> None:
 # --- the notifier: once per event, never for the past (rule 8) --------------
 
 
+class _Clock:
+    """One controlled clock for a test: the notifier and the task
+    endings it sees read the same moment, and the test moves it."""
+
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float = 60.0) -> float:
+        self.now += seconds
+        return self.now
+
+
 def _notifier(settings, sent: list, **kwargs):
     from atlas.notifier import DesktopNotifier
     from atlas.tasks.store import TaskStore
 
+    clock = kwargs.pop("clock", None) or _Clock()
+    kwargs.setdefault("now_fn", clock)
     store = TaskStore(settings)
     notifier = DesktopNotifier(
         settings, store, notify_fn=lambda t, b: sent.append((t, b)) or True, **kwargs
@@ -148,18 +164,19 @@ def _notifier(settings, sent: list, **kwargs):
     return notifier, store
 
 
-def _ended_task(store, title: str = "Tidy the downloads") -> str:
+def _ended_task(store, title: str = "Tidy the downloads", *, ended: float) -> str:
     task = store.propose(title, "tidy the downloads folder")
-    store.update(task.id, state="done", ended=time.time())
+    store.update(task.id, state="done", ended=ended)
     return task.id
 
 
 def test_task_finished_notifies_once_across_ticks_and_restart(tmp_path) -> None:
     settings = _settings(tmp_path)
     sent: list = []
-    notifier, store = _notifier(settings, sent)
+    clock = _Clock()
+    notifier, store = _notifier(settings, sent, clock=clock)
     notifier.tick()  # the notifier starts now; anything from before is past
-    _ended_task(store)
+    _ended_task(store, ended=clock.advance())
     assert notifier.tick() == 1
     assert notifier.tick() == 0
     assert len(sent) == 1
@@ -176,8 +193,10 @@ def test_task_finished_notifies_once_across_ticks_and_restart(tmp_path) -> None:
 def test_task_ended_before_the_notifier_started_is_not_notified(tmp_path) -> None:
     settings = _settings(tmp_path)
     sent: list = []
-    notifier, store = _notifier(settings, sent)
-    _ended_task(store)  # ended before the first tick
+    clock = _Clock()
+    notifier, store = _notifier(settings, sent, clock=clock)
+    _ended_task(store, ended=clock.now)  # ended before the first tick
+    clock.advance()  # the notifier starts after that ending
     assert notifier.tick() == 0
     assert sent == []
 
@@ -302,10 +321,11 @@ def test_an_event_is_recorded_before_the_notification_is_handed_off(tmp_path) ->
             raise SystemExit("the hand-off died")
         return True
 
+    clock = _Clock()
     notifier = DesktopNotifier(settings, store, notify_fn=dispatch,
-                               budget_status_fn=lambda s: {})
+                               budget_status_fn=lambda s: {}, now_fn=clock)
     notifier.tick()  # baseline
-    task_id = _ended_task(store)
+    task_id = _ended_task(store, ended=clock.advance())
     ended = store.get(task_id).ended
     dying[0] = True
     with pytest.raises(SystemExit):
@@ -319,14 +339,16 @@ def test_notifier_uses_the_injected_clock_for_the_budget_month(tmp_path) -> None
 
     settings = _settings(tmp_path)
     sent: list = []
-    moment = [datetime.datetime(2026, 1, 15, tzinfo=datetime.timezone.utc).timestamp()]
+    clock = _Clock(datetime.datetime(2026, 1, 15,
+                                     tzinfo=datetime.timezone.utc).timestamp())
     warn = {"warn": True, "budget_usd": 20.0, "spend_usd": 17.0,
             "complete": True, "reached": False}
     notifier, _store = _notifier(settings, sent, budget_status_fn=lambda s: warn,
-                                 now_fn=lambda: moment[0])
+                                 clock=clock)
     assert notifier.tick() == 1
     assert notifier.tick() == 0  # same month, with the injected clock
-    moment[0] = datetime.datetime(2026, 2, 15, tzinfo=datetime.timezone.utc).timestamp()
+    clock.now = datetime.datetime(2026, 2, 15,
+                                  tzinfo=datetime.timezone.utc).timestamp()
     assert notifier.tick() == 1  # a new month is a new warning
     assert len(sent) == 2
 
@@ -337,8 +359,9 @@ def test_notifications_off_means_no_notifications(tmp_path) -> None:
     settings = _settings(tmp_path)
     settings.notifications = NotificationsConfig(desktop=False)
     sent: list = []
-    notifier, store = _notifier(settings, sent)
+    clock = _Clock()
+    notifier, store = _notifier(settings, sent, clock=clock)
     notifier.tick()
-    _ended_task(store)
+    _ended_task(store, ended=clock.advance())
     assert notifier.tick() == 0
     assert sent == []
