@@ -492,6 +492,10 @@ def _run_tool(settings, skill, args, *, confirm, session_id, _status) -> str:
                     thread.join(timeout=.5)
             if stderr:
                 report_unexpected(RuntimeError(mask_everything(stderr.decode('utf-8', errors='replace'))), 'tool child stderr (last 16 KB)')
+            elif proc is not None and not ready.is_set() and proc.returncode not in (None, 0):
+                # A sandbox that kills the child at startup leaves no stderr; the exit code or signal is the clue.
+                report_unexpected(RuntimeError(f'tool child ended before it was ready: exit code {proc.returncode}'),
+                                  'tool runner (' + sandbox + ' sandbox)')
 
 
 def run_enabled_tool(settings, name, args, *, confirm, session_id):
