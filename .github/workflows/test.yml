@@ -1,16 +1,29 @@
 name: tests
 
+# Runs only when started by hand (Actions > tests > Run workflow, or
+# `gh workflow run tests -r <branch> -f systems=all`), once or twice when a piece of work is done,
+# never on every push: macOS minutes cost 10x and Windows 2x on a private repo. Before that,
+# scripts/local_ci.sh is the gate (macOS here, Linux in Docker laid out like GitHub's runners).
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "Which systems to test"
+        type: choice
+        default: all
+        options: [all, linux, macos, windows]
+
+# A newer run on the same branch cancels the older one.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: ${{ fromJSON(inputs.systems == 'linux' && '["ubuntu-latest"]' || inputs.systems == 'macos' && '["macos-latest"]' || inputs.systems == 'windows' && '["windows-latest"]' || '["macos-latest", "windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -26,9 +39,10 @@ jobs:
       # A macOS sandbox that blocks something kills the tool silently; the system log names what it blocked.
       - name: macOS sandbox denials (only when tests failed)
         if: failure() && runner.os == 'macOS'
-        run: log show --last 20m --style compact --predicate 'sender == "Sandbox"' | grep -i deny | sort | uniq -c | sort -rn | head -60
+        run: log show --last 20m --style compact --predicate 'sender == "Sandbox"' | grep -i deny | grep -iE 'python|sandbox-exec' | sed -E 's/^[^]]*\] //' | sort | uniq -c | sort -rn | head -60
 
   e2e:
+    if: inputs.systems == 'all' || inputs.systems == 'linux'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

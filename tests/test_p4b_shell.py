@@ -11,6 +11,16 @@ from pathlib import Path
 
 import pytest
 
+@pytest.fixture(autouse=True)
+def _real_process_numbers(monkeypatch):
+    """These tests follow processes by their number. On Linux the shell sandbox (bubblewrap) gives commands
+    their own numbering, so a number written by `echo $!` means nothing outside it; run them unsandboxed.
+    test_stop_ends_a_sandboxed_command_for_good covers the sandbox."""
+    if sys.platform.startswith("linux"):
+        from atlas.tools import shell_sandbox
+        monkeypatch.setattr(shell_sandbox, "sandboxed", lambda argv, settings: (argv, "off: test follows pids"))
+
+
 import atlas.tools.shell as shell
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups and signals are POSIX here; Windows uses taskkill")
@@ -279,3 +289,15 @@ def test_a_hangup_acts_like_ctrl_c_unless_atlas_was_told_to_ignore_it(monkeypatc
         assert sig.getsignal(sig.SIGHUP) is sig.SIG_IGN
     finally:
         sig.signal(sig.SIGHUP, previous)
+
+
+@posix_only
+def test_stop_ends_a_sandboxed_command_for_good(tmp_path: Path, monkeypatch) -> None:
+    """With the shell sandbox as configured (bubblewrap on Linux, sandbox-exec on macOS): a background child
+    that would write a file two seconds later must never get to, once the call times out."""
+    monkeypatch.undo()  # this one keeps the real sandbox
+    late = tmp_path / "late.txt"
+    out = shell.shell_run(f"(sleep 2; touch '{late}') & echo started; sleep 30", cwd=str(tmp_path), timeout=1)
+    assert "started" in out or out.startswith("ERROR")
+    time.sleep(3)
+    assert not late.exists(), "a background child outlived the timeout"

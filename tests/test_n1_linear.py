@@ -1,6 +1,11 @@
 """Every redaction matcher, including uncapped output, has a linear budget."""
 import gc
-from time import process_time
+import os
+from time import perf_counter, process_time
+
+# CPU time of this process (ignores other load), except on Windows, where that clock ticks only every
+# 1/64 s: too coarse for these sizes, so a step from one tick to three would read as "three times slower".
+clock = perf_counter if os.name == "nt" else process_time
 import pytest
 from atlas.providers import errors
 
@@ -33,10 +38,10 @@ def measure(function, text):
     gc.disable()
     try:
         for _ in range(7):
-            start = process_time()
+            start = clock()
             for _ in range(3):
                 function(text)
-            samples.append((process_time() - start) / 3)
+            samples.append((clock() - start) / 3)
     finally:
         if enabled:
             gc.enable()

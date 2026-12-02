@@ -68,8 +68,15 @@ linux_tests() {
   git ls-files -co --exclude-standard -z |
     while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done |
     COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --null -T - -cf - |
-    docker run --rm -i -e PYTHON_KEYRING_BACKEND ghcr.io/astral-sh/uv:python3.12-bookworm \
-      sh -ec 'mkdir /w && cd /w && tar -xf - && uv sync -q && uv run pytest -q -m "not browser"'
+    # Laid out like GitHub's Linux runners, with the sandboxes really on: bubblewrap installed, uv's Python
+    # and the code under /home/runner (the sandboxes hide /home; this is what caught the CI failures of
+    # Dec 2026). --privileged only so bubblewrap can make its namespaces inside Docker.
+    docker run --rm -i --privileged -e PYTHON_KEYRING_BACKEND \
+      -e UV_PYTHON_INSTALL_DIR=/home/runner/.local/share/uv/python ghcr.io/astral-sh/uv:python3.12-bookworm \
+      sh -ec 'apt-get update -qq >/dev/null && apt-get install -y -qq bubblewrap >/dev/null
+              mkdir -p /home/runner/work/atlas && cd /home/runner/work/atlas && tar -xf -
+              uv python install -q 3.12 && uv sync -q --python-preference only-managed
+              uv run pytest -q -m "not browser"'
 }
 
 if [ ! -d web/node_modules ]; then

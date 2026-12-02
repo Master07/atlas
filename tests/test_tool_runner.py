@@ -393,6 +393,7 @@ def test_native_sandbox_command_shapes(settings, monkeypatch):
     assert adapter.sandbox_command(['python'], settings.workspace)[1] == 'unavailable'
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='checks POSIX paths in the Linux bubblewrap command')
 def test_linux_sandbox_binds_back_python_and_host_kept_in_a_home(settings, monkeypatch):
     # GitHub's Linux runners: uv puts Python under /home/runner and the code is checked out there too.
     # /home is hidden inside the sandbox, so exactly those two come back, read-only, after the masking.

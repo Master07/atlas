@@ -1,9 +1,10 @@
 name: fieldtest
 
+# Started by hand only, until the self-hosted test machines are online: with none online, the nightly and
+# on-merge runs only sat queued for a day. Turn the schedule back on then:
+#   schedule:
+#     - cron: "30 20 * * *"   # nightly at 20:30 UTC (02:00 IST)
 on:
-  schedule:
-    # Nightly at 20:30 UTC (02:00 IST).
-    - cron: "30 20 * * *"
   workflow_dispatch:
     inputs:
       packs:
@@ -12,8 +13,6 @@ on:
       machines:
         description: "'all' or a single runner label"
         default: "all"
-  push:
-    branches: [main]
 
 jobs:
   # R6: compute the matrix from the dispatch input. `matrix.*` is not

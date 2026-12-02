@@ -34,6 +34,7 @@ def places(tmp_path: Path, monkeypatch):
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "id_ed25519").write_text("SSH-PRIVATE-KEY", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
     ws, state = tmp_path / "ws", tmp_path / "state"
     (ws / "skills" / "hue").mkdir(parents=True)
     (ws / "skills" / "hue" / "tool.py").write_text("def run(ctx): pass\n", encoding="utf-8")

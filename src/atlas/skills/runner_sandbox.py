@@ -10,8 +10,12 @@ def sandbox_command(command, cwd):
     if sys.platform == 'darwin':
         executable = Path(command[0]).resolve()
         host = Path(command[-1]).resolve()
+        # System libraries only. Since macOS 13 the shared library cache can sit in the OS cryptex
+        # (/System/Volumes/Preboot/Cryptexes/OS, also seen as /System/Cryptexes/OS); without it Python
+        # can be killed at startup (SIGTRAP), as on GitHub's macOS runners.
         reads = {str(Path(sys.base_prefix).resolve()), str(Path(sys.prefix).resolve()), '/System/Library', '/usr/lib',
-                 '/Library/Apple/System/Library', '/private/var/db/dyld', str(executable.parent)}
+                 '/Library/Apple/System/Library', '/private/var/db/dyld', str(executable.parent),
+                 '/System/Volumes/Preboot/Cryptexes/OS', '/System/Cryptexes/OS'}
         real_cwd = Path(os.path.realpath(cwd))
         # Python resolves its own location at startup, which reads each parent
         # folder of the interpreter, the venv and its cwd. Allow those folders

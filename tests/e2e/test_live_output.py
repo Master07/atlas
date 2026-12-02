@@ -36,24 +36,17 @@ def test_output_shows_before_the_command_finishes(page, cockpit, login):
 
 
 def test_stop_ends_the_command_and_the_run(page, cockpit, login):
-    cockpit.script(call('shell_run', command='sleep 60 & echo $! > bg.pid; echo started; sleep 60', timeout=120))
+    late = cockpit.workspace / 'late.txt'
+    cockpit.script(call('shell_run', command='(sleep 4; touch late.txt) & echo started; sleep 60', timeout=120))
     login(page)
     new_session(page, 'Run the long one')
     allow(page)
     pane = page.locator('.live-output')
     expect(pane.locator('.live-text')).to_contain_text('started', timeout=10_000)
-    pid = int((cockpit.workspace / 'bg.pid').read_text(encoding='utf-8').strip())
     pane.get_by_role('button', name='Stop', exact=True).click()
     expect(page.get_by_text('Stopped at your request.')).to_be_visible(timeout=15_000)
     expect(page.get_by_label('Stop this run')).to_have_count(0)
     expect(page.locator('.live-output')).to_have_count(0)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        os.kill(pid, 9)
-        pytest.fail('the background child outlived Stop')
+    # The background child would write late.txt four seconds in; after Stop it never gets to.
+    time.sleep(6)
+    assert not late.exists(), 'the background child outlived Stop'

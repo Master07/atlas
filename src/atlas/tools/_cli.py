@@ -33,7 +33,8 @@ def run_cli(argv: list[str], timeout: int = 30, max_output: int = DEFAULT_MAX_OU
         return f"ERROR '{argv[0]}' timed out after {timeout}s"
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
-    if "execvp()" in err and "No such file" in err:  # the sandbox started; the program isn't there
+    # The sandbox started; the program isn't there (macOS: "execvp() of ...", bubblewrap: "bwrap: execvp ...").
+    if ("execvp()" in err or err.startswith("bwrap: execvp")) and "No such file" in err:
         return f"ERROR '{argv[0]}' is not installed"
     if failed_to_start(proc.returncode, err):
         return "ERROR " + CANT_START
