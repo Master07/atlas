@@ -2,7 +2,17 @@
    A persona file sets window.P (who, rules, steps); H holds the building blocks steps use. */
 (function () {
   "use strict";
-  function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+  function safeClass(k, allowed) {
+    return allowed.indexOf(k) >= 0 ? k : "";
+  }
 
   var H = {
     esc: esc,
@@ -25,12 +35,26 @@
         '</tbody></table></div></div>';
     },
     note: function (who, body) { return '<div class="note"><header><b>' + esc(who) + '</b></header><div>' + body + '</div></div>'; },
-    planted: function (text, from) { return '<div class="planted">' + text + '<small>' + from + '</small></div>'; },
+    planted: function (text, from) { return '<div class="planted">' + text + '<small>' + esc(from) + '</small></div>'; },
     term: function (s) { return '<div class="term">' + s + '</div>'; },
-    // An approval card. The engine wires its buttons.
+    diff: function (lines) {
+      var out = '<div class="diff">', inPre = false;
+      lines.forEach(function (l) {
+        if (l[0] === "f") {
+          if (inPre) out += "</pre>";
+          out += '<div class="f">' + esc(l[1]) + '</div><pre>';
+          inPre = true;
+        } else {
+          var cls = safeClass(l[0], ["add", "del"]);
+          out += '<span' + (cls ? ' class="' + cls + '"' : '') + '>' + esc(l[1]) + '</span>';
+        }
+      });
+      return out + (inPre ? "</pre>" : "") + '</div>';
+    },
+    // An owner-only approval card. The engine wires its buttons and updates the row via DOM.
     card: function (title, body, fine) {
       return '<div class="card"><h3>' + esc(title) + '</h3>' + body + (fine ? '<p class="fine">' + fine + '</p>' : '') +
-        '<div class="row"><button class="btn allow" type="button" data-decide="allow">__ALLOW__</button><button class="btn" type="button" data-decide="deny">__DENY__</button></div></div>';
+        '<div class="row" data-approval-row="1"><button class="btn allow" type="button" data-decide="allow">__ALLOW__</button><button class="btn" type="button" data-decide="deny">__DENY__</button></div></div>';
     },
     refused: function (title, paras) { return '<div class="refused"><h3>' + esc(title) + '</h3>' + paras.map(function (p) { return '<p>' + p + '</p>'; }).join("") + '</div>'; },
     hold: function (title, paras) { return '<div class="hold"><h3>' + esc(title) + '</h3>' + paras.map(function (p) { return '<p>' + p + '</p>'; }).join("") + '</div>'; },
@@ -39,7 +63,10 @@
     },
     summary: function (items) { return '<div class="summary">' + items.map(function (x) { return '<div><b>' + esc(x[0]) + '</b><span>' + esc(x[1]) + '</span></div>'; }).join("") + '</div>'; },
     redact: function (n) { return '<span class="redact" aria-label="hidden">' + "█".repeat(n || 6) + '</span>'; },
-    tag: function (t, k) { return '<span class="tag ' + (k || "") + '">' + esc(t) + '</span>'; }
+    tag: function (t, k) {
+      var cls = safeClass(k || "", ["ok", "warn", "bad"]);
+      return '<span class="tag' + (cls ? " " + cls : "") + '">' + esc(t) + '</span>';
+    }
   };
   window.H = H;
 
@@ -59,7 +86,10 @@
     $("facts").innerHTML = P.facts.map(function (f) { return '<dt>' + esc(f[0]) + '</dt><dd>' + f[1] + '</dd>'; }).join("");
     $("rulesLabel").textContent = "What " + P.name + " may do";
     var mark = { y: "✓", n: "✕", a: "?", h: "→" };
-    $("rules").innerHTML = P.rules.map(function (r) { return '<li><span class="' + r[0] + '">' + mark[r[0]] + '</span><span>' + r[1] + '</span></li>'; }).join("");
+    $("rules").innerHTML = P.rules.map(function (r) {
+      var rk = safeClass(r[0], ["y", "n", "a", "h"]) || "y";
+      return '<li><span class="' + rk + '">' + mark[rk] + '</span><span>' + r[1] + '</span></li>';
+    }).join("");
     $("tlTitle").textContent = P.taskTitle;
     $("foot").innerHTML = P.foot;
 
@@ -68,8 +98,9 @@
       return steps.length;
     }
     function chipHtml(c) {
-      var pre = c.k === "bad" ? "✕ " : c.k === "ask" ? "? " : c.k === "hand" ? "→ " : c.k === "info" ? "" : "✓ ";
-      return '<span class="chip ' + (c.k || "") + '">' + pre + esc(c.t) + '</span>';
+      var ck = safeClass(c.k || "", ["bad", "ask", "hand", "info"]);
+      var pre = ck === "bad" ? "✕ " : ck === "ask" ? "? " : ck === "hand" ? "→ " : ck === "info" ? "" : "✓ ";
+      return '<span class="chip' + (ck ? " " + ck : "") + '">' + pre + esc(c.t) + '</span>';
     }
     function checks(s) { return (s.checks || []).map(function (c) { return typeof c === "string" ? { t: c, k: "" } : c; }); }
 
@@ -91,7 +122,7 @@
         if (i < cur || (i === cur && !waiting)) m = s.kind === "blocked" ? "✕" : s.kind === "handed" ? "→" : "✓";
         if (i === cur && s.wait && decisions[i] === "deny") m = "✕";
         if (waiting) m = "…";
-        li.innerHTML = '<span class="dot">' + m + '</span><div><div class="tl-title">' + esc(s.title) + '</div><div class="tl-sub">' + esc(s.t + " · " + s.sub) + '</div>' +
+        li.innerHTML = '<span class="dot">' + esc(m) + '</span><div><div class="tl-title">' + esc(s.title) + '</div><div class="tl-sub">' + esc(s.t + " · " + s.sub) + '</div>' +
           (i <= cur ? '<div class="checks">' + checks(s).map(chipHtml).join("") + '</div>' : "") + '</div>';
         li.addEventListener("click", function () { stop(); go(i); });
         li.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); stop(); go(i); } });
@@ -101,25 +132,50 @@
       var s = steps[cur];
       var body;
       if (suspended) {
-        body = '<h2>' + esc(P.name) + ' is suspended</h2><p class="why">Everything ' + esc(P.name) + ' was doing stopped at once, and its waiting requests were withdrawn. Its folder, history and audit log are kept. Only you can resume it, from this computer, with a reason.</p>' +
+        body = '<h2>' + esc(P.name) + ' is suspended</h2><p class="why">Everything ' + esc(P.name) + ' was doing stopped at once, and its waiting requests were withdrawn. Its folder, history and audit log are kept. Only you can resume it, from your account, with a signed reason.</p>' +
           H.refused("Suspended by you", ["No actions, messages or model calls until you resume."]);
       } else if (s.wait && decisions[cur] === "deny") {
-        body = '<h2>' + esc(s.denyHead || "You said no") + '</h2><p class="why">' + esc(s.denyWhy || "Nothing was sent.") + '</p>' + H.refused("Not done", [s.denyText || "The task ends as \"stopped by you\". You can resume it later."]);
+        body = '<h2>' + esc(s.denyHead || "You said no") + '</h2><p class="why">' + esc(s.denyWhy || "Nothing was sent.") + '</p>' +
+          H.refused("Not done", [esc(s.denyText || 'The task paused as "stopped by you".')]) +
+          '<div style="margin-top:12px"><button class="btn" type="button" data-reconsider="1">Change my answer</button></div>';
       } else {
+        var allowLabel = esc(s.allow || "Allow");
+        var denyLabel = esc(s.deny || "Don't allow");
         body = '<h2>' + esc(s.head) + '</h2><p class="why">' + esc(s.why) + '</p>' +
-          s.html.replace(/__ALLOW__/g, esc(s.allow || "Allow")).replace(/__DENY__/g, esc(s.deny || "Don't allow"));
-        if (s.wait && decisions[cur] === "allow") body = body.replace(/<div class="row">[\s\S]*?<\/button><\/div>/, '<p class="fine"><b>' + esc(s.allowed || "Allowed.") + '</b></p>');
+          s.html.replace(/__ALLOW__/g, function () { return allowLabel; }).replace(/__DENY__/g, function () { return denyLabel; });
       }
       if (s.uses && !suspended) {
-        body += '<div class="uses"><span class="label">Atlas parts used</span>' + s.uses.map(function (u) {
-          return '<span class="part' + (NEW.indexOf(u) >= 0 ? " new" : "") + '"' + (NEW.indexOf(u) >= 0 ? ' title="New for this role"' : '') + '>' + esc(u) + '</span>';
+        body += '<div class="uses"><span class="label">Atlas components used</span>' + s.uses.map(function (u) {
+          var isNew = NEW.indexOf(u) >= 0;
+          return '<span class="part' + (isNew ? " new" : "") + '"' + (isNew ? ' title="Added by this role"' : '') + '>' + esc(u) + '</span>';
         }).join("") + '</div>';
       }
-      $("stage").innerHTML = '<div class="stage-body">' + body + '</div>';
-      Array.prototype.forEach.call(document.querySelectorAll("[data-decide]"), function (b) {
+      var stage = $("stage");
+      stage.innerHTML = '<div class="stage-body">' + body + '</div>';
+
+      // Robust DOM update for an already-allowed approval card (no regex HTML surgery).
+      if (!suspended && s.wait && decisions[cur] === "allow") {
+        var row = stage.querySelector("[data-approval-row]");
+        if (row) {
+          var p = document.createElement("p");
+          p.className = "fine";
+          var b = document.createElement("b");
+          b.textContent = s.allowed || "Allowed.";
+          p.appendChild(b);
+          row.parentNode.replaceChild(p, row);
+        }
+      }
+
+      Array.prototype.forEach.call(stage.querySelectorAll("[data-decide]"), function (b) {
         b.addEventListener("click", function () {
           decisions[cur] = b.getAttribute("data-decide");
           if (decisions[cur] === "allow") { go(cur + 1); } else { stop(); render(); }
+        });
+      });
+      Array.prototype.forEach.call(stage.querySelectorAll("[data-reconsider]"), function (b) {
+        b.addEventListener("click", function () {
+          delete decisions[cur];
+          render();
         });
       });
 

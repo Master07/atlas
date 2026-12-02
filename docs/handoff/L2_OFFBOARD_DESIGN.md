@@ -121,9 +121,11 @@ set up. **Rule for L3:** a connector without a working revoke, revoke test and a
   audit logs;
 - a manifest of every file with its size and checksum;
 - no key: `.env` files and keychain items are left out. Every known key value, and anything shaped like a key
-  (Atlas's existing key-shape masking), is removed from exported text. The databases (conversations, tasks) are
-  exported as scrubbed text files, not copied, since a database file can keep deleted rows. (Older logs already
-  show keys as `[redacted]`; that's fine.)
+  (Atlas's existing key-shape masking), is removed from exported text. For HR and hiring roles, personal data
+  (names, contact details, employee or applicant identifiers) is also removed from exported logs and records (see
+  "Data-keeping for HR and hiring roles" below). The databases (conversations, tasks) are exported as scrubbed text
+  files, not copied, since a database file can keep deleted rows. (Older logs already show keys as `[redacted]`;
+  that's fine.)
 - no files from Atlas's browser; links are never followed (a link is recorded as a link), and a file with more
   than one hard link is listed rather than copied.
 
@@ -181,6 +183,18 @@ with L3's decision on signatures.
   managed even if Atlas is uninstalled.
 - **Retention:** each record has a delete-by date (1 year by default; your decision below). `atlas records purge`
   deletes expired records and logs each deletion in the purge ledger, which is kept.
+- **Data-keeping for HR and hiring roles:** roles that touch employee or job-applicant data (such as HR Operations
+  and Recruiting Coordinator) follow stricter rules set in the hire record before hiring:
+  - *No sensitive message storage:* sensitive HR topics and blocked direct messages are handled outside the model with
+    a fixed reply and zero message-body storage; only the fact and time of a hand-off enter the audit log.
+  - *Personal-data scrubbing on export:* offboarding exports strip employee and applicant names, contact details and
+    identifiers alongside keys, so exports hold work records and anonymised counts rather than raw personal data.
+  - *Clean database deletion:* any local SQLite database runs with secure overwrite on delete (`SECURE_DELETE`) and is
+    scrubbed to text rather than copied raw during export, then wiped in step 6 so deleted rows do not remain on disk.
+  - *Separate retention windows:* personal data about employees and applicants follows short statutory deletion limits
+    (for example, around 6 months for unsuccessful applicants under local employment law), while anonymised hiring
+    audit logs may be kept longer where hiring or workplace regulations require it. Both dates are recorded in the
+    hire record and enforced by `atlas records purge`.
 - **The audit log gets a hash chain** before L2c: each line carries the checksum of the one before, so a changed
   or missing line shows. Atlas's processes (cockpit, scheduler, bot, terminal) all write to it, so each write
   holds a file lock across reading the last checksum, appending and rotating. When the log rotates, the new file's

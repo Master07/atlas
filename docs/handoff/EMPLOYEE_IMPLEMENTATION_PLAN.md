@@ -324,13 +324,13 @@ each employee serves its own cockpit; it will be updated so the board goes throu
 6. **Probation:** how many real tasks, or how long, before the first widening, and how long each widening lasts.
 7. **The L2 decisions:** the workspace files, the owner's own model key, how long records are kept, and where the
    records folder lives.
-8. **The order after the pilot:** five more roles (Product Owner, Program Manager, HR Operations, Recruiting
-   Coordinator, Security Architect) and the parts all eight share are in `EMPLOYEE_KIT.md`. It proposes Juno → Sage
-   → Wren → Rhea → Iris → Kestrel → Hazel → Finch, so that the Product Owner builds the Jira connector and private
-   documents (E8's "second role" pieces) before the Workday role needs them.
-8. **The order after the pilot:** four more roles (Product Owner, Program Manager, HR Operations, Recruiting
-   Coordinator) and the parts all seven share are in `EMPLOYEE_KIT.md`, which proposes Juno → Sage → Wren → Rhea
-   → Iris → Hazel → Finch so that each role reuses what the one before built.
+8. **The order after the pilot:** five more roles (Product Owner, Program Manager, Security Architect, HR Operations,
+   Recruiting Coordinator) and the component catalogue all eight are built from are in `EMPLOYEE_KIT.md`. It
+   proposes Juno → Wren → Sage → Rhea → Kestrel → Iris → Hazel → Finch—keeping the Workday integrations role second
+   as the most valuable role, letting each later role reuse the small single-purpose components already built, placing
+   the Security Architect before the money role (to assist with first-pass checks, never replacing independent outside
+   review), and placing the Recruiting Coordinator last for legal and bias review. The final order is for the owner to
+   decide.
 
 ## Risks and limits
 - **Desktop control is the riskiest new ability** (it acts in other programs' windows), and on this Mac it isn't
