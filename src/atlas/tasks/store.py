@@ -159,6 +159,15 @@ class TaskStore:
                 "CREATE TABLE IF NOT EXISTS task_announced "
                 "(task_id TEXT PRIMARY KEY, announced_at REAL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS task_end_deliveries "
+                "(task_id TEXT, user_id INTEGER, delivered_at REAL, "
+                "PRIMARY KEY (task_id, user_id))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS task_announcer_meta "
+                "(key TEXT PRIMARY KEY, value TEXT)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -264,6 +273,45 @@ class TaskStore:
             conn.execute(
                 "INSERT OR REPLACE INTO task_announced (task_id, announced_at) VALUES (?, ?)",
                 (task_id, time.time()),
+            )
+
+    # --- end-message delivery, per task and per person ---------------------
+
+    def is_delivered(self, task_id: str, user_id: int) -> bool:
+        """Whether this ending has already been sent to this person."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT task_id FROM task_end_deliveries WHERE task_id = ? AND user_id = ?",
+                (task_id, int(user_id)),
+            ).fetchone()
+        return row is not None
+
+    def mark_delivered(self, task_id: str, user_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_end_deliveries (task_id, user_id, delivered_at) VALUES (?, ?, ?)",
+                (task_id, int(user_id), time.time()),
+            )
+
+    def delivered_users(self, task_id: str) -> set[int]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM task_end_deliveries WHERE task_id = ?", (task_id,)
+            ).fetchall()
+        return {int(r[0]) for r in rows}
+
+    def has_announcer_started(self) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM task_announcer_meta WHERE key = 'started'"
+            ).fetchone()
+        return row is not None
+
+    def mark_announcer_started(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_announcer_meta (key, value) VALUES ('started', ?)",
+                (str(time.time()),),
             )
 
     def update(self, task_id: str, **fields) -> Task:

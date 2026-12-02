@@ -368,23 +368,59 @@ class TaskEndAnnouncer:
         self.bot = bot
         self.interval = interval
         self._task: asyncio.Task | None = None
-        for task in store.list(include_cleared=True):
-            if task.state in ENDED_STATES and not task.cleared:
-                store.mark_announced(task.id)
+        # Only the first announcer marks tasks that had already ended when
+        # it starts as seen. A restarted announcer must not do the same,
+        # or a delivery still pending for one person would be lost.
+        try:
+            already_started = store.has_announcer_started()
+        except Exception:  # noqa: BLE001 - an older database without the table yet
+            already_started = False
+        if not already_started:
+            for task in store.list(include_cleared=True):
+                if task.state in ENDED_STATES and not task.cleared:
+                    store.mark_announced(task.id)
+                    for user_id in settings.telegram.allow_users:
+                        store.mark_delivered(task.id, user_id)
+            try:
+                store.mark_announcer_started()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def poll_once(self) -> int:
-        """Announce every newly ended task once. Returns how many tasks were announced."""
+        """Announce every newly ended task once per person. A failure for
+        one person is recorded nowhere, retried next time, and does not
+        repeat the message to the others or stop later tasks. Returns how
+        many tasks became fully announced in this pass."""
         announced = 0
         for task in sorted(self.store.list(include_cleared=True), key=lambda t: t.created):
             if task.state not in ENDED_STATES or task.cleared:
                 continue
-            if self.store.is_announced(task.id):
+            recipients = list(self.settings.telegram.allow_users)
+            try:
+                delivered = self.store.delivered_users(task.id)
+            except Exception:  # noqa: BLE001 - older database: fall back to the per-task flag
+                delivered = set(recipients) if self.store.is_announced(task.id) else set()
+            pending = [uid for uid in recipients if uid not in delivered]
+            if not pending:
+                continue
+            # Backwards compat: a task marked announced the old way (one row
+            # per task) with no per-person rows was announced to everyone.
+            if not delivered and self.store.is_announced(task.id):
                 continue
             text = end_message(task)
-            for user_id in self.settings.telegram.allow_users:
-                await _send(self.bot, text, chat_id=user_id)
-            self.store.mark_announced(task.id)
-            announced += 1
+            for user_id in pending:
+                try:
+                    await _send(self.bot, text, chat_id=user_id)
+                except Exception:  # noqa: BLE001 - one person must not stop the others
+                    continue
+                self.store.mark_delivered(task.id, user_id)
+            try:
+                now_delivered = self.store.delivered_users(task.id)
+            except Exception:  # noqa: BLE001
+                now_delivered = set()
+            if recipients and all(uid in now_delivered for uid in recipients):
+                self.store.mark_announced(task.id)
+                announced += 1
         return announced
 
     async def _run(self) -> None:
