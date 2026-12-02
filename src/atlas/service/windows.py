@@ -184,21 +184,19 @@ def install_windows(settings, *, runner: Runner, home: Path, executable: str,
 def status_windows(settings, *, runner: Runner) -> tuple[bool, str]:
     """Whether the task is installed, and whether it is running.
 
-    The state field is read whole and compared exactly: "Not Running"
-    contains "Running" but is not running. Never returns raw
+    The manager is asked for its structured list format and the
+    `Status` field of that list is read whole and compared exactly, so
+    tabular output is never guessed at. Never returns raw
     service-manager output.
     """
     installed = task_xml_path(settings).exists()
     if not installed:
         return False, "not running"
-    code, out = runner(["schtasks", "/Query", "/TN", TASK_NAME])
+    code, out = runner(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
     running = False
     if code == 0:
-        import re
-
         for line in out.splitlines():
-            match = re.search(r"(?i)\bstatus\b\s*[:=]\s*(.+)", line)
-            if match:
-                value = match.group(1).strip().split("  ")[0].strip().rstrip(",")
-                running = value.lower() == "running"
+            key, sep, value = line.partition(":")
+            if sep and key.strip().lower() == "status":
+                running = value.strip().lower() == "running"
     return True, "running" if running else "not running"

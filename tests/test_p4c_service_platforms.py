@@ -187,6 +187,20 @@ def test_windows_task_names_the_user_with_limited_rights(tmp_path) -> None:
     assert creates and "/XML" in creates[0] and "/F" in creates[0]
 
 
+_WINDOWS_LIST_RUNNING = (
+    "HostName: PC\n"
+    "TaskName: \\Atlas\n"
+    "Next Run Time: N/A\n"
+    "Status: Running\n"
+    "Logon Mode: Interactive only\n"
+    "Last Run Time: 03/12/2026 09:00:00\n"
+    "Last Result: 0\n"
+    "Task To Run: C:\\atlas\\python.exe -m atlas service run\n"
+    "Scheduled Task State: Enabled\n"
+)
+_WINDOWS_LIST_READY = _WINDOWS_LIST_RUNNING.replace("Status: Running", "Status: Ready")
+
+
 def test_windows_status_not_running_is_not_counted_as_running(tmp_path) -> None:
     from atlas.service.manage import service_status
 
@@ -194,9 +208,40 @@ def test_windows_status_not_running_is_not_counted_as_running(tmp_path) -> None:
     home = tmp_path / "home"
     runner = FakeRunner()
     _install(settings, runner, home, "win32", username="alex")
-    runner.when(("schtasks", "/Query"), 0, "TaskName: Atlas  Status: Not Running")
+    runner.when(("schtasks", "/Query"), 0, _WINDOWS_LIST_READY)
     text = service_status(settings, runner=runner, home=home, platform_name="win32", uid=501)
     assert "Background service: not running" in text
+
+
+def test_windows_status_asks_for_a_structured_list_and_reads_it_exactly(tmp_path) -> None:
+    from atlas.service.windows import status_windows
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    runner.calls.clear()
+    runner.when(("schtasks", "/Query"), 0, _WINDOWS_LIST_RUNNING)
+    installed, text = status_windows(settings, runner=runner)
+    assert (installed, text) == (True, "running")
+    assert runner.calls == [["schtasks", "/Query", "/TN", "Atlas", "/FO", "LIST", "/V"]]
+    runner2 = FakeRunner()
+    runner2.when(("schtasks", "/Query"), 0, _WINDOWS_LIST_READY)
+    assert status_windows(settings, runner=runner2) == (True, "not running")
+
+
+def test_windows_status_a_missing_task_is_not_running(tmp_path) -> None:
+    from atlas.service.windows import status_windows
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    runner.when(("schtasks", "/Query"), 1,
+                "ERROR: The system cannot find the file specified.")
+    assert status_windows(settings, runner=runner) == (True, "not running")
+    missing = _settings(tmp_path / "other")
+    assert status_windows(missing, runner=FakeRunner()) == (False, "not running")
 
 
 def test_windows_second_install_ends_the_old_task_before_creating(tmp_path) -> None:
@@ -217,7 +262,7 @@ def test_windows_status_and_uninstall(tmp_path) -> None:
     home = tmp_path / "home"
     runner = FakeRunner()
     _install(settings, runner, home, "win32", username="alex")
-    runner.when(("schtasks", "/Query"), 0, "TaskName: Atlas  Status: Running")
+    runner.when(("schtasks", "/Query"), 0, _WINDOWS_LIST_RUNNING)
     text = service_status(settings, runner=runner, home=home, platform_name="win32", uid=501)
     assert "installed" in text and "running" in text
     _uninstall(settings, runner, home, "win32")
