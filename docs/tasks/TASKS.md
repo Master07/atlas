@@ -50,6 +50,13 @@ cost: the task carries on, and its row says the estimate is incomplete. Local mo
   leave `atlas web` running. After a restart, tasks that were working show "Stopped by restart" and can be resumed; tasks you started that
   were still queued start by themselves.
 
+## From Telegram
+In your private chat with the bot, `/tasks` lists tasks, `/task <goal>` suggests one with **Start** and
+**Discard** buttons, and `/stop <id>` stops one (the full id, or the first few characters if they match only
+one task). Only a task you suggested there can be started there; others start here. A task you start from
+Telegram waits in line and runs while the cockpit is open. When a task ends, a short message says its title
+and how it ended; open the cockpit to read the report.
+
 ## When Atlas is suspended
 Suspending Atlas stops every running, waiting and queued task ("Atlas was suspended"), and nothing starts until you
 resume Atlas. Then resume each task yourself.

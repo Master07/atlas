@@ -32,7 +32,7 @@ Only two leftovers stand in the way, and both already have a place in the employ
 | **P4d** Windows reach | Microsoft To Do, and a WSL shell under the same rules | Backlog | Windows validation |
 | **P4f** your installed apps | Atlas finds the real button in an app, shows it, presses it after you allow | Parked until after P6 (owner, 29 Nov) | Overlaps the employee plan's desktop control (phase D); decide then whether they merge |
 | **P5b** Atlas on your phone | A private link to your computer, an installable app, notifications | Planned | Start-at-login (E2a) |
-| **P5c** Telegram catch-up | `/tasks`, `/task <goal>`, `/stop <id>`, and a message when a task ends | Planned | Nothing |
+| **P5c** Telegram catch-up | `/tasks`, `/task <goal>`, `/stop <id>`, and a message when a task ends | Built (leftovers phase 3) | Nothing |
 | **P6** a team of employees | Team board, hand-offs between employees, shared folders and budgets | After the employee pilot | `P6_PLAN.md` needs rewriting so the board goes through the owner's control process (employee plan A2) |
 
 Detail: [P4_PLAN.md](P4_PLAN.md), [P5_PLAN.md](P5_PLAN.md), [P6_PLAN.md](P6_PLAN.md).

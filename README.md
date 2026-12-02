@@ -216,6 +216,11 @@ The bot ignores anyone not in `allow_users`. When a tool needs confirmation it s
 **Allow / Deny** message and waits for your tap (timeout → deny). Decisions are logged to
 the state-dir `approvals.log`.
 
+In your private chat with the bot you can also check on background tasks: `/tasks` lists them,
+`/task <goal>` suggests one (with **Start** and **Discard** buttons — nothing runs until you press
+**Start**), and `/stop <id>` stops one. When a task ends you get a short message with its title and
+how it ended; open the cockpit to read the report.
+
 ## Voice
 `atlas voice` is a push-to-talk loop: press Enter → records until you pause for `silence_seconds`
 (or `seconds` max) via `ffmpeg`'s silencedetect → transcribes (`whisper`) → runs the instruction →
