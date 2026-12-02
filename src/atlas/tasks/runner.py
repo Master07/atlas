@@ -122,9 +122,32 @@ class TaskRunner:
     def _max(self) -> int:
         return max(1, int(self.settings.tasks.max_running))
 
+    def _apply_stop_requests(self) -> None:
+        """Stop requests written by another process (its own table, so the
+        runner's row writes can't erase them). Each one is cleared once read:
+        an ended or discarded task's request is ignored, the rest go through
+        this runner's own stop() so a running command ends the usual way."""
+        try:
+            pending = self.store.pending_stop_requests()
+        except Exception:  # noqa: BLE001 - an older database without the table yet
+            return
+        for task_id in pending:
+            try:
+                task = self.store.get(task_id)
+            except KeyError:
+                self.store.clear_stop_request(task_id)
+                continue
+            if task.state in FINISHED or task.state in ("discarded", "proposed"):
+                self.store.clear_stop_request(task_id)
+                continue
+            reason = self.store.stop_request_reason(task_id) or "Stopped from Telegram"
+            self.stop(task_id, reason)
+            self.store.clear_stop_request(task_id)
+
     def _dispatch(self) -> None:
         while not self._quit.is_set():
             try:
+                self._apply_stop_requests()
                 self._start_queued()
             except Exception as exc:  # noqa: BLE001 - the queue must keep going, and say why it stumbled
                 from ..providers.errors import report_unexpected

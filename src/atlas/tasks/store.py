@@ -148,6 +148,17 @@ class TaskStore:
         self._lock = threading.RLock()
         with self._connect() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, created REAL, data TEXT)")
+            # Cross-process signals live in their own tables, never in the task
+            # row: _save writes the whole row, so anything stored there could be
+            # overwritten by the other process a moment later (a lost update).
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS task_stop_requests "
+                "(task_id TEXT PRIMARY KEY, reason TEXT, requested_at REAL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS task_announced "
+                "(task_id TEXT PRIMARY KEY, announced_at REAL)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -179,14 +190,59 @@ class TaskStore:
         return [t for t in tasks if include_cleared or not (t.cleared or t.state == "discarded")]
 
     def propose(self, title: str, goal: str, *, folders: list[str] | None = None, limits: dict | None = None,
-                outside: bool = False, origin_session: str | None = None) -> Task:
+                outside: bool = False, origin_session: str | None = None,
+                extra: dict | None = None) -> Task:
         task = Task(
             id=uuid.uuid4().hex[:12], title=clean_text(title, TITLE_MAX, "title"),
             goal=clean_text(goal, GOAL_MAX, "goal"), folders=check_folders(self.settings, folders),
             limits=check_limits(self.settings, limits), created=time.time(), outside=bool(outside),
-            origin_session=origin_session,
+            origin_session=origin_session, extra=dict(extra or {}),
         )
         return self._save(task)
+
+    # --- cross-process signals (their own tables; see __init__) --------------------------------------------
+
+    def request_stop(self, task_id: str, reason: str = "Stopped from Telegram") -> None:
+        """Ask the process that runs the task to stop it. Safe to call twice."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_stop_requests (task_id, reason, requested_at) VALUES (?, ?, ?)",
+                (task_id, reason, time.time()),
+            )
+
+    def pending_stop_requests(self) -> list[str]:
+        """Task ids with a stop waiting, oldest first."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT task_id FROM task_stop_requests ORDER BY requested_at, task_id"
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def stop_request_reason(self, task_id: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT reason FROM task_stop_requests WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def clear_stop_request(self, task_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM task_stop_requests WHERE task_id = ?", (task_id,))
+
+    def is_announced(self, task_id: str) -> bool:
+        """Whether the end of this task has already been announced."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT task_id FROM task_announced WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return row is not None
+
+    def mark_announced(self, task_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_announced (task_id, announced_at) VALUES (?, ?)",
+                (task_id, time.time()),
+            )
 
     def update(self, task_id: str, **fields) -> Task:
         with self._lock:
