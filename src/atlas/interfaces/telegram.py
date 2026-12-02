@@ -593,11 +593,19 @@ def build_application(settings: Settings):
             return
         from ..tasks.store import TaskError
 
-        goal = " ".join(context.args or []).strip()
+        # The goal comes from the message text after the command, so a
+        # multi-line goal keeps its line breaks (the split arguments join
+        # them with spaces, and the title would no longer be its first line).
+        message = _message(update)
+        raw = getattr(message, "text", "") or ""
+        goal = ""
+        stripped = raw.lstrip()
+        if stripped.startswith("/task"):
+            parts = stripped.split(None, 1)
+            if len(parts) > 1:
+                goal = parts[1].strip()
         if not goal:
-            message = _message(update)
-            raw = (getattr(message, "text", "") or "").strip()
-            goal = raw.split(None, 1)[1].strip() if raw.startswith("/task") and len(raw.split(None, 1)) > 1 else ""
+            goal = " ".join(context.args or []).strip()
         try:
             task = await asyncio.to_thread(propose_from_telegram, task_store, goal)
         except TaskError as exc:
