@@ -29,6 +29,7 @@ class Usage:
     cached_input_tokens: int
     output_tokens: int
     reasoning_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 def _count(value: Any) -> int | None:
@@ -63,7 +64,8 @@ def anthropic_usage(data: Any) -> Usage | None:
         return None
     written = _count(raw.get("cache_creation_input_tokens")) or 0
     read = _count(raw.get("cache_read_input_tokens")) or 0
-    return Usage(fresh + written, read, output)
+    # Cache writes are reported separately (priced at 1.25x input by default); not double-counted as input.
+    return Usage(fresh, read, output, cache_write_tokens=written)
 
 
 @dataclass

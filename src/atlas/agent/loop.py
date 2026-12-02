@@ -131,6 +131,7 @@ class Agent:
         # save uses it instead of the model's original. Cleared after each use.
         self._proposal_override: Skill | None = None
         self._audit_stack = []
+        self._loaded_groups: set[str] = set()  # on-demand groups loaded for this conversation (T1)
 
     def _chat(self, messages, specs):
         """One model call. With a stop signal, it runs in a helper thread so Stop (or a suspension) ends the run at
@@ -238,6 +239,7 @@ class Agent:
 
     def new_session(self) -> str:
         self.session_id = self.store.new()
+        self._loaded_groups = set()
         self._outside_text = ""
         self.messages = [{"role": "system", "content": build_system_prompt(self.settings, self.tools)}]
         self._ended = False
@@ -289,13 +291,43 @@ class Agent:
             tools = [t for t in tools if t.name not in TASK_FORBIDDEN]
         return tools
 
-    def _visible_tools(self) -> list[Tool]:
-        """Tools the model may see: the narrowed set while a skill is active."""
-        if self._narrowed is None:
-            return self._current_tools()
-        return [
-            t for t in self._current_tools() if t.name in self._narrowed or t.name == "skill_use"
+    def _group_allowed(self, group: str) -> bool:
+        """Whether a group may be loaded: not switched off in settings (T1 rule 2 guard)."""
+        if group == "security" and not self.settings.policy.security_enabled:
+            return False
+        return True
+
+    def _load_group(self, group: str) -> str:
+        from ..tools.base import tool_reason
+        from ..tools.groups import GROUPS, group_for_tool
+
+        if group not in GROUPS:
+            return f"DENIED: no such tool group: {group}. Call tools_more with no group to see the list."
+        if not self._group_allowed(group):
+            return f"DENIED: the {group} tools are switched off in settings, so tools_more can't load them."
+        names = [
+            t.name for t in self._current_tools()
+            if group_for_tool(t.name) == group and tool_reason(t) is None
         ]
+        if not names:
+            return f"DENIED: no {group} tools are available on this computer."
+        self._loaded_groups.add(group)
+        return f"Now available for this conversation: {', '.join(names)}"
+
+    def _visible_tools(self) -> list[Tool]:
+        """Tools the model may see: narrowed while a skill runs; on-demand groups hidden until loaded."""
+        from ..tools.groups import group_for_tool, hidden_groups
+
+        if self._narrowed is None:
+            tools = self._current_tools()
+        else:
+            tools = [
+                t for t in self._current_tools() if t.name in self._narrowed or t.name == "skill_use"
+            ]
+        hidden = set(hidden_groups(self.settings)) - self._loaded_groups
+        if hidden:
+            tools = [t for t in tools if group_for_tool(t.name) not in hidden or t.name == "tools_more"]
+        return tools
 
     def _execute(self, name: str, args: Any, call_id: str | None = None) -> str:
         call_id = call_id or uuid.uuid4().hex
@@ -393,6 +425,11 @@ class Agent:
         if self.task_id is not None and name in TASK_FORBIDDEN:
             return ("DENIED: a background task can't teach or change Atlas's routines and tools; ask the user to do "
                     "that in a conversation")
+        # T1 rule 2: hidden groups are refused by name until tools_more loads them (audited as a refusal).
+        from ..tools.groups import group_for_tool as _gft, hidden_groups as _hg
+        _group = _gft(name)
+        if _group is not None and _group in _hg(self.settings) and _group not in self._loaded_groups:
+            return f"DENIED: {name} isn't offered yet. Call tools_more with group \"{_group}\" first, then call {name} again."
         from ..tools.paths import workspace_args
         args = workspace_args(name, args, self.home_dir or self.settings.workspace)
 
@@ -651,6 +688,13 @@ class Agent:
                     return run_enabled_tool(
                         self.settings.for_surface(self.surface if self.interactive else "job"),
                         skill_name, args, confirm=confirm_ctx, session_id=self.session_id)
+            if name == "tools_more":
+                group = args.get("group")
+                if not group:
+                    from ..tools.groups import GROUPS, hidden_groups
+                    lines = [f"{g}: {GROUPS[g][0]}" for g in hidden_groups(self.settings)]
+                    return ("Tools available on request (call tools_more with a group name to load one):\n" + "\n".join(lines)) if lines else "No tool groups are hidden."
+                return self._load_group(str(group))
             if name == "skill_use":
                 return self._run_skill_use(args)
             if name in ("skill_propose", "tool_propose"):
@@ -700,6 +744,12 @@ class Agent:
         except SkillError as exc:
             return f"ERROR {exc}"
         if skill.allowed_tools is not None:
+            # A skill naming a hidden tool loads its group when it starts (T1 rule 2).
+            from ..tools.groups import group_for_tool as _sg, hidden_groups as _sh
+            for _t in skill.allowed_tools:
+                _g = _sg(_t)
+                if _g is not None and _g in _sh(self.settings) and self._group_allowed(_g):
+                    self._loaded_groups.add(_g)
             allowed = frozenset(skill.allowed_tools)
             self._narrowed = (
                 allowed if self._narrowed is None else (self._narrowed & allowed)
@@ -928,7 +978,14 @@ class Agent:
                 if self._stopped() or self._guard_stops("model"):
                     return self._finish_stopped()
                 # The model sees the conversation with every registered secret masked.
-                response = self._chat(redact_messages(self.messages), tool_specs(self._visible_tools()))
+                # Old tool output is shortened in this request copy only (T1 rule 3); stored messages stay full.
+                from .shorten import shorten_messages
+                request_messages = shorten_messages(
+                    redact_messages(self.messages),
+                    self.settings.model_options.keep_full_turns,
+                    self.settings.model_options.old_output_chars,
+                )
+                response = self._chat(request_messages, tool_specs(self._visible_tools()))
                 if response is None:
                     # Stopped (or suspended) while the model was still answering: the run ends now; the late reply
                     # is dropped when it arrives (its cost is still recorded), and no tool runs.

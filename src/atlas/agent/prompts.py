@@ -134,30 +134,40 @@ def _skills_section(settings: Settings) -> str:
     return f"## Skills\n{body}"
 
 
-def build_system_prompt(settings: Settings, tools: list[Tool], *, skills: bool = True) -> str:
-    persona = load_persona(settings.workspace)
-    memory = load_memory(settings.workspace)
-    tool_lines = "\n".join(f"- {t.name} ({t.risk}): {t.description}" for t in tools)
+def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) -> dict[str, str]:
+    """Named parts of the fixed prompt, for `atlas doctor` and the size test (T1 S1)."""
+    persona = load_persona(settings.workspace, max_chars=settings.persona.max_chars)
+    memory = load_memory(
+        settings.workspace,
+        max_chars=settings.memory.max_chars,
+        note_chars=settings.memory.note_chars,
+        note_days=settings.memory.note_days,
+    )
+    needs_ok = ", ".join(t.name for t in tools if t.risk != "safe")
     env = (
         f"cwd: {Path.cwd()}\n"
         f"platform: {platform.system()} {platform.release()}\n"
         f"date: {date.today().isoformat()}\n"
         f"workspace: {settings.workspace}"
     )
-
-    sections = [
-        BASE,
-        f"## Environment\n{env}",
-        f"## Available tools\n{tool_lines}",
-        _skills_section(settings) if skills else "",
-    ]
+    parts = {
+        "instructions": BASE,
+        "environment": f"## Environment\n{env}",
+        # Rule 1: names only, no descriptions (they go out once, as tool definitions).
+        "tools": f"## Tools that need your OK\n{needs_ok}" if needs_ok else "",
+        "skills": _skills_section(settings) if skills else "",
+        "persona": f"## Who you are\n{persona}" if persona else "",
+        "memory": f"## Memory\n{memory}" if memory else "",
+    }
     if effective_platform() == "darwin":
         try:
-            sections.append(_macos_section())
+            parts["macos"] = _macos_section()
         except Exception:  # noqa: BLE001 - the prompt must always build
             pass
-    if persona:
-        sections.append(f"## Who you are\n{persona}")
-    if memory:
-        sections.append(f"## Memory\n{memory}")
-    return "\n\n".join(sections)
+    return parts
+
+
+def build_system_prompt(settings: Settings, tools: list[Tool], *, skills: bool = True) -> str:
+    parts = prompt_parts(settings, tools, skills=skills)
+    order = ["instructions", "environment", "tools", "skills", "macos", "persona", "memory"]
+    return "\n\n".join(parts[k] for k in order if parts.get(k))

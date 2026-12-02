@@ -38,8 +38,12 @@ class OpenAICompatClient:
         client: httpx.Client | None = None,
         key_hint: str | None = None,
         unreachable_hint: str | None = None,
+        reasoning_effort: str | None = None,
+        provider_name: str | None = None,
     ) -> None:
         self.kind = "openai"
+        self.provider_name = provider_name
+        self.reasoning_effort = reasoning_effort
         self.model = model
         register_model_name(model)
         self.base_url = base_url.rstrip("/")
@@ -95,6 +99,9 @@ class OpenAICompatClient:
         }
         if include_temperature and self.temperature is not None:
             payload["temperature"] = self.temperature
+        # T1 rule 5: only the `openai` provider sends reasoning_effort; others ignore it.
+        if self.reasoning_effort is not None and self.provider_name == "openai":
+            payload["reasoning_effort"] = self.reasoning_effort
         if tools:
             payload["tools"] = [
                 {

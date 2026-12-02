@@ -182,7 +182,7 @@ def validate_telegram(settings: Settings) -> str | None:
 
 
 def _build_agent(settings: Settings) -> Agent:
-    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature, reasoning_effort=settings.model_options.reasoning_effort)
     store = SessionStore(settings.db_path)
     return Agent(
         client,

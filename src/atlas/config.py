@@ -177,6 +177,42 @@ class ModelPrice(BaseModel):
     input: float = Field(ge=0)
     cached_input: float = Field(ge=0)
     output: float = Field(ge=0)
+    cache_write: float | None = Field(default=None, ge=0)  # None -> 1.25x input (T1 rule 4)
+
+
+class ModelConfig(BaseModel):
+    """`[model]` options (T1). The model name stays the top-level `model` string."""
+
+    reasoning_effort: str | None = None
+    keep_full_turns: int = Field(default=2, ge=0, le=100)
+    old_output_chars: int = Field(default=1000, ge=0, le=100_000)
+
+    @model_validator(mode="after")
+    def _check_effort(self):
+        if self.reasoning_effort is not None and self.reasoning_effort not in ("low", "medium", "high"):
+            raise ValueError(
+                "model.reasoning_effort must be one of low, medium, high (or unset); "
+                f"got {self.reasoning_effort!r}"
+            )
+        return self
+
+
+class MemoryConfig(BaseModel):
+    max_chars: int = Field(default=8000, ge=0, le=200_000)
+    note_chars: int = Field(default=4000, ge=0, le=200_000)
+    note_days: int = Field(default=2, ge=0, le=31)
+
+
+class PersonaConfig(BaseModel):
+    max_chars: int = Field(default=6000, ge=0, le=200_000)
+
+
+def _default_on_demand() -> list[str]:
+    return ["imessage", "things", "sonos", "screen", "security", "voice"]
+
+
+class ToolsConfig(BaseModel):
+    on_demand: list[str] = Field(default_factory=_default_on_demand)
 
 
 def _default_prices() -> dict[str, ModelPrice]:
@@ -246,7 +282,26 @@ class Settings(BaseModel):
     usage: UsageConfig = Field(default_factory=UsageConfig)
     tasks: TasksConfig = Field(default_factory=TasksConfig)
     lifecycle: LifecycleConfig = Field(default_factory=LifecycleConfig)
+    model_options: ModelConfig = Field(default_factory=ModelConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    persona: PersonaConfig = Field(default_factory=PersonaConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
     approval_timeout: float = 300.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _split_model_section(cls, data: Any) -> Any:
+        """Accept TOML `[model] name=... reasoning_effort=...` as well as `model = "name"`."""
+        if isinstance(data, dict) and isinstance(data.get("model"), dict):
+            data = dict(data)
+            section = dict(data.pop("model"))
+            name = section.pop("name", None)
+            if name is not None:
+                data["model"] = name
+            merged = dict(data.get("model_options") or {})
+            merged.update(section)
+            data["model_options"] = merged
+        return data
     # Scheduled jobs may request confirmation instead of declining outright; resolve with
     # `atlas approvals allow|deny <id>` or the Telegram /approve|/deny commands.
     job_approvals: bool = False

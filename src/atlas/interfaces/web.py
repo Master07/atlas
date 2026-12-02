@@ -86,7 +86,7 @@ class RedactJSONResponses:
         return await self.app(scope, receive, wrapped)
 
 def _default_runner(settings: Settings, session_id: str | None = None) -> AgentRunner:
-    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature, reasoning_effort=settings.model_options.reasoning_effort)
     store = SessionStore(settings.db_path)
     agent = Agent(
         client,
@@ -531,9 +531,16 @@ def build_app(
 
     @app.get("/api/tools")
     def tools() -> dict:
+        from ..tools.groups import group_for_tool, hidden_groups
+
+        hidden = set(hidden_groups(settings))
         return {
             "tools": [
-                {"name": t.name, "risk": t.risk, "description": t.description}
+                {
+                    "name": t.name, "risk": t.risk, "description": t.description,
+                    "on_demand": group_for_tool(t.name) in hidden,
+                    "on_demand_label": "offered on request" if group_for_tool(t.name) in hidden else "",
+                }
                 for t in all_tools()
             ]
         }

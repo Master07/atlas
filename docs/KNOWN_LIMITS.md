@@ -17,18 +17,24 @@ Last updated 2026-11-29.
   (fresh processes where it matters), so one slow run on a busy machine passes, while a real slowdown, slow every
   time, still fails. A machine loaded for the whole check can still fail it. See `Build_Learnings.md` §3.6.
 
-## Cost and tokens (measured 2026-11-28; see the token-saving plan in the roadmap)
-- **The tool list is sent twice on every model call:** once as tool definitions, and again inside the system
-  prompt. That's about 1,000 tokens.
-- **All 40 tools are sent every time**, including rarely used groups such as iMessage, Things, Sonos, screen
-  capture, security and voice. Those groups alone are about 1,100 tokens.
-- **Old tool output stays in the conversation:** up to 20,000 characters per command or page, re-sent on every
-  later call.
-- **No prompt-cache marker for Anthropic models**, so Claude calls get no caching. OpenAI caches automatically.
-- **The reasoning effort is never set**, so reasoning models think at their default level on every call. That
-  hidden reasoning is billed as output. `atlas usage` now shows how much it is.
-- **Memory and persona files** can add up to about 34,000 characters to every call: `MEMORY.md` 8,000, two days of
-  notes 4,000 each, and three persona files 6,000 each.
+## Cost and tokens ( updated by T1, 2026-12-02; first request measured again in `tests/test_t1_token_saving.py`)
+- **The tool list now goes out once:** as tool definitions only. The system prompt names the tools that need
+  your OK in one line, with no descriptions.
+- **Rarely used groups are offered on request**, through `tools_more`: iMessage, Things, Sonos, screen capture,
+  security and voice start hidden and load for the rest of a conversation when asked for. Set
+  `[tools] on_demand = []` to offer everything from the start as before.
+- **Old tool output is shortened in the request only:** a result older than the last two user messages and
+  longer than 2,000 characters is cut to 1,000 characters plus a note. What is stored, shown and audited stays
+  full. Tune with `[model] keep_full_turns` / `old_output_chars` (`0` turns it off).
+- **Claude calls now set automatic prompt caching** (`cache_control`), and cache writes are counted separately
+  at 1.25x the input price unless `[usage.prices]` sets `cache_write`. OpenAI caches automatically.
+- **The reasoning effort can be set** with `[model] reasoning_effort` (`low`, `medium` or `high`; unset by
+  default, so nothing is sent). OpenAI and Claude use it; other providers ignore it, and `atlas doctor` says so.
+- **Memory and persona sizes are settings now:** `[memory] max_chars` (8,000), `note_chars` (4,000),
+  `note_days` (2) and `[persona] max_chars` (6,000 per file). `atlas doctor` shows the fixed part of the first
+  request, part by part.
+- **Still true:** the first request of a fresh conversation is still sizeable (instructions, skills and the
+  remaining tool definitions). The size test caps it at 60% of the 25,540 characters measured before T1.
 
 ## Usage tracking
 - **Costs are estimates,** from a price table you can edit (`[usage.prices]`). Only gpt-5-mini has a built-in

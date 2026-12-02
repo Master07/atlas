@@ -12,25 +12,25 @@ def _read_if_exists(path: Path, limit: int) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")[:limit]
 
 
-def load_persona(workspace: Path) -> str:
+def load_persona(workspace: Path, max_chars: int = 6000) -> str:
     parts = []
     for name in ("SOUL.md", "IDENTITY.md", "USER.md"):
-        text = _read_if_exists(workspace / name, 6000)
+        text = _read_if_exists(workspace / name, max_chars)
         if text.strip():
             parts.append(f"<!-- {name} -->\n{text.strip()}")
     return "\n\n".join(parts)
 
 
-def load_memory(workspace: Path) -> str:
+def load_memory(workspace: Path, max_chars: int = MAX_MEMORY_CHARS, note_chars: int = 4000, note_days: int = 2) -> str:
     parts = []
-    long_term = _read_if_exists(workspace / "MEMORY.md", MAX_MEMORY_CHARS)
+    long_term = _read_if_exists(workspace / "MEMORY.md", max_chars)
     if long_term.strip():
         parts.append("# Long-term memory\n" + long_term.strip())
 
     today = date.today()
-    for delta in (0, 1):
+    for delta in range(note_days):
         day = today.fromordinal(today.toordinal() - delta)
-        note = _read_if_exists(workspace / "memory" / f"{day.isoformat()}.md", 4000)
+        note = _read_if_exists(workspace / "memory" / f"{day.isoformat()}.md", note_chars)
         if note.strip():
             parts.append(f"# Notes {day.isoformat()}\n" + note.strip())
     return "\n\n".join(parts)

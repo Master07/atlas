@@ -243,7 +243,7 @@ send Atlas an image; describe what you see instead.
 
 ```toml
 provider = "ollama"
-model = "llama3.2"
+model = "llama3.2"                    # or use name = "..." inside [model] below, not both
 approval_timeout = 300
 job_approvals = false
 
@@ -271,6 +271,29 @@ enabled = true                      # token counts per model call; never content
 input = 0.25
 cached_input = 0.025
 output = 2.0
+
+[model]
+reasoning_effort = "low"              # optional: low | medium | high; leave out to use the model's default.
+                                      # OpenAI sends it as reasoning_effort, Claude as output_config.effort;
+                                      # other providers ignore it (atlas doctor says so).
+keep_full_turns = 2                   # tool results older than this many user messages are shortened
+old_output_chars = 1000               # in the request only (0 for either turns shortening off)
+
+[tools]
+on_demand = ["imessage", "things", "sonos", "screen", "security", "voice"]
+                                      # tool groups offered only when asked for (via tools_more);
+                                      # an empty list offers every tool from the start
+
+[memory]
+max_chars = 8000                      # MEMORY.md
+note_chars = 4000                     # each daily note
+note_days = 2                         # today and yesterday; 0 leaves daily notes out
+
+[persona]
+max_chars = 6000                      # per persona file (SOUL.md, IDENTITY.md, USER.md)
+
+[usage.prices."gpt-5-mini"]
+cache_write = 0.3125                  # optional: cache-write price per million tokens (default 1.25x input)
 
 [voice]
 input_device = "0"

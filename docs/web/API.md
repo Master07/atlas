@@ -56,7 +56,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/login` | POST | token in JSON | no | `{ok}` and cookie |
 | `/api/logout` | POST | Auth | yes | `{ok}`, deletes cookie/server session |
 | `/api/health` | GET | Auth | no | `{ok,provider,model,policy,tools,jobs}` |
-| `/api/tools` | GET | Auth | no | `{tools:[{name,risk,description}]}` |
+| `/api/tools` | GET | Auth | no | `{tools:[{name,risk,description,on_demand,on_demand_label}]}` (`on_demand` marks groups offered on request) |
 | `/api/events` | GET | Auth | yes | SSE; optional `session`, `Last-Event-ID` |
 | `/api/sessions` | POST | Auth | yes | `{id}` |
 | `/api/sessions` | GET | Auth | no | `{sessions:[{id,created,updated,title,message_count}]}` |

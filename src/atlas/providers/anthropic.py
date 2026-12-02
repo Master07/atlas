@@ -33,9 +33,11 @@ class AnthropicClient:
         timeout: float = 120.0,
         client: httpx.Client | None = None,
         key_hint: str | None = "ANTHROPIC_API_KEY",
+        reasoning_effort: str | None = None,
     ) -> None:
         self.kind = "anthropic"
         self.model = model
+        self.reasoning_effort = reasoning_effort
         register_model_name(model)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
@@ -99,7 +101,11 @@ class AnthropicClient:
             "model": self.model,
             "max_tokens": self.max_tokens,
             "messages": wire_messages,
+            # T1 rule 4: cache the stable prefix (tools, system, earlier messages).
+            "cache_control": {"type": "ephemeral"},
         }
+        if self.reasoning_effort is not None:
+            payload["output_config"] = {"effort": self.reasoning_effort}
         if include_temperature and self.temperature is not None:
             payload["temperature"] = self.temperature
         if system_parts:
