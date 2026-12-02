@@ -178,7 +178,7 @@ def run_service(settings, *, web_fn: Callable | None = None,
         print(redact_secrets(problem))
         return 1
     try:
-        with hold_service_lock(settings):
+        with hold_service_lock(settings, role="service"):
             return _run_locked(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
                                telegram_fn=telegram_fn, notify_fn=notify_fn,
                                notifier_interval=notifier_interval)

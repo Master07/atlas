@@ -227,6 +227,66 @@ def test_windows_status_and_uninstall(tmp_path) -> None:
     assert deletes and "/F" in deletes[0]
 
 
+def test_linux_repeat_install_replaces_the_running_managed_service(tmp_path) -> None:
+    from atlas.service.common import hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    runner = FakeRunner()
+    runner.when(("systemctl", "--user", "is-active"), 0, "active")
+    with hold_service_lock(settings, role="service"):
+        _install(settings, runner, home, "linux")
+    assert _unit_path(home).exists()
+    verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
+    assert verbs == ["is-active", "disable", "daemon-reload", "enable"]
+
+
+def test_linux_repeat_install_refuses_while_a_hand_started_atlas_runs(tmp_path) -> None:
+    from atlas.service.common import ServiceError, hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux")
+    runner = FakeRunner()
+    with hold_service_lock(settings, role="hand"):
+        with pytest.raises(ServiceError, match="already running"):
+            _install(settings, runner, home, "linux")
+    assert runner.calls == []
+    assert _unit_path(home).exists()
+
+
+def test_windows_repeat_install_replaces_the_running_managed_service(tmp_path) -> None:
+    from atlas.service.common import hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    runner = FakeRunner()
+    runner.when(("schtasks", "/Query"), 0,
+                "HostName: PC\nTaskName: \\Atlas\nStatus: Running\n")
+    with hold_service_lock(settings, role="service"):
+        _install(settings, runner, home, "win32", username="alex")
+    assert _xml_path(settings).exists()
+    verbs = [next(a for a in c if a.startswith("/")) for c in runner.calls
+             if c[0] == "schtasks"]
+    assert verbs == ["/Query", "/End", "/Create", "/Run"]
+
+
+def test_windows_repeat_install_refuses_while_a_hand_started_atlas_runs(tmp_path) -> None:
+    from atlas.service.common import ServiceError, hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "win32", username="alex")
+    runner = FakeRunner()
+    with hold_service_lock(settings, role="hand"):
+        with pytest.raises(ServiceError, match="already running"):
+            _install(settings, runner, home, "win32", username="alex")
+    assert runner.calls == []
+    assert _xml_path(settings).exists()
+
+
 def test_windows_install_has_no_posix_root_refusal(tmp_path) -> None:
     # Root is a POSIX idea: the simulated refusal follows the platform being
     # installed for, not the OS the tests happen to run on.

@@ -32,6 +32,7 @@ TASK_NAME = "Atlas"                # the Task Scheduler task
 MANIFEST_NAME = "service-manifest.json"
 LOG_NAME = "service.log"
 LOCK_NAME = "service.lock"
+OWNER_NAME = "service-owner"
 
 ALREADY_RUNNING = "Atlas is already running in the background. See `atlas service status`."
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
@@ -133,7 +134,7 @@ def refuse_control_characters(value: str, what: str) -> None:
 
 
 def service_lock_held(settings) -> bool:
-    """True while `atlas service run` holds the instance lock."""
+    """True while any Atlas process holds the instance lock."""
     try:
         with try_exclusive_lock(lock_path(settings)):
             return False
@@ -141,13 +142,53 @@ def service_lock_held(settings) -> bool:
         return True
 
 
+def owner_path(settings) -> Path:
+    """The small record of who holds the lock: the managed service or a
+    hand-started command. Written only while the lock is held."""
+    return Path(settings.state_dir) / OWNER_NAME
+
+
+def lock_owner(settings) -> str | None:
+    """The role holding the lock (`service` or `hand`), or None. A stale
+    record left by a killed process names nobody: each new holder writes
+    its own role as soon as it takes the lock, before install can look."""
+    try:
+        text = owner_path(settings).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def _write_lock_owner(settings, role: str) -> None:
+    try:
+        owner_path(settings).write_text(role + "\n", encoding="utf-8")
+    except OSError:
+        pass  # the lock itself is the guard; the record only advises install
+
+
+def _clear_lock_owner(settings, role: str) -> None:
+    if lock_owner(settings) != role:
+        return
+    try:
+        owner_path(settings).unlink()
+    except OSError:
+        pass
+
+
 @contextmanager
-def hold_service_lock(settings) -> Iterator[None]:
+def hold_service_lock(settings, role: str = "hand") -> Iterator[None]:
     """Hold the instance lock for a whole run, or raise the already-running
-    refusal. The lock is released on every way out of the block."""
+    refusal. ``role`` records who holds it while it is held — `service`
+    for the background process install manages, `hand` for a command the
+    user started — so a repeat install can tell the two apart. The lock
+    and its record are both released on every way out of the block."""
     try:
         with try_exclusive_lock(lock_path(settings)):
-            yield
+            _write_lock_owner(settings, role)
+            try:
+                yield
+            finally:
+                _clear_lock_owner(settings, role)
     except ServiceError:
         raise
     except OSError:

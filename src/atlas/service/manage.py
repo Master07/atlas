@@ -26,6 +26,7 @@ from .common import (
     current_uid,
     default_runner,
     format_when,
+    lock_owner,
     log_path,
     manifest_path,
     read_manifest,
@@ -59,6 +60,23 @@ def _expected_files(home: Path, settings) -> list[Path]:
             manifest_path(settings)]
 
 
+def _managed_service_running(settings, runner: Runner, home: Path,
+                             name: str, uid: int) -> bool:
+    """Whether the service manager itself says the managed service is
+    running. Install trusts the lock's role record only together with
+    this: a record alone could be stale, a manager alone could be
+    looking at a service that is already on its way out."""
+    if name == "darwin":
+        _installed, text = status_macos(runner=runner, home=home, uid=uid)
+    elif name == "linux":
+        _installed, text = status_linux(runner=runner, home=home)
+    elif name == "win32":
+        _installed, text = status_windows(settings, runner=runner)
+    else:
+        return False
+    return text == "running" or text.startswith("running ")
+
+
 def install_service(settings, *, runner: Runner | None = None, home: Path | None = None,
                     platform_name: str | None = None, executable: str | None = None,
                     euid: int | None = None, uid: int | None = None,
@@ -68,8 +86,9 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
 
     It does: build and check the new login file, replace any old service
     with it, start it, and record what it wrote. It refuses: to run as
-    root, when the cockpit address is not on this computer, and while
-    another Atlas is running. It must never: write a file for the whole
+    root, when the cockpit address is not on this computer, and while a
+    hand-started Atlas is running (the managed service itself may be
+    replaced). It must never: write a file for the whole
     machine instead of this user, put a secret or a token in what it
     writes, stop the old service for a new file it then refuses, or start
     a second Atlas. Returns the lines to show. Every outside effect has
@@ -81,15 +100,22 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     home = Path(home) if home is not None else Path.home()
     name = platform_name or effective_platform()
     executable = executable or sys.executable
+    effective_uid = current_uid() if uid is None else uid
     check_allowed(settings, current_euid() if euid is None else euid, name)
     if service_lock_held(settings):
-        # A hand-started Atlas (or the service itself) is already running:
-        # starting another would mean two schedulers and two bots.
-        raise ServiceError(ALREADY_RUNNING)
+        # Who holds the lock decides: the managed service may be replaced
+        # (each system's install stops it and starts the new one), but a
+        # hand-started Atlas may not — starting another would mean two
+        # schedulers and two bots. The role record counts only when the
+        # service manager agrees the managed service is running.
+        managed = lock_owner(settings) == "service" and _managed_service_running(
+            settings, run, home, name, effective_uid)
+        if not managed:
+            raise ServiceError(ALREADY_RUNNING)
     Path(settings.state_dir).mkdir(parents=True, exist_ok=True)
     if name == "darwin":
         return install_macos(settings, runner=run, home=home, executable=executable,
-                             uid=current_uid() if uid is None else uid,
+                             uid=effective_uid,
                              which=which or shutil.which, now_fn=now_fn)
     if name == "linux":
         return install_linux(settings, runner=run, home=home, executable=executable,
@@ -168,7 +194,9 @@ def service_status(settings, *, runner: Runner | None = None, home: Path | None 
     else:
         installed, running_text = False, "not running"
     if running_text == "not running" and service_lock_held(settings):
-        running_text = "running (started by hand, not by the service manager)"
+        running_text = ("running (the service Atlas runs at login)"
+                        if lock_owner(settings) == "service" else
+                        "running (started by hand, not by the service manager)")
     lines: list[str] = []
     if installed:
         since = format_when(float(manifest["installed_at"])) if manifest and isinstance(

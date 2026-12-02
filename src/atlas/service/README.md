@@ -45,8 +45,12 @@ stops with it, stays in one place. Everything else is well under.
   its folder.
 - **One Atlas at a time.** The background process holds a lock for its
   whole run, hand-started cockpit/scheduler/bot commands hold the same
-  lock, and install refuses while it's held. Whoever holds it is the
-  one Atlas; a second one refuses instead of doubling jobs and bots.
+  lock, and whoever holds it is the one Atlas; a second one refuses
+  instead of doubling jobs and bots. While it holds the lock, the
+  holder records its role (`service` or `hand`) beside it. A repeat
+  install may replace the managed service — only when that record
+  says `service` and the service manager says it is running — and
+  refuses while a hand-started Atlas holds the lock.
 
 Every outside effect has one injected seam, so tests touch nothing real:
 the service-manager runner, the program finder, the clock, who is

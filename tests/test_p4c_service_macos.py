@@ -181,6 +181,36 @@ def test_install_twice_leaves_one_checked_file(tmp_path) -> None:
     assert verbs == ["bootout", "bootstrap", "bootout", "bootstrap"]
 
 
+def test_repeat_install_replaces_the_running_managed_service(tmp_path) -> None:
+    from atlas.service.common import ServiceError, hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 0, "pid = 4242\nstate = running")
+    with hold_service_lock(settings, role="service"):
+        lines = _install(settings, runner, home)
+    assert _plist_path(home).exists()
+    assert any("Wrote" in line for line in lines)
+    # The manager was asked first, then the old agent was replaced.
+    assert runner.verbs() == ["print", "bootout", "bootstrap"]
+
+
+def test_repeat_install_refuses_while_a_hand_started_atlas_runs(tmp_path) -> None:
+    from atlas.service.common import ServiceError, hold_service_lock
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    with hold_service_lock(settings, role="hand"):
+        with pytest.raises(ServiceError, match="already running"):
+            _install(settings, runner, home)
+    assert runner.calls == []  # a hand-started Atlas is never replaced
+    assert _plist_path(home).exists()
+
+
 def test_manifest_records_what_install_wrote(tmp_path) -> None:
     from atlas.service.common import manifest_path
 

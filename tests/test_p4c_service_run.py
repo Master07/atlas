@@ -137,6 +137,22 @@ def test_service_run_holds_the_lock_while_it_runs(tmp_path) -> None:
     assert service_lock_held(settings) is False
 
 
+def test_service_run_records_its_role_while_it_runs(tmp_path) -> None:
+    from atlas.service.common import lock_owner
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    seen: list = []
+
+    def web_fn(s) -> None:
+        seen.append(lock_owner(s))
+        raise KeyboardInterrupt  # the user stops the cockpit: a clean exit
+
+    assert run_service(settings, web_fn=web_fn) == 0
+    assert seen == ["service"]
+    assert lock_owner(settings) is None  # the record goes with the run
+
+
 def test_service_run_refuses_when_the_lock_is_held(tmp_path, capsys) -> None:
     from atlas._filelock import try_exclusive_lock
     from atlas.service.common import lock_path
