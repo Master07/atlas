@@ -71,8 +71,8 @@ def test_linux_unit_is_a_per_user_unit_that_restarts_on_failure(tmp_path) -> Non
     assert "User=" not in text and "Group=" not in text
     assert "\\" not in _unit_path(home).name  # path handling through pathlib
     verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
-    assert verbs[:2] == ["daemon-reload", "enable"]
-    assert "--now" in runner.calls[1]
+    assert verbs[:3] == ["disable", "daemon-reload", "enable"]
+    assert "--now" in runner.calls[0] and "--now" in runner.calls[2]
 
 
 def test_linux_unit_quotes_paths_with_spaces(tmp_path) -> None:
@@ -117,6 +117,18 @@ def test_linux_install_twice_leaves_one_unit(tmp_path) -> None:
     _install(settings, runner, home, "linux")
     _install(settings, runner, home, "linux")
     assert list((home / ".config" / "systemd" / "user").iterdir()) == [_unit_path(home)]
+
+
+def test_linux_second_install_stops_the_old_process_before_writing(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "linux")
+    _install(settings, runner, home, "linux")
+    verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
+    assert verbs == ["disable", "daemon-reload", "enable",
+                     "disable", "daemon-reload", "enable"]
+    assert all("--now" in c for c in runner.calls if c[0] == "systemctl" and c[2] in ("disable", "enable"))
 
 
 def test_linux_install_refuses_root_and_non_loopback(tmp_path) -> None:
@@ -173,6 +185,16 @@ def test_windows_task_names_the_user_with_limited_rights(tmp_path) -> None:
     assert "-m atlas service run" in text
     creates = [c for c in runner.calls if c[0] == "schtasks" and "/Create" in c]
     assert creates and "/XML" in creates[0] and "/F" in creates[0]
+
+
+def test_windows_second_install_ends_the_old_task_before_creating(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    _install(settings, runner, home, "win32", username="alex")
+    verbs = [next(a for a in c if a.startswith("/")) for c in runner.calls if c[0] == "schtasks"]
+    assert verbs == ["/End", "/Create", "/Run", "/End", "/Create", "/Run"]
 
 
 def test_windows_status_and_uninstall(tmp_path) -> None:

@@ -425,6 +425,9 @@ def build_unit(settings, *, executable: str) -> str:
 
 def _install_linux(settings, *, runner: Runner, home: Path, executable: str) -> list[str]:
     target = unit_path(home)
+    # Stop the old process first: `enable --now` alone would leave it running
+    # with the old file, so a repeat install must replace it, not stack.
+    runner(["systemctl", "--user", "disable", "--now", UNIT_NAME])
     _atomic_write(target, build_unit(settings, executable=executable).encode("utf-8"))
     runner(["systemctl", "--user", "daemon-reload"])
     code, _out = runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
@@ -506,11 +509,18 @@ def _install_windows(settings, *, runner: Runner, home: Path, executable: str,
     import getpass
 
     target = task_xml_path(settings)
+    # End the old task first: /Create /F replaces the entry but a running
+    # task would keep the old program, so a repeat install must restart it.
+    runner(["schtasks", "/End", "/TN", TASK_NAME])
     _atomic_write(target, build_task_xml(
         settings, executable=executable, username=username or getpass.getuser()).encode("utf-8"))
     code, _out = runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
     if code != 0:
         raise ServiceError("Windows couldn't set up Atlas to start at login. "
+                           "Try `atlas service uninstall`, then install again.")
+    code, _out = runner(["schtasks", "/Run", "/TN", TASK_NAME])
+    if code != 0:
+        raise ServiceError("Windows set up Atlas to start at login but couldn't start it now. "
                            "Try `atlas service uninstall`, then install again.")
     _write_manifest(settings, platform_name="win32", files=[target], executable=executable)
     return [
