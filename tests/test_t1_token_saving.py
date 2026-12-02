@@ -413,3 +413,33 @@ def test_model_section_needs_a_name():
     with pytest.raises(ValidationError, match=r"\[model\] section needs name"):
         Settings(model={"reasoning_effort": "low"})
     assert Settings(model={"name": "gpt-5-mini", "reasoning_effort": "low"}).model == "gpt-5-mini"
+
+
+def test_resuming_another_conversation_drops_loaded_groups(tmp_path):
+    """Review fix: groups loaded in one conversation don't follow the agent into another it resumes."""
+    tools = [sonos_tool([]), *[t for t in all_tools() if t.name != "sonos_status"]]
+    c = ScriptedClient([
+        LLMResponse(text="first", tool_calls=[]),
+        LLMResponse(text=None, tool_calls=[ToolCall(id="1", name="tools_more", arguments={"group": "sonos"})]),
+        LLMResponse(text="loaded", tool_calls=[]),
+    ])
+    a = agent(tmp_path, c, tools=tools)
+    a.run("plain conversation")
+    other = a.session_id
+    a.new_session()
+    a.run("load sonos")
+    assert "sonos" in a._loaded_groups
+    a.resume(other)
+    assert a._loaded_groups == set()
+
+
+def test_tools_more_names_only_tools_a_running_skill_allows(tmp_path):
+    """Review fix: inside a skill narrowed to sonos_status, loading Sonos doesn't advertise other Sonos tools."""
+    def vol() -> str:
+        return "vol"
+    tools = [sonos_tool([]), Tool(name="sonos_volume", description="volume", parameters={"type": "object", "properties": {}},
+                                   risk="safe", func=vol), *[t for t in all_tools() if not t.name.startswith("sonos_")]]
+    a = agent(tmp_path, ScriptedClient([]), tools=tools)
+    a._narrowed = frozenset({"tools_more", "sonos_status"})
+    result = a._load_group("sonos")
+    assert "sonos_status" in result and "sonos_volume" not in result

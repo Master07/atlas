@@ -328,6 +328,7 @@ class Agent:
         names = [
             t.name for t in self._current_tools()
             if group_for_tool(t.name) == group and tool_reason(t) is None
+            and (self._narrowed is None or t.name in self._narrowed)  # a running skill's narrowing still holds
         ]
         if not names:
             return f"DENIED: no {group} tools are available on this computer."
