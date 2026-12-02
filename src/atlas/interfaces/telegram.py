@@ -212,7 +212,10 @@ def tasks_text(store) -> str:
         return "No background tasks yet."
     lines = []
     for task in tasks:
-        line = f"{task.id} — {task.title} — {_state_label(task.state)}"
+        # Redact the whole title first, then cut: cutting first could leave
+        # a fragment of a secret that the mask no longer recognises.
+        title = redact_secrets(task.title or "")[:80]
+        line = f"{task.id} — {title} — {_state_label(task.state)}"
         if task.state == "running" and task.last_step:
             line += f" — last step: {task.last_step}"
         if task.state == "proposed" and not (task.extra or {}).get("from_telegram"):
@@ -236,7 +239,8 @@ def propose_from_telegram(store, goal) -> object:
     goal = goal.strip()
     if len(goal) > GOAL_MAX:
         raise TaskError(f"That goal is too long (at most {GOAL_MAX} characters). Shorten it and try again.")
-    title = " ".join(goal.splitlines()[0].split())[:TITLE_MAX].rstrip()
+    first_line = " ".join(goal.splitlines()[0].split())
+    title = redact_secrets(first_line)[:TITLE_MAX].rstrip()
     return store.propose(title, goal, folders=None, limits=None, outside=False,
                          extra={"from_telegram": True})
 
@@ -245,8 +249,9 @@ def proposal_text(task, settings: Settings) -> str:
     from ..tasks.store import own_folder
 
     limits = task.limits
+    title = redact_secrets(task.title or "")[:80]
     return (
-        f"Proposed: {task.title}\n"
+        f"Proposed: {title}\n"
         f"Limits: {limits['minutes']:g} minutes, {limits['steps']} steps, ${limits['spend_usd']:g} cap\n"
         f"Folder: {own_folder(settings, task.id)}\n"
         "It won't run until you press Start."
@@ -346,12 +351,14 @@ ENDED_STATES = ("done", "stopped", "failed")
 
 def end_message(task) -> str:
     """The end note, like a phone notification: the title, how it ended and
-    the reason — never the report or the goal."""
-    title = (task.title or "")[:80]
+    the reason — never the report or the goal. The whole title and reason
+    are masked first, then cut, so a secret crossing the cut leaves no
+    fragment the mask would no longer recognise."""
+    title = redact_secrets(task.title or "")[:80]
     lines = [f"Task {_state_label(task.state)}: {title}"]
     reason = (task.reason or "").strip()
     if reason:
-        lines.append(reason[:200])
+        lines.append(redact_secrets(reason)[:200])
     lines.append("open the cockpit to read the report")
     return redact_secrets("\n".join(lines))
 
