@@ -387,7 +387,7 @@ class TaskEndAnnouncer:
                 if task.state in ENDED_STATES and not task.cleared:
                     store.mark_announced(task.id)
                     for user_id in settings.telegram.allow_users:
-                        store.mark_delivered(task.id, user_id)
+                        store.mark_delivered(task.id, task.ended, user_id)
             try:
                 store.mark_announcer_started()
             except Exception:  # noqa: BLE001
@@ -403,16 +403,15 @@ class TaskEndAnnouncer:
             if task.state not in ENDED_STATES or task.cleared:
                 continue
             recipients = list(self.settings.telegram.allow_users)
+            # The announcement is keyed by this ending, so a task that was
+            # resumed and ends again is a new announcement.
+            ending = task.ended if task.ended is not None else 0.0
             try:
-                delivered = self.store.delivered_users(task.id)
-            except Exception:  # noqa: BLE001 - older database: fall back to the per-task flag
-                delivered = set(recipients) if self.store.is_announced(task.id) else set()
+                delivered = self.store.delivered_users(task.id, ending)
+            except Exception:  # noqa: BLE001 - older database without the ending key yet
+                delivered = set()
             pending = [uid for uid in recipients if uid not in delivered]
             if not pending:
-                continue
-            # Backwards compat: a task marked announced the old way (one row
-            # per task) with no per-person rows was announced to everyone.
-            if not delivered and self.store.is_announced(task.id):
                 continue
             text = end_message(task)
             for user_id in pending:
@@ -420,9 +419,9 @@ class TaskEndAnnouncer:
                     await _send(self.bot, text, chat_id=user_id)
                 except Exception:  # noqa: BLE001 - one person must not stop the others
                     continue
-                self.store.mark_delivered(task.id, user_id)
+                self.store.mark_delivered(task.id, ending, user_id)
             try:
-                now_delivered = self.store.delivered_users(task.id)
+                now_delivered = self.store.delivered_users(task.id, ending)
             except Exception:  # noqa: BLE001
                 now_delivered = set()
             if recipients and all(uid in now_delivered for uid in recipients):

@@ -161,9 +161,25 @@ class TaskStore:
             )
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS task_end_deliveries "
-                "(task_id TEXT, user_id INTEGER, delivered_at REAL, "
-                "PRIMARY KEY (task_id, user_id))"
+                "(task_id TEXT, ended REAL, user_id INTEGER, delivered_at REAL, "
+                "PRIMARY KEY (task_id, ended, user_id))"
             )
+            # Migrate a deliveries table from before the ending was part of
+            # the key: its rows were for the then-current ending, kept as 0.
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(task_end_deliveries)").fetchall()]
+            if cols and "ended" not in cols:
+                conn.execute(
+                    "CREATE TABLE task_end_deliveries_new "
+                    "(task_id TEXT, ended REAL, user_id INTEGER, delivered_at REAL, "
+                    "PRIMARY KEY (task_id, ended, user_id))"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_end_deliveries_new "
+                    "(task_id, ended, user_id, delivered_at) "
+                    "SELECT task_id, 0, user_id, delivered_at FROM task_end_deliveries"
+                )
+                conn.execute("DROP TABLE task_end_deliveries")
+                conn.execute("ALTER TABLE task_end_deliveries_new RENAME TO task_end_deliveries")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS task_announcer_meta "
                 "(key TEXT PRIMARY KEY, value TEXT)"
@@ -277,27 +293,61 @@ class TaskStore:
 
     # --- end-message delivery, per task and per person ---------------------
 
-    def is_delivered(self, task_id: str, user_id: int) -> bool:
-        """Whether this ending has already been sent to this person."""
+    def _ending_key(self, task_id: str, ended) -> float:
+        """The ended time that keys an announcement. When the caller did
+        not give one, the task's current ended time (0 when it has none)."""
+        if ended is not None:
+            return float(ended)
+        try:
+            task = self.get(task_id)
+        except KeyError:
+            return 0.0
+        return float(task.ended) if task.ended is not None else 0.0
+
+    def is_delivered(self, task_id: str, ended_or_user, user_id: int | None = None) -> bool:
+        """Whether this ending has already been sent to this person.
+        Called as ``is_delivered(task_id, ended, user_id)``; the older
+        two-argument form ``is_delivered(task_id, user_id)`` checks the
+        task's current ending."""
+        if user_id is None:
+            ended, uid = None, int(ended_or_user)
+        else:
+            ended, uid = ended_or_user, int(user_id)
+        key = self._ending_key(task_id, ended)
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT task_id FROM task_end_deliveries WHERE task_id = ? AND user_id = ?",
-                (task_id, int(user_id)),
+                "SELECT task_id FROM task_end_deliveries "
+                "WHERE task_id = ? AND ended = ? AND user_id = ?",
+                (task_id, key, uid),
             ).fetchone()
         return row is not None
 
-    def mark_delivered(self, task_id: str, user_id: int) -> None:
+    def mark_delivered(self, task_id: str, ended_or_user, user_id: int | None = None) -> None:
+        if user_id is None:
+            ended, uid = None, int(ended_or_user)
+        else:
+            ended, uid = ended_or_user, int(user_id)
+        key = self._ending_key(task_id, ended)
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO task_end_deliveries (task_id, user_id, delivered_at) VALUES (?, ?, ?)",
-                (task_id, int(user_id), time.time()),
+                "INSERT OR REPLACE INTO task_end_deliveries "
+                "(task_id, ended, user_id, delivered_at) VALUES (?, ?, ?, ?)",
+                (task_id, key, uid, time.time()),
             )
 
-    def delivered_users(self, task_id: str) -> set[int]:
+    def delivered_users(self, task_id: str, ended=None) -> set[int]:
+        """People this ending has been sent to. Without ``ended``, every
+        person any ending of this task was sent to."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT user_id FROM task_end_deliveries WHERE task_id = ?", (task_id,)
-            ).fetchall()
+            if ended is None:
+                rows = conn.execute(
+                    "SELECT user_id FROM task_end_deliveries WHERE task_id = ?", (task_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT user_id FROM task_end_deliveries WHERE task_id = ? AND ended = ?",
+                    (task_id, float(ended)),
+                ).fetchall()
         return {int(r[0]) for r in rows}
 
     def has_announcer_started(self) -> bool:
