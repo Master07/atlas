@@ -1,0 +1,72 @@
+<title>__TITLE__</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600;700&display=swap">
+<style>
+__CSS__
+</style>
+
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1 id="h1">__TITLE__</h1>
+      <p id="intro"></p>
+    </div>
+    <div class="controls">
+      <button class="btn" id="reset" type="button">Start over</button>
+      <button class="btn" id="back" type="button">Back</button>
+      <button class="btn primary" id="play" type="button">Play</button>
+      <button class="btn" id="next" type="button">Next step</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <aside class="panel" aria-label="The employee">
+      <div class="who">
+        <div class="avatar" id="avatar" aria-hidden="true"></div>
+        <div>
+          <h2 id="name"></h2>
+          <div class="role" id="role"></div>
+        </div>
+      </div>
+      <span class="state on" id="state"><i></i><span id="stateText">Active</span></span>
+      <dl class="facts" id="facts"></dl>
+      <div class="section">
+        <div class="label">This month's budget</div>
+        <div class="meter" aria-hidden="true"><b id="budgetBar"></b></div>
+        <div class="meterline"><span id="budgetText"></span><span id="budgetPct"></span></div>
+        <div class="label" style="margin-top:10px">This task</div>
+        <div class="meter" aria-hidden="true"><b id="taskBar"></b></div>
+        <div class="meterline"><span id="taskText"></span></div>
+      </div>
+      <div class="section">
+        <div class="label" id="rulesLabel"></div>
+        <ul class="rules" id="rules"></ul>
+      </div>
+      <button class="suspend" id="suspend" type="button">Suspend</button>
+    </aside>
+
+    <section class="panel" aria-label="The task">
+      <div class="tl-head">
+        <h2 id="tlTitle"></h2>
+        <span class="meta" id="clock"></span>
+      </div>
+      <ol class="tl" id="timeline"></ol>
+    </section>
+
+    <section class="panel stage" aria-live="polite">
+      <div id="stage"></div>
+    </section>
+  </div>
+
+  <div class="foot" id="foot"></div>
+</div>
+
+<script>
+__ENGINE__
+</script>
+<script>
+__DATA__
+</script>
+<script>window.Cockpit.start();</script>
