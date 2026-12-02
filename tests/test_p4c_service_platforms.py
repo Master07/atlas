@@ -277,6 +277,19 @@ def test_windows_install_refuses_a_newline_before_ending_the_old_task(tmp_path) 
     assert runner.calls == []  # /End never ran for a refused task file
 
 
+def test_an_unknown_system_is_refused_without_its_internal_name(tmp_path) -> None:
+    # security guard: nothing the user sees carries an internal name
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import install_service
+
+    with pytest.raises(ServiceError) as caught:
+        install_service(_settings(tmp_path), runner=FakeRunner(), home=tmp_path / "home",
+                        platform_name="plan9", executable="/opt/atlas/.venv/bin/python",
+                        euid=1000, uid=501)
+    assert "plan9" not in str(caught.value)
+    assert "this system" in str(caught.value)
+
+
 def test_windows_task_refuses_a_newline_in_a_path(tmp_path) -> None:
     from atlas.config import Settings as AtlasSettings
     from atlas.service.common import ServiceError

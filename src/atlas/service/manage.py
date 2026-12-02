@@ -97,7 +97,7 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     if name == "win32":
         return install_windows(settings, runner=run, home=home, executable=executable,
                                username=username, now_fn=now_fn)
-    raise ServiceError(f"Starting Atlas at login isn't available on {name} yet.")
+    raise ServiceError("Starting Atlas at login isn't available on this system yet.")
 
 
 def uninstall_service(settings, *, runner: Runner | None = None, home: Path | None = None,
