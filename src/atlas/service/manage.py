@@ -389,6 +389,18 @@ def unit_path(home: Path) -> Path:
     return home / ".config" / "systemd" / "user" / UNIT_NAME
 
 
+def _systemd_quote(value: str, what: str) -> str:
+    """One systemd word in double quotes: backslash and quote escaped, a
+    literal percent doubled so it is not read as a specifier. A newline or
+    other control character would inject lines into the unit, so it refuses."""
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise ServiceError(
+            f"Atlas can't write the start-at-login file: the {what} has a newline or "
+            "control character in it. Move Atlas or the workspace to a path without one.")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
 def build_unit(settings, *, executable: str) -> str:
     log = log_path(settings)
     return (
@@ -398,13 +410,13 @@ def build_unit(settings, *, executable: str) -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={executable} -m atlas service run\n"
-        f"WorkingDirectory={settings.workspace}\n"
+        f"ExecStart={_systemd_quote(executable, 'program path')} -m atlas service run\n"
+        f"WorkingDirectory={_systemd_quote(str(settings.workspace), 'workspace folder')}\n"
         "Restart=on-failure\n"
         "RestartSec=30\n"
-        f"StandardOutput=append:{log}\n"
-        f"StandardError=append:{log}\n"
-        f"Environment=PATH={_path_value(executable)}\n"
+        f"StandardOutput=append:{_systemd_quote(str(log), 'log path')}\n"
+        f"StandardError=append:{_systemd_quote(str(log), 'log path')}\n"
+        f"Environment=PATH={_systemd_quote(_path_value(executable), 'program path')}\n"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"

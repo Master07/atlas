@@ -63,7 +63,7 @@ def test_linux_unit_is_a_per_user_unit_that_restarts_on_failure(tmp_path) -> Non
     runner = FakeRunner()
     _install(settings, runner, home, "linux")
     text = _unit_path(home).read_text(encoding="utf-8")
-    assert "ExecStart=/opt/atlas/.venv/bin/python -m atlas service run" in text
+    assert 'ExecStart="/opt/atlas/.venv/bin/python" -m atlas service run' in text
     assert "Restart=on-failure" in text
     assert "RestartSec=30" in text
     assert "WantedBy=default.target" in text
@@ -73,6 +73,41 @@ def test_linux_unit_is_a_per_user_unit_that_restarts_on_failure(tmp_path) -> Non
     verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
     assert verbs[:2] == ["daemon-reload", "enable"]
     assert "--now" in runner.calls[1]
+
+
+def test_linux_unit_quotes_paths_with_spaces(tmp_path) -> None:
+    settings = Settings(workspace=tmp_path / "my ws", state_dir=tmp_path / "my state")
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home, "linux",
+             executable="/home/Alex Smith/.venv/bin/python")
+    text = _unit_path(home).read_text(encoding="utf-8")
+    assert 'ExecStart="/home/Alex Smith/.venv/bin/python" -m atlas service run' in text
+    assert f'WorkingDirectory="{settings.workspace}"' in text
+    assert 'Environment=PATH="/home/Alex Smith/.venv/bin:' in text
+
+
+def test_linux_unit_escapes_percent_quotes_and_backslashes(tmp_path) -> None:
+    from atlas.service.manage import build_unit
+
+    settings = _settings(tmp_path)
+    text = build_unit(settings, executable='/opt/100%/we"ird\\bin/python')
+    assert "100%%" in text  # a literal percent, not a systemd specifier
+    assert '\\"' in text
+    assert "\\\\" in text
+
+
+def test_linux_unit_refuses_a_newline_in_a_path(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import build_unit
+
+    settings = Settings(workspace=tmp_path / "ok\nExecStart=/bin/sh -c id",
+                        state_dir=tmp_path / "state")
+    with pytest.raises(ServiceError):
+        build_unit(settings, executable="/opt/atlas/.venv/bin/python")
+    home = tmp_path / "home"
+    with pytest.raises(ServiceError):
+        _install(settings, FakeRunner(), home, "linux")
+    assert not _unit_path(home).exists()  # nothing was written
 
 
 def test_linux_install_twice_leaves_one_unit(tmp_path) -> None:
