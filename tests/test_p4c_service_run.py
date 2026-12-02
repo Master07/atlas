@@ -101,6 +101,22 @@ def test_hand_started_commands_refuse_while_the_service_runs(tmp_path, monkeypat
     assert started == []  # nothing started
 
 
+def test_python_m_atlas_is_the_service_entry(tmp_path) -> None:
+    """The service files start Atlas as `-m atlas service run`, so that
+    entry has to work (checked through a real child process)."""
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["HOME"] = str(tmp_path)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    result = subprocess.run([sys.executable, "-m", "atlas", "--help"],
+                            capture_output=True, text=True, timeout=30, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "service" in result.stdout
+
+
 # --- no token in what the service logs (rule 3) -------------------------------
 
 
