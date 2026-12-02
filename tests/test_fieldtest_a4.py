@@ -17,16 +17,15 @@ def _load() -> dict:
     return data
 
 
-def test_triggers_schedule_dispatch_and_push_main_only() -> None:
+def test_triggers_dispatch_only_until_machines_are_online() -> None:
+    # Started by hand only (#42) until the self-hosted test machines are online; the schedule comes back then.
     data = _load()
     on = data.get("on", data.get(True))
-    assert "pull_request" not in on
-    assert on["schedule"] == [{"cron": "30 20 * * *"}]
+    assert set(on) == {"workflow_dispatch"}
     inputs = on["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"packs", "machines"}
     assert inputs["packs"]["default"] == "unit,redteam,realos,skills,perf"
     assert inputs["machines"]["default"] == "all"
-    assert on["push"] == {"branches": ["main"]}
 
 
 def test_matrix_over_self_hosted_labels() -> None:
@@ -70,9 +69,12 @@ def test_collect_downloads_commits_and_summarizes() -> None:
     assert "GITHUB_TOKEN" in text
 
 
-def test_tests_yml_unchanged() -> None:
+def test_tests_yml_runs_all_three_systems_by_default() -> None:
+    # Hosted tests run only when started by hand (#42); "all" (the default) still covers the three systems.
     with TESTS_YML.open("r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle)
-    assert data["jobs"]["test"]["strategy"]["matrix"]["os"] == [
-        "macos-latest", "windows-latest", "ubuntu-latest",
-    ]
+    on = data.get("on", data.get(True))
+    assert set(on) == {"workflow_dispatch"}
+    assert on["workflow_dispatch"]["inputs"]["systems"]["default"] == "all"
+    matrix = data["jobs"]["test"]["strategy"]["matrix"]["os"]
+    assert '\'["macos-latest", "windows-latest", "ubuntu-latest"]\'' in matrix

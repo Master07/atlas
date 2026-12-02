@@ -61,6 +61,7 @@ def build_client(
     model: str,
     temperature: float | None = None,
     client: httpx.Client | None = None,
+    reasoning_effort: str | None = None,
 ) -> LLMClient:
     if provider not in PROVIDERS:
         raise ProviderError(
@@ -85,6 +86,7 @@ def build_client(
             temperature=temperature,
             client=client,
             key_hint=spec.get("api_key_env"),
+            reasoning_effort=reasoning_effort,
         )
     return OpenAICompatClient(
         model=model,
@@ -94,4 +96,6 @@ def build_client(
         client=client,
         key_hint=spec.get("api_key_env"),
         unreachable_hint=_LOCAL_START_HINT.get(provider),
+        reasoning_effort=reasoning_effort,
+        provider_name=provider,
     )

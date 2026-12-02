@@ -21,8 +21,8 @@ Only two leftovers stand in the way, and both already have a place in the employ
 | Check | What's missing | Closes when |
 |---|---|---|
 | **Hosted CI on Windows and GitHub's macOS** | The Windows fixes and the macOS tool-sandbox fix (#42) have only been checked locally. CI now runs only when started by hand. | One hand-started run: `gh workflow run tests -r main -f systems=all` (about 125 billed minutes) |
-| **The security harness on recent work** | The `corbet-security` Atlas suites haven't been run against the changes since #13, including the redesigned cockpit (#41). | Its Atlas suites pass against `main` |
-| **Codex's review of the old prototype** (`codex_review.md`, not committed) | Written 27 November about the earlier cockpit prototype; the redesign has replaced most of what it covers. | Checked against the new cockpit, then kept as a review record or deleted |
+| **The security harness on recent work** | Ran 2 December against `main` at a4af9e1 (the redesigned cockpit included): all ten Atlas suites passed, 1,489 checks, none failed (cockpit 52, shell policy 1,110, secret leak 136, tool runner 15, live output 15, browser 39, shell sandbox 30, tasks 24, suspend 26, container attacks 42). | Done |
+| **The outside review of the old prototype** (`codex_review.md`, not committed) | Triaged 2 December against the merged cockpit: sign-in and sign-out, deleting conversations, the real routine approval (never allowed for a whole conversation), routine versions, the dry-run caveat, the outside-text web-address warning, key status without values, runtime values from the server and no inline styles are all in. Still open: the settings feed doesn't name the workspace (phase 6), and model failures appear only in their conversation, not in Activity (left as is). | Done; the file can be deleted |
 
 ## Parts of P4, P5 and P6 not built
 
@@ -44,7 +44,7 @@ Detail: [P4_PLAN.md](P4_PLAN.md), [P5_PLAN.md](P5_PLAN.md), [P6_PLAN.md](P6_PLAN
 | **Enhancements, queued** | Custom model providers (OpenRouter, Groq, Mistral and other compatible services; Azure separately); a model per task, with a fallback when a provider is down | After Validation ([ENHANCEMENTS.md](../ENHANCEMENTS.md)) |
 | **Enhancements, proposed (not agreed)** | A research skill; PDF reading for web pages; citation checks; Atlas's own mailbox | For the owner to decide |
 | **P2d installers** | Signed packages for macOS, Windows and Linux, tested in fresh virtual machines | After Validation |
-| **Saving tokens** | The tool list sent twice; all 40 tools on every call; old tool output re-sent; no prompt caching for Claude; reasoning effort never set; memory and persona files up to about 34,000 characters per call | Not scheduled ([KNOWN_LIMITS.md](../KNOWN_LIMITS.md), "Cost and tokens") |
+| **Saving tokens** | Built in phase 2 of the leftovers plan: tool list sent once, on-demand groups via `tools_more`, old output shortened in the request only, Claude prompt caching with cache-write pricing, `[model] reasoning_effort`, and memory/persona limits shown by `atlas doctor` | Phase 2; see [KNOWN_LIMITS.md](../KNOWN_LIMITS.md), "Cost and tokens" |
 
 ## The cockpit
 

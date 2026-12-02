@@ -49,13 +49,14 @@ def test_openai_compatible_server_without_cache_details():
 
 
 def test_anthropic_usage_counts_cache_writes_as_input():
+    # T1 rule 4: cache writes are now counted separately (cache_write_tokens), priced at 1.25x input.
     body = {
         "content": [{"type": "text", "text": "hi"}],
         "usage": {"input_tokens": 100, "cache_creation_input_tokens": 50,
                   "cache_read_input_tokens": 3000, "output_tokens": 20},
     }
     client = AnthropicClient("claude-x", "k", client=_transport(body))
-    assert client.chat([{"role": "user", "content": "hi"}], []).usage == Usage(150, 3000, 20)
+    assert client.chat([{"role": "user", "content": "hi"}], []).usage == Usage(100, 3000, 20, cache_write_tokens=50)
 
 
 @pytest.mark.parametrize("raw", [None, "lots", {"prompt_tokens": "9"}, {"prompt_tokens": -1, "completion_tokens": 2},

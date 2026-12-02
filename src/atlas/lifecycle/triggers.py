@@ -36,7 +36,7 @@ def _month_start(now: float | None = None) -> float:
 
 def month_spend(settings, *, fresh: bool = False) -> tuple[float, bool]:
     """This month's estimated spend, cached for 30 seconds: (dollars, complete)."""
-    from ..usage import _cost, _rows, price_for
+    from ..usage import _cost, _rows, cache_write_count, price_for
 
     key = _folder(settings)
     with _lock:
@@ -45,7 +45,8 @@ def month_spend(settings, *, fresh: bool = False) -> tuple[float, bool]:
             return cached[1], cached[2]
     total, complete = 0.0, True
     for row, _ts, counts in _rows(settings, _month_start()):
-        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts)
+        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts,
+                     cache_write_count(row))
         if cost is None:
             complete = False
         else:
@@ -84,7 +85,8 @@ def add_call(settings, client, response) -> None:
         return
     cost = _cost(price_for(settings, str(getattr(client, "model", "") or "")),
                  is_local(getattr(client, "base_url", None)),
-                 counts.input_tokens, counts.cached_input_tokens, counts.output_tokens)
+                 counts.input_tokens, counts.cached_input_tokens, counts.output_tokens,
+                 getattr(counts, "cache_write_tokens", 0) or 0)
     key = _folder(settings)
     with _lock:
         cached = _spend_cache.get(key)

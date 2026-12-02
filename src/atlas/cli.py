@@ -209,7 +209,7 @@ def _build(provider: str | None, model: str | None):
         settings.provider = provider
     if model:
         settings.model = model
-    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature, reasoning_effort=settings.model_options.reasoning_effort)
     store = SessionStore(settings.db_path)
     return settings, client, store
 
@@ -1168,7 +1168,7 @@ def maintain_memory(
     try:
         # K6: use the configured setting (unset means unsent, F2's rule),
         # instead of hard-coding 0.2.
-        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)  # one-shot command: no reasoning-effort (keeps the configured-temperature contract)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
@@ -1341,7 +1341,7 @@ def triage(
     try:
         # K6: use the configured setting (unset means unsent, F2's rule),
         # instead of hard-coding 0.2.
-        client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+        client = build_client(settings.provider, settings.model, temperature=settings.temperature)  # one-shot command: no reasoning-effort (keeps the configured-temperature contract)
     except ProviderError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
@@ -1372,6 +1372,24 @@ def doctor() -> None:
     console.print(f"model       : [cyan]{settings.model}[/cyan]")
     temp_display = "default" if settings.temperature is None else str(settings.temperature)
     console.print(f"temperature : [cyan]{temp_display}[/cyan]")
+    effort = settings.model_options.reasoning_effort
+    console.print(f"reasoning   : [cyan]{effort or 'default (not sent)'}[/cyan]")
+    if effort and settings.provider not in ("openai", "anthropic"):
+        console.print("  [yellow]this provider ignores the reasoning-effort setting[/yellow]")
+    try:
+        from atlas.agent.request import build_first_request
+
+        _req = build_first_request(settings)
+        console.print("\n[bold]First request size[/bold] (rough count: characters / 4)")
+        _labels = {"instructions": "instructions", "environment": "environment", "tools": "tool names needing your OK",
+                   "skills": "skills", "macos": "macOS permissions", "persona": "persona files", "memory": "memory and daily notes"}
+        for _part, _chars in _req.parts.items():
+            if _chars:
+                console.print(f"  {_labels.get(_part, _part):<28} {_chars:>6} chars  ~{_req.rough_tokens(_chars)} tokens")
+        console.print(f"  {'tool definitions':<28} {_req.tool_chars:>6} chars  ~{_req.rough_tokens(_req.tool_chars)} tokens")
+        console.print(f"  {'fixed part, total':<28} {_req.total_chars:>6} chars  ~{_req.rough_tokens(_req.total_chars)} tokens")
+    except Exception:  # noqa: BLE001 - doctor must still report the rest
+        console.print("  [yellow]could not measure the first request[/yellow]")
     console.print(f"workspace   : [cyan]{settings.workspace}[/cyan]")
     from atlas.config import old_workspace_notice
     from atlas.safety.policy import deny_path_containing

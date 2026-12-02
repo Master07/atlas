@@ -4,6 +4,7 @@ from . import (  # noqa: F401  (registers @tool)
     browser,
     files,
     macos,
+    more,
     security,
     shell,
     skills,

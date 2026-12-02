@@ -56,7 +56,7 @@ def describe_job(job: JobConfig) -> dict[str, Any]:
 def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> Agent:
     from .tools import all_tools  # importing registers the built-in tools
 
-    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature, reasoning_effort=settings.model_options.reasoning_effort)
     store = SessionStore(settings.db_path)
     return Agent(
         client,

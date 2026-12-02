@@ -1,0 +1,62 @@
+# Building the leftovers: plan
+
+The owner, 2 December 2026: plan and build the items in [LEFTOVERS.md](LEFTOVERS.md) on a new branch, apply
+`Build_Learnings.md` so they're built right, and get each phase reviewed at its end. The owner chose the order
+("cheap wins first") and chose to keep building through the testing pause (4 to 18 December): each phase merges
+when it has passed its review and the owner says yes.
+
+## Who does what
+
+Roles, as in `Build_Learnings.md` (named roles, not products, in committed docs):
+- **The lead** writes each brief, checks it against `Build_Learnings.md` section by section (§1.7), probes the
+  design on this Mac before writing a rule (§1.8), re-runs everything itself on the final commit (§1.1, §1.1a),
+  commits, and asks the owner before every push and merge.
+- **The builder** implements a brief in its own working copy on the external drive, one section at a time, and
+  reviews its own diff against the brief before handing it over. A builder's report is a claim, not evidence.
+- **The reviewer** reviews read-only, from a different model family from the builder (§1.2), with the brief, the
+  exact commit range and what the lead has already verified, and reports reproduced findings only.
+- **A second reviewer** (a third model family) joins for security-sensitive phases (§1.2, §2.3c).
+- **The owner** decides, and approves anything outward-facing.
+
+Each role has a named fallback in the brief's run notes, in case a quota or credit runs out (§1.9, §1.11).
+
+## The loop for every phase
+
+1. **Brief:** what the user gets, the decisions, rules each paired with a test that fails first, sections (one
+   commit each), tests that must exist, what's not in this phase, and run notes. The lead probes anything the
+   brief states as a fact about the platform or a provider.
+2. **Build:** the builder works section by section in a worktree under `/Volumes/External_SSD/atlas-work/worktrees`,
+   saves a patch after each section (§1.3), runs each new rule's test against the base commit first (§2.3), and
+   reviews its own diff against the brief before reporting.
+3. **The lead verifies:** applies each section as its own commit, checks the tree matches the builder's, runs the
+   full local gate (`scripts/local_ci.sh`: macOS, Linux in Docker laid out like GitHub, browser and frontend
+   tests), and demos the change for real at a small window size where there is a screen (§1.13, §1.15).
+4. **Review:** the reviewer, then the second reviewer for security work. Findings come back paired with what was
+   done about each.
+5. **Fix round, if needed,** with the same rules. Then a stop point: the owner decides whether another round is
+   worth it (§5).
+6. **Harness:** the security harness's Atlas suites still pass; security-sensitive phases add a suite.
+7. **Learnings:** what the phase taught goes into `Build_Learnings.md`; new limits go into `KNOWN_LIMITS.md`;
+   `LEFTOVERS.md` changes the phase's line.
+8. **The owner's yes** before the PR is pushed, and again before it's merged.
+
+## Phases, in order
+
+| # | Phase | What it delivers | Security-sensitive |
+|---|---|---|---|
+| 1 | **Checks owed** | The security harness's Atlas suites run against `main`; the old cockpit review triaged against the new cockpit | Yes (it is the check) |
+| 2 | **Token saving** | Each model call carries less: no duplicate tool list, rarely used tools offered on request, old tool output shortened, prompt caching for Claude, a reasoning-effort setting, memory and persona sizes shown and configurable | Yes: tool lists, outside text and caching touch what the model sees |
+| 3 | **P5c Telegram catch-up** | `/tasks`, `/task <goal>`, `/stop <id>`, and a short message when a task ends | Yes: a new way to start work |
+| 4 | **Start at login and notifications** (part of P4c) | `atlas service install|uninstall|status` (launchd first, then systemd and Task Scheduler), and desktop notifications for a finished task, a waiting request, a budget warning and a suspension | Yes: an always-on process |
+| 5 | **P5b Atlas on your phone** | A private link to this computer, the cockpit installable on a phone, notifications there | Yes: the cockpit leaves loopback |
+| 6 | **Small cockpit items** | The settings feed names the workspace and the sandbox mode; other small items from the cockpit backlog chosen with the owner | Low |
+| 7 | **Custom providers and a model per task** | OpenAI-compatible services by base URL with a keyring key; a model per skill or job, with a fallback | Yes: keys and endpoints |
+| 8 | **Voice in the cockpit** | The microphone button works, through the existing speech-to-text step | Yes: microphone permission |
+
+Phases 4 and 5 overlap the employee plan's E2a (one Atlas process run as a service). Phase 4's brief is written
+against E2a's design, so the service isn't built twice.
+
+## Not in this plan
+- **P4d** (Windows reach) and **P2d** (installers) wait for Validation on real machines.
+- **P4f** (installed apps) and **P6** (a team) wait for the employee pilot.
+- The Enhancements marked "proposed, not agreed" in `ENHANCEMENTS.md` need the owner's decision first.

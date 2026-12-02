@@ -128,7 +128,7 @@ def run_voice(settings: Settings) -> None:
     if problem:
         raise RuntimeError(problem)
 
-    client = build_client(settings.provider, settings.model, temperature=settings.temperature)
+    client = build_client(settings.provider, settings.model, temperature=settings.temperature, reasoning_effort=settings.model_options.reasoning_effort)
     store = SessionStore(settings.db_path)
     agent = Agent(
         client, settings, store, all_tools(), echo=lambda _s: None, confirm_fn=default_confirm, surface="voice"

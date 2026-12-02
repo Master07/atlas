@@ -68,6 +68,7 @@ def record(settings: Settings, client: Any, response: Any, *, source: str, sessi
             "cached": counts.cached_input_tokens,
             "output": counts.output_tokens,
             "reasoning": counts.reasoning_tokens,
+            "cache_write": getattr(counts, "cache_write_tokens", 0),
         })
     except Exception:  # noqa: BLE001 - best effort, by design
         pass
@@ -78,12 +79,19 @@ def price_for(settings: Settings, model: str) -> ModelPrice | None:
     return prices.get(model)
 
 
-def _cost(price: ModelPrice | None, local: bool, n_in: int, n_cached: int, n_out: int) -> float | None:
+def _cost(price: ModelPrice | None, local: bool, n_in: int, n_cached: int, n_out: int, n_cache_write: int = 0) -> float | None:
     if local:
         return 0.0
     if price is None:
         return None
-    return (n_in * price.input + n_cached * price.cached_input + n_out * price.output) / 1_000_000
+    write_price = price.cache_write if price.cache_write is not None else 1.25 * price.input
+    return (n_in * price.input + n_cached * price.cached_input + n_out * price.output + n_cache_write * write_price) / 1_000_000
+
+
+def cache_write_count(row: dict) -> int:
+    """A row's cache-write tokens: a whole non-negative count, or 0 (older rows have none)."""
+    n = row.get("cache_write")
+    return n if type(n) is int and n > 0 else 0
 
 
 def _rows(settings: Settings, since: float):
@@ -142,7 +150,7 @@ def summary(settings: Settings, days: int = 30, top_sessions: int = 10) -> dict:
     for row, ts, counts in _rows(settings, since):
         model = str(row.get("model") or "unknown")
         local = bool(row.get("local"))
-        cost = _cost(price_for(settings, model), local, *counts)
+        cost = _cost(price_for(settings, model), local, *counts, cache_write_count(row))
         r = row.get("reasoning")
         reasoning = min(r, counts[2]) if isinstance(r, int) and not isinstance(r, bool) and r > 0 else 0
         _add(total, counts, cost, reasoning)
@@ -183,7 +191,8 @@ def session_cost(settings: Settings, session_id: str, since: float) -> tuple[flo
     for row, _ts, counts in _rows(settings, since):
         if row.get("session_id") != session_id:
             continue
-        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts)
+        cost = _cost(price_for(settings, str(row.get("model", ""))), bool(row.get("local")), *counts,
+                     cache_write_count(row))
         if cost is None:
             complete = False
         else:
