@@ -43,6 +43,9 @@ Built and merged:
 Not built: an employee as a thing (hire record, identity, end date), connectors to work tools, checks before every
 action against a hire record, probation, always-on running, desktop control, and offboarding.
 
+Leftovers from P1 to P6 that aren't part of this plan are listed in [LEFTOVERS.md](LEFTOVERS.md); only
+start-at-login and Validation come before the first employee.
+
 ## The pilot
 **Recommended: the software engineer ("Juno") on a practice GitHub repository, then on one real repository,
 on macOS.**
