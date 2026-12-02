@@ -343,6 +343,80 @@ def stop_from_telegram(store, prefix) -> str:
     return f"Stopping: {task.title} — it will stop in a moment."
 
 
+# --- a short message when a task ends ---------------------------------------------------------------
+
+ENDED_STATES = ("done", "stopped", "failed")
+
+
+def end_message(task) -> str:
+    """The end note, like a phone notification: the title, how it ended and
+    the reason — never the report or the goal."""
+    title = (task.title or "")[:80]
+    lines = [f"Task {_state_label(task.state)}: {title}"]
+    reason = (task.reason or "").strip()
+    if reason:
+        lines.append(reason[:200])
+    lines.append("open the cockpit to read the report")
+    return redact_secrets("\n".join(lines))
+
+
+class TaskEndAnnouncer:
+    """Polls the shared store and announces each ending once, to every
+    allowed user's private chat. Polling, not a job queue, so the bot works
+    the same where that extra isn't installed. Tasks that had already ended
+    when it starts are marked as seen, so they are never announced."""
+
+    def __init__(self, store, settings: Settings, bot, interval: float = 3.0) -> None:
+        self.store = store
+        self.settings = settings
+        self.bot = bot
+        self.interval = interval
+        self._task: asyncio.Task | None = None
+        for task in store.list(include_cleared=True):
+            if task.state in ENDED_STATES and not task.cleared:
+                store.mark_announced(task.id)
+
+    async def poll_once(self) -> int:
+        """Announce every newly ended task once. Returns how many tasks were announced."""
+        announced = 0
+        for task in sorted(self.store.list(include_cleared=True), key=lambda t: t.created):
+            if task.state not in ENDED_STATES or task.cleared:
+                continue
+            if self.store.is_announced(task.id):
+                continue
+            text = end_message(task)
+            for user_id in self.settings.telegram.allow_users:
+                await _send(self.bot, text, chat_id=user_id)
+            self.store.mark_announced(task.id)
+            announced += 1
+        return announced
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self.poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one bad pass must not end the watching
+                from ..providers.errors import report_unexpected
+
+                report_unexpected(exc, "task end announcements")
+            await asyncio.sleep(self.interval)
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.ensure_future(self._run())
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+
 def validate_telegram(settings: Settings) -> str | None:
     """Return a human-readable problem string, or None if the bot can start."""
     if not settings.telegram.enabled:
@@ -715,6 +789,22 @@ def build_application(settings: Settings):
         )
     )
     app.add_error_handler(on_error)
+
+    # The end-of-task watcher is an asyncio task, not the job queue, so it
+    # works where that extra isn't installed.
+    watcher: dict[str, TaskEndAnnouncer] = {}
+
+    async def _watch_starts(application) -> None:
+        watcher["announcer"] = TaskEndAnnouncer(task_store, settings, application.bot)
+        watcher["announcer"].start()
+
+    async def _watch_stops(application) -> None:
+        announcer = watcher.pop("announcer", None)
+        if announcer is not None:
+            await announcer.stop()
+
+    app.post_init = _watch_starts
+    app.post_shutdown = _watch_stops
     return app
 
 
