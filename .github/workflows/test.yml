@@ -12,6 +12,14 @@ on:
         type: choice
         default: all
         options: [all, linux, macos, windows]
+      probe_only:
+        description: "macOS only: run just the sandbox probe, no tests (about 2 minutes)"
+        type: boolean
+        default: false
+      tests:
+        description: "Only these test files (space-separated paths); empty means all"
+        type: string
+        default: ""
 
 # A newer run on the same branch cancels the older one.
 concurrency:
@@ -39,7 +47,10 @@ jobs:
         run: uv run python scripts/ci_macos_sandbox_probe.py
       # Playwright browser tests need a browser install; skip them in CI.
       - name: Run tests
-        run: uv run pytest -q -m "not browser"
+        if: ${{ !inputs.probe_only }}
+        env:
+          ONLY_TESTS: ${{ inputs.tests }}
+        run: uv run pytest -q -m "not browser" $ONLY_TESTS
       # A macOS sandbox that blocks something kills the tool silently; the system log names what it blocked.
       - name: macOS sandbox denials (only when tests failed)
         if: failure() && runner.os == 'macOS'
