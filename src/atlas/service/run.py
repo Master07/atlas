@@ -10,7 +10,6 @@ and the service manager starts it again — never a half-running Atlas.
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import time
 from pathlib import Path
