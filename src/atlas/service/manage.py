@@ -345,7 +345,8 @@ def uninstall_service(settings, *, runner: Runner | None = None, home: Path | No
     lines = _remove_recorded(settings, manifest, fallback, home)
     if name == "linux":
         run(["systemctl", "--user", "daemon-reload"])
-    return lines or ["Atlas is not set to start at login; nothing to remove."]
+    lines.append(f"Kept the log at {log_path(settings)}; delete it if you don't need it.")
+    return lines
 
 
 def service_status(settings, *, runner: Runner | None = None, home: Path | None = None,

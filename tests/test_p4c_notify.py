@@ -65,7 +65,18 @@ def test_linux_notify_uses_notify_send_when_present(monkeypatch) -> None:
     monkeypatch.setattr(notify_module.shutil, "which", lambda name: "/usr/bin/notify-send")
     runner = _Runner()
     assert notify_module.notify("Title", "Body", runner=runner, platform_name="linux") is True
-    assert runner.calls == [["notify-send", "Title", "Body"]]
+    assert runner.calls == [["notify-send", "--", "Title", "Body"]]
+
+
+def test_linux_notify_puts_double_dash_before_the_text(monkeypatch) -> None:
+    import importlib
+
+    notify_module = importlib.import_module("atlas.platform.notify")
+
+    monkeypatch.setattr(notify_module.shutil, "which", lambda name: "/usr/bin/notify-send")
+    runner = _Runner()
+    assert notify_module.notify("--help", "Body", runner=runner, platform_name="linux") is True
+    assert runner.calls == [["notify-send", "--", "--help", "Body"]]
 
 
 def test_linux_notify_skips_with_one_log_line_when_absent(monkeypatch, caplog) -> None:

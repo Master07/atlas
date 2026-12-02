@@ -55,6 +55,6 @@ def notify(title: str, body: str, *, runner: Runner | None = None,
         if not shutil.which("notify-send"):
             logger.warning("Desktop notification skipped: notify-send is not installed.")
             return False
-        return _code(run(["notify-send", title, body])) == 0
+        return _code(run(["notify-send", "--", title, body])) == 0
     logger.warning("Desktop notifications are not available on Windows yet; one was skipped.")
     return False

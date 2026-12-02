@@ -373,6 +373,16 @@ def test_uninstall_refuses_a_manifest_that_is_not_json(tmp_path) -> None:
     assert _plist_path(home).exists()  # nothing was removed
 
 
+def test_uninstall_says_it_kept_the_log(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home)
+    lines = _uninstall(settings, runner, home)
+    log = settings.state_dir / "service.log"
+    assert f"Kept the log at {log}; delete it if you don't need it." in lines
+
+
 # --- the whole path (brief section: Tests that must exist) ----------------------
 
 
