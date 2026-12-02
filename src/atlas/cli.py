@@ -954,16 +954,6 @@ def secrets_list() -> None:
     console.print(table)
 
 
-def _refuse_if_service_running(settings) -> None:
-    """One Atlas at a time (phase 4c): a hand-started long-running command
-    refuses while the background service holds the instance lock."""
-    from atlas.service.common import ALREADY_RUNNING, service_lock_held
-
-    if service_lock_held(settings):
-        console.print(f"[red]{ALREADY_RUNNING}[/red]")
-        raise typer.Exit(1)
-
-
 @contextmanager
 def _holding_service_lock(settings):
     """Hold the one-Atlas lock for a hand-started command's whole run.
