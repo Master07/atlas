@@ -1663,7 +1663,8 @@ pre.wrapped {
   overflow-wrap: anywhere;
 }
 
-pre.code.memory-file {
+pre.code.memory-file,
+pre.code.task-goal {
   max-height: none;
 }
 

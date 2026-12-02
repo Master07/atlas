@@ -65,7 +65,7 @@ test('Schedules renders the week strip, plain schedule, inputs, next run, last r
     jobs: [
       {
         name: 'Standup notes',
-        cron: '0 9 * * 1-5',
+        cron: '0 9 * * 0-4',
         enabled: true,
         skill: 'standup',
         inputs: { team: 'platform' },
@@ -254,4 +254,124 @@ test('Settings renders policy rule cards, surfaces, budget, structured field-tes
   expect(text).toContain('from an environment setting');
   expect(text).toContain('Each site includes its subdomains');
   expect(text).not.toContain('Sandbox for programs');
+});
+
+test('every task state keeps its exact full goal and server limit bounds', async () => {
+  const states = ['proposed', 'queued', 'running', 'waiting', 'done', 'stopped', 'failed'] as const;
+  vi.spyOn(api, 'tasks').mockResolvedValue({
+    tasks: states.map((state, i) => ({ ...baseTask, id: String(i), state, goal: `Full ${state} goal\nSecond line` })),
+    max_running: 4
+  });
+  const r = render(<Tasks tick={0} />);
+  await r.findByText('To start');
+  expect([...r.container.querySelectorAll('pre.task-goal')].map(p => p.textContent))
+    .toEqual(states.map(state => `Full ${state} goal\nSecond line`));
+  const bounds = ['minutes', 'steps', 'spend'].map(field => {
+    const input = r.container.querySelector(`#p-0-${field}`) as HTMLInputElement;
+    return [input.min, input.max];
+  });
+  expect(bounds).toEqual([['1', '480'], ['1', '500'], ['0', '50']]);
+});
+
+test('calendar uses only actual next runs and schedule labels use APScheduler weekdays', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2026, 11, 2, 12));
+  try {
+    vi.spyOn(api, 'jobs').mockResolvedValue({ jobs: [
+      { name: 'Daily', enabled: true, cron: '0 9 * * *', next_fire_time: new Date(2026, 11, 3, 9).toISOString() },
+      { name: 'Monday', enabled: true, cron: '0 9 * * 0' },
+      { name: 'Tuesday', enabled: true, cron: '0 9 * * 1' },
+      { name: 'Weekend', enabled: true, cron: '0 9 * * 5,6' },
+      { name: 'Custom', enabled: true, cron: '0,30 9-17 * * mon-fri' },
+      { name: 'Disabled', enabled: false, cron: '0 9 * * *', next_fire_time: new Date(2026, 11, 3, 9).toISOString() }
+    ] });
+    const r = render(<Schedules />);
+    await r.findByText('Daily');
+    expect(r.container.querySelectorAll('.event')).toHaveLength(1);
+    const event = r.container.querySelector('.event')!;
+    expect(event.textContent).toBe('09:00 Daily');
+    expect(event.parentElement?.querySelector('header')?.textContent).toBe('Thu3');
+    expect(r.getByText('Mondays at 09:00')).toBeTruthy();
+    expect(r.getByText('Tuesdays at 09:00')).toBeTruthy();
+    expect(r.getByText('Weekends at 09:00')).toBeTruthy();
+    expect(r.getByText('Custom timetable')).toBeTruthy();
+    expect(r.getByText('0,30 9-17 * * mon-fri').closest('details')?.querySelector('summary')?.textContent)
+      .toBe('Technical details');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('dry run shows readable exact inputs and invalid inputs cannot submit a request', async () => {
+  vi.spyOn(api, 'skills').mockResolvedValue({ skills: [{
+    name: 'recap', description: '', enabled: true, version: 1, available: true,
+    reason: '', triggers: [], allowed_tools: []
+  }] });
+  vi.spyOn(api, 'skill').mockResolvedValue({ rendered: 'Read the notes', version: 1 });
+  const dryRun = vi.spyOn(api, 'test').mockResolvedValue({ dry_run: true, steps: [{
+    tool: 'fs_write', args: { path: 'recap.md', content: 'Exact draft\nSecond line' }, verdict: 'ask'
+  }] });
+  const r = render(<Skills teach={() => {}} />);
+  fireEvent.click(await r.findByRole('button', { name: 'recap' }));
+  fireEvent.input(await r.findByLabelText(/Inputs, one per line/), { target: { value: 'missing equals' } });
+  fireEvent.click(r.getByRole('button', { name: 'Dry run' }));
+  await r.findByRole('alert');
+  expect(dryRun).not.toHaveBeenCalled();
+  fireEvent.input(r.getByLabelText(/Inputs, one per line/), { target: { value: 'week = 48' } });
+  fireEvent.click(r.getByRole('button', { name: 'Dry run' }));
+  await r.findByText('would need your OK');
+  expect(r.getByText('Path: recap.md').closest('details')).toBeNull();
+  expect(r.getByText('Content: Exact draft Second line').textContent).toBe('Content: Exact draft\nSecond line');
+  expect(r.container.textContent).toContain('A dry run is a prediction');
+});
+
+test('Settings understands real secret source names and Terminal permissions without exposing values', async () => {
+  vi.spyOn(api, 'browserSites').mockResolvedValue({ sites: [] });
+  vi.spyOn(api, 'fieldtest').mockResolvedValue({ no_results: false, summary: {
+    'Mac/safety': { total: 2, pass: 1, fail: 1, skip: 0, failures: ['case_internal_name'], p50_ms: 20, p95_ms: 30 }
+  } });
+  const r = render(<Settings policy={{
+    surfaces: { allow_mutations: ['web'], allow_security: [] },
+    secrets: { OPENAI_API_KEY: 'keyring', ATLAS_WEB_TOKEN: 'env', OTHER_KEY: 'never-show-this-value' }
+  }} />);
+  await r.findByText('Mac · safety');
+  expect(r.getByText('OpenAI key').nextElementSibling?.textContent).toContain("from your Mac's keychain");
+  expect(r.getByText('Cockpit sign-in code').nextElementSibling?.textContent).toBe('from an environment setting');
+  expect(r.container.textContent).not.toContain('never-show-this-value');
+  expect(r.container.textContent).not.toContain('OPENAI_API_KEY');
+  expect(r.getByText('Terminal').nextElementSibling?.textContent)
+    .toContain("can run security tools when they're on");
+  expect(r.getByText('Terminal').nextElementSibling?.textContent).toContain('Can approve changes');
+  expect(r.getByText('case_internal_name', { exact: false }).closest('details')?.querySelector('summary')?.textContent)
+    .toBe('Technical details');
+});
+
+test('activity retains Older pagination and arbitrary exact-action filters', async () => {
+  const audit = vi.spyOn(api, 'audit')
+    .mockResolvedValueOnce({ records: Array.from({ length: 50 }, (_, i) => ({ ts: 100 - i, tool: 'fs_read' })) })
+    .mockResolvedValue({ records: [] });
+  vi.spyOn(api, 'usage').mockResolvedValue({ days: 30, total: { calls: 0 } } as never);
+  const r = render(<Audit />);
+  await r.findAllByText('Reading a file');
+  fireEvent.click(r.getByRole('button', { name: 'Older' }));
+  await waitFor(() => expect(audit).toHaveBeenLastCalledWith({ limit: '50', before: '51' }));
+  const input = r.getByLabelText('Exact action name');
+  fireEvent.input(input, { target: { value: 'security_nuclei' } });
+  fireEvent.submit(input.closest('form')!);
+  await waitFor(() => expect(audit).toHaveBeenLastCalledWith({ tool: 'security_nuclei', limit: '50' }));
+  expect((r.getByLabelText('Action') as HTMLSelectElement).value).toBe('security_nuclei');
+});
+
+test('missing task, job, skill and browser-site lists render empty states', async () => {
+  vi.spyOn(api, 'tasks').mockResolvedValue({} as never);
+  vi.spyOn(api, 'jobs').mockResolvedValue({} as never);
+  vi.spyOn(api, 'skills').mockResolvedValue({} as never);
+  vi.spyOn(api, 'browserSites').mockResolvedValue({} as never);
+  vi.spyOn(api, 'fieldtest').mockResolvedValue({ no_results: false, summary: {} });
+  const r = render(<><Tasks tick={0} /><Schedules /><Skills teach={() => {}} /><Settings policy={{}} /></>);
+  await r.findByText('No background tasks yet.');
+  await r.findByText('No scheduled jobs.');
+  await r.findByText('No skills yet.');
+  await r.findByText('No field-test results yet');
+  await r.findByText('None yet. Atlas asks you before its browser uses a new one.');
 });

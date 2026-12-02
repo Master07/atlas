@@ -192,17 +192,21 @@ function formatSessionTime(updated?: number): string {
 export function History({
   sessions,
   remove,
-  runningSessions
+  runningSessions,
+  loading = false
 }: {
   sessions: Session[];
   remove: (id: string) => Promise<unknown>;
   runningSessions?: Record<string, boolean>;
+  loading?: boolean;
 }) {
   const [confirm, setConfirm] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [errorId, setErrorId] = useState('');
   const safeSessions = Array.isArray(sessions) ? sessions : [];
+
+  if (loading) return <p class="muted">Loading conversations…</p>;
 
   if (safeSessions.length === 0) {
     return <div class="empty card">

@@ -173,6 +173,8 @@ function ActiveTaskCard({
       <span class={statePillClass(t.state)}>{STATE[t.state]}</span>
     </div>
 
+    <TaskGoal goal={t.goal} />
+
     {t.state !== 'queued' && <div
       class="meter"
       role="img"
@@ -224,6 +226,10 @@ function FinishedTaskCard({
       <span class={statePillClass(t.state)}>{STATE[t.state]}</span>
     </div>
 
+    <TaskGoal goal={t.goal} />
+
+    {t.last_step && <p class="muted">last step: {toolName(t.last_step).toLowerCase()}</p>}
+
     {t.reason && <p class="muted plain-text">{t.reason}</p>}
 
     {!t.cost_complete && <p class="hint">
@@ -244,6 +250,13 @@ function FinishedTaskCard({
       </button>
     </div>
   </article>;
+}
+
+function TaskGoal({ goal }: { goal: string }) {
+  return <div class="field">
+    <span class="lab">Goal</span>
+    <pre class="code task-goal">{goal}</pre>
+  </div>;
 }
 
 function StopButton({ id, act }: { id: string; act: (w: Promise<unknown>) => Promise<unknown> }) {

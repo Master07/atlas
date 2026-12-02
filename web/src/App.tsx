@@ -153,6 +153,7 @@ function Cockpit({
   const [error, setError] = useState('');
   const [route, setRoute] = useState(location.hash.includes('token=') ? 'chat' : location.hash.slice(1) || 'chat');
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [queues, setQueues] = useState<Queues>({
     live: [],
@@ -161,6 +162,7 @@ function Cockpit({
   });
   const [health, setHealth] = useState<Data>({});
   const [policy, setPolicy] = useState<Data>({});
+  const [policyLoading, setPolicyLoading] = useState(true);
   const [live, dispatch] = useReducer(reduce, initial);
   const [dismissedTask, setDismissedTask] = useState<Record<string, boolean>>({});
   const [lifecycleAtLoad, setLifecycleAtLoad] = useState<LifecycleState | null>(null);
@@ -307,7 +309,7 @@ function Cockpit({
   }, []);
   useEffect(() => {
     let active = true;
-    const read = <T,>(promise: Promise<T>, save: (value: T) => void) => {
+    const read = <T,>(promise: Promise<T>, save: (value: T) => void, finished?: () => void) => {
       void promise.then(value => {
         if (active) {
           save(value);
@@ -316,16 +318,17 @@ function Cockpit({
         if (active) {
           fail(e);
         }
-      });
+      }).finally(() => { if (active) finished?.(); });
     };
-    read(api.sessions(), s => setSessions(Array.isArray(s?.sessions) ? s.sessions : []));
+    read(api.sessions(), s => setSessions(Array.isArray(s?.sessions) ? s.sessions : []),
+      () => setSessionsLoading(false));
     read(api.approvals(), q => setQueues({
       live: Array.isArray(q?.live) ? q.live : [],
       jobs: Array.isArray(q?.jobs) ? q.jobs : [],
       memory: Array.isArray(q?.memory) ? q.memory : []
     }));
     read(api.health(), h => setHealth(h ?? {}));
-    read(api.policy(), p => setPolicy(p ?? {}));
+    read(api.policy(), p => setPolicy(p ?? {}), () => setPolicyLoading(false));
     // The banner is extra: if the browser's state can't be read, there's simply no banner.
     void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
     // Suspend (L1): a trigger, a terminal or Telegram can change it from elsewhere, so check every few seconds.
@@ -815,6 +818,8 @@ function Cockpit({
           queues={{live: pending, jobs: jobQueue, memory: memoryQueue}}
           sessions={safeSessions}
           runningSessions={live.running}
+          sessionsLoading={sessionsLoading}
+          policyLoading={policyLoading}
           policy={policy}
           budget={budget}
           refreshKey={epoch + live.reload}
@@ -993,6 +998,8 @@ function SecondaryScreen({
   queues,
   sessions,
   runningSessions,
+  sessionsLoading,
+  policyLoading,
   policy,
   budget,
   refreshKey,
@@ -1006,6 +1013,8 @@ function SecondaryScreen({
   queues: Queues;
   sessions: Session[];
   runningSessions: Record<string, boolean>;
+  sessionsLoading: boolean;
+  policyLoading: boolean;
   policy: Data;
   budget?: LifecycleState['budget'];
   refreshKey: number;
@@ -1034,6 +1043,7 @@ function SecondaryScreen({
       return <History
         sessions={sessions}
         runningSessions={runningSessions}
+        loading={sessionsLoading}
         remove={remove}
       />;
     case 'skills':
@@ -1053,7 +1063,7 @@ function SecondaryScreen({
     case 'audit':
       return <Audit budget={budget} />;
     case 'settings':
-      return <Settings policy={policy} budget={budget} />;
+      return <Settings policy={policy} budget={budget} loading={policyLoading} />;
     default:
       return <div class="empty card">
         <strong>Screen not found.</strong>

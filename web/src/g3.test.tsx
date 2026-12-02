@@ -25,7 +25,7 @@ test('tool list, detail and enable confirmation use English', async () => {
   fireEvent.click(r.getByRole('button', {name: /spending/i}));
   await r.findByText('A tool Atlas wrote');
   plain(r.container);
-  expect(r.getByRole('button', {name: 'Back to Routines'})).toBeTruthy();
+  expect(r.getByRole('button', {name: 'Close'})).toBeTruthy();
   fireEvent.click(r.getByRole('button', {name: 'Turn on'}));
   plain(r.container);
 });

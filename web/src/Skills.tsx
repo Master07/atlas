@@ -3,7 +3,7 @@ import { Icon } from './Icons';
 import { api } from './api';
 import type { Data, Skill, SkillDetail } from './types';
 import { Permissions, ToolDetail } from './ToolReview';
-import { toolName, toolTitle, toolError, englishValue } from './ToolLanguage';
+import { toolName, toolTitle, toolError, englishValue, Inputs } from './ToolLanguage';
 import { Markdown } from './Markdown';
 
 const text = (v: unknown) => typeof v === 'string' ? v : JSON.stringify(v, null, 2);
@@ -55,7 +55,10 @@ export function SkillBody({
   const safeSteps = Array.isArray(steps) ? steps : null;
   const header = /^(?:\uFEFF)?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(safeBody)?.[0] || '';
   return <div class="stack">
-    {header && <pre class="code wrapped skill-frontmatter">{header}</pre>}
+    {header && <details>
+      <summary>Technical details</summary>
+      <pre class="code wrapped skill-frontmatter">{header}</pre>
+    </details>}
     <Markdown text={safeBody.slice(header.length)} />
     {safeSteps && <section class="stack">
       <h4>Dry run: nothing was executed</h4>
@@ -70,6 +73,7 @@ export function SkillBody({
               </div>
               <span class={pill.cls}>{pill.label}</span>
             </div>
+            <Inputs args={s.args && typeof s.args === 'object' && !Array.isArray(s.args) ? s.args as Data : {}} />
             <details>
               <summary>Technical details</summary>
               <pre class="code wrapped">{text(s.tool)}: {text(s.args)}</pre>
@@ -88,6 +92,7 @@ export function Skills({
 }) {
   const requestId = useRef(0);
   useEffect(() => () => { requestId.current++; }, []);
+  const [teachingOpen, setTeachingOpen] = useState(false);
   const [skills, setSkills] = useState<Skill[] | null>(null);
   const [selected, setSelected] = useState('');
   const [confirmation, setConfirmation] = useState<SkillDetail | null>(null);
@@ -196,15 +201,21 @@ export function Skills({
       </button>
     </div>
 
-    <details class="card pad">
-      <summary><strong>How teaching works</strong></summary>
-      <p class="muted">
+    <article class="card pad">
+      <h3><button
+        type="button"
+        class="linkish"
+        aria-expanded={teachingOpen}
+        aria-controls="teaching-explanation"
+        onClick={() => setTeachingOpen(!teachingOpen)}
+      >How teaching works</button></h3>
+      <p id="teaching-explanation" class="muted" hidden={!teachingOpen}>
         It starts a new conversation with “Teach me a skill”. You do the task together; Atlas follows along
         through its normal steps, asking before any change. When you're done, it shows you the exact skill
         it would save, and saves it only if you allow it. What you show Atlas is sent to the model like any
         conversation; only keys Atlas knows about are hidden.
       </p>
-    </details>
+    </article>
 
     {error && <div role="alert" class="errorline">
       <Icon name="alert" />
@@ -285,6 +296,9 @@ export function Skills({
                     setVersion(v);
                     setPending(false);
                     setSteps(null);
+                    setDetail(null);
+                    setBody('');
+                    setError('');
                     try {
                       const d = v === 'current' ? await api.skill(selected) : await api.version(selected, v);
                       if (id === requestId.current) {
@@ -404,6 +418,7 @@ export function Skills({
             </dl>
 
             <SkillBody body={body} steps={steps} />
+            {!detail && <p class="muted">{error ? 'Could not load this skill.' : 'Loading skill…'}</p>}
 
             <form
               class="stack"

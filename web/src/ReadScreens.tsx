@@ -113,91 +113,14 @@ export function Memory({
    ============================================================================ */
 
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const FULL_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const DOW_MAP: Record<string, number> = {
-  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6
-};
+// APScheduler numbers weekdays from Monday, unlike Unix cron.
+const FULL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
-function parseCronField(expr: string, min: number, max: number, isDow = false): Set<number> | null {
-  const out = new Set<number>();
-  const norm = (token: string): number | null => {
-    const low = token.toLowerCase();
-    if (isDow && low in DOW_MAP) return DOW_MAP[low];
-    if (!/^\d+$/.test(low)) return null;
-    const n = Number(low);
-    if (isDow && n === 7) return 0;
-    return n >= min && n <= max ? n : null;
-  };
-  for (const part of expr.split(',')) {
-    const [rangePart, stepPart] = part.split('/');
-    const step = stepPart === undefined ? 1 : Number(stepPart);
-    if (!Number.isInteger(step) || step <= 0) return null;
-    if (rangePart === '*') {
-      for (let v = min; v <= max; v += step) out.add(isDow && v === 7 ? 0 : v);
-      continue;
-    }
-    if (rangePart.includes('-')) {
-      const [aRaw, bRaw] = rangePart.split('-');
-      const a = norm(aRaw);
-      const b = norm(bRaw);
-      if (a === null || b === null) return null;
-      const end = b < a && isDow ? b + 7 : b;
-      for (let v = a; v <= end; v += step) out.add(isDow ? v % 7 : v);
-      continue;
-    }
-    const single = norm(rangePart);
-    if (single === null) return null;
-    out.add(single);
-  }
-  return out.size ? out : null;
-}
-
-function cronTimeOnDay(cron: unknown, date: Date, nextFire?: unknown): string | null {
-  if (typeof cron === 'string') {
-    const parts = cron.trim().split(/\s+/);
-    if (parts.length === 5) {
-      const [minF, hourF, domF, monthF, dowF] = parts;
-      const mins = parseCronField(minF, 0, 59);
-      const hours = parseCronField(hourF, 0, 23);
-      const doms = parseCronField(domF, 1, 31);
-      const months = parseCronField(monthF, 1, 12);
-      const dows = parseCronField(dowF, 0, 7, true);
-      if (mins && hours && doms && months && dows) {
-        const mOk = months.has(date.getMonth() + 1);
-        const domWild = domF === '*';
-        const dowWild = dowF === '*';
-        const domOk = doms.has(date.getDate());
-        const dowOk = dows.has(date.getDay());
-        const dayOk = domWild && dowWild ? true
-          : domWild ? dowOk
-          : dowWild ? domOk
-          : (domOk || dowOk);
-        if (mOk && dayOk) {
-          if (hours.size === 1 && mins.size === 1) {
-            const h = String([...hours][0]).padStart(2, '0');
-            const m = String([...mins][0]).padStart(2, '0');
-            return `${h}:${m}`;
-          }
-          const firstH = String(Math.min(...hours)).padStart(2, '0');
-          const firstM = String(Math.min(...mins)).padStart(2, '0');
-          return `${firstH}:${firstM}`;
-        }
-        return null;
-      }
-    }
-  }
-  if (typeof nextFire === 'string') {
-    const ms = Date.parse(nextFire);
-    if (!Number.isNaN(ms)) {
-      const d = new Date(ms);
-      if (d.getFullYear() === date.getFullYear()
-        && d.getMonth() === date.getMonth()
-        && d.getDate() === date.getDate()) {
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-      }
-    }
-  }
-  return null;
+function nextRunOnDay(nextFire: unknown, date: Date): string | null {
+  if (typeof nextFire !== 'string') return null;
+  const next = new Date(nextFire);
+  if (!Number.isFinite(next.getTime()) || next.toDateString() !== date.toDateString()) return null;
+  return next.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 function ordinal(n: number): string {
@@ -213,7 +136,7 @@ function ordinal(n: number): string {
 function describeCron(cron: unknown): string {
   if (typeof cron !== 'string' || !cron.trim()) return 'Schedule not set';
   const parts = cron.trim().split(/\s+/);
-  if (parts.length !== 5) return cron;
+  if (parts.length !== 5) return 'Custom timetable';
   const [minF, hourF, domF, monthF, dowF] = parts;
   if (/^\*\/(\d+)$/.test(minF) && hourF === '*' && domF === '*' && monthF === '*' && dowF === '*') {
     return `Every ${minF.slice(2)} minutes`;
@@ -224,21 +147,20 @@ function describeCron(cron: unknown): string {
   if (/^\d+$/.test(minF) && /^\d+$/.test(hourF) && monthF === '*') {
     const hhmm = `${hourF.padStart(2, '0')}:${minF.padStart(2, '0')}`;
     if (domF === '*' && dowF === '*') return `Every day at ${hhmm}`;
-    if (domF === '*' && (dowF === '1-5' || dowF.toLowerCase() === 'mon-fri')) return `Weekdays at ${hhmm}`;
-    if (domF === '*' && ['0,6', '6,0', 'sat,sun', 'sun,sat'].includes(dowF.toLowerCase())) {
+    if (domF === '*' && (dowF === '0-4' || dowF.toLowerCase() === 'mon-fri')) return `Weekdays at ${hhmm}`;
+    if (domF === '*' && ['5,6', '6,5', 'sat,sun', 'sun,sat'].includes(dowF.toLowerCase())) {
       return `Weekends at ${hhmm}`;
     }
     if (domF === '*') {
-      const dows = parseCronField(dowF, 0, 7, true);
-      if (dows && dows.size === 1) {
-        return `${FULL_DAYS[[...dows][0]]}s at ${hhmm}`;
-      }
+      const day = /^\d$/.test(dowF) ? Number(dowF)
+        : FULL_DAYS.findIndex(d => d.slice(0, 3).toLowerCase() === dowF.toLowerCase());
+      if (day >= 0 && day <= 6) return `${FULL_DAYS[day]}s at ${hhmm}`;
     }
     if (dowF === '*' && /^\d+$/.test(domF)) {
       return `${ordinal(Number(domF))} of the month at ${hhmm}`;
     }
   }
-  return cron;
+  return 'Custom timetable';
 }
 
 function formatDateTime(value: unknown): string {
@@ -304,16 +226,17 @@ export function Schedules({ configFile }: { configFile?: string }) {
       : jobs !== null && safeJobs.length === 0 ? <div class="empty card">
         <span class="tile"><Icon name="clock" /></span>
         <strong>No scheduled jobs.</strong>
-        <span>Add one under <code>[[jobs]]</code> in Atlas's settings file and it shows up here.</span>
+        <span>Add a job in Atlas's settings file and it shows up here.</span>
       </div>
       : safeJobs.length > 0 && <>
+        <p class="hint">This week shows each job’s next run, in your local time.</p>
         <div class="week" aria-label="This week">
           {days.map(day => {
             const events = safeJobs
               .filter(j => Boolean(j.enabled))
               .map(j => ({
                 name: text(j.name),
-                time: cronTimeOnDay(j.cron, day.date, j.next_fire_time)
+                time: nextRunOnDay(j.next_fire_time, day.date)
               }))
               .filter((ev): ev is { name: string; time: string } => ev.time !== null);
             return <div key={day.date.toISOString()} class={day.isToday ? 'day today' : 'day'}>
@@ -490,12 +413,17 @@ export function AuditTable({
             <td><span class={dec.cls}>{dec.label}</span></td>
             <td class="plain-text">
               {resultText}
-              {r.error ? <span class="muted"> · {text(r.error)}</span> : null}
+              {r.error ? <span class="muted">
+                {' · '}{r.error === 'tool_error' ? 'tool failed' : words(text(r.error))}
+              </span> : null}
             </td>
             <td>{formatDuration(r.duration_ms)}</td>
             <td class="plain-text">
               {place}
-              {sessionText && <> · <span class="muted">{sessionText}</span></>}
+              {sessionText && <details>
+                <summary>Technical details</summary>
+                <span>Conversation identifier: <code>{sessionText}</code></span>
+              </details>}
             </td>
           </tr>;
         })}
@@ -518,6 +446,7 @@ export function UsagePanel({
   useEffect(() => {
     let active = true;
     setError('');
+    setData(null);
     api.usage(days).then(r => {
       if (active) setData(r);
     }).catch(fail(e => active && setError(e)));
@@ -541,7 +470,7 @@ export function UsagePanel({
           onChange={e => setDays(Number(e.currentTarget.value))}
         >
           {[1, 7, 30, 90].map(d => <option key={d} value={String(d)}>
-            {d === 1 ? 'Today' : `Last ${d} days`}
+            {`Last ${d} ${d === 1 ? 'day' : 'days'}`}
           </option>)}
         </select>
       </div>
@@ -652,7 +581,7 @@ export function Audit({
         setRecords(old => before ? [...old, ...next] : next);
         setMore(next.length === 50);
       }
-    }).catch(fail(setError)).finally(() => {
+    }).catch(fail(e => active && setError(e))).finally(() => {
       if (active) setPending(false);
     });
     return () => { active = false; };
@@ -661,7 +590,8 @@ export function Audit({
   const safeRecords = Array.isArray(records) ? records : [];
   const knownActionSet = new Set(AUDIT_ACTIONS.map(([k]) => k));
   const extraActions = Array.from(new Set(
-    safeRecords.map(r => (typeof r.tool === 'string' ? r.tool : '')).filter(t => t && !knownActionSet.has(t))
+    [tool, ...safeRecords.map(r => (typeof r.tool === 'string' ? r.tool : ''))]
+      .filter(t => t && !knownActionSet.has(t))
   ));
 
   const applyFilter = (nextTool: string, nextVerdict: string) => {
@@ -706,6 +636,19 @@ export function Audit({
           </select>
         </div>
       </div>
+
+      <details>
+        <summary>Technical details</summary>
+        <form class="row" onSubmit={e => {
+          e.preventDefault();
+          const field = e.currentTarget.elements.namedItem('exact-action') as HTMLInputElement;
+          applyFilter(field.value.trim(), verdict);
+        }}>
+          <label for="exact-action">Exact action name</label>
+          <input id="exact-action" name="exact-action" key={tool} defaultValue={tool} />
+          <button type="submit" class="btn small">Apply filter</button>
+        </form>
+      </details>
 
       <p class="hint">
         <Icon name="lock" class="inline-ic" /> The log keeps the kind of each detail (for example “a file path”),
@@ -757,26 +700,27 @@ function describeMode(mode: unknown): string {
   if (mode === 'readonly') return 'Read-only: looks only, changes nothing';
   if (mode === 'full-auto') return 'Runs most actions without asking';
   if (mode === 'normal') return 'Normal: asks before it changes files, runs programs or acts on websites';
-  if (typeof mode === 'string' && mode) return mode;
+  if (typeof mode === 'string' && mode) return 'Custom rules (see Technical details)';
   return 'Normal: asks before it changes files, runs programs or acts on websites';
 }
 
 function describeSecretSource(source: unknown): string {
-  if (source === 'keychain') return "from your Mac's keychain (the key itself is never shown)";
+  if (source === 'keychain' || source === 'keyring') return "from your Mac's keychain (the key itself is never shown)";
   if (source === 'env') return 'from an environment setting';
   if (source === 'unset') return 'not set';
-  return text(source);
+  return 'Source unavailable';
 }
 
 function secretLabel(name: string): string {
   const labels: Record<string, string> = {
+    atlas_web_token: 'Cockpit sign-in code',
     web_token: 'Cockpit sign-in code',
     telegram_bot_token: 'Telegram bot key',
     openai_api_key: 'OpenAI key',
     anthropic_api_key: 'Anthropic key',
     gemini_api_key: 'Gemini key'
   };
-  return labels[name] || capital(words(name));
+  return labels[name.toLowerCase()] || capital(words(name.toLowerCase()));
 }
 
 function surfaceLabel(name: string): string {
@@ -810,7 +754,7 @@ function FieldTestResults({
   summary: { summary: Data; no_results: boolean } | undefined;
 }) {
   if (!summary) return <p class="muted">Loading field-test results…</p>;
-  if (summary.no_results) {
+  if (summary.no_results || !Object.keys(summary.summary ?? {}).length) {
     return <div class="empty">
       <span class="tile"><Icon name="pulse" /></span>
       <strong>No field-test results yet</strong>
@@ -821,13 +765,19 @@ function FieldTestResults({
     : [];
   const structured = entries.length > 0 && entries.every(([, v]) => isFieldTestRow(v));
   if (!structured) {
-    return <pre class="code">{text(summary.summary)}</pre>;
+    return <details>
+      <summary>Technical details</summary>
+      <pre class="code">{text(summary.summary)}</pre>
+    </details>;
   }
-  return <div class="table-wrap">
+  return <div class="stack">
+    <div class="table-wrap">
     <table>
       <thead>
         <tr>
-          {['Machine · test pack', 'Passed', 'Failed', 'Skipped', 'Typical', 'Slowest'].map(c => <th key={c}>
+          {['Machine · test pack', 'Passed', 'Failed', 'Skipped', 'Typical (median)', '95th percentile'].map(c => <th
+            key={c}
+          >
             {c}
           </th>)}
         </tr>
@@ -850,6 +800,11 @@ function FieldTestResults({
         })}
       </tbody>
     </table>
+    </div>
+    <details>
+      <summary>Technical details</summary>
+      <pre class="code">{text(summary.summary)}</pre>
+    </details>
   </div>;
 }
 
@@ -926,12 +881,12 @@ export function SettingsBody({
         <h3>Where Atlas can be reached</h3>
         {surfaceNames.length > 0 ? <dl class="kv">
           {surfaceNames.map(s => {
-            const canMutate = allowMutations.includes(s);
-            const canSec = allowSecurity.includes(s);
+            const canMutate = s === 'cli' || allowMutations.includes(s);
+            const canSec = s === 'cli' || allowSecurity.includes(s);
             return <Fragment key={s}>
               <dt>{surfaceLabel(s)}</dt>
               <dd>
-                {canMutate ? 'Can approve changes' : 'Read-only approvals'} ·{' '}
+                {canMutate ? 'Can approve changes' : 'Can only approve reading'} ·{' '}
                 {canSec ? "can run security tools when they're on" : "can't run security tools"}
               </dd>
             </Fragment>;
@@ -956,9 +911,7 @@ export function SettingsBody({
             <dt>Main model</dt>
             <dd>
               {text(safePolicy.model)}
-              {safePolicy.provider === 'ollama'
-                ? ' · on this computer'
-                : safePolicy.provider ? ` (${text(safePolicy.provider)})` : ''}
+              {safePolicy.provider === 'ollama' ? ' · on this computer' : ''}
             </dd>
           </>}
           {secrets.map(([k, v]) => <Fragment key={k}>
@@ -1005,10 +958,12 @@ export function SettingsBody({
 
 export function Settings({
   policy,
-  budget
+  budget,
+  loading = false
 }: {
   policy: Data;
   budget?: LifecycleState['budget'];
+  loading?: boolean;
 }) {
   const [summary, setSummary] = useState<{
     summary: Data;
@@ -1018,6 +973,7 @@ export function Settings({
   useEffect(() => {
     api.fieldtest().then(setSummary).catch(fail(setError));
   }, []);
+  if (loading) return <p class="muted">Loading settings…</p>;
   return <div class="stack">
     {error && <div role="alert" class="errorline">
       <Icon name="alert" />
