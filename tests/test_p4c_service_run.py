@@ -22,6 +22,49 @@ def _settings(tmp_path: Path, **kw) -> Settings:
     return settings
 
 
+@pytest.fixture(autouse=True)
+def _restore_logging_state():
+    """`run_service` installs log redaction and an error-log path; a later
+    test in the same process must see the logging it had before."""
+    import logging
+
+    from atlas.providers.errors import capture_log_state, restore_log_state
+
+    state = capture_log_state()
+    atlas_logger = logging.getLogger("atlas")
+    saved = (list(atlas_logger.handlers), atlas_logger.level,
+             atlas_logger.propagate, list(atlas_logger.filters),
+             atlas_logger.disabled)
+    yield
+    restore_log_state(state)
+    atlas_logger.handlers = saved[0]
+    atlas_logger.level = saved[1]
+    atlas_logger.propagate = saved[2]
+    atlas_logger.filters = saved[3]
+    atlas_logger.disabled = saved[4]
+
+
+def test_run_service_restores_the_logging_it_installed(tmp_path) -> None:
+    import logging
+
+    from atlas.providers.errors import capture_log_state, get_error_log
+    from atlas.service.run import run_service
+
+    state_before = capture_log_state()
+    factory_before = logging.getLogRecordFactory()
+    error_log_before = get_error_log()
+    handlers_before = list(logging.getLogger("atlas").handlers)
+
+    def web_fn(_settings) -> None:
+        raise KeyboardInterrupt  # the user stopping the cockpit
+
+    assert run_service(_settings(tmp_path), web_fn=web_fn) == 0
+    assert logging.getLogRecordFactory() is factory_before
+    assert get_error_log() == error_log_before
+    assert capture_log_state() == state_before
+    assert list(logging.getLogger("atlas").handlers) == handlers_before
+
+
 # --- loopback only (rule 2) ---------------------------------------------------
 
 

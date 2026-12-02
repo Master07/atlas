@@ -43,6 +43,28 @@ def _settings(tmp_path: Path) -> Settings:
     return Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
 
 
+@pytest.fixture(autouse=True)
+def _restore_logging_state():
+    """The whole-path test runs the service, which installs log redaction
+    and an error-log path; restore both (and the "atlas" logger) after."""
+    import logging
+
+    from atlas.providers.errors import capture_log_state, restore_log_state
+
+    state = capture_log_state()
+    atlas_logger = logging.getLogger("atlas")
+    saved = (list(atlas_logger.handlers), atlas_logger.level,
+             atlas_logger.propagate, list(atlas_logger.filters),
+             atlas_logger.disabled)
+    yield
+    restore_log_state(state)
+    atlas_logger.handlers = saved[0]
+    atlas_logger.level = saved[1]
+    atlas_logger.propagate = saved[2]
+    atlas_logger.filters = saved[3]
+    atlas_logger.disabled = saved[4]
+
+
 def _install(settings, runner, home, **kw):
     from atlas.service.manage import install_service
 

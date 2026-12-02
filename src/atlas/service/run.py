@@ -132,11 +132,29 @@ def run_service(settings, *, web_fn: Callable | None = None,
 
 def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
                 notifier_interval: float) -> int:
-    from ..providers.errors import install_log_redaction, set_error_log
+    from ..providers.errors import (
+        capture_log_state,
+        install_log_redaction,
+        restore_log_state,
+        set_error_log,
+    )
 
     _ensure_log_file(settings)
+    # Log redaction and the error-log path are process-wide: undo them on the
+    # way out so a caller (or a later test) keeps the logging it had.
+    log_state = capture_log_state()
     install_log_redaction()
     set_error_log(Path(settings.state_dir) / "errors.log")
+    try:
+        return _run_locked_body(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
+                                telegram_fn=telegram_fn, notify_fn=notify_fn,
+                                notifier_interval=notifier_interval)
+    finally:
+        restore_log_state(log_state)
+
+
+def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
+                     notifier_interval: float) -> int:
     try:
         from ..secrets import register_known_secrets
 

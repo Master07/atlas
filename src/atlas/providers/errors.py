@@ -923,6 +923,33 @@ def reset_temperature_memory() -> None:
 
 
 _log_redaction_installed = False
+_log_redaction_previous = None
+
+
+def get_error_log():
+    """The path `report_unexpected` writes to, or None when it logs instead."""
+    return _error_log_path
+
+
+def capture_log_state():
+    """Snapshot the process-wide logging state `run_service` changes: the
+    record factory, whether redaction is installed, and the error-log path."""
+    import logging
+
+    return (logging.getLogRecordFactory(), _log_redaction_installed,
+            _log_redaction_previous, _error_log_path)
+
+
+def restore_log_state(state) -> None:
+    """Put back a state taken with :func:`capture_log_state`."""
+    import logging
+
+    factory, installed, previous, error_log = state
+    global _log_redaction_installed, _log_redaction_previous, _error_log_path
+    logging.setLogRecordFactory(factory)
+    _log_redaction_installed = installed
+    _log_redaction_previous = previous
+    _error_log_path = error_log
 
 
 def install_log_redaction() -> None:
@@ -932,12 +959,13 @@ def install_log_redaction() -> None:
     and httpx logs request URLs, which for Telegram contain the bot token). A record
     factory sees each record once, whatever logger or handler it goes to.
     """
-    global _log_redaction_installed
+    global _log_redaction_installed, _log_redaction_previous
     if _log_redaction_installed:
         return
     import logging
 
     base = logging.getLogRecordFactory()
+    _log_redaction_previous = base
     formatter = logging.Formatter()
 
     def factory(*args, **kwargs):
