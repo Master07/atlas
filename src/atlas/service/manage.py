@@ -276,7 +276,7 @@ def _status_macos(settings, *, runner: Runner, home: Path, uid: int,
 def install_service(settings, *, runner: Runner | None = None, home: Path | None = None,
                     platform_name: str | None = None, executable: str | None = None,
                     euid: int | None = None, uid: int | None = None,
-                    which=None) -> list[str]:
+                    which=None, username: str | None = None) -> list[str]:
     """Install the per-user service entry. Returns the lines to show."""
     run = runner or default_runner
     home = Path(home) if home is not None else Path.home()
@@ -291,7 +291,8 @@ def install_service(settings, *, runner: Runner | None = None, home: Path | None
     if name == "linux":
         return _install_linux(settings, runner=run, home=home, executable=executable)
     if name == "win32":
-        return _install_windows(settings, runner=run, home=home, executable=executable)
+        return _install_windows(settings, runner=run, home=home, executable=executable,
+                                username=username)
     raise ServiceError(f"Starting Atlas at login isn't available on {name} yet.")
 
 
@@ -362,20 +363,138 @@ def service_status(settings, *, runner: Runner | None = None, home: Path | None 
     return "\n".join(lines)
 
 
-# --- Linux and Windows (section 4 fills these in) ---------------------------------
+# --- Linux: a systemd user unit ---------------------------------------------------
+
+
+def unit_path(home: Path) -> Path:
+    return home / ".config" / "systemd" / "user" / UNIT_NAME
+
+
+def build_unit(settings, *, executable: str) -> str:
+    log = log_path(settings)
+    return (
+        "[Unit]\n"
+        "Description=Atlas (starts at login)\n"
+        "After=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={executable} -m atlas service run\n"
+        f"WorkingDirectory={settings.workspace}\n"
+        "Restart=on-failure\n"
+        "RestartSec=30\n"
+        f"StandardOutput=append:{log}\n"
+        f"StandardError=append:{log}\n"
+        f"Environment=PATH={_path_value(executable)}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
 
 
 def _install_linux(settings, *, runner: Runner, home: Path, executable: str) -> list[str]:
-    raise ServiceError("Starting Atlas at login isn't available on Linux yet.")
-
-
-def _install_windows(settings, *, runner: Runner, home: Path, executable: str) -> list[str]:
-    raise ServiceError("Starting Atlas at login isn't available on Windows yet.")
+    target = unit_path(home)
+    _atomic_write(target, build_unit(settings, executable=executable).encode("utf-8"))
+    runner(["systemctl", "--user", "daemon-reload"])
+    code, _out = runner(["systemctl", "--user", "enable", "--now", UNIT_NAME])
+    if code != 0:
+        raise ServiceError("systemd couldn't start Atlas. The unit file was written; "
+                           "try `atlas service uninstall`, then install again.")
+    _write_manifest(settings, platform_name="linux", files=[target], executable=executable)
+    lines = [
+        f"Wrote {target}",
+        "Atlas will now start when you log in, and keep running in the background.",
+        f"Open the cockpit at {cockpit_address(settings)} — the first time, it asks for the "
+        "login token; get the login link any time with `atlas web --print-login`.",
+        f"Log: {log_path(settings)}",
+    ]
+    warning = _external_drive_warning(executable)
+    if warning:
+        lines.insert(1, warning)
+    return lines
 
 
 def _status_linux(settings, *, runner: Runner, home: Path) -> tuple[bool, str]:
-    return False, "not running"
+    installed = unit_path(home).exists()
+    if not installed:
+        return False, "not running"
+    code, out = runner(["systemctl", "--user", "is-active", UNIT_NAME])
+    running = code == 0 and out.strip() == "active"
+    return True, "running" if running else "not running"
+
+
+# --- Windows: a Task Scheduler task at logon ---------------------------------------
+
+
+def task_xml_path(settings) -> Path:
+    return Path(settings.state_dir) / "atlas-service-task.xml"
+
+
+def build_task_xml(settings, *, executable: str, username: str) -> str:
+    from xml.sax.saxutils import escape as xml_escape
+
+    user = xml_escape(username)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>Atlas: starts at login and keeps running in the background.</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        f"      <UserId>{user}</UserId>\n"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"      <UserId>{user}</UserId>\n"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <RestartOnFailure>\n"
+        "      <Interval>PT5M</Interval>\n"
+        "      <Count>3</Count>\n"
+        "    </RestartOnFailure>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        f"      <Command>{xml_escape(executable)}</Command>\n"
+        "      <Arguments>-m atlas service run</Arguments>\n"
+        f"      <WorkingDirectory>{xml_escape(str(settings.workspace))}</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def _install_windows(settings, *, runner: Runner, home: Path, executable: str,
+                     username: str | None) -> list[str]:
+    import getpass
+
+    target = task_xml_path(settings)
+    _atomic_write(target, build_task_xml(
+        settings, executable=executable, username=username or getpass.getuser()).encode("utf-8"))
+    code, _out = runner(["schtasks", "/Create", "/XML", str(target), "/TN", TASK_NAME, "/F"])
+    if code != 0:
+        raise ServiceError("Windows couldn't set up Atlas to start at login. "
+                           "Try `atlas service uninstall`, then install again.")
+    _write_manifest(settings, platform_name="win32", files=[target], executable=executable)
+    return [
+        f"Wrote {target} and registered the task",
+        "Atlas will now start when you log in, and keep running in the background.",
+        f"Open the cockpit at {cockpit_address(settings)} — the first time, it asks for the "
+        "login token; get the login link any time with `atlas web --print-login`.",
+        f"Log: {log_path(settings)}",
+    ]
 
 
 def _status_windows(settings, *, runner: Runner, home: Path) -> tuple[bool, str]:
-    return False, "not running"
+    installed = task_xml_path(settings).exists()
+    if not installed:
+        return False, "not running"
+    code, out = runner(["schtasks", "/Query", "/TN", TASK_NAME])
+    running = code == 0 and "running" in out.lower()
+    return True, "running" if running else "not running"

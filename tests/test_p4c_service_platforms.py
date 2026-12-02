@@ -1,0 +1,175 @@
+"""Phase 4c section 4: the Linux systemd user unit and the Windows Task
+Scheduler entry (brief rules 1-6). The generated files are checked as text
+on every OS, and the service managers are always faked.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from atlas.config import Settings
+
+
+class FakeRunner:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.script: list[tuple[tuple[str, ...], tuple[int, str]]] = []
+
+    def when(self, prefix: tuple[str, ...], code: int, out: str = "") -> None:
+        self.script.append((prefix, (code, out)))
+
+    def __call__(self, argv):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        for prefix, answer in self.script:
+            if tuple(argv[: len(prefix)]) == prefix:
+                return answer
+        return 0, ""
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+
+
+def _install(settings, runner, home, platform_name, **kw):
+    from atlas.service.manage import install_service
+
+    kw.setdefault("executable", "/opt/atlas/.venv/bin/python")
+    kw.setdefault("euid", 1000)
+    kw.setdefault("uid", 501)
+    return install_service(settings, runner=runner, home=home,
+                           platform_name=platform_name, **kw)
+
+
+def _uninstall(settings, runner, home, platform_name):
+    from atlas.service.manage import uninstall_service
+
+    return uninstall_service(settings, runner=runner, home=home,
+                             platform_name=platform_name, uid=501)
+
+
+# --- Linux: a systemd --user unit ------------------------------------------------
+
+
+def _unit_path(home: Path) -> Path:
+    return home / ".config" / "systemd" / "user" / "atlas.service"
+
+
+def test_linux_unit_is_a_per_user_unit_that_restarts_on_failure(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "linux")
+    text = _unit_path(home).read_text(encoding="utf-8")
+    assert "ExecStart=/opt/atlas/.venv/bin/python -m atlas service run" in text
+    assert "Restart=on-failure" in text
+    assert "RestartSec=30" in text
+    assert "WantedBy=default.target" in text
+    assert "WorkingDirectory=" in text
+    assert "User=" not in text and "Group=" not in text
+    assert "\\" not in _unit_path(home).name  # path handling through pathlib
+    verbs = [c[2] for c in runner.calls if c[0] == "systemctl"]
+    assert verbs[:2] == ["daemon-reload", "enable"]
+    assert "--now" in runner.calls[1]
+
+
+def test_linux_install_twice_leaves_one_unit(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "linux")
+    _install(settings, runner, home, "linux")
+    assert list((home / ".config" / "systemd" / "user").iterdir()) == [_unit_path(home)]
+
+
+def test_linux_install_refuses_root_and_non_loopback(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    home = tmp_path / "home"
+    with pytest.raises(ServiceError):
+        _install(_settings(tmp_path), FakeRunner(), home, "linux", euid=0)
+    settings = _settings(tmp_path)
+    settings.web.host = "0.0.0.0"
+    with pytest.raises(ServiceError, match="web.host"):
+        _install(settings, FakeRunner(), home, "linux")
+    assert not _unit_path(home).exists()
+
+
+def test_linux_status_and_uninstall(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "linux")
+    runner.when(("systemctl", "--user", "is-active"), 0, "active")
+    text = service_status(settings, runner=runner, home=home, platform_name="linux", uid=501)
+    assert "installed" in text and "running" in text
+    runner2 = FakeRunner()
+    runner2.when(("systemctl", "--user", "is-active"), 3, "inactive")
+    text = service_status(settings, runner=runner2, home=home, platform_name="linux", uid=501)
+    assert "not running" in text
+    _uninstall(settings, runner, home, "linux")
+    assert not _unit_path(home).exists()
+    assert not manifest_path(settings).exists()
+    flat = [arg for call in runner.calls for arg in call]
+    assert "disable" in flat and flat.count("daemon-reload") >= 2
+
+
+# --- Windows: a Task Scheduler entry at logon -------------------------------------
+
+
+def _xml_path(settings: Settings) -> Path:
+    return settings.state_dir / "atlas-service-task.xml"
+
+
+def test_windows_task_names_the_user_with_limited_rights(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    text = _xml_path(settings).read_text(encoding="utf-8")
+    assert "LeastPrivilege" in text
+    assert "alex" in text
+    assert "LogonTrigger" in text
+    assert "-m atlas service run" in text
+    creates = [c for c in runner.calls if c[0] == "schtasks" and "/Create" in c]
+    assert creates and "/XML" in creates[0] and "/F" in creates[0]
+
+
+def test_windows_status_and_uninstall(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    runner.when(("schtasks", "/Query"), 0, "TaskName: Atlas  Status: Running")
+    text = service_status(settings, runner=runner, home=home, platform_name="win32", uid=501)
+    assert "installed" in text and "running" in text
+    _uninstall(settings, runner, home, "win32")
+    assert not _xml_path(settings).exists()
+    assert not manifest_path(settings).exists()
+    deletes = [c for c in runner.calls if c[0] == "schtasks" and "/Delete" in c]
+    assert deletes and "/F" in deletes[0]
+
+
+# --- no secrets on either platform (rule 3) ----------------------------------------
+
+
+def test_unit_and_task_hold_no_secrets(tmp_path, monkeypatch, _fake_keyring) -> None:
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "tok-HIDDENHIDDENHIDDEN99")
+    _fake_keyring.set_password("atlas", "SOME_API_KEY", "key-HIDDENHIDDENHIDDEN")
+    for platform_name in ("linux", "win32"):
+        settings = _settings(tmp_path / platform_name)
+        home = tmp_path / platform_name / "home"
+        _install(settings, FakeRunner(), home, platform_name, username="alex")
+        written = _unit_path(home) if platform_name == "linux" else _xml_path(settings)
+        raw = written.read_bytes()
+        assert b"tok-HIDDENHIDDENHIDDEN99" not in raw
+        assert b"key-HIDDENHIDDENHIDDEN" not in raw
+        assert b"ATLAS_WEB_TOKEN" not in raw
