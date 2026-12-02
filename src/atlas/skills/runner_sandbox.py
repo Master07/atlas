@@ -28,6 +28,11 @@ def sandbox_command(command, cwd):
             parents.update(str(x) for x in anchor.parents)
         clauses = ['(version 1)', '(deny default)', '(allow sysctl-read)', '(allow file-read-metadata)',
                    '(allow process-exec (literal ' + json.dumps(str(executable)) + '))']
+        # The python.org framework build (GitHub's macOS runners) starts a second program from its
+        # launcher: Resources/Python.app/Contents/MacOS/Python. Allow running that one file, nothing else.
+        app = Path(sys.base_prefix).resolve() / 'Resources' / 'Python.app' / 'Contents' / 'MacOS' / 'Python'
+        if app.is_file():
+            clauses.append('(allow process-exec (literal ' + json.dumps(str(app)) + '))')
         clauses.extend('(allow file-read* (subpath ' + json.dumps(p) + '))' for p in sorted(reads))
         clauses += ['(allow file-read* (literal ' + json.dumps(str(host)) + '))',
                     '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).absolute())) + '))',
