@@ -462,6 +462,77 @@ def test_telegram_set_up_but_not_ready_stops_the_service_before_anything_starts(
     assert "Telegram" in capsys.readouterr().out
 
 
+def test_a_dead_scheduler_loop_ends_the_scheduler_without_showing_its_text(
+        tmp_path, monkeypatch) -> None:
+    import atlas.scheduler as scheduler_mod
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from atlas.service.run import scheduler_main
+
+    secret = "FAKE-SECRET-IN-SCHEDULER"
+    scheduler = BackgroundScheduler()
+
+    def die() -> None:
+        raise RuntimeError(secret)
+
+    scheduler._main_loop = die  # the scheduler's own thread dies at once
+    monkeypatch.setattr(scheduler_mod, "build_scheduler",
+                        lambda s, background=True: scheduler)
+    hook_calls: list = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: hook_calls.append(args))
+    thread = threading.Thread(target=scheduler_main,
+                              args=(_settings(tmp_path), threading.Event()),
+                              daemon=True)
+    thread.start()
+    thread.join(5)  # hang watchdog only
+    assert not thread.is_alive()  # its death is a component failure, not a wait
+    assert hook_calls == []  # the raw text never reaches the thread hook
+    assert all(secret not in str(call) for call in hook_calls)
+
+
+def test_a_dead_scheduler_loop_stops_the_service_without_showing_its_text(
+        tmp_path, monkeypatch, capsys) -> None:
+    import _thread
+
+    import atlas.scheduler as scheduler_mod
+    from apscheduler.schedulers.background import BackgroundScheduler
+    from atlas.service.run import run_service, scheduler_main
+
+    secret = "FAKE-SECRET-IN-SCHEDULER"
+    scheduler = BackgroundScheduler()
+
+    def die() -> None:
+        raise RuntimeError(secret)
+
+    scheduler._main_loop = die
+    monkeypatch.setattr(scheduler_mod, "build_scheduler",
+                        lambda s, background=True: scheduler)
+    fired = threading.Event()
+
+    def _watchdog() -> None:
+        fired.set()
+        _thread.interrupt_main()
+
+    def web(_settings) -> None:
+        import time
+
+        while True:  # a server loop, woken at once by the stop interrupt
+            time.sleep(0.05)
+
+    timer = threading.Timer(8, _watchdog)
+    timer.start()
+    try:
+        code = run_service(_settings(tmp_path), web_fn=web,
+                           scheduler_fn=scheduler_main)
+    finally:
+        timer.cancel()
+    assert not fired.is_set(), "the service did not stop when the scheduler died"
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "scheduler" in captured.out
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
 def test_a_scheduler_that_fails_to_start_is_shut_down_if_it_is_running(
         tmp_path, monkeypatch) -> None:
     import atlas.scheduler as scheduler_mod

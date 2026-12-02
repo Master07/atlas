@@ -102,6 +102,27 @@ def scheduler_main(settings, stop: threading.Event) -> None:
     from ..scheduler import build_scheduler
 
     scheduler = build_scheduler(settings, background=True)
+    # The scheduler runs its loop on its own thread, which the supervisor
+    # thread below cannot see fail: a loop that raises leaves `running`
+    # true and sends its raw text to Python's thread hook. Guard the loop
+    # itself, so a death is recorded here with no text attached, and watch
+    # the real thread's liveness as well as the `running` flag.
+    loop_failed = threading.Event()
+    real_loop = getattr(scheduler, "_main_loop", None)
+    if callable(real_loop):
+        def guarded_loop() -> None:
+            try:
+                real_loop()
+            except BaseException:  # noqa: BLE001 - any death is a dead part;
+                # only the fixed plain-English line is ever logged, never
+                # the exception's own text, and nothing reaches the hook
+                loop_failed.set()
+
+        try:
+            scheduler._main_loop = guarded_loop  # noqa: SLF001 - the loop
+            # is the one place its thread's failure can be caught
+        except Exception:  # noqa: BLE001 - liveness below still supervises it
+            pass
     try:
         scheduler.start()
     except BaseException:
@@ -116,11 +137,20 @@ def scheduler_main(settings, stop: threading.Event) -> None:
         # A background scheduler whose own thread has died is a dead
         # component: stop waiting so the return is treated as a failure.
         while not stop.wait(0.25):
+            if loop_failed.is_set():
+                return
             if not scheduler.running:
+                return
+            thread = getattr(scheduler, "_thread", None)
+            if thread is not None and not thread.is_alive():
                 return
     finally:
         if scheduler.running:
-            scheduler.shutdown(wait=False)
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception:  # noqa: BLE001 - already stopping; the
+                # recorded failure is the one the supervisor reports
+                pass
 
 
 def _telegram_main(settings, stop: threading.Event) -> None:
