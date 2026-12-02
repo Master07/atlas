@@ -230,6 +230,24 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** start reviewers after the gate, or rerun a failing check alone before calling it a regression; a
   pass still counts only for the commit it started on (§4.7).
 
+### 1.22 The builder reviews its own work in a separate round, and builds to be maintained
+- **What happened:** phase 4's first build went to three outside reviewers and came back with about 14 findings,
+  most of one kind: a part that ends without raising an error, a lock checked but not held, values written
+  unquoted into a file another program reads, a record trusted too far, tests that leave global logging changed.
+  One service module held three operating systems in 565 lines.
+- **Apply:** after building, a separate run in which the builder reviews its whole diff as a reviewer would, with
+  that checklist, fixes what it finds and pairs each finding with its fix; only then the outside reviewers. Every
+  brief asks for components built to be maintained (one job per module, a stated interface, one seam per outside
+  effect, its own tests, a README): see `docs/handoff/LEFTOVERS_BUILD_PLAN.md`. In phase 4 that round found five
+  more real issues, including a repeat install that stopped the running service before checking the new file.
+
+### 1.23 Know each reviewer's way in before the review is due
+- **What happened:** phase 4's review stalled three times: the code reviewer's command wasn't on the shell's path
+  (it lives inside the desktop app), the second family's models on the shared editor plan hit the monthly limit,
+  and the third agent's headless mode refused to read files without a permission rule nobody could give.
+- **Apply:** call each reviewer by its full path; check quotas and a one-line headless read before the phase's
+  review starts (§1.9, §1.20); keep one more family ready (a coding CLI with other models served in phase 4).
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
@@ -496,6 +514,13 @@ Each entry: what happened, the lesson, and how to apply it next time.
   only in the next phase's gate.
 - **Apply:** run the full local gate on `main` right after a merge that touches `.github/`, and grep the tests
   for the workflow file names whenever they change.
+
+### 3.11 A check that refuses root needs tests that don't depend on who runs them
+- **What happened:** phase 4 made the background service refuse root. The local gate's Linux container runs the
+  tests as root, so ten service tests that expect the service to start were refused there, while every macOS run
+  passed.
+- **Apply:** the user id goes through one seam, and tests set it explicitly (an ordinary user by default, root
+  only in the refusal tests). GitHub's runners aren't root, so only the local Linux leg catches this.
 
 ## 4. Shell and policy engineering
 

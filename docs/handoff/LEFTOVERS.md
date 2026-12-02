@@ -13,7 +13,7 @@ Only two leftovers stand in the way, and both already have a place in the employ
 
 | Leftover | Where it comes from | Where it's handled |
 |---|---|---|
-| **Starting Atlas at login** (`atlas service install`, kept running in the background) | P4c | Employee plan E2a: one Atlas process run as a background service |
+| **Starting Atlas at login** (`atlas service install`, kept running in the background) | P4c | Built (leftovers phase 4): `atlas service install\|uninstall\|status` and one process, `atlas service run` (cockpit, scheduler, Telegram, notifications). Still owed for E2a: one approval store |
 | **Validation on real machines** (macOS, Windows, Linux) | Roadmap (`docs/DESIGN_V2.md` §4) | The testing pause, 4 to 18 December ([TESTING_PAUSE_PLAN.md](TESTING_PAUSE_PLAN.md)); needs the test machines |
 
 ## Checks still owed on work already merged
@@ -28,7 +28,7 @@ Only two leftovers stand in the way, and both already have a place in the employ
 
 | Part | What it is | Status | Waits on |
 |---|---|---|---|
-| **P4c** voice, audio and notifications | Atlas speaking and listening on each system, notifications, local speech-to-text, push-to-talk in the cockpit | Planned | Nothing (start-at-login moves to E2a) |
+| **P4c** voice, audio and notifications | Atlas speaking and listening on each system, local speech-to-text, push-to-talk in the cockpit. Desktop notifications and start-at-login are built (leftovers phase 4) | Planned | Nothing |
 | **P4d** Windows reach | Microsoft To Do, and a WSL shell under the same rules | Backlog | Windows validation |
 | **P4f** your installed apps | Atlas finds the real button in an app, shows it, presses it after you allow | Parked until after P6 (owner, 29 Nov) | Overlaps the employee plan's desktop control (phase D); decide then whether they merge |
 | **P5b** Atlas on your phone | A private link to your computer, an installable app, notifications | Planned | Start-at-login (E2a) |
