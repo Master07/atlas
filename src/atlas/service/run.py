@@ -91,7 +91,15 @@ def _web_main(settings) -> None:
     run_web(settings, login_url=False, on_listening=announce)
 
 
-def _scheduler_main(settings, stop: threading.Event) -> None:
+def scheduler_main(settings, stop: threading.Event) -> None:
+    """The scheduler part of the background process, on its own thread.
+
+    It does: run the background scheduler until `stop` is set or its own
+    thread dies (a return the caller treats as the part ending). It must
+    never: leave a half-started scheduler's threads behind when starting
+    fails. Named without a leading underscore because tests drive this
+    part directly; it is still inside the package, not in `__init__`.
+    """
     from ..scheduler import build_scheduler
 
     scheduler = build_scheduler(settings, background=True)
@@ -233,7 +241,7 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         from ..scheduler import job_specs
 
         if scheduler_fn is not None or job_specs(settings):
-            threads.append(_run_component("scheduler", scheduler_fn or _scheduler_main,
+            threads.append(_run_component("scheduler", scheduler_fn or scheduler_main,
                                           settings, stop, failure))
         if telegram_fn is not None:
             threads.append(_run_component("telegram", telegram_fn, settings, stop, failure))

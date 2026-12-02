@@ -64,6 +64,7 @@ def test_run_service_restores_the_logging_it_installed(tmp_path) -> None:
     assert list(logging.getLogger("atlas").handlers) == handlers_before
 
 
+# security guard (rule 2): loopback only
 # --- loopback only (rule 2) ---------------------------------------------------
 
 
@@ -106,6 +107,7 @@ def test_service_run_refuses_to_run_as_root(tmp_path, capsys) -> None:
     assert service_lock_held(settings) is False  # and no lock was taken
 
 
+# security guard (rule 9): one Atlas at a time
 # --- one Atlas at a time (rule 9) ---------------------------------------------
 
 
@@ -249,6 +251,7 @@ def test_python_m_atlas_is_the_service_entry(tmp_path) -> None:
     assert "service" in result.stdout
 
 
+# security guard (rule 3): no token in the log
 # --- no token in what the service logs (rule 3) -------------------------------
 
 
@@ -352,7 +355,7 @@ def test_the_cockpit_returning_without_a_stop_request_exits_non_zero(tmp_path, c
 
 def test_a_dead_background_scheduler_thread_ends_the_scheduler(tmp_path, monkeypatch) -> None:
     import atlas.scheduler as scheduler_mod
-    from atlas.service.run import _scheduler_main
+    from atlas.service.run import scheduler_main
 
     class FakeScheduler:
         running = False
@@ -366,7 +369,7 @@ def test_a_dead_background_scheduler_thread_ends_the_scheduler(tmp_path, monkeyp
 
     monkeypatch.setattr(scheduler_mod, "build_scheduler", lambda s, background=True: FakeScheduler())
     stop = threading.Event()
-    thread = threading.Thread(target=_scheduler_main, args=(_settings(tmp_path), stop))
+    thread = threading.Thread(target=scheduler_main, args=(_settings(tmp_path), stop))
     thread.start()
     thread.join(5)  # hang watchdog only
     assert not thread.is_alive()
@@ -436,7 +439,7 @@ def test_telegram_set_up_but_not_ready_stops_the_service_before_anything_starts(
 def test_a_scheduler_that_fails_to_start_is_shut_down_if_it_is_running(
         tmp_path, monkeypatch) -> None:
     import atlas.scheduler as scheduler_mod
-    from atlas.service.run import _scheduler_main
+    from atlas.service.run import scheduler_main
 
     shutdown: list[bool] = []
 
@@ -454,7 +457,7 @@ def test_a_scheduler_that_fails_to_start_is_shut_down_if_it_is_running(
     monkeypatch.setattr(scheduler_mod, "build_scheduler",
                         lambda s, background=True: FakeScheduler())
     with pytest.raises(RuntimeError):
-        _scheduler_main(_settings(tmp_path), threading.Event())
+        scheduler_main(_settings(tmp_path), threading.Event())
     assert shutdown == [True]
 
 

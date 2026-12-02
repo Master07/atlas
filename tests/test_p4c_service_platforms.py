@@ -87,7 +87,7 @@ def test_linux_unit_quotes_paths_with_spaces(tmp_path) -> None:
 
 
 def test_linux_unit_escapes_percent_quotes_and_backslashes(tmp_path) -> None:
-    from atlas.service.manage import build_unit
+    from atlas.service.linux import build_unit
 
     settings = _settings(tmp_path)
     text = build_unit(settings, executable='/opt/100%/we"ird\\bin/python')
@@ -98,7 +98,7 @@ def test_linux_unit_escapes_percent_quotes_and_backslashes(tmp_path) -> None:
 
 def test_linux_unit_refuses_a_newline_in_a_path(tmp_path) -> None:
     from atlas.service.common import ServiceError
-    from atlas.service.manage import build_unit
+    from atlas.service.linux import build_unit
 
     settings = Settings(workspace=tmp_path / "ok\nExecStart=/bin/sh -c id",
                         state_dir=tmp_path / "state")
@@ -258,7 +258,7 @@ def test_linux_install_builds_the_unit_before_stopping_the_old_process(tmp_path)
 
 
 def test_linux_unit_keeps_a_dollar_sign_literal(tmp_path) -> None:
-    from atlas.service.manage import build_unit
+    from atlas.service.linux import build_unit
 
     settings = _settings(tmp_path)
     text = build_unit(settings, executable="/opt/$HOME/python")
@@ -280,7 +280,7 @@ def test_windows_install_refuses_a_newline_before_ending_the_old_task(tmp_path) 
 def test_windows_task_refuses_a_newline_in_a_path(tmp_path) -> None:
     from atlas.config import Settings as AtlasSettings
     from atlas.service.common import ServiceError
-    from atlas.service.manage import build_task_xml
+    from atlas.service.windows import build_task_xml
 
     bad = AtlasSettings(workspace=tmp_path / "bad\nworkspace",
                         state_dir=tmp_path / "state")
@@ -288,6 +288,7 @@ def test_windows_task_refuses_a_newline_in_a_path(tmp_path) -> None:
         build_task_xml(bad, executable="/opt/atlas/.venv/bin/python", username="alex")
 
 
+# security guard (rule 3): no secrets in the unit or task file
 # --- no secrets on either platform (rule 3) ----------------------------------------
 
 

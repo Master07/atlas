@@ -81,6 +81,7 @@ def _plist_path(home: Path) -> Path:
     return home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
+# security guard (rule 1): the user only, never root
 # --- the user only, never root (rule 1) ---------------------------------------
 
 
@@ -111,6 +112,7 @@ def test_plist_is_a_per_user_agent_without_a_user_name(tmp_path) -> None:
     assert data["WorkingDirectory"] == str(settings.workspace)
 
 
+# security guards (rules 2, 3): loopback only, no secrets in the file
 # --- loopback only, and no secrets in the file (rules 2, 3) -------------------
 
 
@@ -248,6 +250,7 @@ def test_status_says_when_suspended(tmp_path) -> None:
     assert "suspended" in text.lower()
 
 
+# security guard (rule 4): uninstall removes only what install wrote
 # --- uninstall removes everything install wrote (rule 4) ------------------------
 
 

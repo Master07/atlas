@@ -30,6 +30,7 @@ class _Runner:
         return self.code
 
 
+# security guard (rule 7): notification text only ever travels as arguments
 # --- platform.notify: macOS passes text only as arguments (rule 7) ---------
 
 
@@ -102,6 +103,7 @@ def test_windows_notify_skips_with_one_log_line(caplog) -> None:
     assert len([r for r in caplog.records if "notification" in r.getMessage().lower()]) == 1
 
 
+# security guard (rule 7): masked first, then cut
 # --- building a notification: masked first, then cut (rule 7) ---------------
 
 
