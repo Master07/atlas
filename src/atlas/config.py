@@ -165,6 +165,12 @@ class WebConfig(BaseModel):
     max_runners: int = 4
 
 
+class NotificationsConfig(BaseModel):
+    """Desktop notifications from the background service (phase 4c)."""
+
+    desktop: bool = True
+
+
 class BrowserConfig(BaseModel):
     """Atlas's own browser (P4e). Its profile, grants and screenshots live in ``state/browser``."""
     headless: bool = False  # True hides the window (tests); you're meant to watch it work
@@ -277,6 +283,7 @@ class Settings(BaseModel):
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     web: WebConfig = Field(default_factory=WebConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
     surfaces: SurfacesConfig = Field(default_factory=SurfacesConfig)
     usage: UsageConfig = Field(default_factory=UsageConfig)

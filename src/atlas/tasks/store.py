@@ -184,6 +184,12 @@ class TaskStore:
                 "CREATE TABLE IF NOT EXISTS task_announcer_meta "
                 "(key TEXT PRIMARY KEY, value TEXT)"
             )
+            # Desktop notifications (phase 4c): one row per event already
+            # notified, so a restart never repeats one.
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS notified "
+                "(key TEXT PRIMARY KEY, notified_at REAL)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -363,6 +369,26 @@ class TaskStore:
                 "INSERT OR REPLACE INTO task_announcer_meta (key, value) VALUES ('started', ?)",
                 (str(time.time()),),
             )
+
+    # --- desktop notifications already sent (phase 4c) --------------------
+
+    def is_notified(self, key: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT key FROM notified WHERE key = ?", (key,)
+            ).fetchone()
+        return row is not None
+
+    def mark_notified(self, key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO notified (key, notified_at) VALUES (?, ?)",
+                (key, time.time()),
+            )
+
+    def clear_notified(self, key: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM notified WHERE key = ?", (key,))
 
     def update(self, task_id: str, **fields) -> Task:
         with self._lock:

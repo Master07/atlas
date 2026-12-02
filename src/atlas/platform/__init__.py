@@ -23,6 +23,7 @@ from .base import (
 )
 from .linux import LinuxPlatform
 from .macos import MacOSPlatform
+from .notify import notify
 from .windows import WindowsPlatform
 
 _FACTORIES = {
@@ -45,6 +46,7 @@ __all__ = [
     "current",
     "effective_platform",
     "normpath",
+    "notify",
 ]
 
 
