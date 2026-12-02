@@ -9,6 +9,7 @@ import { SuspendBanner, SuspendControl } from './Lifecycle';
 import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
+import { Home } from './Home';
 import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
@@ -190,6 +191,7 @@ function Cockpit({
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const topSuspendBtnRef = useRef<HTMLButtonElement>(null);
   const detailsBtnRef = useRef<HTMLButtonElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
 
   const setMainInert = (inert: boolean) => {
     const el = mainRef.current;
@@ -316,10 +318,14 @@ function Cockpit({
         }
       });
     };
-    read(api.sessions(), s => setSessions(s.sessions));
-    read(api.approvals(), setQueues);
-    read(api.health(), setHealth);
-    read(api.policy(), setPolicy);
+    read(api.sessions(), s => setSessions(Array.isArray(s?.sessions) ? s.sessions : []));
+    read(api.approvals(), q => setQueues({
+      live: Array.isArray(q?.live) ? q.live : [],
+      jobs: Array.isArray(q?.jobs) ? q.jobs : [],
+      memory: Array.isArray(q?.memory) ? q.memory : []
+    }));
+    read(api.health(), h => setHealth(h ?? {}));
+    read(api.policy(), p => setPolicy(p ?? {}));
     // The banner is extra: if the browser's state can't be read, there's simply no banner.
     void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
     // Suspend (L1): a trigger, a terminal or Telegram can change it from elsewhere, so check every few seconds.
@@ -349,8 +355,8 @@ function Cockpit({
       if (active) {
         setSnapshot({
           sid,
-          messages: s.messages,
-          running: s.running
+          messages: Array.isArray(s?.messages) ? s.messages : [],
+          running: s?.running
         });
       }
     }).catch(e => { if (active) fail(e); });
@@ -374,8 +380,41 @@ function Cockpit({
       setDrafts(old => ({...old, [s.id]: teach ? 'Teach me a skill: ' : ''}));
       navigate('chat/' + s.id);
       reload();
+      if (teach) {
+        setTimeout(() => composerRef.current?.focus(), 0);
+      }
     } catch (e) {
       fail(e);
+    }
+  }
+  async function submitMessage(e: Event) {
+    e.preventDefault();
+    const targetSid = sid;
+    const textToSend = draft;
+    if (sending[targetSid] || running || suspended || !textToSend.trim()) {
+      return;
+    }
+    setSending(old => ({...old, [targetSid]: true}));
+    try {
+      if (!targetSid) {
+        const s = await api.create();
+        await api.run(s.id, textToSend);
+        setDrafts(old => ({...old, '': ''}));
+        navigate('chat/' + s.id);
+        reload();
+      } else {
+        await api.run(targetSid, textToSend);
+        setDrafts(old => ({...old, [targetSid]: ''}));
+      }
+    } catch (err) {
+      if (currentSession.current !== targetSid) return;
+      if (err instanceof ApiError && err.status === 409) {
+        setError('This session is busy');
+      } else {
+        fail(err);
+      }
+    } finally {
+      setSending(old => ({...old, [targetSid]: false}));
     }
   }
   async function stop(target: string) {
@@ -395,7 +434,8 @@ function Cockpit({
   }
   async function decide(id: string, decision: string) {
     await api.decide(id, decision);
-    const a = queues.live.find(a => a.id === id) || live.approvals.find(a => a.id === id);
+    const liveList = queues.live ?? [];
+    const a = liveList.find(item => item.id === id) || (live.approvals ?? []).find(item => item.id === id);
     if (a) {
       setSettled(old => [...old.filter(x => x.id !== id), {
         ...a,
@@ -404,21 +444,30 @@ function Cockpit({
     }
     reload();
   }
+  const safeSessions = Array.isArray(sessions) ? sessions : [];
+  const safeTasks = Array.isArray(tasks) ? tasks : [];
+  const liveQueue = queues.live ?? [];
+  const jobQueue = queues.jobs ?? [];
+  const memoryQueue = queues.memory ?? [];
+  const liveApprovals = live.approvals ?? [];
+  const liveCompleted = live.completed ?? [];
   const pending = [
-    ...queues.live,
-    ...live.approvals.filter(a => !queues.live.some(q => q.id === a.id))
+    ...liveQueue,
+    ...liveApprovals.filter(a => !liveQueue.some(q => q.id === a.id))
   ].filter(a => !live.decisions[a.id] && !settled.some(s => s.id === a.id));
-  const waitingCount = pending.length + queues.jobs.length + queues.memory.length;
-  const activeTasks = tasks.filter(t => ['queued', 'running', 'waiting'].includes(t.state)).length;
+  const waitingCount = pending.length + jobQueue.length + memoryQueue.length;
+  const activeTasks = safeTasks.filter(t => ['queued', 'running', 'waiting'].includes(t.state)).length;
   const chatApprovals = [
     ...pending,
     ...settled.filter(a => !pending.some(p => p.id === a.id)),
-    ...live.completed.filter(a => !pending.some(p => p.id === a.id) && !settled.some(s => s.id === a.id))
+    ...liveCompleted.filter(a => !pending.some(p => p.id === a.id) && !settled.some(s => s.id === a.id))
   ];
+  const current = safeSessions.find(s => s.id === sid);
   const approvalCard = (a: Approval) => <ApprovalCard
     key={a.id}
     approval={a}
     decision={live.decisions[a.id] || a.decision as string | undefined}
+    sessionTitle={current?.title}
     decide={decide}
   />;
   const callApprovals = (callId: string) => chatApprovals
@@ -451,9 +500,8 @@ function Cockpit({
   const unseenOutput = running
     ? Object.entries(liveOutput).filter(([call]) => !live.tools[sid]?.some(t => t.call_id === call))
     : [];
-  const messages = snapshot.sid === sid ? snapshot.messages : [];
+  const messages = snapshot.sid === sid ? (snapshot.messages ?? []) : [];
   const events = timeline(messages, live.timeline[sid] || []);
-  const current = sessions.find(s => s.id === sid);
   const sessionPending = pending.filter(a => a.session_id === sid).length;
   const healthBadge = healthBadgeState(lifecycle, unavailable);
   const ruleLine = policyRuleLine(policy.mode);
@@ -636,83 +684,136 @@ function Cockpit({
       </div>
 
       <section class="content">
-        {view === 'chat' ? <div aria-live="polite">
-          {!sid && <div class="empty">
-            <div class="empty-mark" aria-hidden="true">A</div>
-            <p class="eyebrow">YOUR LOCAL COMPANION</p>
-            <h2>What would you like help with?</h2>
-            <p>
-              Ask Atlas to work with your files, organise a task, or teach it a routine.
-              Atlas explains its actions and asks whenever your approval is required.
-            </p>
-            <div class="empty-actions">
-              <button class="primary" onClick={() => newSession()}>Start a conversation</button>
-              <button onClick={() => newSession(true)}>Teach Atlas a routine</button>
-            </div>
+        {view === 'chat' ? <div class="chat">
+          {!sid ? <Home
+            policy={policy}
+            sessions={safeSessions}
+            runningSessions={live.running}
+            suspended={suspended}
+            onFill={value => {
+              setDrafts(old => ({ ...old, '': value }));
+              composerRef.current?.focus();
+            }}
+            onTeach={() => void newSession(true)}
+          /> : <div class="thread" aria-live="polite">
+            {events.map(e => {
+              if (e.kind === 'saved' || e.kind === 'message') {
+                return <MessageView
+                  key={e.id}
+                  message={e.data as unknown as Message}
+                  results={messages}
+                  afterTool={callApprovals}
+                />;
+              }
+              if (e.kind === 'tool_start') {
+                const t = (live.tools[sid] ?? []).find(item => item.call_id === e.data.call_id);
+                const out = liveOutput[String(e.data.call_id)];
+                const shell = t?.tool === 'shell_run';
+                return <div key={e.id} class="tool-call">
+                  {t && <ToolChip tool={t} />}
+                  {callApprovals(String(e.data.call_id))}
+                  {/* After its approval, in the order things happened, so it stays near the bottom. */}
+                  {t && running && t.ok === undefined && (shell || out) && <LivePane
+                    command={shell ? String(t.args?.command ?? '') : undefined}
+                    output={out}
+                    startedAt={t.seen_at}
+                    stopping={stopButton}
+                    onStop={() => stop(sid)}
+                  />}
+                </div>;
+              }
+              if (e.kind === 'skill_start' || e.kind === 'skill_end') {
+                return <div class="marker skill-marker" key={e.id}>
+                  <Icon name={e.kind === 'skill_start' ? 'skill' : 'check'} />
+                  <span>
+                    {e.kind === 'skill_start' ? 'Using the skill' : 'Finished the skill'} “{text(e.data.name)}”
+                  </span>
+                </div>;
+              }
+              if (e.kind === 'error') {
+                return <div key={e.id} role="alert" class="errorline">
+                  <Icon name="alert" />
+                  <span>
+                    <strong>Something went wrong:</strong> {toolError(text(e.data.error))}
+                  </span>
+                </div>;
+              }
+              return null;
+            })}
+            {unseenOutput.map(([call, out]) => <LivePane
+              key={call}
+              output={out}
+              afterReload
+              stopping={stopButton}
+              onStop={() => stop(sid)}
+            />)}
+            {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
+              e.kind === 'tool_start' ? e.data.call_id === a.call_id :
+                ((e.data as unknown as Message).tool_calls ?? []).some(t => t.id === a.call_id)
+            )).map(approvalCard)}
           </div>}
-          {events.map(e => {
-            if (e.kind === 'saved' || e.kind === 'message') {
-              return <MessageView
-                key={e.id}
-                message={e.data as unknown as Message}
-                results={messages}
-                afterTool={callApprovals}
-              />;
-            }
-            if (e.kind === 'tool_start') {
-              const t = live.tools[sid]?.find(t => t.call_id === e.data.call_id);
-              const out = liveOutput[String(e.data.call_id)];
-              const shell = t?.tool === 'shell_run';
-              return <div key={e.id} class="tool-call">
-                {t && <ToolChip tool={t} />}
-                {callApprovals(String(e.data.call_id))}
-                {/* After its approval, in the order things happened, so it stays near the bottom. */}
-                {t && running && t.ok === undefined && (shell || out) && <LivePane
-                  command={shell ? String(t.args.command ?? '') : undefined}
-                  output={out}
-                  startedAt={t.seen_at}
-                  stopping={stopButton}
-                  onStop={() => stop(sid)}
-                />}
-              </div>;
-            }
-            if (e.kind === 'skill_start' || e.kind === 'skill_end') {
-              return <p
-                class="skill-marker"
-                key={e.id}
+          <div class="composer">
+            <form onSubmit={submitMessage}>
+              <label class="sr" for="message">Message Atlas</label>
+              <textarea
+                ref={composerRef}
+                id="message"
+                rows={1}
+                placeholder="Message Atlas… (Enter sends)"
+                value={draft}
+                disabled={Boolean(sending[sid] || running)}
+                onInput={e => {
+                  const value = e.currentTarget.value;
+                  setDrafts(old => ({...old, [sid]: value}));
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="btn icon"
+                disabled
+                title="Voice in the cockpit comes later"
+                aria-label="Voice in the cockpit comes later"
               >
-                {e.kind === 'skill_start' ? 'Started' : 'Finished'} skill · {text(e.data.name)}
-              </p>;
-            }
-            if (e.kind === 'error') {
-              return <div
-                key={e.id}
-                role="alert"
-                class="message error"
+                <Icon name="mic" />
+              </button>
+              {sid && running && <button
+                type="button"
+                class="btn danger"
+                aria-label="Stop this run"
+                disabled={stopButton}
+                onClick={() => stop(sid)}
               >
-                <b>Atlas</b>
-                <p>
-                  {toolError(text(e.data.error))}
-                </p>
-              </div>;
-            }
-            return null;
-          })}
-          {unseenOutput.map(([call, out]) => <LivePane
-            key={call}
-            output={out}
-            afterReload
-            stopping={stopButton}
-            onStop={() => stop(sid)}
-          />)}
-          {chatApprovals.filter(a => a.session_id === sid && !events.some(e =>
-            e.kind === 'tool_start' ? e.data.call_id === a.call_id :
-              (e.data as unknown as Message).tool_calls?.some(t => t.id === a.call_id)
-          )).map(approvalCard)}
+                <Icon name="stop" />{stopButton ? 'Stopping…' : 'Stop'}
+              </button>}
+              <button
+                type="submit"
+                class="btn primary icon"
+                aria-label="Send"
+                title="Send"
+                disabled={!draft.trim() || Boolean(sending[sid]) || Boolean(running) || suspended}
+              >
+                <Icon name="up" />
+              </button>
+            </form>
+            <div class="note">
+              {suspended
+                ? 'Atlas is suspended. Resume it to send messages.'
+                : running
+                  ? 'Atlas is working on this conversation. You can send once it finishes or you stop it.'
+                  : policySubtitle(policy.mode)}
+            </div>
+          </div>
         </div> : <SecondaryScreen
           view={view}
-          queues={{...queues, live: pending}}
-          sessions={sessions}
+          subTab={part}
+          queues={{live: pending, jobs: jobQueue, memory: memoryQueue}}
+          sessions={safeSessions}
           policy={policy}
           refreshKey={epoch + live.reload}
           taskTick={live.taskTick + epoch}
@@ -724,63 +825,6 @@ function Cockpit({
           }}
         />}
       </section>
-      {view === 'chat' && sid && <form
-        class="composer"
-        onSubmit={async e => {
-          e.preventDefault();
-          if (sending[sid] || running || !draft.trim()) {
-            return;
-          }
-          setSending(old => ({...old, [sid]: true}));
-          try {
-            await api.run(sid, draft);
-            setDrafts(old => ({...old, [sid]: ''}));
-          } catch (e) {
-            if (currentSession.current !== sid) return;
-            if (e instanceof ApiError && e.status === 409) {
-              setError('This session is busy');
-            } else {
-              fail(e);
-            }
-          } finally {
-            setSending(old => ({...old, [sid]: false}));
-          }
-        }}
-      >
-        <label for="message">Ask Atlas</label>
-        <textarea
-          id="message"
-          value={draft}
-          disabled={sending[sid] || running}
-          onInput={e => {
-            const value = e.currentTarget.value;
-            setDrafts(old => ({...old, [sid]: value}));
-          }}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-              e.preventDefault();
-              e.currentTarget.form?.requestSubmit();
-            }
-          }}
-        />
-        <button
-          type="button"
-          disabled
-          title="Voice comes later"
-          aria-label="Voice comes later"
-        >🎙</button>
-        {running && <button
-          type="button"
-          class="danger"
-          aria-label="Stop this run"
-          disabled={stopButton}
-          onClick={() => stop(sid)}
-        >{stopButton ? 'Stopping…' : 'Stop'}</button>}
-        <button
-          class="primary"
-          disabled={!draft.trim() || sending[sid] || running}
-        >Send</button>
-      </form>}
     </main>
 
     <aside
@@ -943,6 +987,7 @@ export function Login({
 
 function SecondaryScreen({
   view,
+  subTab,
   queues,
   sessions,
   policy,
@@ -953,6 +998,7 @@ function SecondaryScreen({
   remove
 }: {
   view: string;
+  subTab: string;
   queues: Queues;
   sessions: Session[];
   policy: Data;
@@ -967,7 +1013,9 @@ function SecondaryScreen({
       return <Tasks tick={taskTick} />;
     case 'approvals':
       return <Approvals
+        subTab={subTab}
         queues={queues}
+        sessions={sessions}
         decide={decide}
       />;
     case 'history':

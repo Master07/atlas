@@ -40,7 +40,7 @@ for (const kind of ['tool_propose', 'learned_call', 'tool_operation'] as const) 
     r.container.querySelectorAll('details').forEach(d => { d.open = true; });
     plain(r.container);
     const internal = r.container.querySelector('.internal-name');
-    expect(internal?.textContent).toBe('Internal name: ' + (kind === 'tool_propose' ? kind : 'learned_spending'));
+    expect(internal?.textContent).toBe((kind === 'tool_propose' ? kind : 'learned_spending'));
   });
 }
 test('live tool chip uses English names and inputs', () => {
@@ -75,5 +75,5 @@ test('proposal activity shows a plain review pointer instead of raw schema and m
     inputs: {period: {type: 'string', required: true}}, when_to_use: 'Summarise spending.'}}} />);
   r.container.querySelectorAll('details').forEach(d => { d.open = true; });
   plain(r.container);
-  expect(r.container.textContent).toContain('Review the permissions and code in the approval');
+  expect(r.container.textContent).toContain('Review what it may touch and its code in the approval');
 });

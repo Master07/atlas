@@ -191,7 +191,7 @@ test('decided approval stops its timer, dims the card and preserves the choice',
     await vi.advanceTimersByTimeAsync(20000);
   });
   expect(r.container.textContent).toBe(before);
-  expect(r.getByText('Decision: Allowed this time')).toBeTruthy();
+  expect(r.getByText('Decision: Allowed once')).toBeTruthy();
 });
 test('Markdown nests indented lists once and separates ordered from bulleted lists', () => {
   const r = render(<Markdown text={'- first\n  - nested\n    - deeper\n- second\n1. numbered\n2. again'} />);

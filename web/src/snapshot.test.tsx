@@ -46,10 +46,10 @@ test('a successful approval cannot return while the next queue read is stale', a
   vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: []});
   vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
   const r = render(<App />);
-  const allow = await r.findByRole('button', {name: 'Allow this time'});
+  const allow = await r.findByRole('button', {name: 'Allow once'});
   expect(r.container.querySelector('.inspector')!.textContent).toContain('1 request waiting');
   fireEvent.click(allow);
-  await r.findByText('Decision: Allowed this time');
+  await r.findByText('Decision: Allowed once');
   expect(r.container.querySelector('.inspector')!.textContent).toContain('Nothing waiting');
 });
 
@@ -57,7 +57,7 @@ test('opening a session already running disables its composer', async () => {
   setup();
   vi.spyOn(api, 'session').mockResolvedValue({id: 's', messages: [], running: true} as never);
   const r = render(<App />);
-  await waitFor(() => expect((r.getByLabelText('Ask Atlas') as HTMLTextAreaElement).disabled).toBe(true));
+  await waitFor(() => expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).disabled).toBe(true));
 });
 
 test.each([false, true])('approval stays at its tool before the reply (saved: %s)', async saved => {
@@ -82,8 +82,8 @@ test.each([false, true])('approval stays at its tool before the reply (saved: %s
       })})));
     }
   }
-  fireEvent.click(await r.findByRole('button', {name: 'Allow this time'}));
-  await r.findByText('Decision: Allowed this time');
+  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
+  await r.findByText('Decision: Allowed once');
   const card = r.container.querySelector('.approval')!;
   const reply = r.getByText('Final reply');
   expect(card.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -100,8 +100,8 @@ test('operation follows the answered tool approval and is the last card', async 
     jobs: [], memory: []});
   vi.spyOn(api, 'decide').mockResolvedValue({ok: true});
   const r = render(<App />);
-  fireEvent.click(await r.findByRole('button', {name: 'Allow this time'}));
-  await r.findByText('Decision: Allowed this time');
+  fireEvent.click(await r.findByRole('button', {name: 'Allow once'}));
+  await r.findByText('Decision: Allowed once');
   act(() => void Stream.current.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({
     id: 20, kind: 'approval', session_id: 's', data: {...common, id: 'operation', kind: 'tool_operation'}
   })})));

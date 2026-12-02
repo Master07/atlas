@@ -42,7 +42,7 @@ test('session title and queued preview are literal; memory has no session grant'
   expect(container.textContent).toContain(payload);
   expect(container.textContent).not.toContain('Allow for this conversation');
   expect(getByRole('button', {
-    name: 'Allow'
+    name: 'Save change'
   })).toBeTruthy();
 });
 import { SkillBody } from './Skills';
@@ -145,10 +145,10 @@ test('stale approval reason is shown inline', async () => {
     }}
   />);
   fireEvent.click(r.getByRole('tab', {
-    name: /Jobs/
+    name: /Scheduled jobs/
   }));
   fireEvent.click(r.getByRole('button', {
-    name: 'Allow'
+    name: 'Allow once'
   }));
   await waitFor(() => expect(r.getByRole('alert').textContent).toContain('The proposal changed. Review it again.'));
 });

@@ -1,26 +1,43 @@
 import { savedDate } from './ToolLanguage';
 import type { ComponentChildren } from 'preact';
 import type { Manifest, Sandbox, SkillDetail } from './types';
+
 export const summaryLabel = "Atlas's summary (written by the model, not the permissions)";
 export const safetyReview = 'You are the safety check. Read the code before you save it. '
-  + 'The runner limits what the tool can do. Static checks are defence in depth.';
-export function Permissions({manifest}: {manifest?: Manifest}) {
-  return <section class="tool-permissions">
-    <h3>What it may touch</h3>
-    {(['hosts', 'read_paths', 'write_paths', 'programs'] as const).map((key, i) => <div>
-      <h4>{['Websites and devices', 'Files it can read', 'Files it can write', 'Programs'][i]}</h4>
-      {manifest?.[key]?.length ? <ul>{manifest[key].map(value => <li>{value}</li>)}</ul> : <p>None</p>}
-    </div>)}
+  + 'Atlas limits what the tool can do; its own code checks are an extra layer.';
+
+export function Permissions({ manifest }: { manifest?: Manifest }) {
+  const groups: [keyof Manifest, string][] = [
+    ['hosts', 'Websites and devices'],
+    ['read_paths', 'Files it can read'],
+    ['write_paths', 'Files it can write'],
+    ['programs', 'Programs']
+  ];
+  return <section class="tool-permissions stack">
+    <h4>What it may touch</h4>
+    <div class="facts">
+      {groups.map(([key, label]) => {
+        const items = Array.isArray(manifest?.[key]) ? manifest[key] : [];
+        return <div key={key}>
+          <small>{label}</small>
+          {items.length
+            ? <ul class="perm-list">{items.map((value, i) => <li key={i}>{value}</li>)}</ul>
+            : <strong>None</strong>}
+        </div>;
+      })}
+    </div>
   </section>;
 }
-export function SandboxState({sandbox}: {sandbox?: Sandbox}) {
-  return <p>{sandbox?.state === 'on' ? 'Extra protection: on. '
+
+export function SandboxState({ sandbox }: { sandbox?: Sandbox }) {
+  return <p class="muted">{sandbox?.state === 'on' ? 'Extra protection: on. '
     + (sandbox.reason.toLowerCase().includes('macos') ? 'macOS' : 'This computer')
     + ' keeps the tool itself off the network and away from your files. It reaches only the places listed'
     + ' above, and only through Atlas.'
     : "Extra protection: not available on this computer. Atlas's own checks still apply."}</p>;
 }
-export function ToolDetail({detail, children}: {detail: SkillDetail; children?: ComponentChildren}) {
+
+export function ToolDetail({ detail, children }: { detail: SkillDetail; children?: ComponentChildren }) {
   return <>
     <p>A tool Atlas wrote</p>
     <p>Version {detail.version} · <time>{savedDate(detail.date)}</time></p>
