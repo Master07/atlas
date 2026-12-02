@@ -17,7 +17,7 @@ Last updated 2026-11-29.
   (fresh processes where it matters), so one slow run on a busy machine passes, while a real slowdown, slow every
   time, still fails. A machine loaded for the whole check can still fail it. See `Build_Learnings.md` §3.6.
 
-## Cost and tokens ( updated by T1, 2026-12-02; first request measured again in `tests/test_t1_token_saving.py`)
+## Cost and tokens (updated 2026-12-02 by the token-saving phase; the first request is measured in `tests/test_t1_token_saving.py`)
 - **The tool list now goes out once:** as tool definitions only. The system prompt names the tools that need
   your OK in one line, with no descriptions.
 - **Rarely used groups are offered on request**, through `tools_more`: iMessage, Things, Sonos, screen capture,
@@ -33,8 +33,13 @@ Last updated 2026-11-29.
 - **Memory and persona sizes are settings now:** `[memory] max_chars` (8,000), `note_chars` (4,000),
   `note_days` (2) and `[persona] max_chars` (6,000 per file). `atlas doctor` shows the fixed part of the first
   request, part by part.
-- **Still true:** the first request of a fresh conversation is still sizeable (instructions, skills and the
-  remaining tool definitions). The size test caps it at 60% of the 25,540 characters measured before T1.
+- **The first request is about a third smaller, not 40%:** on macOS with every tool available it is 16,012
+  characters (about 4,000 tokens), down from 25,540. The goal was 60%; it is 62.7%. Most of what is left is the
+  core tools' own definitions (proposing a skill and proposing a task are about 2,800 characters together). The
+  size test fails above 65%.
+- **The Claude cache starts again from the changed point** when a group of tools is loaded (the tool list comes
+  first in the cached part) and when an older result is shortened as a new message arrives. Both happen at most
+  once per message; the rest of the conversation is cached as before.
 
 ## Usage tracking
 - **Costs are estimates,** from a price table you can edit (`[usage.prices]`). Only gpt-5-mini has a built-in

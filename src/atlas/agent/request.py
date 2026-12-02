@@ -18,10 +18,10 @@ class FirstRequest:
 
     @property
     def tool_chars(self) -> int:
-        return sum(
-            len(json.dumps({"name": t.name, "description": t.description, "parameters": t.parameters}, ensure_ascii=False, separators=(",", ":")))
-            for t in self.tool_specs
-        )
+        # Counted the way the 2026-12-02 baseline was (KNOWN_LIMITS, "Cost and tokens"), so the two compare.
+        return len(json.dumps(
+            [{"name": t.name, "description": t.description, "parameters": t.parameters} for t in self.tool_specs]
+        ))
 
     @property
     def total_chars(self) -> int:

@@ -14,8 +14,9 @@ def shorten_messages(messages: list[dict], keep_full_turns: int, old_output_char
     for i, m in enumerate(messages):
         copy = dict(m)
         if m.get("role") == "tool" and i < cutoff:
-            content = m.get("content") or ""
-            if len(content) > limit_trigger:
+            content = m.get("content")
+            # Only plain text is shortened, and only when cutting actually makes it shorter.
+            if isinstance(content, str) and len(content) > max(limit_trigger, old_output_chars):
                 n = len(content)
                 copy["content"] = (
                     content[:old_output_chars]

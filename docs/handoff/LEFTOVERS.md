@@ -44,7 +44,7 @@ Detail: [P4_PLAN.md](P4_PLAN.md), [P5_PLAN.md](P5_PLAN.md), [P6_PLAN.md](P6_PLAN
 | **Enhancements, queued** | Custom model providers (OpenRouter, Groq, Mistral and other compatible services; Azure separately); a model per task, with a fallback when a provider is down | After Validation ([ENHANCEMENTS.md](../ENHANCEMENTS.md)) |
 | **Enhancements, proposed (not agreed)** | A research skill; PDF reading for web pages; citation checks; Atlas's own mailbox | For the owner to decide |
 | **P2d installers** | Signed packages for macOS, Windows and Linux, tested in fresh virtual machines | After Validation |
-| **Saving tokens** | Done in T1 (phase 2): tool list sent once, on-demand groups via `tools_more`, old output shortened in the request only, Claude prompt caching with cache-write pricing, `[model] reasoning_effort`, and memory/persona limits shown by `atlas doctor` | T1; see [KNOWN_LIMITS.md](../KNOWN_LIMITS.md), "Cost and tokens" |
+| **Saving tokens** | Built in phase 2 of the leftovers plan: tool list sent once, on-demand groups via `tools_more`, old output shortened in the request only, Claude prompt caching with cache-write pricing, `[model] reasoning_effort`, and memory/persona limits shown by `atlas doctor` | Phase 2; see [KNOWN_LIMITS.md](../KNOWN_LIMITS.md), "Cost and tokens" |
 
 ## The cockpit
 
