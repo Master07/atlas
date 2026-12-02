@@ -963,6 +963,46 @@ def _refuse_if_service_running(settings) -> None:
         raise typer.Exit(1)
 
 
+@service_app.command("install")
+def service_install() -> None:
+    """Make Atlas start when you log in, and keep it running in the background."""
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import install_service
+
+    settings = load_settings()
+    try:
+        lines = install_service(settings)
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(line)
+
+
+@service_app.command("uninstall")
+def service_uninstall() -> None:
+    """Stop Atlas's background service and remove everything install wrote."""
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import uninstall_service
+
+    settings = load_settings()
+    try:
+        lines = uninstall_service(settings)
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(line)
+
+
+@service_app.command("status")
+def service_status_command() -> None:
+    """Whether Atlas starts at login, whether it's running, and where its log is."""
+    from atlas.service.manage import service_status
+
+    console.print(service_status(load_settings()))
+
+
 @service_app.command("run")
 def service_run() -> None:
     """Run Atlas in the background: cockpit, scheduler, Telegram bot and

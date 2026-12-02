@@ -1,0 +1,318 @@
+"""Phase 4c section 3: `atlas service install|uninstall|status` on macOS
+(brief rules 1-6), plus the whole-path test. A fake runner stands in for
+launchctl: the real service manager is never called.
+"""
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import time
+from pathlib import Path
+
+import pytest
+
+from atlas.config import Settings
+
+LABEL = "dev.atlas.agent"
+
+
+class FakeRunner:
+    """Records every service-manager call; answers from scripted prefixes."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.script: list[tuple[tuple[str, ...], tuple[int, str]]] = []
+
+    def when(self, prefix: tuple[str, ...], code: int, out: str = "") -> None:
+        self.script.append((prefix, (code, out)))
+
+    def __call__(self, argv):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        for prefix, answer in self.script:
+            if tuple(argv[: len(prefix)]) == prefix:
+                return answer
+        return 0, ""
+
+    def verbs(self) -> list[str]:
+        return [c[1] for c in self.calls if len(c) > 1 and c[0] == "launchctl"]
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+
+
+def _install(settings, runner, home, **kw):
+    from atlas.service.manage import install_service
+
+    kw.setdefault("platform_name", "darwin")
+    kw.setdefault("executable", "/opt/atlas/.venv/bin/python")
+    kw.setdefault("euid", 1000)
+    kw.setdefault("uid", 501)
+    kw.setdefault("which", lambda name: "/usr/bin/plutil")
+    return install_service(settings, runner=runner, home=home, **kw)
+
+
+def _plist_path(home: Path) -> Path:
+    return home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+# --- the user only, never root (rule 1) ---------------------------------------
+
+
+def test_install_as_root_refuses_and_writes_nothing(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import install_service
+
+    runner = FakeRunner()
+    home = tmp_path / "home"
+    with pytest.raises(ServiceError, match="yourself"):
+        _install(_settings(tmp_path), runner, home, euid=0)
+    assert runner.calls == []
+    assert not (home / "Library").exists()
+
+
+def test_plist_is_a_per_user_agent_without_a_user_name(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    data = plistlib.loads(_plist_path(home).read_bytes())
+    assert data["Label"] == LABEL
+    assert data["ProgramArguments"] == ["/opt/atlas/.venv/bin/python", "-m", "atlas", "service", "run"]
+    assert "UserName" not in data and "GroupName" not in data
+    assert data["KeepAlive"] == {"SuccessfulExit": False}
+    assert data["ThrottleInterval"] == 30
+    assert data["RunAtLoad"] is True
+    assert set(data.get("EnvironmentVariables", {})) <= {"PATH"}
+    assert data["WorkingDirectory"] == str(settings.workspace)
+
+
+# --- loopback only, and no secrets in the file (rules 2, 3) -------------------
+
+
+def test_install_refuses_a_non_loopback_host(tmp_path) -> None:
+    from atlas.service.common import ServiceError
+
+    settings = _settings(tmp_path)
+    settings.web.host = "0.0.0.0"
+    home = tmp_path / "home"
+    with pytest.raises(ServiceError, match="web.host"):
+        _install(settings, FakeRunner(), home)
+    assert not _plist_path(home).exists()
+
+
+def test_install_allows_ipv6_loopback(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    settings.web.host = "::1"
+    _install(settings, FakeRunner(), home=tmp_path / "home")
+
+
+def test_plist_holds_no_secret_name_or_value(tmp_path, monkeypatch, _fake_keyring) -> None:
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "tok-HIDDENHIDDENHIDDEN99")
+    _fake_keyring.set_password("atlas", "SOME_API_KEY", "key-HIDDENHIDDENHIDDEN")
+    home = tmp_path / "home"
+    _install(_settings(tmp_path), FakeRunner(), home)
+    raw = _plist_path(home).read_bytes()
+    assert b"tok-HIDDENHIDDENHIDDEN99" not in raw
+    assert b"key-HIDDENHIDDENHIDDEN" not in raw
+    assert b"ATLAS_WEB_TOKEN" not in raw
+    assert b"SOME_API_KEY" not in raw
+
+
+def test_external_drive_python_warns_but_installs(tmp_path) -> None:
+    home = tmp_path / "home"
+    lines = _install(_settings(tmp_path), FakeRunner(), home,
+                     executable="/Volumes/Drive/atlas/.venv/bin/python")
+    assert any("external drive" in line for line in lines)
+    assert _plist_path(home).exists()
+
+
+# --- install is safe to repeat (rule 5) ----------------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes only")
+def test_install_twice_leaves_one_checked_file(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home)
+    _install(settings, runner, home)
+    agents = list((home / "Library" / "LaunchAgents").iterdir())
+    assert agents == [_plist_path(home)]
+    assert _plist_path(home).stat().st_mode & 0o777 == 0o644
+    assert any(c[0] == "/usr/bin/plutil" and c[1] == "-lint" for c in runner.calls)
+    verbs = runner.verbs()
+    assert verbs == ["bootout", "bootstrap", "bootout", "bootstrap"]
+
+
+def test_manifest_records_what_install_wrote(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    assert manifest["platform"] == "darwin"
+    assert manifest["files"] == [str(_plist_path(home))]
+
+
+# --- status tells the truth (rule 6) --------------------------------------------
+
+
+def test_status_when_nothing_is_installed(tmp_path) -> None:
+    from atlas.service.manage import service_status
+
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 113, "Could not find service")
+    text = service_status(_settings(tmp_path), runner=runner, home=tmp_path / "home",
+                          platform_name="darwin", uid=501)
+    assert "not installed" in text
+    assert "not running" in text
+    assert "http://127.0.0.1:8765" in text
+    assert "service.log" in text
+    assert "Could not find" not in text  # never raw service-manager output
+
+
+def test_status_installed_and_running(tmp_path) -> None:
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 0, "gui/501/dev.atlas.agent = {\n pid = 4242\n state = running\n}")
+    text = service_status(settings, runner=runner, home=home, platform_name="darwin", uid=501)
+    assert "installed" in text
+    assert "running" in text and "4242" in text
+    assert "gui/501" not in text
+
+
+def test_status_installed_but_not_running(tmp_path) -> None:
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 113, "")
+    text = service_status(settings, runner=runner, home=home, platform_name="darwin", uid=501)
+    assert "installed" in text and "not running" in text
+
+
+def test_status_says_when_suspended(tmp_path) -> None:
+    from atlas.lifecycle.suspension import suspend
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    suspend(settings, "a status test", by="terminal")
+    text = service_status(settings, runner=FakeRunner(), home=tmp_path / "home",
+                          platform_name="darwin", uid=501)
+    assert "suspended" in text.lower()
+
+
+# --- uninstall removes everything install wrote (rule 4) ------------------------
+
+
+def _uninstall(settings, runner, home, **kw):
+    from atlas.service.manage import uninstall_service
+
+    kw.setdefault("platform_name", "darwin")
+    kw.setdefault("uid", 501)
+    return uninstall_service(settings, runner=runner, home=home, **kw)
+
+
+def test_uninstall_removes_everything_install_wrote(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    agents_dir = home / "Library" / "LaunchAgents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "other.plist").write_text("someone else's", encoding="utf-8")
+    before = sorted(p.name for p in agents_dir.iterdir())
+    runner = FakeRunner()
+    _install(settings, runner, home)
+    lines = _uninstall(settings, runner, home)
+    assert sorted(p.name for p in agents_dir.iterdir()) == before
+    assert not manifest_path(settings).exists()
+    assert any(str(_plist_path(home)) in line for line in lines)
+    assert "bootout" in runner.verbs()
+
+
+def test_uninstall_works_when_not_loaded_or_already_gone(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    runner.when(("launchctl", "bootout"), 3, "No such process")
+    _install(settings, runner, home)
+    _plist_path(home).unlink()  # the file is already gone
+    _uninstall(settings, runner, home)  # no error
+    _uninstall(settings, runner, home)  # and twice is fine
+
+
+def test_uninstall_refuses_a_path_outside_the_expected_folders(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    sentinel = home / ".ssh" / "x"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_text("keep me", encoding="utf-8")
+    manifest = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    manifest["files"] = [str(_plist_path(home)), str(sentinel)]
+    manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    _uninstall(settings, FakeRunner(), home)
+    assert sentinel.read_text(encoding="utf-8") == "keep me"  # nothing outside was removed
+    assert not _plist_path(home).exists()  # the real file still was
+
+
+def test_uninstall_refuses_a_manifest_that_is_not_json(tmp_path) -> None:
+    from atlas.service.common import ServiceError, manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    manifest_path(settings).write_text("not json {", encoding="utf-8")
+    with pytest.raises(ServiceError):
+        _uninstall(settings, FakeRunner(), home)
+    assert _plist_path(home).exists()  # nothing was removed
+
+
+# --- the whole path (brief section: Tests that must exist) ----------------------
+
+
+def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -> None:
+    from atlas.service.manage import service_status
+    from atlas.service.run import run_service
+    from atlas.tasks.store import TaskStore
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 0, "pid = 4242\nstate = running")
+    lines = _install(settings, runner, home)
+    assert _plist_path(home).exists()
+    assert any(c[1] == "bootstrap" for c in runner.calls if c[0] == "launchctl")
+    assert "running" in service_status(settings, runner=runner, home=home,
+                                       platform_name="darwin", uid=501)
+
+    store = TaskStore(settings)
+    task = store.propose("Whole path task", "do the whole path")
+    sent: list = []
+
+    def web_fn(s) -> None:
+        time.sleep(0.3)  # let the notifier's first tick set its baseline
+        store.update(task.id, state="done", ended=time.time())
+        deadline = time.monotonic() + 5
+        while not sent and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    assert run_service(settings, web_fn=web_fn, notify_fn=lambda t, b: sent.append((t, b)) or True,
+                       notifier_interval=0.05) == 0
+    assert len(sent) == 1
+    assert "Whole path task" in sent[0][1]
+
+    _uninstall(settings, runner, home)
+    assert not _plist_path(home).exists()
