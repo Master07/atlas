@@ -222,6 +222,20 @@ def test_status_installed_but_not_running(tmp_path) -> None:
     assert "installed" in text and "not running" in text
 
 
+def test_status_loaded_but_not_running_says_it_will_be_restarted(tmp_path) -> None:
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    _install(settings, FakeRunner(), home)
+    runner = FakeRunner()
+    runner.when(("launchctl", "print"), 0, "state = waiting\nlast exit code = 1")
+    text = service_status(settings, runner=runner, home=home, platform_name="darwin", uid=501)
+    assert "set to start but not running right now (it will be restarted)" in text
+    assert "Background service: running" not in text
+    assert "service.log" in text  # it names the log to look at
+
+
 def test_status_says_when_suspended(tmp_path) -> None:
     from atlas.lifecycle.suspension import suspend
     from atlas.service.manage import service_status

@@ -268,10 +268,9 @@ def _status_macos(settings, *, runner: Runner, home: Path, uid: int,
                   manifest: dict | None) -> tuple[bool, str]:
     installed = plist_path(home).exists()
     code, out = (runner(["launchctl", "print", f"gui/{uid}/{LABEL}"]) if installed else (113, ""))
-    running = code == 0
-    detail = ""
-    if running:
-        pid = None
+    pid: int | None = None
+    state = ""
+    if code == 0:
         for line in out.splitlines():
             stripped = line.strip()
             if stripped.startswith("pid ="):
@@ -279,8 +278,16 @@ def _status_macos(settings, *, runner: Runner, home: Path, uid: int,
                     pid = int(stripped.split("=", 1)[1].strip())
                 except ValueError:
                     pid = None
-        detail = f" (process {pid})" if pid else ""
-    return installed, f"running{detail}" if running else "not running"
+            elif stripped.startswith("state ="):
+                state = stripped.split("=", 1)[1].strip().lower()
+    # Loaded is not running: only a live process (a pid, or state = running)
+    # counts. A crashed agent waiting to be restarted says so plainly.
+    running = code == 0 and (pid is not None or state == "running")
+    if running:
+        return installed, f"running (process {pid})" if pid else "running"
+    if installed and code == 0:
+        return installed, "set to start but not running right now (it will be restarted)"
+    return installed, "not running"
 
 
 # --- the three commands, every platform -------------------------------------------
@@ -537,5 +544,15 @@ def _status_windows(settings, *, runner: Runner, home: Path) -> tuple[bool, str]
     if not installed:
         return False, "not running"
     code, out = runner(["schtasks", "/Query", "/TN", TASK_NAME])
-    running = code == 0 and "running" in out.lower()
+    running = False
+    if code == 0:
+        import re
+
+        for line in out.splitlines():
+            match = re.search(r"(?i)\bstatus\b\s*[:=]\s*(.+)", line)
+            if match:
+                # The field's whole value, compared exactly: "Not Running"
+                # contains "Running" but is not running.
+                value = match.group(1).strip().split("  ")[0].strip().rstrip(",")
+                running = value.lower() == "running"
     return True, "running" if running else "not running"

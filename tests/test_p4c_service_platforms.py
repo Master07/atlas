@@ -187,6 +187,18 @@ def test_windows_task_names_the_user_with_limited_rights(tmp_path) -> None:
     assert creates and "/XML" in creates[0] and "/F" in creates[0]
 
 
+def test_windows_status_not_running_is_not_counted_as_running(tmp_path) -> None:
+    from atlas.service.manage import service_status
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    runner.when(("schtasks", "/Query"), 0, "TaskName: Atlas  Status: Not Running")
+    text = service_status(settings, runner=runner, home=home, platform_name="win32", uid=501)
+    assert "Background service: not running" in text
+
+
 def test_windows_second_install_ends_the_old_task_before_creating(tmp_path) -> None:
     settings = _settings(tmp_path)
     home = tmp_path / "home"
