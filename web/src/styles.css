@@ -1928,3 +1928,26 @@ pre.code.task-goal {
     scroll-behavior: auto !important;
   }
 }
+
+/* Meter fill widths (no inline styles allowed): see Meter.tsx */
+.meter span.w0 { width: 0%; }
+.meter span.w5 { width: 5%; }
+.meter span.w10 { width: 10%; }
+.meter span.w15 { width: 15%; }
+.meter span.w20 { width: 20%; }
+.meter span.w25 { width: 25%; }
+.meter span.w30 { width: 30%; }
+.meter span.w35 { width: 35%; }
+.meter span.w40 { width: 40%; }
+.meter span.w45 { width: 45%; }
+.meter span.w50 { width: 50%; }
+.meter span.w55 { width: 55%; }
+.meter span.w60 { width: 60%; }
+.meter span.w65 { width: 65%; }
+.meter span.w70 { width: 70%; }
+.meter span.w75 { width: 75%; }
+.meter span.w80 { width: 80%; }
+.meter span.w85 { width: 85%; }
+.meter span.w90 { width: 90%; }
+.meter span.w95 { width: 95%; }
+.meter span.w100 { width: 100%; }

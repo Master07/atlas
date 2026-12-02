@@ -42,7 +42,7 @@ def test_the_card_shows_the_outlined_page_and_the_click_happens(page, cockpit, l
     cockpit.script(call("browser_open", url=sites.url("supplier.test", "/bill")), mark_as_read, "Marked as read.")
     login(page)
     new_session(page, "Mark my supplier bill as read")
-    card = page.get_by_role("article", name="Approval for browser_click", exact=True)
+    card = page.locator('article.approval[data-tool="browser_click"]')
     expect(card).to_be_visible(timeout=20_000)
     expect(card).to_contain_text("Atlas wants to click on supplier.test")
     expect(card).to_contain_text('What it will click: the button "Mark as read"')
@@ -52,7 +52,7 @@ def test_the_card_shows_the_outlined_page_and_the_click_happens(page, cockpit, l
     expect(shot).to_be_visible()
     page.wait_for_function("img => img.complete && img.naturalWidth > 100", arg=shot.element_handle())
     expect(card.get_by_role("button", name="Allow for this conversation")).to_have_count(0)
-    card.get_by_role("button", name="Allow this time", exact=True).click()
+    card.get_by_role("button", name="Allow once", exact=True).click()
     expect(page.locator(".message.assistant").last).to_contain_text("Marked as read.", timeout=20_000)
     assert sites.clicks == ["POST /mark-read "]
 
@@ -79,9 +79,10 @@ def test_settings_lists_the_sites_and_removes_one(page, cockpit, login, atlas_br
     SiteGrants(cockpit.state_dir).grant("lovable.dev", "read")
     login(page)
     page.goto(cockpit.base + "/#settings")
-    section = page.locator("section.card", has_text="Sites Atlas can use in its browser")
+    section = page.locator("article.card", has_text="Sites Atlas's browser may use")
     expect(section).to_contain_text("lovable.dev · Read")
     expect(section).to_contain_text("supplier.test · Read and act")
     section.get_by_role("button", name="Remove lovable.dev").click()
+    section.get_by_role("group", name="Confirm removing lovable.dev").get_by_role("button").last.click()
     expect(section).not_to_contain_text("lovable.dev")
     assert SiteGrants(cockpit.state_dir).all() == {"supplier.test": "act"}

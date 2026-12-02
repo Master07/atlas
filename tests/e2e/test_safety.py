@@ -21,10 +21,10 @@ def test_every_screen_dom_safety(page, cockpit, login, screen):
         'chat': 'External link sample',
         'approvals': 'Waiting for you',
         'history': 'Past conversations',
-        'skills': 'Routines',
-        'schedules': 'Scheduled tasks',
-        'memory': 'What Atlas remembers',
-        'audit': 'Activity',
+        'skills': 'Skills and tools',
+        'schedules': 'Scheduled jobs',
+        'memory': 'Memory',
+        'audit': 'Activity and spending',
         'settings': 'Settings',
     }
     title = titles[screen]
@@ -57,7 +57,7 @@ def test_message_and_tool_output_injection(page, cockpit, login):
     expect(tools.first).to_be_visible()
     for tool in tools.all():
         if not tool.evaluate('(element) => element.open'):
-            tool.locator('summary').click()
+            tool.locator(':scope > summary').click()
     expect(tools.first).to_contain_text('<script>window.__pwned=1</script>')
     assert page.evaluate('window.__pwned === undefined')
     assert page.locator('.content img, .content script, a[href^="javascript:"]').count() == 0

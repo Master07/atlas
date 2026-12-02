@@ -15,6 +15,7 @@ import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
 import type { Approval, BrowserState, Data, Session, Queues, Message, LifecycleState, Task } from './types';
+import { fillClass } from './Meter';
 
 export const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 export const views = ['chat', 'tasks', 'approvals', 'history', 'skills', 'schedules', 'memory', 'audit', 'settings'];
@@ -734,7 +735,7 @@ function Cockpit({
                 </div>;
               }
               if (e.kind === 'error') {
-                return <div key={e.id} role="alert" class="errorline">
+                return <div key={e.id} role="alert" class="errorline message error">
                   <Icon name="alert" />
                   <span>
                     <strong>Something went wrong:</strong> {toolError(text(e.data.error))}
@@ -927,7 +928,7 @@ function Cockpit({
             aria-label={`$${Number(budget.spend_usd || 0).toFixed(2)} of `
               + `$${Number(budget.budget_usd).toFixed(2)} budget used`}
           >
-            <span style={{ width: `${spendPct}%` }} />
+            <span class={fillClass(spendPct)} />
           </div>
           <div class="irow">
             <span>
@@ -1066,7 +1067,7 @@ function SecondaryScreen({
       return <Settings policy={policy} budget={budget} loading={policyLoading} />;
     default:
       return <div class="empty card">
-        <strong>Screen not found.</strong>
+        <strong>Screen not found.</strong>{' '}
         <span>Choose a screen in the menu.</span>
       </div>;
   }

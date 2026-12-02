@@ -206,7 +206,7 @@ test('Activity filters by exact action and decision, and Spending displays month
   expect(r.container.textContent).toContain('$4.82 of $10.00');
   expect(r.container.textContent).toContain('blocked');
   expect(r.container.textContent).toContain('command: text (8 chars)');
-  expect((r.container.querySelector('.meter span') as HTMLElement).style.width).toBe('48%');
+  expect(r.container.querySelector('.meter span')?.className).toBe('w50');
 
   fireEvent.change(r.getByLabelText('Action'), { target: { value: 'fs_read' } });
   await waitFor(() => expect(auditSpy).toHaveBeenCalledWith({ tool: 'fs_read', limit: '50' }));

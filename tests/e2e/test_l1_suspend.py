@@ -22,13 +22,13 @@ def test_suspend_banner_refused_run_and_resume(page, cockpit, login, expected_ht
     expect(banner).to_contain_text('from the cockpit')
     expect(banner).to_contain_text('checking something')
 
-    page.get_by_label('Ask Atlas').fill('do something')
-    page.get_by_role('button', name='Send', exact=True).click()
-    expect(page.get_by_text('Atlas is suspended (checking something)').first).to_be_visible()
+    page.get_by_label('Message Atlas').fill('do something')
+    expect(page.get_by_role('button', name='Send', exact=True)).to_be_disabled()
+    expect(page.get_by_text('Atlas is suspended. Resume it to send messages.')).to_be_visible()
 
     page.get_by_label('Why is it safe to carry on?').fill('done checking')
     page.get_by_role('button', name='Resume Atlas', exact=True).click()
     expect(page.locator('.suspend-banner')).to_have_count(0)
-    page.get_by_label('Ask Atlas').fill('again')
+    page.get_by_label('Message Atlas').fill('again')
     page.get_by_role('button', name='Send', exact=True).click()
     expect(page.get_by_text('after the resume')).to_be_visible()

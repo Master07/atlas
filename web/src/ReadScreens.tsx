@@ -5,6 +5,7 @@ import { ApprovalCard } from './Chat';
 import { api } from './api';
 import { capital, englishValue, toolName, words } from './ToolLanguage';
 import type { Approval, BrowserSite, Data, LifecycleState, UsageSummary } from './types';
+import { fillClass } from './Meter';
 
 const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
 const fail = (set: (s: string) => void) => (e: unknown) => set(e instanceof Error ? e.message : String(e));
@@ -489,7 +490,7 @@ export function UsagePanel({
         role="img"
         aria-label={`$${Number(budget.spend_usd || 0).toFixed(2)} of $${Number(budget.budget_usd).toFixed(2)} budget`}
       >
-        <span style={{ width: `${budgetPct}%` }} />
+        <span class={fillClass(budgetPct)} />
       </div>
     </div> : <div>
       <span class="faint">This month</span>

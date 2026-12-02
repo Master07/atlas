@@ -15,7 +15,7 @@ def write_script(cockpit, path='notes/e2e.md', reply='Write finished'):
 
 
 def card(page, tool='fs_write'):
-    result = page.get_by_role('article', name='Approval for ' + tool, exact=True)
+    result = page.locator(f'article.approval[data-tool="{tool}"]')
     expect(result).to_be_visible()
     return result
 
@@ -38,10 +38,10 @@ def test_live_write_workspace_title_and_audit(page, cockpit, login):
     expect(approval.get_by_role(
         'button', name='Allow for this conversation', exact=True
     )).to_be_visible()
-    expect(page.locator('.sidebar .recent').filter(has_text='Write my e2e note')).to_be_visible()
-    expect(page.get_by_label('Ask Atlas')).to_be_disabled()
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
-    expect(approval).to_contain_text('Allowed this time')
+    expect(page.locator('#title')).to_have_text('Write my e2e note')
+    expect(page.get_by_label('Message Atlas')).to_be_disabled()
+    approval.get_by_role('button', name='Allow once', exact=True).click()
+    expect(approval).to_contain_text('Allowed once')
     expect(page.locator('.message.assistant').last).to_contain_text('Write finished')
     assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
       [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")
@@ -50,17 +50,15 @@ def test_live_write_workspace_title_and_audit(page, cockpit, login):
     expect(approval.locator('.approval-kicker')).to_have_count(0)
     page.clock.fast_forward(3000)
     expect(approval.locator('.countdown')).to_have_count(0)
-    expect(approval).to_contain_text('Allowed this time')
+    expect(approval).to_contain_text('Allowed once')
     assert (cockpit.workspace / 'notes/e2e.md').read_text() == 'private-e2e-file-content'
     assert list(cockpit.repo.iterdir()) == []
     page.goto(cockpit.base + '/#audit')
-    expect(page.locator('tbody')).to_contain_text('fs_write')
-    page.get_by_label('Tool', exact=True).fill('fs_write')
-    page.get_by_role('button', name='Apply filters', exact=True).click()
+    expect(page.locator('tbody')).to_contain_text('Saving a file')
+    page.get_by_label('Action', exact=True).select_option('fs_write')
     expect(page.locator('tbody tr')).to_have_count(1)
     assert 'private-e2e-file-content' not in page.content()
-    page.get_by_label('Tool', exact=True).fill('fs_read')
-    page.get_by_role('button', name='Apply filters', exact=True).click()
+    page.get_by_label('Action', exact=True).select_option('fs_read')
     expect(page.locator('tbody tr')).to_have_count(0)
 
 
@@ -86,9 +84,9 @@ def test_approval_keyboard(page, cockpit, login, shortcut):
     approval.focus()
     approval.press(shortcut)
     expect(approval).to_contain_text(
-        'Not allowed' if shortcut == 'Escape' else 'Allowed this time'
+        'Not allowed' if shortcut == 'Escape' else 'Allowed once'
     )
-    expect(page.get_by_label('Ask Atlas')).to_be_enabled()
+    expect(page.get_by_label('Message Atlas')).to_be_enabled()
     assert (cockpit.workspace / 'notes/e2e.md').exists() == (shortcut != 'Escape')
 
 
@@ -102,14 +100,14 @@ def test_escape_only_focused_pending_card(page, cockpit, login):
     new_session(page, 'Second pending')
     card(page)
     page.goto(cockpit.base + '/#approvals')
-    cards = page.get_by_role('article', name='Approval for fs_write', exact=True)
+    cards = page.locator('article.approval[data-tool="fs_write"]')
     expect(cards).to_have_count(2)
     first = cards.filter(has_text='first.md')
     second = cards.filter(has_text='second.md')
     first.focus()
     first.press('Escape')
     expect(first).to_contain_text('Not allowed')
-    expect(second.get_by_role('button', name='Allow this time', exact=True)).to_be_enabled()
+    expect(second.get_by_role('button', name='Allow once', exact=True)).to_be_enabled()
     assert len(cockpit.app.state.broker.list_pending()) == 1
     second.get_by_role('button', name="Don't allow", exact=True).click()
 
@@ -158,7 +156,7 @@ def test_busy_conflict_and_disabled_composer(page, cockpit, login, expected_http
     response = page.request.post(cockpit.base + f'/api/sessions/{sid}/run',
                                  data={'text': 'Held run'}, headers={'Origin': cockpit.base})
     assert response.status == 202
-    page.get_by_label('Ask Atlas').fill('Second send')
+    page.get_by_label('Message Atlas').fill('Second send')
     page.get_by_role('button', name='Send', exact=True).click()
     expect(page.get_by_role('alert')).to_contain_text('This session is busy')
     gate.set()
@@ -189,7 +187,7 @@ def test_bare_host_approval_shows_final_url(page, cockpit, login, monkeypatch):
     new_session(page, 'Open www.example.com')
     approval = card(page, 'web_fetch')
     expect(approval.locator('.tool-inputs').first).to_contain_text('https://www.example.com')
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    approval.get_by_role('button', name='Allow once', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Opened the stubbed page')
     assert seen == ['https://www.example.com']
 
@@ -207,7 +205,7 @@ def test_model_error_appears_in_chat(page, cockpit, login):
     error = page.get_by_role('alert').filter(has_text='API key')
     expect(error).to_be_visible()
     expect(error).to_contain_text('Check your API key with')
-    expect(page.get_by_label('Ask Atlas')).to_be_enabled()
+    expect(page.get_by_label('Message Atlas')).to_be_enabled()
 
 
 def test_decided_approval_stays_before_reply(page, cockpit, login):
@@ -215,8 +213,8 @@ def test_decided_approval_stays_before_reply(page, cockpit, login):
     login(page)
     new_session(page, 'Keep the card by its tool')
     approval = card(page)
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
-    expect(approval).to_contain_text('Allowed this time')
+    approval.get_by_role('button', name='Allow once', exact=True).click()
+    expect(approval).to_contain_text('Allowed once')
     expect(page.locator('.message.assistant').last).to_contain_text('Reply after approval')
     assert approval.evaluate("""el => Boolean(el.compareDocumentPosition(
       [...document.querySelectorAll('.message.assistant')].at(-1)) & Node.DOCUMENT_POSITION_FOLLOWING)""")

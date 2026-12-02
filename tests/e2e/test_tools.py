@@ -1,3 +1,4 @@
+import re
 """Level-3 review screens, using disk fixtures and the scripted provider only."""
 import pytest
 from playwright.sync_api import expect
@@ -9,8 +10,8 @@ from .fake_model import call
 
 
 def card(page, tool):
-    name = 'Saving a new tool' if tool == 'tool_propose' else 'Spending tool'
-    result = page.get_by_role('article', name='Approval for ' + name, exact=True).last
+    name = 'tool_propose' if tool == 'tool_propose' else 'learned_spending'
+    result = page.locator(f'article.approval[data-tool="{name}"]').last
     expect(result).to_be_visible()
     return result
 
@@ -56,7 +57,7 @@ def turn_on(page):
     confirm = page.get_by_role('group', name='Confirm turning on')
     expect(confirm).to_contain_text('Every use still asks you first.')
     assert_plain_tool_surface(confirm)
-    confirm.get_by_role('button', name='Turn on', exact=True).click()
+    confirm.get_by_role('button', name=re.compile(r'^Turn on version \d+$')).click()
     expect(page.get_by_role('button', name='Turn off', exact=True)).to_be_visible()
     expect(page.get_by_text('On', exact=True)).to_be_visible()
 
@@ -85,21 +86,21 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     approval.get_by_role('button', name='Save this tool').click()
     expect(page.locator('.message.assistant').last).to_contain_text('Saved the spending tool.')
     page.goto(cockpit.base + '/#skills')
-    row = page.locator('article.card').filter(has=page.get_by_role('button', name='Spending tool', exact=True))
+    row = page.locator('article.item').filter(has=page.get_by_role('button', name='Spending tool', exact=True))
     expect(row).to_be_visible()
     assert_plain_tool_surface(row)
     expect(row).to_contain_text('Off')
     expect(row).to_contain_text('New tool · review the code')
     row.get_by_role('button', name='Spending tool', exact=True).click()
-    expect(page.locator('p').filter(has_text='Version 1 ·')).to_be_visible()
+    expect(page.locator('.pill').filter(has_text='Version 1 ·')).to_be_visible()
     expect(page.locator('pre.tool-code')).to_have_text(CODE)
     expect(page.locator('.tool-permissions')).to_contain_text('statements')
     assert_plain_tool_surface(page.locator('section.content'))
     turn_on(page)
     cockpit.script(call('learned_spending', period='November'), 'Your total is 42.50.')
     page.goto(cockpit.base + '/#chat/' + sid)
-    expect(page.get_by_label('Ask Atlas')).to_be_enabled()
-    page.get_by_label('Ask Atlas').fill('Use my spending tool for November.')
+    expect(page.get_by_label('Message Atlas')).to_be_enabled()
+    page.get_by_label('Message Atlas').fill('Use my spending tool for November.')
     page.get_by_role('button', name='Send', exact=True).click()
     approval = card(page, 'learned_spending')
     assert_permissions_first(approval)
@@ -107,19 +108,20 @@ def test_teach_review_enable_and_use_spending(page, cockpit, login):
     assert_plain_tool_surface(page.locator('section.content'))
     expect(approval.locator('.tool-inputs').first).to_contain_text('November')
     expect(approval).to_contain_text('Extra protection:')
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    approval.get_by_role('button', name='Allow once', exact=True).click()
     # The tool's own file write asks too: every ctx operation goes through decide().
     inner = page.locator('article.approval:not(.resolved)').last
     expect(inner).to_contain_text('Your spending tool wants to write a file')
-    expect(inner).to_contain_text('File: reports/spending.txt (in your workspace)')
-    expect(inner).to_contain_text('What it would write')
+    expect(inner).to_contain_text('reports/spending.txt')
+    expect(inner).to_contain_text('in your workspace')
+    expect(inner).to_contain_text('Exactly what it would write')
     expect(inner).to_contain_text('Total: 42.50')
     assert_plain_tool_surface(inner)
     assert_plain_tool_surface(page.locator('.inspector'))
     # The pending operation card is the last card in the conversation (G1 placement).
     expect(page.locator('article.approval').last).to_contain_text('Your spending tool wants to write a file')
     expect(inner.get_by_role('button')).to_have_count(2)
-    inner.get_by_role('button', name='Allow this time', exact=True).click()
+    inner.get_by_role('button', name='Allow once', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('Your total is 42.50.')
     assert (cockpit.workspace / 'reports/spending.txt').read_text() == 'Total: 42.50'
     results = [m['content'] for m in cockpit.model.messages if m['role'] == 'tool']
@@ -131,14 +133,15 @@ def test_stale_toggle_requires_new_review(page, cockpit, login, expected_http_er
     store.save(build_tool(**proposal()))
     login(page)
     open_detail(page, cockpit)
-    expect(page.locator('p').filter(has_text='Version 1 ·')).to_be_visible()
+    expect(page.locator('.pill').filter(has_text='Version 1 ·')).to_be_visible()
     store.save(build_tool(**proposal(code=CODE + '# version two\n')))
     expected_http_errors.add((cockpit.base + '/api/skills/spending/enable', 409))
     page.get_by_role('button', name='Turn on', exact=True).click()
-    page.get_by_role('group', name='Confirm turning on').get_by_role('button', name='Turn on').click()
+    page.get_by_role('group', name='Confirm turning on').get_by_role(
+        'button', name=re.compile(r'^Turn on version \d+$')).click()
     expect(page.get_by_role('alert')).to_have_text(
         'This tool changed since you opened it. Review the new version first.')
-    expect(page.locator('p').filter(has_text='Version 2 ·')).to_be_visible()
+    expect(page.locator('.pill').filter(has_text='Version 2 ·')).to_be_visible()
     expect(page.locator('pre.tool-code')).to_contain_text('# version two')
     expect(page.get_by_text('Off', exact=True)).to_be_visible()
     assert not store.is_enabled('spending')
@@ -164,8 +167,8 @@ def test_tool_outside_manifest_is_denied_before_read(page, cockpit, login, monke
     approval = card(page, 'learned_spending')
     assert_permissions_first(approval)
     assert_plain_tool_surface(approval)
-    expect(approval.get_by_role('button', name='Allow this time', exact=True)).to_be_visible()
-    approval.get_by_role('button', name='Allow this time', exact=True).click()
+    expect(approval.get_by_role('button', name='Allow once', exact=True)).to_be_visible()
+    approval.get_by_role('button', name='Allow once', exact=True).click()
     expect(page.locator('.message.assistant').last).to_contain_text('The tool was denied access.')
     results = [m['content'] for m in cockpit.model.messages if m['role'] == 'tool']
     assert any('DENIED by manifest: path' in result for result in results)
@@ -185,20 +188,20 @@ def test_injection_is_literal_in_proposal_detail_and_call(page, cockpit, login):
     assert_plain_tool_surface(page.locator('section.content'))
     expect(approval.locator('pre.tool-code')).to_have_text(code)
     assert page.evaluate('() => window.__pwned') is None
-    expect(approval.locator('.plain-text')).to_have_text(INJECTION)
+    expect(approval.locator('.plain-text').filter(has_text=re.compile('^' + re.escape(INJECTION) + '$'))).to_have_count(1)
     approval.get_by_role('button', name='Save this tool').click()
     expect(page.locator('.message.assistant').last).to_contain_text('Tool saved.')
     open_detail(page, cockpit)
     expect(page.locator('pre.tool-code')).to_have_text(code)
-    expect(page.locator('.plain-text')).to_have_text(INJECTION)
+    expect(page.locator('.plain-text').filter(has_text=re.compile('^' + re.escape(INJECTION) + '$')).first).to_be_visible()
     expect(page.locator('img, a[href="https://evil.test"]')).to_have_count(0)
     assert page.evaluate('() => window.__pwned') is None
     assert_plain_tool_surface(page.locator('section.content'))
     turn_on(page)
     cockpit.script(call('learned_spending', period=INJECTION), 'Declined the tool call.')
     page.goto(cockpit.base + '/#chat/' + sid)
-    expect(page.get_by_label('Ask Atlas')).to_be_enabled()
-    page.get_by_label('Ask Atlas').fill('Use my spending tool.')
+    expect(page.get_by_label('Message Atlas')).to_be_enabled()
+    page.get_by_label('Message Atlas').fill('Use my spending tool.')
     page.get_by_role('button', name='Send', exact=True).click()
     approval = card(page, 'learned_spending')
     expect(approval.locator('.tool-inputs').first).to_contain_text(INJECTION)

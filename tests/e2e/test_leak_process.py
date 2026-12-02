@@ -215,7 +215,7 @@ def test_every_format_real_process_sse_dom_http_cli(real_process, tmp_path, monk
                 reader = threading.Thread(target=read_events)
                 reader.start()
                 assert ready.wait(10)
-                page.get_by_label("Ask Atlas").fill("hi")
+                page.get_by_label("Message Atlas").fill("hi")
                 page.get_by_role("button", name="Send", exact=True).click()
                 assert done.wait(15)
                 reader.join(2)
@@ -224,7 +224,7 @@ def test_every_format_real_process_sse_dom_http_cli(real_process, tmp_path, monk
                 assert any(e.get("session_id") == sid and e["kind"] == ("error" if kind == "error" else "done") for e in terminal)
                 history = client.get(f"/api/sessions/{sid}")
                 assert history.status_code == 200
-                expect(page.get_by_label("Ask Atlas")).to_be_enabled()
+                expect(page.get_by_label("Message Atlas")).to_be_enabled()
                 # An error renders as `.message.error`; a reply or tool run as `.message.assistant`.
                 expect(page.locator(".message.error" if kind == "error" else ".message.assistant").last).to_be_visible()
                 captured.extend(("\n".join(frames), page.locator("body").inner_text(),

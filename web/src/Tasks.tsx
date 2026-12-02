@@ -5,6 +5,7 @@ import { api } from './api';
 import { Markdown } from './Markdown';
 import { toolName } from './ToolLanguage';
 import type { Task, TaskLimits } from './types';
+import { fillClass } from './Meter';
 
 const STATE: Record<Task['state'], string> = {
   proposed: 'Waiting for you to start it',
@@ -153,7 +154,7 @@ function ActiveTaskCard({
   const stepPct = limits.steps > 0
     ? Math.max(0, Math.min(100, Math.round((Number(t.steps || 0) / limits.steps) * 100)))
     : 0;
-  return <article class="item">
+  return <article class="item task">
     <div class="item-head">
       <span class={tile.tone ? `tile ${tile.tone}` : 'tile'}>
         <Icon name={tile.icon} />
@@ -180,7 +181,7 @@ function ActiveTaskCard({
       role="img"
       aria-label={`${t.steps} of ${limits.steps} steps used`}
     >
-      <span style={{ width: `${stepPct}%` }} />
+      <span class={fillClass(stepPct)} />
     </div>}
 
     {t.last_step && <p class="muted">last step: {toolName(t.last_step).toLowerCase()}</p>}
@@ -210,7 +211,7 @@ function FinishedTaskCard({
 }) {
   const tile = stateTile(t.state);
   const endedLabel = formatTime(t.ended);
-  return <article class="item">
+  return <article class="item task">
     <div class="item-head">
       <span class={tile.tone ? `tile ${tile.tone}` : 'tile'}>
         <Icon name={tile.icon} />
@@ -328,7 +329,7 @@ function Proposal({ task: t, act }: { task: Task; act: (w: Promise<unknown>) => 
     folders: folders.split('\n').map(f => f.trim()).filter(Boolean)
   }));
 
-  return <article class="item proposal">
+  return <article class="item task proposal">
     <div class="item-head">
       <span class={tile.tone ? `tile ${tile.tone}` : 'tile'}>
         <Icon name={tile.icon} />

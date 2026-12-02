@@ -25,7 +25,8 @@ export function MessageView({
   const isUser = message.role === 'user';
   const roleName = isUser ? 'You' : message.role === 'assistant' ? 'Atlas' : message.role;
   return <>
-    {(message.text || toolCalls.length === 0) && <article class={isUser ? 'msg me' : 'msg'}>
+    {(message.text || toolCalls.length === 0) && <article
+      class={isUser ? 'msg me message user' : 'msg message ' + (message.role || 'assistant')}>
       <span class={isUser ? 'avatar me' : 'avatar'} aria-hidden="true">{isUser ? 'Y' : 'A'}</span>
       <div class="bubble">
         <span class="sr">{roleName}</span>
@@ -231,6 +232,7 @@ export function ApprovalCard({
     tabIndex={0}
     class={`ask approval${risky ? ' risky' : ''}${resolved ? ' done resolved' : expired ? ' done' : ''}`}
     aria-labelledby={headingId}
+    data-tool={a.tool || ''}
     onKeyDown={e => {
       if (e.key === 'Escape') {
         e.preventDefault();

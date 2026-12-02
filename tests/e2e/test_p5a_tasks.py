@@ -1,3 +1,4 @@
+import re
 """P5a in a real browser: Atlas proposes a task, you change its limits and start it, answer its request in
 Waiting for you (labelled with the task), and read its report."""
 import pytest
@@ -33,9 +34,10 @@ def test_propose_start_approve_and_read_the_report(page, cockpit, login):
 
     # Its write outside its own folder asks, and the card names the task.
     page.get_by_role('link', name='Waiting for you', exact=False).first.click()
-    card = page.get_by_role('article', name='Approval for fs_write', exact=True)
+    page.get_by_role('tab', name=re.compile('Background tasks')).click()
+    card = page.locator('article.approval[data-tool="fs_write"]')
     expect(card).to_contain_text('From background task: Write a note', timeout=15_000)
-    card.get_by_role('button', name='Allow this time', exact=True).click()
+    card.get_by_role('button', name='Allow once', exact=True).click()
 
     expect(page.locator('.task-banner')).to_contain_text('Task finished: Write a note', timeout=15_000)
     page.get_by_role('link', name='See the report').click()

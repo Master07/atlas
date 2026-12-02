@@ -139,7 +139,7 @@ test('Current state panel reflects real health, needs, rules and monthly budget'
   expect(inspector.textContent).toContain('2 requests waiting');
   expect(inspector.textContent).toContain('1 background task at work');
   expect(inspector.textContent).toContain('Asks before changes');
-  expect((inspector.querySelector('.meter span') as HTMLElement).style.width).toBe('48%');
+  expect(inspector.querySelector('.meter span')?.className).toBe('w50');
 
   // Near budget state updates badge and meter styling.
   cleanup();
