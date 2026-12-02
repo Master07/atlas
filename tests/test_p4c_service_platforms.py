@@ -287,6 +287,22 @@ def test_windows_repeat_install_refuses_while_a_hand_started_atlas_runs(tmp_path
     assert _xml_path(settings).exists()
 
 
+def test_windows_uninstall_ends_the_running_task_before_deleting_it(tmp_path) -> None:
+    from atlas.service.common import manifest_path
+
+    settings = _settings(tmp_path)
+    home = tmp_path / "home"
+    runner = FakeRunner()
+    _install(settings, runner, home, "win32", username="alex")
+    runner.calls.clear()
+    _uninstall(settings, runner, home, "win32")
+    verbs = [next(a for a in c if a.startswith("/")) for c in runner.calls
+             if c[0] == "schtasks"]
+    assert verbs == ["/End", "/Delete"]  # ending comes first: deleting alone leaves it running
+    assert not _xml_path(settings).exists()
+    assert not manifest_path(settings).exists()
+
+
 def test_windows_install_has_no_posix_root_refusal(tmp_path) -> None:
     # Root is a POSIX idea: the simulated refusal follows the platform being
     # installed for, not the OS the tests happen to run on.

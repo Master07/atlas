@@ -156,6 +156,9 @@ def uninstall_service(settings, *, runner: Runner | None = None, home: Path | No
             run(["systemctl", "--user", "disable", "--now", UNIT_NAME])
     elif name == "win32":
         if present:
+            # End first: deleting the entry alone leaves a running task
+            # running, so the task is ended before its entry is removed.
+            run(["schtasks", "/End", "/TN", TASK_NAME])
             run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
     if not present:
         return ["Atlas is not set to start at login; nothing to remove."]
