@@ -21,9 +21,11 @@ notifications. `atlas service install` writes the per-user login entry,
 | [windows.py](windows.py) | The Windows logon task file and manager calls |
 | [common.py](common.py) | What the systems share: names, checks, the lock, file writing, the record, the runner |
 
-`common.py` is just over 300 lines on purpose: the record of what install
-wrote, and the check that uninstall follows it exactly, stay in one
-auditable place. Everything else is well under.
+`common.py` (321 lines) is just over 300 on purpose: the record of what
+install wrote, and the check that uninstall follows it exactly, stay in
+one auditable place. `run.py` (304) is just over for the same kind of
+reason: how every part of the one process ends, and how the process
+stops with it, stays in one place. Everything else is well under.
 
 ## Rules it keeps
 
