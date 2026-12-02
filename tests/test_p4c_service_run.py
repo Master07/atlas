@@ -91,14 +91,14 @@ def test_service_run_allows_ipv6_loopback(tmp_path) -> None:
     assert run_service(settings, web_fn=_stopped_by_the_user) == 0
 
 
-def test_service_run_refuses_to_run_as_root(tmp_path, capsys, monkeypatch) -> None:
+def test_service_run_refuses_to_run_as_root(tmp_path, capsys) -> None:
+    # security guard: the root refusal, through the injected id on every host
     from atlas.service.common import service_lock_held
     from atlas.service.run import run_service
 
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
     settings = _settings(tmp_path)
     calls: list = []
-    code = run_service(settings, web_fn=lambda s: calls.append(s))
+    code = run_service(settings, web_fn=lambda s: calls.append(s), euid=0)
     assert code == 1
     assert calls == []  # nothing started
     assert "root" in capsys.readouterr().out
@@ -372,6 +372,92 @@ def test_a_dead_background_scheduler_thread_ends_the_scheduler(tmp_path, monkeyp
     assert not thread.is_alive()
 
 
+# --- review fixes: every way the cockpit can end ---------------------------
+# security guard: a cockpit ending with SystemExit must not leak its text
+
+
+def test_the_cockpit_ending_with_systemexit_stops_the_service_without_showing_its_text(
+        tmp_path, capsys) -> None:
+    from atlas.service.run import run_service
+
+    secret = "tok-SECRETSECRETSECRET"
+
+    def web_fn(_settings) -> None:
+        raise SystemExit(secret)
+
+    settings = _settings(tmp_path)
+    assert run_service(settings, web_fn=web_fn) == 1
+    captured = capsys.readouterr()
+    assert "cockpit" in captured.out
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
+def test_the_cockpit_ending_with_systemexit_zero_is_still_a_failure(tmp_path) -> None:
+    from atlas.service.run import run_service
+
+    def web_fn(_settings) -> None:
+        raise SystemExit(0)
+
+    assert run_service(_settings(tmp_path), web_fn=web_fn) == 1
+
+
+def test_component_threads_are_stopped_before_the_service_returns(tmp_path) -> None:
+    import time
+
+    from atlas.service.run import run_service
+
+    exited: list[bool] = []
+
+    def scheduler_fn(_settings, stop) -> None:
+        stop.wait(5)
+        time.sleep(0.2)  # finishing up after being asked to stop
+        exited.append(True)
+
+    settings = _settings(tmp_path)
+    assert run_service(settings, web_fn=_stopped_by_the_user,
+                       scheduler_fn=scheduler_fn) == 0
+    assert exited == [True]  # no component still running behind the return
+
+
+def test_telegram_set_up_but_not_ready_stops_the_service_before_anything_starts(
+        tmp_path, capsys) -> None:
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    settings.telegram.enabled = True  # set up, but no token or allowed users
+    started: list = []
+    code = run_service(settings, web_fn=lambda s: started.append(s))
+    assert code == 1
+    assert started == []  # a half-running Atlas (cockpit without its bot) never starts
+    assert "Telegram" in capsys.readouterr().out
+
+
+def test_a_scheduler_that_fails_to_start_is_shut_down_if_it_is_running(
+        tmp_path, monkeypatch) -> None:
+    import atlas.scheduler as scheduler_mod
+    from atlas.service.run import _scheduler_main
+
+    shutdown: list[bool] = []
+
+    class FakeScheduler:
+        running = False
+
+        def start(self) -> None:
+            self.running = True
+            raise RuntimeError("could not start")
+
+        def shutdown(self, wait: bool = False) -> None:
+            shutdown.append(True)
+            self.running = False
+
+    monkeypatch.setattr(scheduler_mod, "build_scheduler",
+                        lambda s, background=True: FakeScheduler())
+    with pytest.raises(RuntimeError):
+        _scheduler_main(_settings(tmp_path), threading.Event())
+    assert shutdown == [True]
+
+
 @pytest.mark.parametrize("which", ["scheduler_fn", "telegram_fn"])
 def test_a_dead_component_stops_the_service(tmp_path, capsys, which) -> None:
     from atlas.service.run import run_service
@@ -382,24 +468,25 @@ def test_a_dead_component_stops_the_service(tmp_path, capsys, which) -> None:
     settings = _settings(tmp_path)
     kwargs = {"web_fn": _blocking_web, which: dead}
 
-    import signal
+    # Hang watchdog only (not a speed check), portable on every host: the
+    # blocking cockpit would otherwise hold the run for 10 s. The service
+    # runs in the main thread, as in production, so a timer thread bounds
+    # it by interrupting that thread; firing at all means it hung.
+    import _thread
 
-    class _HangWatchdog(BaseException):
-        pass
+    fired = threading.Event()
 
-    def _boom(_signum, _frame) -> None:
-        raise _HangWatchdog("the service did not stop when a component died")
+    def _watchdog() -> None:
+        fired.set()
+        _thread.interrupt_main()
 
-    # Hang watchdog only (not a speed check): the blocking cockpit would
-    # otherwise hold the run for 10 s. The service runs in the main thread,
-    # as it does in production, so the alarm can bound it.
-    previous = signal.signal(signal.SIGALRM, _boom)
-    signal.setitimer(signal.ITIMER_REAL, 8)
+    timer = threading.Timer(8, _watchdog)
+    timer.start()
     try:
         code = run_service(settings, **kwargs)
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        timer.cancel()
+    assert not fired.is_set(), "the service did not stop when a component died"
     assert code == 1
     out = capsys.readouterr().out
     assert "stopped" in out

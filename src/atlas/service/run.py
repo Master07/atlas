@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -94,7 +95,16 @@ def _scheduler_main(settings, stop: threading.Event) -> None:
     from ..scheduler import build_scheduler
 
     scheduler = build_scheduler(settings, background=True)
-    scheduler.start()
+    try:
+        scheduler.start()
+    except BaseException:
+        # A start that half-started must not leave its threads behind.
+        if scheduler.running:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception:  # noqa: BLE001 - the start error is the one to report
+                pass
+        raise
     try:
         # A background scheduler whose own thread has died is a dead
         # component: stop waiting so the return is treated as a failure.
@@ -138,16 +148,24 @@ def run_service(settings, *, web_fn: Callable | None = None,
                 euid: int | None = None) -> int:
     """Run the one background process. Returns the process exit code.
 
-    The component functions are injectable so tests never start a real
-    cockpit, scheduler or bot: ``web_fn(settings)`` blocks in the main
-    thread; the others take ``(settings, stop)`` on their own threads.
+    It does: run the cockpit in this thread with the other parts alongside,
+    behind the one-Atlas lock, and stop everything when any part ends.
+    It refuses: to run as root, and to run when the cockpit address is not
+    on this computer. It must never: print the login token, run a second
+    Atlas alongside one that holds the lock, or leave a part running after
+    it returns. The component functions are injectable so tests never start
+    a real cockpit, scheduler or bot: ``web_fn(settings)`` blocks in the
+    main thread; the others take ``(settings, stop)`` on their own threads.
+    The ``euid`` seam reports who would run it (``-1`` where the system has
+    no such id, as on Windows, so no root refusal applies there).
     """
-    if os.name != "nt" and hasattr(os, "geteuid"):
-        effective_euid = current_euid() if euid is None else euid
-        if effective_euid == 0:
-            print("Don't run this as root (with sudo): Atlas runs at your login, "
-                  "as yourself, not as root.")
-            return 1
+    # Root is a POSIX idea: the current id is -1 where there is none, and an
+    # injected id is honoured on every host so tests need no POSIX call.
+    effective_euid = current_euid() if euid is None else euid
+    if effective_euid == 0:
+        print("Don't run this as root (with sudo): Atlas runs at your login, "
+              "as yourself, not as root.")
+        return 1
     problem = loopback_problem(settings)
     if problem is not None:
         print(redact_secrets(problem))
@@ -194,11 +212,23 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
     except Exception:  # noqa: BLE001 - a locked keyring must not stop Atlas
         pass
 
+    # A bot that is switched on but not ready is a part that cannot run:
+    # say so and stop before anything starts, never run without it quietly.
+    if telegram_fn is None and settings.telegram.enabled:
+        from ..interfaces.telegram import validate_telegram
+
+        problem = validate_telegram(settings)
+        if problem is not None:
+            print(redact_secrets(
+                f"Atlas stopped: the Telegram bot is switched on but not ready. {problem}"))
+            return 1
+
     failure = _Failure()
     stop = threading.Event()
     threads: list[threading.Thread] = []
     code = 0
     cockpit_returned = False
+    cockpit_failed = False
     try:
         from ..scheduler import job_specs
 
@@ -207,11 +237,10 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
                                           settings, stop, failure))
         if telegram_fn is not None:
             threads.append(_run_component("telegram", telegram_fn, settings, stop, failure))
+        elif not settings.telegram.enabled:
+            pass  # not set up: no bot is expected, so none is started
         else:
-            from ..interfaces.telegram import validate_telegram
-
-            if validate_telegram(settings) is None:
-                threads.append(_run_component("telegram", _telegram_main, settings, stop, failure))
+            threads.append(_run_component("telegram", _telegram_main, settings, stop, failure))
 
         if settings.notifications.desktop:
             from ..notifier import DesktopNotifier
@@ -234,8 +263,25 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         print("Atlas stopped: the cockpit stopped working, so Atlas is stopping too. "
               "It will be started again by the service manager.")
         code = 1
+    except BaseException:  # noqa: BLE001 - SystemExit and friends from the cockpit
+        # Ending by raising SystemExit (or any other base exception) is still
+        # the cockpit stopping: never let its own text or code escape as the
+        # process result, and never leave the other parts running.
+        cockpit_failed = True
+        code = 1
     finally:
         stop.set()
+        # No part is left running behind the return: every component is
+        # asked to stop above, and given a short while to finish. A thread
+        # that still ignores the ask is a daemon, so the process can exit;
+        # it is never joined without a bound, which would hang the exit.
+        deadline = time.monotonic() + 2.0
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    if cockpit_failed and not failure.event.is_set():
+        print("Atlas stopped: the cockpit stopped working, so Atlas is stopping too. "
+              "It will be started again by the service manager.")
+        return 1
     if cockpit_returned and not failure.event.is_set():
         # The cockpit simply returned: nobody asked it to stop, so this is
         # a failure the service manager should restart from, not a clean exit.
