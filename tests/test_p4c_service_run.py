@@ -80,12 +80,16 @@ def test_service_run_refuses_a_non_loopback_host(tmp_path, capsys) -> None:
     assert "web.host" in capsys.readouterr().out
 
 
+def _stopped_by_the_user(_settings) -> None:
+    raise KeyboardInterrupt  # Ctrl-C: a requested shutdown, exit 0
+
+
 def test_service_run_allows_ipv6_loopback(tmp_path) -> None:
     from atlas.service.run import run_service
 
     settings = _settings(tmp_path)
     settings.web.host = "::1"
-    assert run_service(settings, web_fn=lambda s: None) == 0
+    assert run_service(settings, web_fn=_stopped_by_the_user) == 0
 
 
 # --- one Atlas at a time (rule 9) ---------------------------------------------
@@ -100,6 +104,7 @@ def test_service_run_holds_the_lock_while_it_runs(tmp_path) -> None:
 
     def web_fn(s) -> None:
         seen.append(service_lock_held(s))
+        raise KeyboardInterrupt  # the user stops the cockpit: a clean exit
 
     assert run_service(settings, web_fn=web_fn) == 0
     assert seen == [True]
@@ -198,7 +203,7 @@ def test_service_run_never_prints_the_login_token(tmp_path, monkeypatch, capsys)
             pass
 
         def run(self, sockets):
-            pass
+            raise KeyboardInterrupt  # the user stopping the cockpit
 
     monkeypatch.setattr(socket, "socket", lambda *_a: Socket())
     monkeypatch.setattr(uvicorn, "Server", Server)
@@ -216,7 +221,7 @@ def test_service_log_file_is_owner_only(tmp_path) -> None:
     from atlas.service.run import run_service
 
     settings = _settings(tmp_path)
-    assert run_service(settings, web_fn=lambda s: None) == 0
+    assert run_service(settings, web_fn=_stopped_by_the_user) == 0
     log = settings.state_dir / "service.log"
     assert log.exists()
     assert log.stat().st_mode & 0o777 == 0o600
@@ -227,6 +232,60 @@ def test_service_log_file_is_owner_only(tmp_path) -> None:
 
 def _blocking_web(_settings) -> None:
     threading.Event().wait(10)
+
+
+@pytest.mark.parametrize("ending", ["return", "systemexit", "keyboardinterrupt"])
+@pytest.mark.parametrize("which", ["scheduler_fn", "telegram_fn"])
+def test_a_component_that_ends_without_an_error_stops_the_service(
+        tmp_path, capsys, which, ending) -> None:
+    from atlas.service.run import run_service
+
+    secret = "tok-SECRETSECRETSECRET"
+
+    def dead(_settings, _stop) -> None:
+        if ending == "return":
+            return
+        if ending == "systemexit":
+            raise SystemExit(secret)
+        raise KeyboardInterrupt(secret)
+
+    settings = _settings(tmp_path)
+    code = run_service(settings, web_fn=_blocking_web, **{which: dead})
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "stopped" in captured.out
+    assert secret not in captured.out
+    assert secret not in captured.err  # the thread hook must not print it either
+
+
+def test_the_cockpit_returning_without_a_stop_request_exits_non_zero(tmp_path, capsys) -> None:
+    from atlas.service.run import run_service
+
+    settings = _settings(tmp_path)
+    assert run_service(settings, web_fn=lambda s: None) == 1
+    assert "cockpit" in capsys.readouterr().out
+
+
+def test_a_dead_background_scheduler_thread_ends_the_scheduler(tmp_path, monkeypatch) -> None:
+    import atlas.scheduler as scheduler_mod
+    from atlas.service.run import _scheduler_main
+
+    class FakeScheduler:
+        running = False
+
+        def start(self) -> None:
+            self.running = True
+            self.running = False  # its background thread died at once
+
+        def shutdown(self, wait: bool = False) -> None:
+            pass
+
+    monkeypatch.setattr(scheduler_mod, "build_scheduler", lambda s, background=True: FakeScheduler())
+    stop = threading.Event()
+    thread = threading.Thread(target=_scheduler_main, args=(_settings(tmp_path), stop))
+    thread.start()
+    thread.join(5)  # hang watchdog only
+    assert not thread.is_alive()
 
 
 @pytest.mark.parametrize("which", ["scheduler_fn", "telegram_fn"])

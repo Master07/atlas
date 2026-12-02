@@ -44,18 +44,32 @@ def _run_component(name: str, fn: Callable, settings, stop: threading.Event,
     def target() -> None:
         try:
             fn(settings, stop)
-        except Exception:  # noqa: BLE001 - reported below as a plain line, never its own text
+        except BaseException:  # noqa: BLE001 - any end (error, SystemExit, Ctrl-C in
+            # this thread) is a dead component; only the fixed plain-English
+            # line is ever logged, never the exception's own text, and nothing
+            # escapes to Python's thread hook, which would print it unredacted
             failure.set(name)
-            try:
-                import _thread
-
-                _thread.interrupt_main()  # stop the cockpit so the process can exit
-            except Exception:  # noqa: BLE001 - the failure is recorded either way
-                pass
+            _interrupt_main()
+            return
+        if not stop.is_set():
+            # Ending without an error is still ending: a scheduler or bot
+            # that simply returns (how polling ends on SystemExit) must not
+            # leave a half-running Atlas behind.
+            failure.set(name)
+            _interrupt_main()
 
     thread = threading.Thread(target=target, name=f"atlas-service-{name}", daemon=True)
     thread.start()
     return thread
+
+
+def _interrupt_main() -> None:
+    try:
+        import _thread
+
+        _thread.interrupt_main()  # stop the cockpit so the process can exit
+    except Exception:  # noqa: BLE001 - the failure is recorded either way
+        pass
 
 
 def _web_main(settings) -> None:
@@ -75,7 +89,11 @@ def _scheduler_main(settings, stop: threading.Event) -> None:
     scheduler = build_scheduler(settings, background=True)
     scheduler.start()
     try:
-        stop.wait()
+        # A background scheduler whose own thread has died is a dead
+        # component: stop waiting so the return is treated as a failure.
+        while not stop.wait(0.25):
+            if not scheduler.running:
+                return
     finally:
         if scheduler.running:
             scheduler.shutdown(wait=False)
@@ -166,6 +184,7 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
     stop = threading.Event()
     threads: list[threading.Thread] = []
     code = 0
+    cockpit_returned = False
     try:
         from ..scheduler import job_specs
 
@@ -191,6 +210,7 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
                                           settings, stop, failure))
 
         (web_fn or _web_main)(settings)
+        cockpit_returned = True
     except KeyboardInterrupt:
         pass  # Ctrl-C, or a dead component interrupting the main thread
     except Exception as exc:  # noqa: BLE001 - the cockpit itself stopped
@@ -202,6 +222,12 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         code = 1
     finally:
         stop.set()
+    if cockpit_returned and not failure.event.is_set():
+        # The cockpit simply returned: nobody asked it to stop, so this is
+        # a failure the service manager should restart from, not a clean exit.
+        print("Atlas stopped: the cockpit stopped working, so Atlas is stopping too. "
+              "It will be started again by the service manager.")
+        return 1
     if failure.event.is_set():
         name = _COMPONENT_NAMES.get(failure.component, failure.component)
         print(redact_secrets(

@@ -330,6 +330,7 @@ def test_whole_path_install_status_run_notify_uninstall(tmp_path, monkeypatch) -
         deadline = time.monotonic() + 5
         while not sent and time.monotonic() < deadline:
             time.sleep(0.02)
+        raise KeyboardInterrupt  # the user stops the cockpit: a clean exit
 
     assert run_service(settings, web_fn=web_fn, notify_fn=lambda t, b: sent.append((t, b)) or True,
                        notifier_interval=0.05) == 0
