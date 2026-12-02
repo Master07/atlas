@@ -33,6 +33,13 @@ def sandbox_command(command, cwd):
         app = Path(sys.base_prefix).resolve() / 'Resources' / 'Python.app' / 'Contents' / 'MacOS' / 'Python'
         if app.is_file():
             clauses.append('(allow process-exec (literal ' + json.dumps(str(app)) + '))')
+        # What the framework build asks for while starting (named by the system's sandbox log on GitHub's
+        # macOS runners): locale and timezone files, the dtrace stub device and the notification service.
+        clauses += ['(allow file-read* (subpath "/usr/share/locale"))',
+                    '(allow file-read* (subpath "/private/var/db/timezone"))',
+                    '(allow file-read* file-write-data (literal "/dev/dtracehelper"))',
+                    '(allow mach-lookup (global-name "com.apple.system.notification_center"))',
+                    '(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))']
         clauses.extend('(allow file-read* (subpath ' + json.dumps(p) + '))' for p in sorted(reads))
         clauses += ['(allow file-read* (literal ' + json.dumps(str(host)) + '))',
                     '(allow file-read* (literal ' + json.dumps(str(Path(command[0]).absolute())) + '))',
