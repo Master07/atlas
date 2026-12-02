@@ -34,6 +34,9 @@ First-time config lives in `~/.config/atlas/config.toml` (or `./atlas.toml`). AP
 | `atlas run "…"` | Run one instruction and exit. |
 | `atlas tools` | List the tools with their risk level. |
 | `atlas web` | Serve the local cockpit (loopback only by default). |
+| `atlas service install` | Make Atlas start when you log in and keep running in the background. |
+| `atlas service status` | Whether Atlas starts at login, whether it's running, and where its log is. |
+| `atlas service uninstall` | Stop the background service and remove everything install wrote. |
 | `atlas telegram` | Run the Telegram bot (needs a token + allowed user IDs). |
 | `atlas schedule` | Run cron jobs + heartbeat (blocks; run under launchd for always-on). |
 | `atlas voice` | Push-to-talk loop: record → transcribe → act → speak. |
@@ -173,6 +176,29 @@ group chat these commands only ask you to use your private chat instead.
 Tasks run while the cockpit is open, so a task you start from Telegram waits in line and runs when the cockpit
 is open. When a task finishes, stops or fails, you get a short message with its title and how it ended — open
 the cockpit to read the report.
+
+### Starting at login, and desktop notifications
+`atlas service install` makes Atlas start when you log in and keep running in the background: the cockpit
+(with its background tasks), the scheduler when you have jobs or the heartbeat on, and the Telegram bot when
+it's set up — all in one Atlas process. It tells you what it wrote and how to open the cockpit. It runs as
+you, never as root, and the cockpit stays on this computer (loopback only), so install refuses if
+`web.host` points anywhere else. If Atlas's Python lives on an external drive, install says so: Atlas won't
+start at login while that drive isn't connected.
+
+`atlas service status` says, in plain English, whether it's installed, whether it's running, the cockpit's
+address, whether Atlas is suspended, and where the log is. The log never holds the login token. While Atlas
+runs in the background, starting `atlas web`, `atlas schedule` or `atlas telegram` yourself refuses with a
+pointer to `atlas service status` — there's only ever one Atlas at a time. If part of Atlas stops working,
+the whole process stops and the service manager starts it again. `atlas service uninstall` stops it and
+removes everything install wrote, and lists what it removed.
+
+While Atlas runs in the background you get short desktop notifications — a title and one short line, like a
+phone notification — when a background task finishes, stops or fails, when a task or a scheduled job is
+waiting for your OK, when this month's spending gets close to the budget, and when Atlas is suspended. They
+never carry a report or anything secret. Turn them off with `notifications.desktop = false` under
+`[notifications]` in `config.toml`. On macOS whether a notification is *shown* also depends on your
+notification settings for the program that displays it, which Atlas can't read; on Windows desktop
+notifications aren't there yet.
 
 ### Suspending Atlas
 One switch stops everything Atlas is doing: **Suspend Atlas** at the bottom of the cockpit's menu,
