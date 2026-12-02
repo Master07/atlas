@@ -814,7 +814,9 @@ function Cockpit({
           subTab={part}
           queues={{live: pending, jobs: jobQueue, memory: memoryQueue}}
           sessions={safeSessions}
+          runningSessions={live.running}
           policy={policy}
+          budget={budget}
           refreshKey={epoch + live.reload}
           taskTick={live.taskTick + epoch}
           decide={decide}
@@ -990,7 +992,9 @@ function SecondaryScreen({
   subTab,
   queues,
   sessions,
+  runningSessions,
   policy,
+  budget,
   refreshKey,
   taskTick,
   decide,
@@ -1001,13 +1005,21 @@ function SecondaryScreen({
   subTab: string;
   queues: Queues;
   sessions: Session[];
+  runningSessions: Record<string, boolean>;
   policy: Data;
+  budget?: LifecycleState['budget'];
   refreshKey: number;
   taskTick: number;
   decide: (id: string, decision: string) => Promise<unknown>;
   teach: () => void;
   remove: (id: string) => Promise<unknown>;
 }) {
+  const workspace = typeof policy?.workspace === 'string' && policy.workspace.trim()
+    ? policy.workspace.trim()
+    : undefined;
+  const configFile = typeof policy?.config_file === 'string' && policy.config_file.trim()
+    ? policy.config_file.trim()
+    : undefined;
   switch (view) {
     case 'tasks':
       return <Tasks tick={taskTick} />;
@@ -1021,6 +1033,7 @@ function SecondaryScreen({
     case 'history':
       return <History
         sessions={sessions}
+        runningSessions={runningSessions}
         remove={remove}
       />;
     case 'skills':
@@ -1029,15 +1042,23 @@ function SecondaryScreen({
         teach={teach}
       />;
     case 'memory':
-      return <Memory key={refreshKey} />;
+      return <Memory
+        key={refreshKey}
+        pending={queues.memory}
+        decide={decide}
+        workspace={workspace}
+      />;
     case 'schedules':
-      return <Schedules key={refreshKey} />;
+      return <Schedules key={refreshKey} configFile={configFile} />;
     case 'audit':
-      return <Audit />;
+      return <Audit budget={budget} />;
     case 'settings':
-      return <Settings policy={policy} />;
+      return <Settings policy={policy} budget={budget} />;
     default:
-      return <p>Screen not found. Choose a screen in the menu.</p>;
+      return <div class="empty card">
+        <strong>Screen not found.</strong>
+        <span>Choose a screen in the menu.</span>
+      </div>;
   }
 }
 

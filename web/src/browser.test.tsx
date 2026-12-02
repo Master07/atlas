@@ -75,6 +75,8 @@ test('the sites list shows levels in words and removes a site', async () => {
   await waitFor(() => expect(r.container.textContent).toContain('lovable.dev · Read and act'));
   expect(r.container.textContent).toContain('supplier.test · Read');
   fireEvent.click(r.getByLabelText('Remove lovable.dev'));
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(r.getByRole('button', { name: 'Remove lovable.dev' }));
   await waitFor(() => expect(r.container.textContent).not.toContain('lovable.dev'));
   expect(remove).toHaveBeenCalledWith('lovable.dev');
 });

@@ -200,7 +200,7 @@ test('audit screen loads and displays records', async () => {
   vi.spyOn(api, 'usage').mockResolvedValue({days: 30, total: {calls: 0, input: 0, cached: 0, output: 0, reasoning: 0, cost_usd: 0, cost_complete: true}, by_day: [], models: [], sources: [], sessions: []});
   vi.spyOn(api, 'audit').mockResolvedValue({records: [{tool: 'fs_read', verdict: 'allow'}]});
   const r = render(<Audit />);
-  await waitFor(() => expect(r.getByText('fs_read')).toBeTruthy());
+  await waitFor(() => expect(r.getByText('Reading a file')).toBeTruthy());
 });
 test('settings screen loads the field-test summary', async () => {
   vi.spyOn(api, 'fieldtest').mockResolvedValue({summary: {}, no_results: true});

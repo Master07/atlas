@@ -174,66 +174,131 @@ export function Approvals({
   </div>;
 }
 
+function formatSessionTime(updated?: number): string {
+  if (typeof updated !== 'number' || !Number.isFinite(updated) || updated <= 0) {
+    return 'Unknown time';
+  }
+  const date = new Date(updated * 1000);
+  if (Number.isNaN(date.getTime())) return 'Unknown time';
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  const hhmm = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (sameDay) return `Today ${hhmm}`;
+  return `${date.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · ${hhmm}`;
+}
+
 export function History({
   sessions,
-  remove
+  remove,
+  runningSessions
 }: {
   sessions: Session[];
   remove: (id: string) => Promise<unknown>;
+  runningSessions?: Record<string, boolean>;
 }) {
   const [confirm, setConfirm] = useState('');
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
+  const [errorId, setErrorId] = useState('');
   const safeSessions = Array.isArray(sessions) ? sessions : [];
-  return <>
-    <p class="muted">Previous conversations</p>
-    {error && <p
-      role="alert"
-      class="error"
-    >
-      {error}
-    </p>}
-    {safeSessions.length === 0 && <p>No conversations yet.</p>}
-    {safeSessions.map(s => <article key={s.id} class="card">
-      <div class="row">
-        <a href={'#chat/' + s.id}>
-          {s.title || 'New conversation'}
-        </a>
-        <span>
-          {s.message_count} messages</span>
-        <time>
-          {new Date(s.updated * 1000).toLocaleString()}
-        </time>
-        <button
-          class="danger"
-          onClick={() => setConfirm(s.id)}
-        >Delete</button>
-      </div>
-      {confirm === s.id && <div
-        role="group"
-        aria-label="Confirm deletion"
-      >
-        <p>Delete this conversation?</p>
-        <button
-          class="danger"
-          onClick={async () => {
-            try {
-              await remove(s.id);
+
+  if (safeSessions.length === 0) {
+    return <div class="empty card">
+      <span class="tile"><Icon name="history" /></span>
+      <strong>No conversations yet.</strong>
+      <span>Start one and it will be listed here.</span>
+    </div>;
+  }
+
+  return <div class="list">
+    {safeSessions.map(s => {
+      const isConfirming = confirm === s.id;
+      const count = typeof s.message_count === 'number' ? s.message_count : 0;
+      return <article key={s.id} class="item">
+        <div class="item-head">
+          <span class="tile"><Icon name="chat" /></span>
+          <div>
+            <strong>{s.title || 'New conversation'}</strong>
+            <span class="muted">
+              <time title={new Date((s.updated || 0) * 1000).toLocaleString()}>
+                {formatSessionTime(s.updated)}
+              </time>
+              {' · '}
+              {count} {count === 1 ? 'message' : 'messages'}
+              {runningSessions?.[s.id] ? ' · working now' : ''}
+            </span>
+          </div>
+          <div class="row">
+            <a class="btn small" href={'#chat/' + s.id}>Open</a>
+            {!isConfirming && <button
+              type="button"
+              class="btn small"
+              onClick={() => {
+                setConfirm(s.id);
+                setError('');
+                setErrorId('');
+              }}
+            >
+              <Icon name="trash" />Delete
+            </button>}
+          </div>
+        </div>
+
+        {isConfirming && <div class="row end" role="group" aria-label="Confirm deletion">
+          <span class="muted">Delete this conversation and its messages? This can't be undone.</span>
+          <button
+            type="button"
+            class="btn small"
+            disabled={deleting}
+            onClick={() => {
               setConfirm('');
               setError('');
-            } catch (e) {
-              setError(deleteError(e));
-            }
-          }}
-        >Confirm delete</button>
-        <button onClick={() => setConfirm('')}>Cancel</button>
-      </div>}
-    </article>)}
-  </>;
+              setErrorId('');
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn small danger"
+            disabled={deleting}
+            onClick={async () => {
+              setDeleting(true);
+              setError('');
+              setErrorId('');
+              try {
+                await remove(s.id);
+                setConfirm('');
+              } catch (e) {
+                setError(deleteError(e));
+                setErrorId(s.id);
+              } finally {
+                setDeleting(false);
+              }
+            }}
+          >
+            {deleting ? 'Deleting…' : 'Delete'}
+          </button>
+        </div>}
+
+        {error && errorId === s.id && <div role="alert" class="errorline">
+          <Icon name="alert" />
+          <span>{error}</span>
+        </div>}
+      </article>;
+    })}
+  </div>;
 }
 
 function deleteError(error: unknown) {
   if (error instanceof Error && 'status' in error && error.status === 409) {
-    return 'This session is busy. Try again when it finishes.';
+    const msg = error.message.trim();
+    if (msg && msg.toLowerCase() !== 'session busy') {
+      return msg;
+    }
+    return "Can't delete it while Atlas is working in it. Stop it first, then delete.";
   }
-  return error instanceof Error ? error.message : 'Could not delete session.';
+  return error instanceof Error ? error.message : 'Could not delete conversation.';
 }

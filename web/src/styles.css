@@ -1,6 +1,6 @@
 /* Atlas cockpit redesign — colour tokens (dark default, light via system preference),
-   shared primitives, three-column layout with responsive drawers, and compatibility styles
-   for screens not yet redesigned in phases 2 and 3. Nothing loads from the internet. */
+   shared primitives, three-column layout with responsive drawers, and screen styles.
+   Nothing loads from the internet. */
 :root {
   color-scheme: dark;
   --bg: #07060c;
@@ -34,16 +34,6 @@
   --shadow: 0 18px 48px rgba(0, 0, 0, .28);
   --stars: .22;
   --radius: 20px;
-
-  /* Compatibility aliases for screens not yet redesigned */
-  --raised: var(--surface2);
-  --accent-soft: var(--accent-bg);
-  --allow: var(--ok);
-  --ask: var(--warn);
-  --ask-soft: var(--warn-bg);
-  --deny: var(--bad);
-  --danger: var(--bad);
-  --panel: var(--surface);
 }
 
 :root[data-theme=light] {
@@ -599,15 +589,6 @@ a.btn {
 .banner input {
   min-width: 240px;
   width: auto;
-}
-
-.screen {
-  display: none;
-  padding: 22px;
-}
-
-.screen.on {
-  display: block;
 }
 
 /* Shared pieces: cards, pills, tiles, fields, tables, meters */
@@ -1175,7 +1156,7 @@ mark {
 }
 
 .content > div:not(.chat), .content > section {
-  max-width: 860px;
+  max-width: 1120px;
   margin: 0 auto;
 }
 
@@ -1634,7 +1615,7 @@ mark {
 }
 
 /* ============================================================================
-   Compatibility styles for existing screens (not yet redesigned; phase 3)
+   Phase 3: Tasks, Schedules, Skills & tools, Memory, History, Activity, Settings
    ============================================================================ */
 
 .content article {
@@ -1650,122 +1631,116 @@ mark {
   text-decoration: underline;
 }
 
-.content button:not(.btn):not(.linkish):not(.pick):not(.starter):not([role=tab]),
-form.composer button:not(.btn) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  background: var(--soft);
-  color: var(--text);
-  cursor: pointer;
-}
-
-.content button:not(.btn):not(.linkish):not(.pick):not(.starter):not([role=tab]):hover:not(:disabled),
-form.composer button:not(.btn):hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.content button:disabled,
-form.composer button:disabled {
-  opacity: .5;
-  cursor: not-allowed;
-}
-
-.content button.primary,
-form.composer button.primary {
-  border: 0;
-  background: linear-gradient(135deg, var(--violet), var(--violet2));
-  color: #fff;
-  font-weight: 600;
-}
-
-.content button.danger,
-form.composer button.danger {
-  border-color: var(--bad);
-  background: var(--bad-bg);
-  color: var(--bad);
-}
-
-.content .card:not(.pad) {
-  padding: 18px;
-  margin: 14px 0;
-}
-
-.content pre:not(.code):not(.diff) {
-  background: var(--code);
-  color: var(--code-text);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  max-width: 100%;
-  padding: 12px 14px;
-  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
-  overflow: auto;
-}
-
-.content pre.wrapped {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 .content p code {
   background: var(--soft);
   border-radius: 5px;
   padding: 1px 5px;
 }
 
-.content .warning:not(.outside),
-.content .error:not(.errorline) {
-  border: 1px solid;
-  border-radius: 12px;
-  padding: 10px 12px;
-  margin: 10px 0;
+.self-start {
+  align-self: start;
 }
 
-.content .warning:not(.outside) {
-  border-color: var(--warn);
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-
-.content .error:not(.errorline) {
-  border-color: var(--bad);
-  background: var(--bad-bg);
-  color: var(--bad);
-}
-
-.content dl:not(.kv) {
-  display: grid;
-  grid-template-columns: 150px minmax(0, 1fr);
-  gap: 8px 14px;
-  margin: 12px 0;
-}
-
-.content dl:not(.kv) dt {
-  color: var(--faint);
-  text-transform: capitalize;
-  font-size: 12.5px;
-}
-
-.content dl:not(.kv) dd {
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-  min-width: 0;
-  margin: 0;
-}
-
-.content dl:not(.kv) dd pre {
-  margin: 0;
-}
-
-.content form.row input,
-.content form.row select,
-.usage select {
+.compact-select {
   width: auto;
+}
+
+.ml-auto {
+  margin-left: auto;
+}
+
+.lead-strong {
+  font-weight: 650;
+}
+
+.inline-ic {
+  vertical-align: -3px;
+}
+
+pre.code.wrapped,
+pre.wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.code.memory-file {
+  max-height: none;
+}
+
+.week {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(90px, 1fr));
+  gap: 7px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.day {
+  min-height: 84px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.day.today {
+  border-color: var(--info);
+}
+
+.day header {
+  display: flex;
+  justify-content: space-between;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.event {
+  margin-top: 6px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  font-size: 12px;
+}
+
+.pick {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  border: 0;
+  background: none;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  color: inherit;
+}
+
+.pick-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.item.chosen {
+  border-color: var(--violet);
+}
+
+.rule-list {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 3px;
+}
+
+.site-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.resume-box {
+  padding-top: 4px;
 }
 
 .markdown {
@@ -1789,6 +1764,17 @@ form.composer button.danger {
   overflow-wrap: anywhere;
 }
 
+.markdown pre {
+  margin: 8px 0;
+  max-width: 100%;
+  overflow: auto;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--code);
+  color: var(--code-text);
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .browser-shot {
   display: block;
   max-width: 100%;
@@ -1796,51 +1782,6 @@ form.composer button.danger {
   object-fit: contain;
   border: 1px solid var(--line);
   border-radius: 12px;
-}
-
-.site-list {
-  list-style: none;
-  padding: 0;
-  margin: 10px 0 0;
-  display: grid;
-  gap: 8px;
-}
-
-.site-list li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--soft);
-  overflow-wrap: anywhere;
-}
-
-.badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--soft);
-  color: var(--muted);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.badge.allow {
-  background: var(--ok-bg);
-  color: var(--ok);
-}
-
-.badge.ask {
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-
-.badge.deny {
-  background: var(--bad-bg);
-  color: var(--bad);
 }
 
 .tabs {
@@ -1872,16 +1813,6 @@ form.composer button.danger {
   white-space: nowrap;
 }
 
-.usage .row {
-  justify-content: space-between;
-  align-items: center;
-}
-
-.usage-total strong {
-  font-size: 1.25em;
-  color: var(--accent);
-}
-
 .tool-code {
   overflow: auto;
   max-height: 36rem;
@@ -1896,117 +1827,6 @@ form.composer button.danger {
 .tool-permissions li {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-/* Background tasks (kept working until phase 3 redesigns Tasks) */
-.tasks {
-  display: grid;
-  gap: 22px;
-}
-
-.tasks section {
-  display: grid;
-  gap: 10px;
-}
-
-.tasks h2 {
-  font-size: 15px;
-}
-
-.task {
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  padding: 14px 16px;
-  display: grid;
-  gap: 8px;
-  background: var(--surface);
-}
-
-.task-heading {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  align-items: baseline;
-  justify-content: space-between;
-}
-
-.task-heading h3 {
-  font-size: 15px;
-}
-
-.task-state {
-  font-size: 12px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: var(--soft);
-  color: var(--muted);
-}
-
-.task-state.waiting, .task-state.proposed {
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-
-.task-state.running, .task-state.queued {
-  background: var(--info-bg);
-  color: var(--info);
-}
-
-.task-state.done {
-  background: var(--ok-bg);
-  color: var(--ok);
-}
-
-.task-state.stopped, .task-state.failed {
-  background: var(--bad-bg);
-  color: var(--bad);
-}
-
-.task-progress {
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
-.task-warning {
-  padding: 9px 11px;
-  border-radius: 12px;
-  border: 1px solid var(--warn);
-  background: var(--warn-bg);
-  color: var(--text);
-}
-
-.task-limits {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-}
-
-.task-limits label, .proposal label, .new-task label {
-  display: grid;
-  gap: 4px;
-  font-size: 12.5px;
-  color: var(--muted);
-  min-width: 0;
-}
-
-.task-limits input {
-  width: 8em;
-}
-
-.task-actions, .task-resume {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  align-items: center;
-}
-
-.new-task {
-  display: grid;
-  gap: 8px;
-  padding: 14px 16px;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--surface);
 }
 
 /* ============================================================================
@@ -2076,9 +1896,6 @@ form.composer button.danger {
   .topbar .sub {
     display: none;
   }
-  .screen {
-    padding: 14px;
-  }
   .content {
     padding: 14px 14px 36px;
   }
@@ -2095,12 +1912,10 @@ form.composer button.danger {
   .facts {
     grid-template-columns: 1fr;
   }
-  dl.kv,
-  .content dl:not(.kv) {
+  dl.kv {
     grid-template-columns: 1fr;
   }
-  dl.kv dt,
-  .content dl:not(.kv) dt {
+  dl.kv dt {
     margin-top: 6px;
   }
 }

@@ -38,17 +38,26 @@ export function SandboxState({ sandbox }: { sandbox?: Sandbox }) {
 }
 
 export function ToolDetail({ detail, children }: { detail: SkillDetail; children?: ComponentChildren }) {
-  return <>
-    <p>A tool Atlas wrote</p>
-    <p>Version {detail.version} · <time>{savedDate(detail.date)}</time></p>
-    <h3>What it does</h3>
-    <p>Atlas's own summary, not the permissions</p>
-    <p class="plain-text">{detail.description}</p>
+  const code = typeof detail.code === 'string' ? detail.code : '';
+  const lineCount = code ? code.split('\n').length : 0;
+  return <div class="stack">
+    <div class="row between">
+      <span class="eyebrow">A tool Atlas wrote</span>
+      <span class="pill">
+        Version {detail.version} · <time>{savedDate(detail.date)}</time>
+      </span>
+    </div>
     <Permissions manifest={detail.manifest} />
-    <p>When it runs: asks you every time. Can't be allowed for a whole conversation.</p>
     <SandboxState sandbox={detail.os_sandbox} />
+    <p class="hint">When it runs: asks you every time. Can't be allowed for a whole conversation.</p>
+    <div class="stack">
+      <h4>Its code{lineCount > 0 ? ` (${lineCount} ${lineCount === 1 ? 'line' : 'lines'})` : ''}</h4>
+      <pre class="code tool-code" tabIndex={0}>{code}</pre>
+    </div>
+    <div class="stack">
+      <h4>Atlas's own summary, not the permissions</h4>
+      <p class="plain-text">{detail.description}</p>
+    </div>
     {children}
-    <h3>Code</h3>
-    <pre class="tool-code" tabIndex={0}>{detail.code}</pre>
-  </>;
+  </div>;
 }
