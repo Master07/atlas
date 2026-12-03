@@ -2,10 +2,13 @@
 // the microphone only on a tap and released at every ending, and the label for screen readers
 // (rules 9, 11). A stub seam and a stub upload, so no test opens a real microphone or reaches the
 // service.
+import { readFileSync } from 'node:fs';
 import { afterEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { MicButton } from './MicButton';
 import { MESSAGES, type Recording, type RecorderCallbacks, type Seam } from './recorder';
+
+const styles = readFileSync('src/styles.css', 'utf8');
 
 afterEach(() => {
   cleanup();
@@ -151,6 +154,20 @@ function renderButton(props: Partial<Parameters<typeof MicButton>[0]> = {}) {
   const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} {...props} />);
   return { r, onText };
 }
+
+test('the phone layout never hides the voice note, and the note is rendered', async () => {
+  // Finding A: a <= 480 px rule hid `.voice-note`, so every error and "Transcribing…" vanished
+  // from a phone (and from the accessibility tree). The stylesheet must not hide it any more.
+  expect(styles).not.toMatch(/\.voice-note\s*\{[^}]*display\s*:\s*none/);
+  const s = seam();
+  const upload = vi.fn().mockRejectedValue(new Error(MESSAGES.unknown));
+  const { r } = renderButton({ seam: s, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  const note = await waitFor(() => r.getByRole('alert'));
+  expect(note.textContent).toBe(MESSAGES.unknown);
+});
 
 test('loading and rendering make no microphone call', async () => {
   const s = seam();

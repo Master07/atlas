@@ -1359,8 +1359,16 @@ mark {
 }
 
 @media (max-width: 480px) {
+  /* The note must stay visible on a phone: it carries every error and "Transcribing…". Let it
+     wrap onto its own line inside the voice control rather than hiding it or pushing the message
+     box off the row. */
+  .voice {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
   .voice-note {
-    display: none;
+    flex-basis: 100%;
+    max-width: 100%;
   }
 }
 
