@@ -42,8 +42,13 @@ or deny, stop a task, and suspend Atlas.
 
 Not from the phone (the server refuses these, they aren't just
 hidden): reviewing a tool Atlas wrote (its card says **"Review on
-your computer"** — you can still deny it), resuming after a
-suspension, changing settings, and adding or signing out phones.
+your computer"** — you can still deny it), saving a skill, changing
+what Atlas remembers, letting its browser use a new site, allowing a
+tool for the whole conversation, resuming after a suspension,
+starting or changing a background task (stopping one is fine),
+changing settings, and adding or signing out other phones. Signing
+out on the phone itself ends that phone's own sign-in. Each phone
+needs its own name, so signing one out by name signs out one phone.
 
 ## The phones list, and a lost phone
 

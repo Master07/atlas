@@ -110,10 +110,14 @@ name needs `Origin: https://<private name>` exactly; `/api/events` needs that or
 | `/api/phone/push/key` | GET | phone | the push public key for subscribing |
 | `/api/phone/push/subscribe` | POST | phone | `{endpoint,keys}` → `{ok}`; only push-service hosts over HTTPS |
 
-A phone session gets 403 ("Do this on your computer") for approving a `tool_propose` card
-(denying is allowed), resuming, settings writes, and adding or signing out phones. The app
-shell (`/`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`) needs no session at
-either door.
+A phone session gets 403 ("Do this on your computer") for allowing a card that would
+save a skill or a tool, change what Atlas remembers or let its browser use a new site
+(denying any card is allowed), for allowing a tool for the whole conversation, for
+resuming, for starting, proposing, discarding or clearing a background task (stopping
+one is allowed), for controlling Atlas's browser window, for deleting a conversation,
+for settings writes, and for adding or signing out other phones; signing out on the
+phone itself ends that phone's own session. The app shell (`/`, `/assets/*`,
+`/manifest.webmanifest`, `/sw.js`, `/icon.svg`) needs no session at either door.
 
 ## Sessions and runs
 
