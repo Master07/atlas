@@ -281,6 +281,16 @@ class ApprovalBroker:
     def resolve(
         self, approval_id: str, decision: str, requester: str | None = None
     ) -> bool:
+        """Record a decision on a pending approval.
+
+        ``allow_read`` is stored only for a website card that asks to read and
+        act, and that check uses the same lock as the decision. Refuses it on
+        any other card and leaves that card pending. A decision that is not
+        one of the known ones is stored as deny.
+
+        Must never raise a website's level, and must never decide an approval
+        that already has an answer or has expired.
+        """
         if decision not in DECISIONS:
             decision = "deny"
         with self._lock:
@@ -292,6 +302,16 @@ class ApprovalBroker:
                 return False
             if decision == "session" and not _grantable(approval.confirmation):
                 raise ValueError("This action asks every time. Choose Allow this time or Don't allow.")
+            if decision == "allow_read":
+                # Same lock as the decision: the card checked is the card decided.
+                # Must never store this decision for any other tool, and must
+                # never raise a level.
+                conf = approval.confirmation
+                args = conf.args if isinstance(conf.args, dict) else {}
+                if conf.tool != "browser_allow_site" or conf.kind != "browser_site":
+                    raise ValueError("That decision does not apply here.")
+                if args.get("level") != "act":
+                    raise ValueError("This already asks only to read.")
             approval.decision = decision
             approval.event.set()
             return True

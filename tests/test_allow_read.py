@@ -120,6 +120,43 @@ def test_allow_reading_only_is_refused_when_it_would_not_lower(tmp_path, monkeyp
     assert SiteGrants(settings.state_dir).all() == {}
 
 
+def test_reading_only_is_checked_with_the_decision():
+    """allow_read on any other card is refused, and that card stays pending."""
+    from atlas.approvals import Confirmation
+
+    broker = ApprovalBroker(timeout=30)
+    held: dict = {}
+
+    def run():
+        held["ok"] = broker.decide(
+            "web",
+            Confirmation(tool="shell_run", question="Run this program?", args={"command": "echo hi"},
+                         reason="requires confirmation"),
+        )
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    pending = None
+    for _ in range(50):
+        live = broker.list_pending()
+        if live:
+            pending = live[0]
+            break
+        time.sleep(0.05)
+    assert pending is not None
+    try:
+        broker.resolve(pending["id"], "allow_read")
+    except ValueError as exc:
+        assert "apply" in str(exc).lower()
+        assert "_" not in str(exc)
+    else:
+        raise AssertionError("reading only was stored on a program approval")
+    assert broker.list_pending()[0]["id"] == pending["id"]
+    assert broker.resolve(pending["id"], "deny") is True
+    worker.join(5)
+    assert held["ok"] is False
+
+
 def test_a_phone_cannot_allow_reading_only(tmp_path, monkeypatch):
     settings, client, auth, agent = _world(tmp_path, monkeypatch)
     _box, worker = _ask(agent, {"site": "example.test", "level": "act"})
