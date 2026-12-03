@@ -36,7 +36,7 @@ def default_runner(argv: list[str]) -> tuple[int, str]:
     try:
         done = subprocess.run(  # noqa: S603 - fixed program, list form
             ["tailscale", *argv], capture_output=True, text=True,
-            timeout=TIMEOUT_SECONDS)
+            encoding="utf-8", errors="replace", timeout=TIMEOUT_SECONDS)
     except FileNotFoundError:
         return (127, "")
     except subprocess.TimeoutExpired:
