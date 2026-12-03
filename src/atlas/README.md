@@ -33,3 +33,24 @@ PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
 
 The screen that shows this feed is `web/src/Settings.tsx`
 (`npm test -- --run src/settings.test.tsx` from `web/`).
+
+## Approval questions (`approval_questions.py`)
+
+**What it's for.** One plain question for every built-in tool that can ask.
+The agent loop uses it when it builds a card. The cockpit shows that question
+and, under it, every argument value exactly as sent.
+
+**Rules it keeps.** The question never names the tool with an underscore, never
+uses parentheses, and never says "requires confirmation". A string value is
+copied, not rewritten. A tool that can ask and has no sentence fails the
+registry test.
+
+**How to run its tests.**
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_approval_questions.py
+```
+
+The card check is `web/src/approval-questions.test.tsx`.

@@ -125,9 +125,6 @@ Last updated 2026-11-29.
 ## Cockpit
 - **Restarting `atlas web` straight after stopping it can say the port is in use** for up to about 30 seconds on
   macOS, while old connections close. Wait, or use `--port`.
-- **Generic approval cards show the raw request** ("Allow screen_capture(path=…)? (requires confirmation)") under
-  the plain title. It's the same for every built-in tool without its own card. Closes when: approval questions
-  are written in plain English for each tool.
 - **This computer only (until you turn phone access on).** The cockpit binds loopback only; with
   `atlas phone on` it also answers at this computer's private name, to phone sessions only (P5b).
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter

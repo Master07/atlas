@@ -143,6 +143,32 @@ function toEpochMs(value: unknown): number {
   return typeof value === 'string' ? Date.parse(value) || 0 : 0;
 }
 
+/** Every argument value, exactly as sent. Labels are Atlas's words; values are not. */
+export function VerbatimArgs({ args }: { args?: Data }) {
+  const entries = Object.entries(args || {});
+  if (!entries.length) return null;
+  return <div class="verbatim-args">{entries.map(([key, value]) => <div key={key}>
+    <small>{capital(words(String(key)))}</small>
+    <pre class="plain-text verbatim-value" data-arg={key}>{exactArg(value)}</pre>
+  </div>)}</div>;
+}
+
+function exactArg(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value == null) return '';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function askingBecause(reason: string): string {
+  if (reason === 'requires confirmation') return 'Atlas asks before it does this.';
+  if (reason === 'folder policy requires confirmation') return 'The folder rules say to ask first.';
+  return reason;
+}
+
 export function ApprovalCard({
   approval: a,
   decide,
@@ -353,8 +379,9 @@ export function ApprovalCard({
           </div>)}
         </div>}
         {urlEntries.length > 0 && <ApprovalUrls approval={a} />}
-        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{a.reason}</span></p>}
-        {a.question && <p class="plain-text">{a.question}</p>}
+        {a.question && <p class="plain-text approval-question">{a.question}</p>}
+        <VerbatimArgs args={a.args} />
+        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{askingBecause(a.reason)}</span></p>}
         {a.preview && <section class="approval-preview stack">
           <h4>{previewHeading(a, isSkillPropose)}</h4>
           <pre class="code wrapped">{a.preview}</pre>

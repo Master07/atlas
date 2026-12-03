@@ -567,13 +567,11 @@ class Agent:
             note_blocked(self.settings, name)  # trigger B (L1)
             return f"DENIED by policy: {reason}"
         if decision == "ask":
-            arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            if name == "tool_propose":
-                question = f"Add a new tool: {proposal.name}? ({reason})"
-            elif reviewed_tool is not None or browser_review is not None:
+            if reviewed_tool is not None or browser_review is not None:
                 question = ""
             else:
-                question = f"Allow {name}({arg_preview})? ({reason})"
+                from ..approval_questions import question_for
+                question = question_for(name, args)
             if preview:
                 question = question + f"\n\n{preview}" if question else preview
             question = redact_secrets(question)

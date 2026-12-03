@@ -759,6 +759,11 @@ code.path {
   word-break: normal;
   white-space: normal;
 }
+.verbatim-value {
+  margin: 0;
+  white-space: pre-wrap;
+  font: inherit;
+}
 
 .grid3 {
   display: grid;
