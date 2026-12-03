@@ -40,6 +40,11 @@ export function MicButton(props: MicButtonProps) {
   const origin = useRef(props.sessionId);
   // A component that unmounts mid-transcription must not add its text to a gone screen.
   const gone = useRef(false);
+  // Each attempt to record gets a number. Throwing one away bumps the number, so a microphone
+  // request still being answered can tell that it is no longer wanted.
+  const attempt = useRef(0);
+  // The attempt whose microphone request is still pending, if any: only one at a time.
+  const pending = useRef<number | null>(null);
 
   const clearTimer = () => {
     if (timer.current !== null) {
@@ -48,9 +53,11 @@ export function MicButton(props: MicButtonProps) {
     }
   };
 
-  // Throw a recording away (Escape, switching conversation, leaving the page, unmounting, or a
-  // failure): free the microphone without ever uploading it or adding its text to a draft.
+  // Throw a recording away (Escape, switching conversation, leaving the page, unmounting):
+  // free the microphone without ever uploading it or adding its text to a draft.
   const discard = () => {
+    attempt.current += 1;
+    pending.current = null;
     const active = recording.current;
     recording.current = null;
     active?.cancel();
@@ -97,6 +104,11 @@ export function MicButton(props: MicButtonProps) {
     if (state === 'recording' || state === 'transcribing') {
       return;
     }
+    // A second tap while the first microphone request is still open must not start a second
+    // recording: the seam asks once per tap, and these two taps are one attempt.
+    if (pending.current !== null) {
+      return;
+    }
     if (props.suspended) {
       setMessage('Atlas is suspended. Resume it, then try again.');
       setState('error');
@@ -107,6 +119,8 @@ export function MicButton(props: MicButtonProps) {
       fail(MESSAGES.unsupported);
       return;
     }
+    const mine = attempt.current;
+    pending.current = mine;
     origin.current = props.sessionId;
     setMessage('');
     setSeconds(0);
@@ -116,16 +130,21 @@ export function MicButton(props: MicButtonProps) {
       onDone: blob => void ended(blob),
       onError: text => fail(text)
     });
-    recording.current = held;
+    if (pending.current === mine) {
+      pending.current = null;
+    }
     // If the seam failed at once (refused/no microphone), it already showed its sentence.
     if (held.stopped) {
       return;
     }
-    // Unmounted while the seam was starting: release the microphone, and never record on a gone screen.
-    if (gone.current) {
-      discard();
+    // The microphone was asked for and answered, but nobody wants it any more: Escape, a switch,
+    // unmounting or a newer attempt threw this one away while it was pending. Stop it at once; no
+    // recording on an idle screen past the limit, and nothing is uploaded.
+    if (gone.current || attempt.current !== mine) {
+      held.cancel();
       return;
     }
+    recording.current = held;
     timer.current = setInterval(() => {
       const elapsed = (Date.now() - startedAt.current) / 1000;
       setSeconds(elapsed);

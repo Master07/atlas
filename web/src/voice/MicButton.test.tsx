@@ -105,6 +105,47 @@ function stubBrowser() {
   return { tracks, recorders };
 }
 
+// A seam whose start() resolves only when the test says so: the microphone prompt is still open.
+function pendingSeam() {
+  const tracks: { stopped: boolean; stop(): void }[] = [];
+  let callbacks: RecorderCallbacks | null = null;
+  let deliver!: (recording: Recording) => void;
+  let made: { stops: number; cancels: number; stopped: boolean } | null = null;
+  const seam = {
+    calls: 0,
+    pickType: () => 'audio/webm;codecs=opus',
+    start(_type: string, cb: RecorderCallbacks) {
+      seam.calls += 1;
+      callbacks = cb;
+      return new Promise<Recording>(resolve => { deliver = resolve; });
+    }
+  };
+  const release = () => {
+    const track = { stopped: false, stop() { this.stopped = true; } };
+    tracks.push(track);
+    const state = { stops: 0, cancels: 0, stopped: false };
+    made = state;
+    const settle = () => {
+      if (state.stopped) return false;
+      state.stopped = true;
+      track.stop();
+      return true;
+    };
+    deliver({
+      get stopped() { return state.stopped; },
+      stop() {
+        state.stops += 1;
+        if (settle()) callbacks?.onDone(new Blob(['clip'], { type: 'audio/webm' }), 1);
+      },
+      cancel() {
+        state.cancels += 1;
+        settle();
+      }
+    } as Recording);
+  };
+  return { seam, release, tracks, made: () => made };
+}
+
 function renderButton(props: Partial<Parameters<typeof MicButton>[0]> = {}) {
   const onText = vi.fn();
   const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} {...props} />);
@@ -309,4 +350,77 @@ test('leaving the page throws the recording away: nothing uploaded, no text', as
 // Rule 11: no recording without a visible Stop. If the person throws the attempt away while the
 // microphone prompt is still open, the recording must be cancelled the moment it starts, not run
 // unseen on the idle button and upload at the limit.
+test('Escape while the microphone prompt is open: the recording is cancelled when it starts', async () => {
+  vi.useFakeTimers();
+  const { seam, release, tracks, made } = pendingSeam();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 60 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={seam} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  expect(seam.calls).toBe(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  // Escape arrives while start() is still pending; the button goes back to idle.
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+  // The microphone prompt is answered now: the recording must be cancelled at once.
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(made()?.cancels).toBe(1);
+  expect(made()?.stops).toBe(0);
+  // No timer runs, and no upload ever happens, even past the limit.
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(upload).not.toHaveBeenCalled();
+  expect(onText).not.toHaveBeenCalled();
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+});
 
+test('switching conversation while the microphone prompt is open cancels when it starts', async () => {
+  vi.useFakeTimers();
+  const { seam, release, tracks, made } = pendingSeam();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 60 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={seam} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  r.rerender(<MicButton sessionId="b" suspended={false} disabled={false} onText={onText} seam={seam} upload={upload} />);
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(made()?.cancels).toBe(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(upload).not.toHaveBeenCalled();
+  expect(onText).not.toHaveBeenCalled();
+});
+
+test('unmounting while the microphone prompt is open cancels when it starts', async () => {
+  vi.useFakeTimers();
+  const { seam, release, tracks, made } = pendingSeam();
+  const upload = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={() => {}} seam={seam} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  await act(async () => { r.unmount(); });
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(made()?.cancels).toBe(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(upload).not.toHaveBeenCalled();
+});
+
+test('a second tap while the first microphone request is open starts no second recording', async () => {
+  const { seam, release, tracks } = pendingSeam();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 3 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={seam} upload={upload} />);
+  // Two taps before the button has re-rendered: both reach begin() with the state still idle.
+  const button = r.getByLabelText('Record a voice message');
+  await act(async () => {
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(seam.calls).toBe(1);              // one microphone request, not two
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(tracks).toHaveLength(1);          // one recording, not two
+  expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy();
+});
