@@ -241,6 +241,20 @@ def test_private_name_host_case_and_trailing_dot(tmp_path, monkeypatch):
                                               "Cookie": f"atlas_phone={sid}"}).status_code == 421
 
 
+def test_push_signup_needs_a_live_phone_session(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    client.post("/api/login", json={"token": "test-secret"})
+    r = client.post("/api/phone/push/subscribe",
+                    json={"endpoint": "https://web.push.apple.com/x",
+                          "keys": {"p256dh": "k", "auth": "a"}},
+                    headers={"Origin": "http://127.0.0.1:8765",
+                             "Cookie": "atlas_phone=not-a-real-session"})
+    assert r.status_code == 401
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    assert PhoneStore(phone_db_path(s)).subscriptions() == []
+
+
 def test_pairing_code_response_only_on_loopback(tmp_path, monkeypatch):
     client, s = make_client(tmp_path, monkeypatch)
     client.post("/api/login", json={"token": "test-secret"})

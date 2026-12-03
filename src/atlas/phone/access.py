@@ -48,19 +48,20 @@ def _read_manifest(settings) -> dict | None:
 def is_phone_on(settings) -> bool:
     """Whether phone access is on, read fresh from its record.
 
-    It must never: cache the answer — turning off, from any process,
+    A record whose private name isn't a name at all counts as off. It
+    must never: cache the answer — turning off, from any process,
     takes effect on the next request.
     """
     data = _read_manifest(settings)
-    return bool(data and data.get("enabled") is True and data.get("private_name"))
+    return bool(data and data.get("enabled") is True
+                and tailnet.valid_private_name(data.get("private_name")))
 
 
 def private_name(settings) -> str | None:
     """This computer's private name while phone access is on, else None."""
     if not is_phone_on(settings):
         return None
-    name = _read_manifest(settings).get("private_name")
-    return name if isinstance(name, str) and name else None
+    return tailnet.valid_private_name(_read_manifest(settings).get("private_name"))
 
 
 def phone_address(settings) -> str | None:
@@ -78,6 +79,11 @@ def _write_manifest(settings, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.writing")
     tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    if os.name != "nt":  # owner-only on POSIX; other systems use their own rules
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
     os.replace(tmp, path)
 
 
@@ -221,14 +227,31 @@ def disable_if_unsafe(settings, *, runner=None) -> bool:
     if not is_phone_on(settings):
         return False
     status = tailnet.get_status(runner=runner, cockpit_port=settings.web.port)
-    if _unsafe_reason(status, settings.web.port) is None:
+    name_changed = (status.dns_name is not None
+                    and status.dns_name != private_name(settings))
+    if _unsafe_reason(status, settings.web.port) is None and not name_changed:
         return False
     try:
         manifest_path(settings).unlink()
     except OSError:
         pass
+    # Turning off here ends the phones too, as `atlas phone off` does:
+    # no session or subscription may live on behind a closed door.
+    try:
+        from .devices import PhoneStore, phone_db_path
+
+        PhoneStore(phone_db_path(settings)).revoke_all()
+    except Exception:  # noqa: BLE001 - closing the door comes first
+        pass
+    try:
+        from .push import delete_vapid_key
+
+        delete_vapid_key(settings)
+    except Exception:  # noqa: BLE001 - closing the door comes first
+        pass
     print("Atlas: phone access turned off because the private network is no "
-          "longer safe to use (missing, signed out, or sharing to the internet).")
+          "longer safe to use (missing, signed out, renamed, or sharing to "
+          "the internet).")
     return True
 
 

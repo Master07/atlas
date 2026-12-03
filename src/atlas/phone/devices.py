@@ -12,6 +12,7 @@ because they belong to a phone session and end with it.
 from __future__ import annotations
 
 import hashlib
+import os
 import secrets
 import sqlite3
 import threading
@@ -28,6 +29,21 @@ NAME_REFUSE_OVER = 200  # a longer "name" is not a name; refuse it at once
 def phone_db_path(settings) -> Path:
     """The phone store's file, inside the state folder."""
     return Path(settings.state_dir) / "phone.db"
+
+
+def restrict_phone_file(path) -> None:
+    """Make a phone file owner-only where the system has owner bits.
+
+    On POSIX the phone store and its record are owner-only (0600); on
+    other systems the system's own rules apply and this does nothing.
+    It must never: stop the caller when the bits cannot be set.
+    """
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def format_when(ts: float | None) -> str:
@@ -81,6 +97,7 @@ class PhoneStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS push_state "
                 "(session_hash TEXT PRIMARY KEY, last_sent REAL)")
+        restrict_phone_file(self.path)
 
     @contextmanager
     def _connect(self):
@@ -110,6 +127,12 @@ class PhoneStore:
         sid = session_id or secrets.token_urlsafe(32)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM phone_sessions WHERE name = ?",
+                            (cleaned,)).fetchone():
+                raise ValueError(
+                    "A phone with that name is already signed in. Give this "
+                    "phone a different name, so signing one out by name only "
+                    "signs out one phone.")
             count = conn.execute("SELECT COUNT(*) FROM phone_sessions").fetchone()[0]
             if count >= MAX_PHONES:
                 raise ValueError(
@@ -142,6 +165,7 @@ class PhoneStore:
             if now >= expires:
                 conn.execute("DELETE FROM phone_sessions WHERE id_hash = ?", (digest,))
                 conn.execute("DELETE FROM push_subscriptions WHERE session_hash = ?", (digest,))
+                conn.execute("DELETE FROM push_state WHERE session_hash = ?", (digest,))
                 return None
             conn.execute("UPDATE phone_sessions SET last_used = ? WHERE id_hash = ?",
                          (now, digest))
@@ -196,12 +220,26 @@ class PhoneStore:
 
     def add_subscription(self, session_id: str, endpoint: str,
                          p256dh: str, auth: str, *, now: float) -> None:
-        """Attach a push subscription to a phone session."""
+        """Attach a push subscription to a phone session.
+
+        It refuses: a session that is not signed in, or that has run
+        out — a subscription may never outlive the phone it belongs to.
+        """
+        digest = _hash(session_id) if isinstance(session_id, str) else ""
         with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM phone_sessions WHERE id_hash = ?",
+                (digest,)).fetchone()
+            if row is None or now >= row[0]:
+                if row is not None:
+                    conn.execute("DELETE FROM phone_sessions WHERE id_hash = ?", (digest,))
+                    conn.execute("DELETE FROM push_subscriptions WHERE session_hash = ?", (digest,))
+                    conn.execute("DELETE FROM push_state WHERE session_hash = ?", (digest,))
+                raise ValueError("Pair this phone first.")
             conn.execute(
                 "INSERT OR REPLACE INTO push_subscriptions "
                 "(session_hash, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)",
-                (_hash(session_id), endpoint, p256dh, auth, now))
+                (digest, endpoint, p256dh, auth, now))
 
     def subscriptions(self) -> list[dict]:
         """Every subscription, with the hash (never the id) of its phone."""

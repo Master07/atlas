@@ -20,7 +20,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from .devices import PhoneStore, phone_db_path
+from .devices import PhoneStore, phone_db_path, restrict_phone_file
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 chars, no I/O/0/1 look-alikes
 CODE_LENGTH = 10
@@ -54,6 +54,7 @@ def _connect(settings):
             "CREATE TABLE IF NOT EXISTS pairing_guard "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), window_start REAL, "
             "failures INTEGER, locked_until REAL)")
+        restrict_phone_file(path)
         yield conn
         conn.commit()
     finally:

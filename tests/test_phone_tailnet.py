@@ -118,6 +118,20 @@ def test_add_and_remove_serve_use_https_only_and_never_funnel():
     assert all("0.0.0.0" not in c for c in flat)
 
 
+@pytest.mark.parametrize("dns", [
+    "evil\nname.ts.net.", "a b.ts.net.", "../../evil", "bad_name.ts.net.",
+    "-bad.ts.net.", "bad..ts.net.", "a" * 300 + ".ts.net.",
+])
+def test_odd_private_name_is_not_trusted(dns):
+    from atlas.phone.tailnet import get_status
+
+    runner, _ = make_runner(
+        status={"BackendState": "Running", "Self": {"DNSName": dns}}, serve={})
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.signed_in is False
+    assert st.dns_name is None
+
+
 def test_timeout_is_not_safe():
     from atlas.phone.tailnet import get_status
     import subprocess

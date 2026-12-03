@@ -154,6 +154,49 @@ def test_phone_status_hides_secrets_and_raw_output(tmp_path):
     assert "BackendState" not in text  # never raw program output
 
 
+def test_tampered_private_name_is_treated_as_off(tmp_path):
+    from atlas.phone.access import is_phone_on, private_name
+
+    s = settings(tmp_path)
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
+        {"enabled": True, "private_name": "evil name/with/slashes"}), encoding="utf-8")
+    assert is_phone_on(s) is False
+    assert private_name(s) is None
+
+
+def test_service_start_check_ends_phones_when_name_changed(tmp_path):
+    from atlas.phone.access import disable_if_unsafe, is_phone_on, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    store = PhoneStore(phone_db_path(s))
+    store.create_session("Start-check phone", now=1000.0)
+    changed = {"BackendState": "Running",
+               "Self": {"DNSName": "other-name.tailscale123.ts.net.", "Online": True}}
+    bad, _ = runner_for(status=changed)
+    assert disable_if_unsafe(s, runner=bad) is True
+    assert is_phone_on(s) is False
+    assert store.list_phones() == []
+    assert store.subscriptions() == []
+
+
+def test_manifest_file_is_owner_only_on_posix(tmp_path):
+    import os
+    import stat
+
+    if os.name == "nt":
+        pytest.skip("owner-only bits are a POSIX idea")
+    from atlas.phone.access import turn_on
+
+    runner, _ = runner_for()
+    turn_on(settings(tmp_path), runner=runner)
+    mode = stat.S_IMODE((tmp_path / "state" / "phone-manifest.json").stat().st_mode)
+    assert mode == 0o600
+
+
 def test_phone_status_off(tmp_path):
     from atlas.phone.access import phone_status
 

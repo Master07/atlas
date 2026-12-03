@@ -17,6 +17,7 @@ serve --https=443 off` removes that entry.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import Callable
@@ -57,6 +58,30 @@ class TailnetStatus:
     dns_name: str | None
     serve_known: bool
     funnel_ports: tuple[int, ...]
+
+
+_NAME_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+
+
+def valid_private_name(value) -> str | None:
+    """The private name in its usual spelling, or None when it isn't one.
+
+    It does: lower-case the name and drop one trailing dot. It refuses:
+    anything with a space, a slash, an underscore, a control character,
+    an empty part or an over-long part — output like that is not a name
+    the private network gave this computer. It must never: pass such a
+    spelling on to a file, an address or the front door.
+    """
+    if not isinstance(value, str):
+        return None
+    name = value.strip().lower().rstrip(".")
+    if not name or len(name) > 253:
+        return None
+    labels = name.split(".")
+    if any(not label or len(label) > 63 or not _NAME_LABEL.match(label)
+           for label in labels):
+        return None
+    return name
 
 
 def _parse_json(text: str):
@@ -128,9 +153,7 @@ def get_status(*, runner: Runner | None = None,
     self_info = data.get("Self")
     dns = None
     if isinstance(self_info, dict):
-        raw = self_info.get("DNSName")
-        if isinstance(raw, str) and raw.strip():
-            dns = raw.strip().rstrip(".").lower()
+        dns = valid_private_name(self_info.get("DNSName"))
     signed_in = data.get("BackendState") == "Running" and dns is not None
     try:
         scode, sout = run(["serve", "status", "--json"])

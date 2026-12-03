@@ -549,9 +549,12 @@ def build_app(
         cookie = request.cookies.get("atlas_phone")
         if not cookie:
             raise HTTPException(401, "Pair this phone first.")
-        PhoneStore(phone_db_path(settings)).add_subscription(
-            cookie, endpoint, str(keys.get("p256dh", "")), str(keys.get("auth", "")),
-            now=_time.time())
+        try:
+            PhoneStore(phone_db_path(settings)).add_subscription(
+                cookie, endpoint, str(keys.get("p256dh", "")), str(keys.get("auth", "")),
+                now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(401, str(exc)) from exc
         return {"ok": True}
 
     @app.delete("/api/phone/phones/{name}")
