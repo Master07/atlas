@@ -76,12 +76,12 @@ def install_voice_routes(app, settings, run=None) -> None:
         # rule 8: refuse while suspended, and while another recording is being transcribed.
         if suspension.is_suspended(settings):
             return JSONResponse({"detail": suspension.message(settings)}, status_code=423)
-        if not lock.acquire(blocking=False):
+        # The worker thread takes the lock itself (see `_work`): if this request is cancelled
+        # because the client went away, the thread keeps running ffmpeg/Whisper and must keep the
+        # lock for as long as it does. A `None` means another transcription already holds it.
+        heard = await asyncio.to_thread(_work, settings, body, container, program, lock)
+        if heard is None:
             return JSONResponse({"detail": busy_sentence()}, status_code=429)
-        try:
-            heard = await asyncio.to_thread(_work, settings, body, container, program)
-        finally:
-            lock.release()
         _audit(settings, caller, heard.seconds, heard.ok)
         if not heard.ok:
             return JSONResponse({"detail": heard.reason}, status_code=422)
@@ -94,11 +94,22 @@ def install_voice_routes(app, settings, run=None) -> None:
     app.state.voice_programs = run  # the injected runner, so a test can see what ran
 
 
-def _work(settings, body: bytes, container: str, program):
+def _work(settings, body: bytes, container: str, program, lock):
     """The blocking part, off the event loop's thread: decode and transcribe in the helper sandbox
-    with the cockpit's own settings (`run_cli` reads the settings from this context)."""
-    from ..browser.actions import using_settings
+    with the cockpit's own settings (`run_cli` reads the settings from this context).
 
-    with using_settings(settings):
-        return speech.transcribe(body, container, program, model=settings.voice.stt_model,
-                                 limit=speech.MAX_SECONDS)
+    It takes the one-at-a-time `lock` itself and releases it in its own `finally`, so the lock is
+    held until the programs actually end. If the route's request is cancelled (the client goes
+    away) the worker thread keeps running; releasing the lock in the route instead would let a
+    second upload start alongside it. Returns `None` when another transcription already holds the
+    lock."""
+    if not lock.acquire(blocking=False):
+        return None
+    try:
+        from ..browser.actions import using_settings
+
+        with using_settings(settings):
+            return speech.transcribe(body, container, program, model=settings.voice.stt_model,
+                                     limit=speech.MAX_SECONDS)
+    finally:
+        lock.release()

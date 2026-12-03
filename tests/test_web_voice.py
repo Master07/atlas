@@ -367,6 +367,87 @@ def test_a_second_upload_while_one_runs_is_429_and_leaves_the_first_alone(tmp_pa
     assert first_holder["r"].status_code == 200 and first_holder["r"].json()["text"] == PHRASE
 
 
+def voice_scope(app):
+    """An ASGI POST scope for `/api/voice/transcribe`, with the Bearer token and a real
+    `content-type` (hyphen, as ASGI requires)."""
+    headers = {**auth_headers(app), "content-type": "audio/webm"}
+    return {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": "/api/voice/transcribe",
+            "raw_path": b"/api/voice/transcribe", "query_string": b"", "root_path": "",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+            "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8765)}
+
+
+async def post_async(app, body=WEBM):
+    """Drive the real ASGI app once from inside a running loop; return its status."""
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(voice_scope(app), receive, send)
+    return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+
+def test_a_cancelled_request_keeps_the_lock_until_the_work_ends(tmp_path, monkeypatch):
+    # rule 8: the lock is held until the programs themselves finish. If the client goes away, the
+    # route's coroutine is cancelled but the worker thread keeps running ffmpeg/Whisper; the lock
+    # must not be freed underneath it, or a second upload would run alongside the first.
+    import asyncio
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class SlowOnce(Programs):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocked = False
+
+        def __call__(self, argv, timeout):
+            if argv[0] == "whisper" and not self.blocked:
+                self.blocked = True
+                started.set()
+                release.wait(10)   # the first transcription is still running
+            return super().__call__(argv, timeout)
+
+    app, _ = make_app(tmp_path, monkeypatch, programs=SlowOnce())
+
+    async def scenario():
+        async def receive():
+            return {"type": "http.request", "body": WEBM, "more_body": False}
+
+        async def send(_message):
+            pass
+
+        first = asyncio.create_task(app(voice_scope(app), receive, send))
+        # Wait for the worker thread to be inside Whisper, so it holds the lock.
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5)
+        first.cancel()   # the client goes away mid-transcription
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+
+        # The work is still running in its thread; a second upload must still get 429.
+        while_running = await post_async(app)
+
+        release.set()   # let the first recording finish and free the lock
+        after = None
+        for _ in range(200):
+            after = await post_async(app)
+            if after == 200:
+                break
+            await asyncio.sleep(0.01)
+        return while_running, after
+
+    while_running, after = asyncio.run(scenario())
+    assert while_running == 429
+    assert after == 200
+
+
 def test_an_upload_while_suspended_writes_and_runs_nothing(tmp_path, monkeypatch):
     from atlas.lifecycle import suspension
 
