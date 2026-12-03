@@ -50,6 +50,70 @@ test('a job card shows the question exactly as it was sent', () => {
   expect(r.container.querySelector('.approval-question')?.textContent).toBe(question);
 });
 
+test('a scheduled file write and a message show every value on the card', () => {
+  const write = render(<ApprovalCard
+    approval={{
+      id: 'w1',
+      tool: 'fs_write',
+      surface: 'schedule',
+      job_name: 'Morning notes',
+      question: 'Save this text to /work/report.txt?',
+      args: {
+        path: '/work/report.txt',
+        content: 'the quarterly numbers',
+        overwrite: false
+      }
+    } as never}
+    queue
+    queueKind="jobs"
+    decide={async () => undefined}
+  />);
+  const writeArgs = [...write.container.querySelectorAll('[data-arg]')];
+  expect(writeArgs.map(node => node.getAttribute('data-arg')).sort()).toEqual(['content', 'overwrite', 'path']);
+  expect(writeArgs.find(node => node.getAttribute('data-arg') === 'content')?.textContent)
+    .toBe('the quarterly numbers');
+  expect(writeArgs.find(node => node.getAttribute('data-arg') === 'overwrite')?.textContent).toBe('false');
+  expect(writeArgs.find(node => node.getAttribute('data-arg') === 'path')?.textContent).toBe('/work/report.txt');
+  write.unmount();
+
+  const message = render(<ApprovalCard
+    approval={{
+      id: 'm1',
+      tool: 'imessage_send',
+      surface: 'schedule',
+      job_name: 'Morning notes',
+      question: 'Send a Messages text to Ada?',
+      args: { to: 'Ada', text: 'meet at the station\nbring the notes', service: 'auto' }
+    } as never}
+    queue
+    queueKind="jobs"
+    decide={async () => undefined}
+  />);
+  const messageArgs = [...message.container.querySelectorAll('[data-arg]')];
+  expect(messageArgs.map(node => node.getAttribute('data-arg')).sort()).toEqual(['service', 'text', 'to']);
+  expect(messageArgs.find(node => node.getAttribute('data-arg') === 'text')?.textContent)
+    .toBe('meet at the station\nbring the notes');
+  message.unmount();
+
+  const secret = 'sk-' + 'c'.repeat(24);
+  const masked = render(<ApprovalCard
+    approval={{
+      id: 's1',
+      tool: 'fs_write',
+      surface: 'schedule',
+      job_name: 'Morning notes',
+      question: 'Save this text to /work/report.txt?',
+      args: { path: '/work/report.txt', content: '*'.repeat(secret.length), overwrite: true }
+    } as never}
+    queue
+    queueKind="jobs"
+    decide={async () => undefined}
+  />);
+  expect(masked.container.textContent).not.toContain(secret);
+  expect(masked.container.querySelector('[data-arg="content"]')?.textContent).toBe('*'.repeat(secret.length));
+  expect(masked.container.querySelector('[data-arg="path"]')?.textContent).toBe('/work/report.txt');
+});
+
 test('a job line says Waiting for you only while an approval is pending', async () => {
   vi.spyOn(api, 'jobs').mockResolvedValue({
     jobs: [

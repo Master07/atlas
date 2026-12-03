@@ -17,15 +17,18 @@ def make_settings(tmp_path: Path) -> Settings:
 
 def test_request_is_pending_and_redacts_args(tmp_path: Path) -> None:
     settings = make_settings(tmp_path)
+    secret = "sk-" + ("d" * 24)
     approval_id = request(
-        settings, "fs_write", {"path": "secret.txt", "content": "TOP SECRET"}, "confirm", 30
+        settings, "fs_write", {"path": "notes.txt", "content": secret}, "confirm", 30
     )
     pending = list_pending(settings)
     assert [r["id"] for r in pending] == [approval_id]
     assert pending[0]["tool"] == "fs_write"
+    assert pending[0]["args"]["path"] == "notes.txt"
     stored = (settings.state_dir / "job_approvals.json").read_text()
-    assert "TOP SECRET" not in stored
-    assert "secret.txt" not in stored
+    assert secret not in stored
+    assert "*" * len(secret) in stored
+    assert "notes.txt" in stored
 
 
 def test_resolve_allows_and_is_idempotent(tmp_path: Path) -> None:
@@ -83,3 +86,64 @@ def test_job_confirm_false_when_denied(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(scheduler, "queue_wait", lambda *args, **kwargs: "deny")
     confirmation = Confirmation(tool="fs_write", question="q", args={}, reason="r")
     assert scheduler.job_confirm(settings, confirmation) is False
+
+
+def test_a_scheduled_write_and_a_message_show_every_value(monkeypatch, tmp_path: Path) -> None:
+    """The job card carries each argument. The activity log still stores shapes only."""
+    import json
+
+    from atlas import scheduler
+    from atlas.audit import read
+    from atlas.job_approvals import get, list_pending
+
+    monkeypatch.setattr(scheduler, "build_client", lambda *a, **k: None)
+    monkeypatch.setattr(scheduler, "deliver", lambda *_a, **_k: False)
+    monkeypatch.setattr(scheduler, "queue_wait", lambda *_a, **_k: "deny")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    settings = Settings(workspace=workspace, state_dir=tmp_path / "state", job_approvals=True)
+    settings.approval_timeout = 30
+    settings.policy.include_cwd = False
+    target = workspace / "report.txt"
+    content = "the quarterly numbers"
+    scheduler._job_agent(settings, "Morning notes")._execute("fs_write", {
+        "path": str(target), "content": content, "overwrite": False,
+    })
+    write = list_pending(settings)[-1]
+    assert write["args"]["path"] == str(target)
+    assert write["args"]["content"] == content
+    assert write["args"]["overwrite"] is False
+
+    scheduler.job_confirm(settings, Confirmation(
+        tool="imessage_send",
+        question="Send a Messages text to Ada?",
+        args={"to": "Ada", "text": "meet at the station\nbring the notes", "service": "auto"},
+        reason="requires confirmation",
+    ))
+    message = list_pending(settings)[-1]
+    assert message["tool"] == "imessage_send"
+    assert message["args"]["to"] == "Ada"
+    assert message["args"]["text"] == "meet at the station\nbring the notes"
+    assert message["args"]["service"] == "auto"
+
+    secret = "sk-" + ("c" * 24)
+    scheduler.job_confirm(settings, Confirmation(
+        tool="fs_write",
+        question="Save this text?",
+        args={"path": str(target), "content": secret, "overwrite": True},
+        reason="requires confirmation",
+    ))
+    masked = get(settings, list_pending(settings)[-1]["id"])
+    dumped = json.dumps(masked["args"])
+    assert secret not in dumped
+    assert masked["args"]["content"] == "*" * len(secret)
+    assert masked["args"]["path"] == str(target)
+    assert masked["args"]["overwrite"] is True
+
+    log = (settings.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    assert content not in log
+    assert secret not in log
+    assert "<str:" in log
+    logged = [row for row in read(settings, limit=20) if row.get("tool") == "fs_write"]
+    assert logged
+    assert all(isinstance(value, str) and value.startswith("<") for value in logged[0]["args"].values())

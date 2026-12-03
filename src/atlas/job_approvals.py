@@ -10,8 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ._filelock import exclusive_lock
-from .approvals import _redact_args
 from .config import Settings
+from .providers.errors import redact_values
 
 PENDING = "pending"
 MAX_RECORDS = 200
@@ -84,13 +84,18 @@ def request(
     preview: str = "",
     extra: dict | None = None,
 ) -> str:
+    """Queue one approval. ``args`` are the values for the card, with secrets masked.
+
+    Masking is the same as a live card. The activity log is a different record
+    and still stores shapes only. Must never store a secret's own characters.
+    """
     approval_id = uuid.uuid4().hex[:12]
     record = {
         "id": approval_id,
         "tool": tool,
         "surface": "schedule",
         "reason": reason,
-        "args": _redact_args(args),
+        "args": redact_values(args if isinstance(args, dict) else {}),
         "preview": preview,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "expires": time.time() + max(0.2, float(timeout)),

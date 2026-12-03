@@ -401,6 +401,7 @@ export function ApprovalCard({
         {typeof a.question === 'string' && a.question !== '' && (
           <p class="plain-text approval-question">{a.question}</p>
         )}
+        <VerbatimArgs args={a.args} />
         {jobFacts.length > 0 && <div class="facts">
           {jobFacts.map(([label, val]) => <div key={label}>
             <small>{label}</small>
@@ -442,10 +443,6 @@ export function ApprovalCard({
       {!proposing && !operation && !isJob && <>
         <h4>Inputs</h4>
         <Inputs args={a.args} descriptions={a.input_descriptions} />
-      </>}
-      {isJob && a.args && Object.keys(a.args).length > 0 && <>
-        <h4>Detail kinds</h4>
-        <Inputs args={a.args} />
       </>}
     </details>
 
@@ -744,8 +741,7 @@ function cardLead(a: Approval, isMemory: boolean, isJob: boolean): string {
     return 'Atlas reads its memory at the start of every conversation.';
   }
   if (isJob) {
-    return "Jobs run with nobody watching, so Atlas keeps only the kind of each detail here, not the details. "
-      + "If you're not sure what it's for, don't allow it.";
+    return "Jobs run with nobody watching. Check every value below before you allow it.";
   }
   if (a.tool === 'web_search') return 'The search words are sent to DuckDuckGo.';
   if (a.tool === 'web_fetch') {
@@ -791,22 +787,7 @@ function buildJobFacts(a: Approval): [string, string][] {
   if (a.tool) {
     rows.push(['Action', friendlyTool(a.tool)]);
   }
-  const argEntries = Object.entries(a.args || {});
-  if (argEntries.length > 0) {
-    const summary = argEntries.map(([k, v]) => `${words(k)}: ${describeJobShape(v)}`).join(' · ');
-    rows.push(['Details', summary]);
-  }
   return rows;
-}
-
-function describeJobShape(v: unknown): string {
-  if (typeof v !== 'string') return englishValue(v);
-  const match = /^<([a-zA-Z_]+):(\d+)>$/.exec(v);
-  if (!match) return v;
-  const [, kind, len] = match;
-  const plainKind = kind === 'str' ? 'text' : kind === 'int' || kind === 'float' ? 'number'
-    : kind === 'bool' ? 'yes/no' : kind === 'list' ? 'list' : kind;
-  return `${plainKind} (${len} chars)`;
 }
 
 function buildPlainFacts(a: Approval, hasUrls: boolean): [string, string][] {
