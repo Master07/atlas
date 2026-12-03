@@ -90,10 +90,29 @@ def test_the_ffmpeg_argv_names_the_format_and_bounds_the_protocol(container, for
     assert "-nostdin" in argv
     assert argv[argv.index("-f") + 1] == format_name        # a format Atlas names, never guessed
     assert argv[argv.index("-protocol_whitelist") + 1] == "file"  # only a local file
-    assert argv[argv.index("-t") + 1] == "61"               # the limit plus a second
+    assert argv[argv.index("-t") + 1] == "62"               # the limit plus two seconds
     assert "-ac" in argv and argv[argv.index("-ac") + 1] == "1"
     assert argv[argv.index("-ar") + 1] == "16000"
     assert not any(a.startswith(("http://", "https://")) for a in argv)  # no URL
+
+
+def test_a_recording_that_reaches_the_limit_is_accepted(tmp_path):
+    # The browser stops at exactly the limit, but a MediaRecorder file can decode to a little
+    # over the limit (container overhead). A decoded length is refused only past the limit plus a
+    # second, so a person who records to the limit still gets their words.
+    run = Runs(wav_seconds=60.4)
+    heard, calls = transcribe_with(run, "at the limit", root=tmp_path / "inbox", limit=60)
+    assert heard.ok and heard.text == "at the limit"
+    assert calls != []                       # Whisper ran on it
+    assert inbox_of(tmp_path / "inbox") == []
+
+
+def test_a_recording_past_the_grace_is_refused_and_whisper_does_not_run(tmp_path):
+    run = Runs(wav_seconds=61.5)
+    heard, calls = transcribe_with(run, "should not be used", root=tmp_path / "inbox", limit=60)
+    assert not heard.ok and heard.reason == transcribe.TOO_LONG
+    assert calls == []
+    assert inbox_of(tmp_path / "inbox") == []
 
 
 def test_a_wav_two_seconds_over_the_limit_is_refused_and_whisper_does_not_run(tmp_path):

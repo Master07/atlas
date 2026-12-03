@@ -15,7 +15,7 @@ note could use it too.
 2. `inbox.make_folder` makes a fresh owner-only folder in the per-user temp folder and
    `inbox.write_recording` writes the recording into it, owner-only and exclusively.
 3. `transcribe.transcribe` runs **ffmpeg** to a 16 kHz mono WAV (a format Atlas names, only the
-   `file` protocol, decoding stopped at the limit plus a second), checks the WAV's length, then
+   `file` protocol, decoding stopped at the limit plus two seconds), checks the WAV's length, then
    runs **Whisper** through `atlas.tools.voice.transcribe_file`.
 4. The folder is deleted in a `finally`, whatever happened.
 
@@ -39,7 +39,11 @@ so tests never touch a real program, a real temp folder, or the wall clock.
 
 ## Limits
 
-- At most 60 seconds (`MAX_SECONDS`) and 2 MB (`MAX_BYTES`) per upload.
+- At most 60 seconds (`MAX_SECONDS`) and 2 MB (`MAX_BYTES`) per upload. Decoding stops at
+  62 seconds (`MAX_SECONDS + DECODE_MARGIN`), and a decoded recording is refused only past
+  61 seconds (`MAX_SECONDS + LIMIT_GRACE`): the browser stops at 60 s but the file decodes a
+  little over, so a person who records to the limit still gets their words. A file that really
+  runs long is cut off at 62 s and refused, never silently truncated to fit.
 - One transcription at a time (enforced by the route, not here).
 - Needs Whisper and ffmpeg installed on the computer; the first transcription downloads the
   speech model (about 140 MB for `base`). See `docs/web/VOICE.md`.

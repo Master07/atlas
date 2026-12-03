@@ -58,7 +58,11 @@ the microphone works there. **Built, not yet tried on a real phone.**
 - Transcription runs on the computer's processor, so a long recording can take a while with a
   larger model (`voice.stt_model`).
 - A WebM file from the browser has no length in its header, so the limit is enforced while the
-  recording is decoded, not before.
+  recording is decoded, not before. Decoding stops at **62 seconds** (60 + 2), and a decoded
+  recording is refused only past **61 seconds** (60 + 1). That one-second grace is deliberate: the
+  browser stops at exactly 60 s, but the file it makes decodes a little over 60 s, and a person who
+  records to the limit should still get their words. A file that really runs long is cut off at
+  62 s and refused as too long, never silently shortened to fit.
 
 ## The one sentence each failure shows
 

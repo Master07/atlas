@@ -5,8 +5,10 @@ sandbox and gives it a timeout; tests pass a fake):
 
 1. **ffmpeg** turns the upload into 16 kHz mono WAV. The input format is named from the sniffed
    container (`-f matroska`/`ogg`/`mov`, never ffmpeg's own guessing), only the `file` protocol is
-   allowed, and decoding stops at the recording limit plus a second (`-t`), so a crafted file
-   can't make it read other files, reach the network, or run past the limit.
+   allowed, and decoding stops at the recording limit plus two seconds (`-t`), so a crafted file
+   can't make it read other files, reach the network, or run past the limit. A decoded recording is
+   refused only past the limit plus one second, so one that reaches the limit its browser stops at
+   still works.
 2. **Whisper** on that WAV, through the existing step `atlas voice` uses.
 
 Every failure comes back as one plain sentence (never a program's own output), and the folder is
@@ -26,6 +28,13 @@ from .upload import FFMPEG_FORMATS
 #: `base` model is slower but still minutes at most.
 FFMPEG_TIMEOUT = 30
 WHISPER_TIMEOUT = 120
+
+#: A browser that stops at the recording limit produces a file that can decode a little past it
+#: (container overhead), so the decoded length is refused only past `limit + LIMIT_GRACE`. Decoding
+#: itself is bounded at `limit + DECODE_MARGIN`, which is higher than the refusal point so a file
+#: that really runs long is cut off *and* still refused, never silently truncated to fit.
+LIMIT_GRACE = 1
+DECODE_MARGIN = 2
 
 #: The one seam for running a program: (argv, timeout) -> output; a string starting with
 #: "ERROR" means it failed. In production this is `atlas.tools._cli.run_cli`, which sandboxes
@@ -60,14 +69,15 @@ class Heard:
 
 def wanted_argv(source: Path, out: Path, container: str, limit: int) -> list[str]:
     """ffmpeg's argv for one upload: a format Atlas names, the file protocol only, no terminal,
-    and decoding stopped at the limit plus a second. Never lets ffmpeg guess or reach out."""
+    and decoding stopped at the limit plus `DECODE_MARGIN` seconds. Never lets ffmpeg guess or
+    reach out."""
     return [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         # Only a local file, and only this protocol: a crafted upload can't name a URL or another file.
         "-protocol_whitelist", "file",
         "-f", FFMPEG_FORMATS[container],
         "-i", str(source),
-        "-t", str(int(limit) + 1),
+        "-t", str(int(limit) + DECODE_MARGIN),
         "-ac", "1", "-ar", "16000", "-f", "wav", str(out),
     ]
 
@@ -135,9 +145,10 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
     the per-user temp folder), decodes it with ffmpeg, transcribes the WAV with Whisper, and
     deletes the folder whatever happens. `run` is the program seam and `transcribe_file` the
     existing Whisper step (both injected so no test runs a real program). `limit` is the longest
-    recording in seconds. Never sends the recording anywhere, never keeps it after returning, and
-    never writes the transcript anywhere. A program's own output (which may hold a path or a
-    secret) never reaches the returned sentence."""
+    recording in seconds; a decoded recording is refused only past `limit + LIMIT_GRACE`, so one
+    that reaches the limit its browser stops at still works. Never sends the recording anywhere,
+    never keeps it after returning, and never writes the transcript anywhere. A program's own
+    output (which may hold a path or a secret) never reaches the returned sentence."""
     if not data:
         return Heard(reason=NOTHING_RECORDED)
     from ..tools.voice import transcribe_file as default_transcribe
@@ -153,7 +164,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
         seconds = wav_seconds(wav)
         if seconds is None:
             return Heard(reason=COULDNT)
-        if seconds > limit:
+        if seconds > limit + LIMIT_GRACE:
             return Heard(reason=TOO_LONG, seconds=seconds)
         text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run)
         if isinstance(text, str) and text.startswith("ERROR"):
