@@ -79,9 +79,9 @@ counts towards the five phones, so its name can be used again.
 the shared door, moves it to a new generation, and deletes every
 pairing code still waiting, every guessing record, every phone
 sign-in, and every notification subscription and push record.
-Only then does it remove its access record, the notification key,
-and the private-network entry Atlas added, and it lists each
-thing it removed. A code made before `off` can never be used
+Only then does it remove the private-network entry Atlas added,
+then its access record, then the notification key, and it lists
+each thing it removed. A code made before `off` can never be used
 afterwards, even if access comes back on within its five minutes:
 making a code and using one both check the door in the same step
 that would store the code or the sign-in, and using one also
@@ -100,6 +100,26 @@ and says so. It works even if Tailscale is gone, and running it
 twice is fine. Phone access also turns itself off if the private
 network starts sharing this computer to the internet (Atlas
 checks at every start, and never shares anything itself).
+
+If a step fails, `off` stops and says what was and wasn't done,
+and never reports a step that didn't happen. If Atlas can't sign
+the phones out (the phone store is busy, say), it leaves the
+access record, the key and the entry untouched, says "Atlas
+couldn't sign the phones out, so phone access is still on. Try
+again.", and the command ends in failure; the safety shut-off at
+Atlas's start behaves the same way. If the entry's status can't
+be checked — the answer about what's being served is damaged
+where Atlas's entry would be — the entry is left as it was,
+`off` keeps the access record, and running `atlas phone off`
+again retries the removal. If `off` is interrupted after the
+door has closed but before the record is removed, status reports
+phone access as off and says turning off didn't finish; running
+`atlas phone off` again finishes it. Turning access back on
+never revives a code or a sign-in from before: opening the door
+again clears whatever an earlier close left behind. And if
+turning on fails after the entry was added, Atlas puts the
+record that was there back, or removes the entry again (keeping
+the new record when it can't, so `off` can still remove it).
 
 Turning notifications off without closing the door: set
 `notifications.phone = false` in config.toml. Desktop notifications

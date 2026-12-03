@@ -12,7 +12,7 @@ imports nothing from `atlas.interfaces`: the cockpit calls into it.
 | Module | Job | Rules it keeps |
 |---|---|---|
 | `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry (removal only when the recorded name's HTTPS 443 root handler proxies exactly the recorded target) | 2, 5 |
-| `access.py` | Phone access on/off, its manifest record, status, the undo (one-transaction door wipe first, then manifest, key and serve entry; a serve entry is removed only for a complete, valid record and only when its 443 target matches exactly; `on`/`off` serialised by the state folder's `phone.lock` file) | 1, 2, 13, 14 |
+| `access.py` | Phone access on/off, its manifest record, status, the undo (one-transaction door wipe first, then the serve entry, the manifest and the key; a serve entry is removed only for a complete, valid record and only when its 443 target matches exactly; a door wipe that cannot commit stops the undo with nothing else moved, an unchecked serve entry keeps the manifest for a later retry, and whether access is on follows the door when the two disagree; `on`/`off` serialised by the state folder's `phone.lock` file) | 1, 2, 13, 14 |
 | `devices.py` | Stored phone sessions (hashed, 30 days, at most 5), their push subscriptions, and the shared door record (open/closed plus a generation number, in the same database file); expired phones are pruned, with their subscriptions and push records, before the cap, the list and any push | 8 |
 | `pairing.py` | One-time pairing codes (10 chars, 5 minutes, stamped with the door generation) and the guessing limit (5 tries → 15-minute lock); making a code and redeeming one both check the door inside their own immediate transaction, and redemption also checks the generation | 6, 7 |
 | `push.py` | VAPID keys in the keyring, the endpoint allowlist, the empty push, the quiet minute | 11, 12 |
@@ -24,7 +24,22 @@ closes the door, bumps the generation and deletes every pending
 code, guessing record, phone session, subscription and push record;
 only then does it remove the manifest, the key and the serve entry.
 `on` opens the door only after the manifest and serve entry are in
-place. Making a code checks the door is open inside its insertion
+place; opening a closed door also wipes whatever the close left
+behind and moves to a fresh generation, and opening an open door
+drops a code stamped under an older generation, so a later `on`
+cannot revive an old code or session. If opening the door fails,
+a manifest that was already there is restored, and on a first `on`
+the serve entry is rolled back or the new manifest kept so `off`
+can still remove it. If `off`'s door wipe cannot commit, `off`
+(and the safety shut-off) stops before the manifest, the key or
+the serve entry move and says the phones could not be signed out.
+A serve status that is malformed where Atlas's entry would be
+(a non-string proxy target, a missing map, a list where a map is
+expected) counts as unchecked: nothing is removed, the manifest
+is kept, and a later `off` retries. Whether access is on follows
+the door: an `off` interrupted after the wipe reports off (status
+says turning off didn't finish) and finishes on its next run.
+Making a code checks the door is open inside its insertion
 transaction, and redeeming one checks the door is open and that
 the code was made under the current generation, inside the
 transaction that would make the session. `on` and `off` are
