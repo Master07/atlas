@@ -103,6 +103,21 @@ def test_reading_stops_at_the_limit_plus_one_chunk():
     assert stream.pulled < 40  # not the whole 50 MB (which is 800 chunks)
 
 
+def test_a_body_that_breaks_mid_stream_is_treated_as_empty():
+    # rule 2: a client that goes away mid-body may leave bytes that look like a header; none of
+    # them are usable, so the read returns nothing and the caller refuses it.
+    class Broken:
+        def __aiter__(self):
+            return self._run()
+
+        async def _run(self):
+            yield b"\x1a\x45\xdf\xa3"   # the start of a WebM header, then the client leaves
+            raise ConnectionError("client went away")
+
+    body, too_big = asyncio.run(upload.read_limited(Broken(), 100))
+    assert body == b"" and not too_big
+
+
 def test_an_empty_body_reads_as_empty_and_fits():
     body, too_big = asyncio.run(upload.read_limited(_Chunks(0, 64), 100))
     assert body == b"" and not too_big

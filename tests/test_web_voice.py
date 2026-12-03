@@ -291,8 +291,8 @@ def test_a_body_that_stops_mid_way_is_refused_and_nothing_runs(tmp_path, monkeyp
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
              "scheme": "http", "path": "/api/voice/transcribe", "raw_path": b"/api/voice/transcribe",
              "query_string": b"", "root_path": "",
-             "headers": [(k.lower().encode(), v.encode()) for k, v in auth_headers(
-                 app, content_type="audio/webm").items()],
+             "headers": [(k.lower().encode(), v.encode())
+                         for k, v in {**auth_headers(app), "content-type": "audio/webm"}.items()],
              "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8765)}
     asyncio.run(app(scope, receive, send))
     status = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)

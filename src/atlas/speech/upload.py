@@ -90,8 +90,9 @@ async def read_limited(stream: AsyncIterable[bytes], limit: int = MAX_BYTES) -> 
     body past `limit`, so a far-larger upload costs at most `limit` plus that one chunk of
     reading (never the whole body). Exactly `limit` bytes is accepted; one more is not. The body
     is returned only when the whole stream ended within the limit. A client that goes away
-    mid-body (the stream raises) ends the read like a short body: what arrived is returned, and
-    the caller refuses it. Never raises, and never writes anything."""
+    mid-body (the stream raises) may have sent bytes that look like the start of a recording but
+    are incomplete: none of it is returned, so the caller refuses it and never writes or decodes a
+    truncated upload. Never raises, and never writes anything."""
     total = 0
     chunks: list[bytes] = []
     try:
@@ -100,6 +101,6 @@ async def read_limited(stream: AsyncIterable[bytes], limit: int = MAX_BYTES) -> 
             if total > limit:
                 return b"", True
             chunks.append(chunk)
-    except Exception:  # noqa: BLE001 - a client that leaves (ClientDisconnect) is a short body, not a crash
-        return b"".join(chunks), False
+    except Exception:  # noqa: BLE001 - a client that leaves (ClientDisconnect) leaves an incomplete body
+        return b"", False
     return b"".join(chunks), False
