@@ -108,6 +108,46 @@ def request(
     return approval_id
 
 
+def complete_pending(settings: Settings, approval_id: str, decision: str, *,
+                     kind: str | None = None, before=None) -> str:
+    """Store ``decision`` on an approval that is still pending.
+
+    ``before`` runs under the same lock, and only when this approval is still
+    pending, not expired, and of ``kind`` when one is given. If ``before``
+    raises, the approval file is left unchanged. Returns ``ok``, ``missing``,
+    ``wrong`` or ``stale``.
+
+    Refuses a decision other than allow or deny. Must never call ``before``
+    for an approval that will not change, and must never store a decision
+    the caller did not pass.
+    """
+    if decision not in {"allow", "deny"}:
+        raise ValueError(f"invalid decision: {decision}")
+    now = time.time()
+
+    def apply(records: list[dict]) -> str:
+        for record in records:
+            if record.get("id") != approval_id:
+                continue
+            if kind is not None and record.get("kind") != kind:
+                return "wrong"
+            if record.get("status") != PENDING:
+                return "stale"
+            if float(record.get("expires", 0)) < now:
+                record["status"] = "expired"
+                return "stale"
+            if before is not None:
+                before()
+            record["status"] = decision
+            return "ok"
+        return "missing"
+
+    outcome = _mutate(settings, apply)
+    if outcome == "ok":
+        _emit(settings, "approval_resolved", {"id": approval_id, "decision": decision})
+    return outcome
+
+
 def resolve(settings: Settings, approval_id: str, decision: str) -> bool:
     if decision not in {"allow", "deny"}:
         raise ValueError(f"invalid decision: {decision}")

@@ -758,15 +758,17 @@ def build_app(
                 raise HTTPException(403, detail)
         decision = body.decision
         if decision == "never":
-            from .. import job_approvals, memory_never
-            record = job_approvals.get(settings, approval_id)
-            if record is None or record.get("kind") != "memory_proposal":
-                raise HTTPException(400, "That decision does not apply here.")
+            from ..memory_maintenance import remember_and_deny
+            from ..memory_never import NeverError
             try:
-                memory_never.add_lines(settings, body.lines)
-            except memory_never.NeverError as exc:
+                outcome = remember_and_deny(settings, approval_id, body.lines)
+            except NeverError as exc:
                 raise HTTPException(400, str(exc)) from exc
-            decision = "deny"
+            if outcome in {"missing", "wrong"}:
+                raise HTTPException(400, "That decision does not apply here.")
+            if outcome != "ok":
+                raise HTTPException(409, "approval stale")
+            return {"ok": True}
         if decision == "allow_read":
             pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
             asked = ((pending or {}).get("args") or {}).get("level")
@@ -803,8 +805,12 @@ def build_app(
 
     @app.delete("/api/memory/never/{entry_id}")
     def memory_never_remove(entry_id: str) -> dict:
-        from ..memory_never import remove
-        if not remove(settings, entry_id):
+        from ..memory_never import NeverError, remove
+        try:
+            found = remove(settings, entry_id)
+        except NeverError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not found:
             raise HTTPException(404, "That line is not on the list.")
         return {"ok": True}
 

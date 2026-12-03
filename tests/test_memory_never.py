@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import date
 
@@ -180,3 +181,123 @@ def test_a_secret_shaped_entry_is_masked_on_the_list(tmp_path, monkeypatch):
     body = client.get("/api/memory/never", headers=auth).json()
     assert secret not in json.dumps(body)
     assert body["entries"][0]["id"]
+
+
+def test_two_adds_at_once_keep_both_lines(tmp_path, monkeypatch):
+    import atlas.memory_never as never
+
+    settings = _settings(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    real = never.entries
+
+    def slow(target):
+        rows = real(target)
+        if not started.is_set():
+            started.set()
+            assert release.wait(2)
+        return rows
+
+    monkeypatch.setattr(never, "entries", slow)
+    errors: list[BaseException] = []
+
+    def add_one(text: str) -> None:
+        try:
+            never.add(settings, text)
+        except BaseException as exc:  # noqa: BLE001 - the thread must report it
+            errors.append(exc)
+
+    first = threading.Thread(target=add_one, args=("alpha",))
+    second = threading.Thread(target=add_one, args=("beta",))
+    first.start()
+    assert started.wait(2)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(2)
+    second.join(2)
+    assert errors == []
+    assert sorted(row["text"] for row in real(settings)) == ["alpha", "beta"]
+
+
+def test_a_damaged_or_huge_list_is_left_unchanged(tmp_path):
+    from atlas.memory_never import NeverError, add, entries, instruction_lines, list_path
+
+    settings = _settings(tmp_path)
+    file = list_path(settings)
+    file.parent.mkdir(parents=True)
+    file.write_text("{", encoding="utf-8")
+    assert entries(settings) == []
+    try:
+        add(settings, "tea")
+    except NeverError as exc:
+        assert "read" in str(exc).lower()
+        assert "_" not in str(exc)
+    else:
+        raise AssertionError("a damaged list was overwritten")
+    assert file.read_text(encoding="utf-8") == "{"
+
+    token = "planted-never-line"
+    huge = json.dumps({"entries": [{"id": "a", "text": token + ("x" * (300 * 1024))}]})
+    file.write_text(huge, encoding="utf-8")
+    assert token not in "\n".join(instruction_lines(settings))
+    try:
+        add(settings, "tea")
+    except NeverError as exc:
+        assert "read" in str(exc).lower()
+    else:
+        raise AssertionError("a huge list was overwritten")
+    assert token in file.read_text(encoding="utf-8")
+
+    file.unlink()
+    assert entries(settings) == []
+    file.write_text("", encoding="utf-8")
+    assert entries(settings) == []
+    saved = add(settings, 'likes tea, "really"')
+    assert saved["text"] == 'likes tea, "really"'
+    parsed = json.loads(file.read_text(encoding="utf-8"))
+    assert list(parsed) == ["entries"]
+    assert parsed["entries"] == [{"id": saved["id"], "text": saved["text"]}]
+    assert file.read_text(encoding="utf-8").endswith("\n")
+
+
+def test_an_expired_approval_does_not_save_a_line(tmp_path, monkeypatch):
+    from atlas.memory_never import entries
+
+    settings = _settings(tmp_path)
+    settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
+    _note(settings, "a note")
+    approval = propose_unattended(settings, prepare_proposal(HEADER + "\n- keep the window open\n"))
+    path = settings.state_dir / "job_approvals.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records[0]["expires"] = 0
+    path.write_text(json.dumps(records), encoding="utf-8")
+    client, auth = _client(settings, monkeypatch)
+    refused = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["keep the window open"]})
+    assert refused.status_code == 409
+    assert entries(settings) == []
+    from atlas.job_approvals import get
+    assert get(settings, approval)["status"] == "expired"
+
+
+def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
+    from atlas.job_approvals import get
+    from atlas.memory_never import entries
+
+    settings = _settings(tmp_path)
+    settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
+    _note(settings, "a note")
+    approval = propose_unattended(settings, prepare_proposal(HEADER + "\n- keep the window open\n"))
+    client, auth = _client(settings, monkeypatch)
+    first = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["keep the window open"]})
+    assert first.status_code == 200
+    second = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["a different line"]})
+    assert second.status_code == 409
+    assert [row["text"] for row in entries(settings)] == ["keep the window open"]
+    assert get(settings, approval)["status"] == "deny"

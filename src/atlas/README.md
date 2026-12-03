@@ -91,7 +91,12 @@ one of them before the suggestion is offered.
 it ignores case. "likes tea" does not remove "likes tea and coffee". A line
 already in MEMORY.md is never removed. The file is on the protected-path list,
 so a tool cannot write it. A line longer than 500 characters, or a 201st line,
-is refused and nothing is added. A phone cannot add or remove a line.
+is refused and nothing is added. A phone cannot add or remove a line. The
+file is locked while it is read and written back. Lines are saved only when
+the suggestion is still waiting and the refusal sticks; an expired or repeated
+decision changes nothing. A damaged or oversized file is left as it is. An
+empty or missing file is no lines. The file is JSON, `{"entries": [{"id", "text"}]}`,
+written as a whole so a reader never sees a half-written list.
 
 **Known limit.** Only a whole line is matched. A sentence that contains the
 line as part of a longer sentence is still suggested.

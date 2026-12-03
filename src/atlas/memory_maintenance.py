@@ -227,6 +227,31 @@ def settle_proposal_approval(
 SUSPENDED_REFUSAL = "Atlas is suspended; resume it before allowing anything."
 
 
+def remember_and_deny(settings: Settings, approval_id: str, lines: list[str]) -> str:
+    """Save the lines and deny that memory proposal, or change neither.
+
+    The approval lock is held across the check and the decision. The list's
+    own lock is held across its read and write. Refuses a line that is too
+    long, a list that is already full, or a list file that cannot be read,
+    and then leaves the approval pending.
+
+    Returns ``ok``, ``missing``, ``wrong`` or ``stale``. Must never save a
+    line when the decision does not stick, and must never deny the approval
+    when a line is refused.
+    """
+    from .memory_never import add_lines
+
+    def save() -> None:
+        add_lines(settings, lines)
+
+    outcome = job_approvals.complete_pending(
+        settings, approval_id, "deny", kind=MEMORY_PROPOSAL_KIND, before=save)
+    if outcome == "ok":
+        record = job_approvals.get(settings, approval_id) or {}
+        settle_proposal_approval(settings, record, "deny")
+    return outcome
+
+
 def resolve_proposal_approval(
     settings: Settings, approval_id: str, decision: str
 ) -> tuple[bool, str | None]:
