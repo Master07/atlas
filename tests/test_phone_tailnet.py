@@ -1,0 +1,129 @@
+"""Section 1: atlas.phone.tailnet (rules 2, 5). Fake runner only."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+
+def make_runner(status=None, serve=None, calls=None, fail_status=False):
+    calls = calls if calls is not None else []
+
+    def runner(argv):
+        calls.append(list(argv))
+        if argv[:2] == ["status", "--json"] or argv == ["status", "--json"]:
+            if fail_status:
+                raise FileNotFoundError("tailscale")
+            return (0, json.dumps(status or {}))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps(serve if serve is not None else {}))
+        return (0, "")
+
+    return runner, calls
+
+
+GOOD_STATUS = {
+    "BackendState": "Running",
+    "Self": {"DNSName": "my-mac.tailscale123.ts.net.", "Online": True},
+}
+
+
+def test_installed_signed_in_and_name():
+    from atlas.phone.tailnet import get_status
+
+    runner, _ = make_runner(status=GOOD_STATUS, serve={"TCP": {"443": {"HTTPS": True}}})
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.installed is True
+    assert st.signed_in is True
+    assert st.dns_name == "my-mac.tailscale123.ts.net"
+    assert st.serve_known is True
+    assert st.funnel_ports == ()
+
+
+def test_missing_is_not_installed():
+    from atlas.phone.tailnet import get_status
+
+    runner, _ = make_runner(fail_status=True)
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.installed is False
+    assert st.signed_in is False
+
+
+def test_not_signed_in():
+    from atlas.phone.tailnet import get_status
+
+    runner, _ = make_runner(status={"BackendState": "NeedsLogin", "Self": {"DNSName": "x.ts.net."}}, serve={})
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.signed_in is False
+
+
+def test_unexpected_output_is_not_safe():
+    from atlas.phone.tailnet import get_status
+
+    def runner(argv):
+        if argv[0] == "status":
+            return (0, "this is not json at all {{{")
+        return (0, "{}")
+
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.signed_in is False
+
+
+def test_funnel_on_443_detected():
+    from atlas.phone.tailnet import get_status, has_funnel
+
+    serve = {"AllowFunnel": {"my-mac.tailscale123.ts.net:443": True}, "TCP": {"443": {"HTTPS": True}}}
+    runner, _ = make_runner(status=GOOD_STATUS, serve=serve)
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert 443 in st.funnel_ports
+    assert has_funnel(st, 8765) is True
+
+
+def test_funnel_on_cockpit_port_detected():
+    from atlas.phone.tailnet import get_status, has_funnel
+
+    serve = {"Web": {"x:8765": {"AllowFunnel": True}}}
+    runner, _ = make_runner(status=GOOD_STATUS, serve=serve)
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert has_funnel(st, 8765) is True
+
+
+def test_unknown_serve_status_is_unsafe():
+    from atlas.phone.tailnet import get_status
+
+    def runner(argv):
+        if argv[0] == "status":
+            return (0, json.dumps(GOOD_STATUS))
+        return (1, "")
+
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.serve_known is False
+
+
+def test_add_and_remove_serve_use_https_only_and_never_funnel():
+    from atlas.phone.tailnet import add_serve_entry, remove_serve_entry
+
+    calls: list = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        return (0, "")
+
+    add_serve_entry(runner=runner, cockpit_port=8765)
+    remove_serve_entry(runner=runner, cockpit_port=8765)
+    flat = [" ".join(c) for c in calls]
+    assert any("--https=443" in c and "http://127.0.0.1:8765" in c for c in flat)
+    assert all("funnel" not in c for c in flat)
+    # security guard: no plain-http serve, no 0.0.0.0 target
+    assert all("0.0.0.0" not in c for c in flat)
+
+
+def test_timeout_is_not_safe():
+    from atlas.phone.tailnet import get_status
+    import subprocess
+
+    def runner(argv):
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+
+    st = get_status(runner=runner, cockpit_port=8765)
+    assert st.installed is False or st.signed_in is False
