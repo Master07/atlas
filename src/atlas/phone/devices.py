@@ -126,8 +126,29 @@ def door_state_on(conn) -> tuple[bool, int]:
 
 
 def open_door_on(conn) -> int:
-    """Open the door on an open transaction; returns its generation."""
-    _is_open, generation = ensure_door_on(conn)
+    """Open the door on an open transaction; returns its generation.
+
+    Opening a closed door wipes whatever the close left behind —
+    pending codes, guessing records, phone sessions, subscriptions
+    and push records — and moves to a fresh generation, so nothing
+    from before the close can be used again. Opening a door that is
+    already open keeps live phones but drops a pending code stamped
+    under an older generation.
+    """
+    is_open, generation = ensure_door_on(conn)
+    if not is_open:
+        conn.execute("DELETE FROM pairing_code")
+        conn.execute("DELETE FROM pairing_guard")
+        conn.execute("DELETE FROM phone_sessions")
+        conn.execute("DELETE FROM push_subscriptions")
+        conn.execute("DELETE FROM push_state")
+        generation += 1
+        conn.execute(
+            "UPDATE phone_door SET is_open = 1, generation = ? WHERE id = 1",
+            (generation,))
+        return generation
+    conn.execute(
+        "DELETE FROM pairing_code WHERE generation != ?", (generation,))
     conn.execute("UPDATE phone_door SET is_open = 1 WHERE id = 1")
     return generation
 

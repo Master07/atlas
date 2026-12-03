@@ -454,6 +454,102 @@ def test_on_off_on_leaves_a_working_door(tmp_path):
     assert store_b.validate_session(sid, now=2002.0)
 
 
+# fix round 3, finding 1: if the door wipe cannot commit, `off`
+# stops before the record, the key or the serving entry; a later
+# `on` cannot revive what an older generation left stored
+def test_off_stops_when_the_door_wipe_cannot_commit(tmp_path, monkeypatch):
+    import sqlite3
+
+    from atlas.phone.access import PhoneError, is_phone_on, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    first = create_code(s, now=1000.0)
+    sid = redeem_code(s, first, "First phone", now=1001.0)
+    create_code(s, now=1002.0)  # a second, still-pending code
+    db = phone_db_path(s)
+    holder = sqlite3.connect(db)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect",
+        lambda *a, **k: real_connect(*a, **{**k, "timeout": 0.05}))
+    calls.clear()
+    try:
+        with pytest.raises(PhoneError) as exc:
+            turn_off(s, runner=runner)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert str(exc.value) == (
+        "Atlas couldn't sign the phones out, so phone access is still on. "
+        "Try again.")
+    # the record, and with it the serving entry, were left untouched
+    assert (tmp_path / "state" / "phone-manifest.json").exists()
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert is_phone_on(s) is True
+    # nothing was signed out behind the failed wipe
+    store = PhoneStore(db)
+    assert store.validate_session(sid, now=1003.0) is not None
+
+
+def test_safety_shut_off_stops_when_the_door_wipe_cannot_commit(
+        tmp_path, monkeypatch):
+    import sqlite3
+
+    from atlas.phone.access import disable_if_unsafe, turn_on
+    from atlas.phone.devices import phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    code = create_code(s, now=1000.0)
+    sid = redeem_code(s, code, "First phone", now=1001.0)
+    db = phone_db_path(s)
+    holder = sqlite3.connect(db)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect",
+        lambda *a, **k: real_connect(*a, **{**k, "timeout": 0.05}))
+    bad, _ = runner_for(
+        serve={"AllowFunnel": {"my-mac.tailscale123.ts.net:443": True}})
+    try:
+        turned_off = disable_if_unsafe(s, runner=bad)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert turned_off is False
+    assert (tmp_path / "state" / "phone-manifest.json").exists()
+    from atlas.phone.devices import PhoneStore
+
+    assert PhoneStore(db).validate_session(sid, now=1002.0) is not None
+
+
+def test_phone_off_command_exits_non_zero_when_sign_out_fails(
+        tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from atlas import cli
+    from atlas.phone.access import PhoneError
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings(tmp_path))
+
+    def failing_off(settings):
+        raise PhoneError(
+            "Atlas couldn't sign the phones out, so phone access is still "
+            "on. Try again.")
+
+    monkeypatch.setattr("atlas.phone.access.turn_off", failing_off)
+    result = CliRunner().invoke(cli.app, ["phone", "off"])
+    assert result.exit_code == 1
+    assert "couldn't sign the phones out" in result.output
+
+
 def test_off_off_is_harmless(tmp_path):
     from atlas.phone.access import is_phone_on, turn_off, turn_on
     from atlas.phone.pairing import create_code, redeem_code

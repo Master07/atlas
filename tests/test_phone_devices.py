@@ -132,6 +132,57 @@ def test_list_phones_prunes_expired_sessions_subscriptions_and_push_state(tmp_pa
     assert conn.execute("SELECT * FROM push_state").fetchall() == []
 
 
+# fix round 3, finding 1: opening a closed door wipes whatever an
+# older generation left stored; opening an open door keeps live
+# phones but drops a code stamped under an older generation
+def test_opening_a_closed_door_wipes_what_was_left_behind(tmp_path):
+    import sqlite3
+
+    s = store(tmp_path)
+    s.open_door()
+    sid = s.create_session("Left phone", now=1000.0)
+    conn = sqlite3.connect(tmp_path / "phone.db")
+    generation = conn.execute(
+        "SELECT generation FROM phone_door WHERE id = 1").fetchone()[0]
+    conn.execute(
+        "INSERT OR REPLACE INTO pairing_code "
+        "(id, code_hash, created_at, expires_at, failures, generation) "
+        "VALUES (1, 'stale', 900.0, 999999.0, 0, ?)", (generation,))
+    conn.execute(
+        "UPDATE phone_door SET is_open = 0, generation = ? WHERE id = 1",
+        (generation + 1,))
+    conn.commit()
+    conn.close()
+    s.open_door()
+    assert s.validate_session(sid, now=1001.0) is None
+    assert s.list_phones() == []
+    conn = sqlite3.connect(tmp_path / "phone.db")
+    assert conn.execute("SELECT * FROM pairing_code").fetchall() == []
+    conn.close()
+
+
+def test_opening_an_open_door_keeps_live_phones_and_drops_old_code(tmp_path):
+    import sqlite3
+
+    s = store(tmp_path)
+    s.open_door()
+    sid = s.create_session("Live phone", now=1000.0)
+    conn = sqlite3.connect(tmp_path / "phone.db")
+    generation = conn.execute(
+        "SELECT generation FROM phone_door WHERE id = 1").fetchone()[0]
+    conn.execute(
+        "INSERT OR REPLACE INTO pairing_code "
+        "(id, code_hash, created_at, expires_at, failures, generation) "
+        "VALUES (1, 'stale', 900.0, 999999.0, 0, ?)", (generation - 1,))
+    conn.commit()
+    conn.close()
+    s.open_door()
+    assert s.validate_session(sid, now=1001.0) is not None
+    conn = sqlite3.connect(tmp_path / "phone.db")
+    assert conn.execute("SELECT * FROM pairing_code").fetchall() == []
+    conn.close()
+
+
 def test_list_has_no_secret(tmp_path):
     s = store(tmp_path)
     sid = s.create_session("Listed phone", now=1000.0)

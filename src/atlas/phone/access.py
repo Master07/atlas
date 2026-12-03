@@ -258,6 +258,9 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
     the manifest, the push key and only the serve entry Atlas
     recorded, and list each step. It works when the private network
     is gone, when the entry is already gone, and when run twice.
+    It refuses: when the door wipe cannot commit — then it stops
+    before the record, the key or the serving entry move, raises
+    `PhoneError`, and the command exits non-zero.
     It must never: remove a file the record names outside Atlas's
     own records, or show a secret.
     """
@@ -279,21 +282,18 @@ def _turn_off_locked(settings, *, runner=None, now_fn=None) -> list[str]:
     # code and redeeming one both check the door inside their own
     # immediate transaction. Only then do the manifest, the key and
     # the serve entry go.
-    count = 0
-    wiped = False
     try:
         from .devices import PhoneStore, phone_db_path
 
         count = PhoneStore(phone_db_path(settings)).close_door_and_wipe()
-        wiped = True
-    except Exception:  # noqa: BLE001 - off must finish even without the store
-        wiped = False
-    if wiped:
-        lines.append("Closed the private door: the private name no longer reaches Atlas.")
-        lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
-        lines.append("Deleted any pending pairing code.")
-    else:
-        lines.append("No phones were signed in.")
+    except Exception as exc:  # noqa: BLE001 - stop: nothing else may move
+        raise PhoneError(
+            "Atlas couldn't sign the phones out, so phone access is still "
+            "on. Try again.") from exc
+    lines.append("Closed the private door: the private name no longer reaches Atlas.")
+    lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
+    lines.append("Deleted any pending pairing code.")
+    wiped = True
     closed = False
     try:
         manifest_path(settings).unlink()
@@ -354,13 +354,17 @@ def _disable_if_unsafe_locked(settings, *, runner=None) -> bool:
                     and status.dns_name != private_name(settings))
     if _unsafe_reason(status, settings.web.port) is None and not name_changed:
         return False
-    # First, the same one-transaction door wipe `off` does.
+    # First, the same one-transaction door wipe `off` does. If it
+    # cannot commit, stop: keep the record and the key, and say the
+    # phones could not be signed out.
     try:
         from .devices import PhoneStore, phone_db_path
 
         PhoneStore(phone_db_path(settings)).close_door_and_wipe()
-    except Exception:  # noqa: BLE001 - closing the door comes first
-        pass
+    except Exception:  # noqa: BLE001 - stop: nothing else may move
+        print("Atlas: couldn't sign the phones out, so phone access is "
+              "still on. Run `atlas phone off` again.")
+        return False
     try:
         manifest_path(settings).unlink()
     except OSError:

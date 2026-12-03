@@ -1051,9 +1051,14 @@ def phone_on() -> None:
 @phone_app.command("off")
 def phone_off() -> None:
     """Turn phone access off and undo everything turning it on set up."""
-    from atlas.phone.access import turn_off
+    from atlas.phone.access import PhoneError, turn_off
 
-    for line in turn_off(load_settings()):
+    try:
+        lines = turn_off(load_settings())
+    except PhoneError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
         console.print(line)
 
 
