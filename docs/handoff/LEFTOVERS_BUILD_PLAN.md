@@ -77,6 +77,13 @@ review round and the lead check:
 
 Phase 5 builds the owner's own phone link only (the owner, 2026-12-03: now, not after the employee pilot), in a
 package the employee plan's owner control process takes over later; brief: [P5B_PHONE_PROMPT.md](P5B_PHONE_PROMPT.md).
+**Order change (the owner, 2026-12-04):** phase 8 runs now, alongside the planning of phase 6, before phase 7.
+Phase 8 keeps its frontend in its own files and rebases on `main` before its PR. Its team differs from the usual:
+the builder is the command-line coding agent with its fastest low-cost model (safety switched off only in a
+throwaway clone on the external drive, §1.20), the reviewer is the third-family agent, read-only and only through
+its cage (`scripts/agy-contained.sh`), and the second model family is the second reviewer. Brief:
+[P8_VOICE_PROMPT.md](P8_VOICE_PROMPT.md).
+
 Phases 4 and 5 overlap the employee plan's E2a (one Atlas process run as a service). Phase 4's brief is written
 against E2a's design, so the service isn't built twice.
 
