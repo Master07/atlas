@@ -129,6 +129,13 @@ Last updated 2026-11-29.
   `atlas phone on` it also answers at this computer's private name, to phone sessions only (P5b).
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
+- **A sandbox that fails to start** (Atlas running inside another sandbox) shows only when a program runs.
+  Settings can't know that in advance.
+- **"Never suggest this" matches a whole line exactly.** A line that is worded differently can still be suggested.
+- **The activity export** says what kind of action happened and how it was decided. It never includes what was
+  in the action, so it can't show what a command or a file change was.
+- **A job's approval names that job.** Approvals from Telegram and from background tasks don't name a job,
+  because they aren't jobs.
 
 ## Background tasks (P5a)
 - **Tasks run only while the cockpit runs** — `atlas web`, or the background service (`atlas service install`).

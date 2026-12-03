@@ -52,9 +52,11 @@ Everything the redesign showed as planned, took out, or left for later is in
 [atlas-cockpit-redesign-backlog.md](../ui-flow/atlas-cockpit-redesign-backlog.md). The larger items:
 - voice inside the cockpit, and speaking in your own voice on this Mac;
 - editing scheduled jobs and settings from the cockpit, each change approved and logged;
-- two small server additions the redesign needs: which folder is the workspace, and which sandbox mode programs
-  run in;
-- smaller ideas: attaching files, search, notifications, exporting the activity log, "never remember this".
+- which folder is the workspace, and which sandbox mode programs run in (built, leftovers phase 6);
+- exporting the activity log, filtering it by kind, and "never suggest this" on a memory line (built, leftovers phase 6);
+- naming the job on its approval, "Waiting for you" on that job's line, and allowing a website for reading only
+  (built, leftovers phase 6);
+- still open: attaching files, search, and notifications.
 
 The personal-data remover these ideas mention is part of the employee kit, so it is built there.
 
