@@ -376,14 +376,16 @@ def test_every_answer_carries_the_permissions_policy(tmp_path, monkeypatch):
 def test_the_whole_path_from_a_computer_session(tmp_path, monkeypatch):
     import tempfile
 
+    inbox = tmp_path / "temp"
+    inbox.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(inbox))
+    monkeypatch.setenv("TMPDIR", str(inbox))
     app, s = make_app(tmp_path, monkeypatch)
-    before = {p.name for p in Path(tempfile.gettempdir()).iterdir()}
     r = bearer(app).post("/api/voice/transcribe", content=WEBM,
                          headers={"Content-Type": "audio/webm;codecs=opus"})
     assert r.status_code == 200
     assert r.json()["text"] == PHRASE and r.json()["seconds"] == 1.0
-    after = {p.name for p in Path(tempfile.gettempdir()).iterdir()}
-    assert not any(name.startswith("atlas-voice-") for name in after - before)
+    assert list(inbox.iterdir()) == []          # the temp folder is empty
     rows = [json.loads(line) for line in (s.state_dir / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
     assert any(row.get("tool") == "atlas_voice" for row in rows)
     assert PHRASE not in (s.state_dir / "audit.jsonl").read_text(encoding="utf-8")
@@ -407,3 +409,60 @@ def test_a_failing_transcription_is_one_plain_sentence(tmp_path, monkeypatch):
     detail = r.json()["detail"]
     assert detail == "Atlas couldn't use that recording. Try again."
     assert "sk-live" not in detail and "/x" not in detail
+
+
+# --- rule 7: the runner sees the cockpit's settings; strict without a sandbox; a timeout ---------
+
+
+class SettingsSeeing(Programs):
+    def __init__(self) -> None:
+        super().__init__()
+        self.modes: list[str] = []
+
+    def __call__(self, argv, timeout):
+        from atlas.browser.actions import current_settings
+
+        self.modes.append(current_settings().policy.shell_sandbox)
+        return super().__call__(argv, timeout)
+
+
+def test_the_programs_run_under_the_cockpit_own_settings(tmp_path, monkeypatch):
+    programs = SettingsSeeing()
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    s = make_settings(tmp_path)
+    s.policy.shell_sandbox = "off"       # a test mode, not the default
+    app = build_app(s, runner=Runner(), voice_run=programs)
+    app.state.voice_programs = programs
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 200
+    # ffmpeg and Whisper both ran under the cockpit's own setting, not the process default.
+    assert programs.modes and set(programs.modes) == {"off"}
+
+
+def test_strict_without_a_sandbox_is_refused_and_leaves_nothing(tmp_path, monkeypatch):
+    import tempfile
+
+    from atlas.tools.shell_sandbox import NO_SANDBOX_STRICT
+
+    # Its own temp folder, so a leftover from another test can't decide this one.
+    inbox = tmp_path / "temp"
+    inbox.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(inbox))
+    monkeypatch.setenv("TMPDIR", str(inbox))
+
+    def no_sandbox(argv, timeout):
+        return "ERROR " + NO_SANDBOX_STRICT  # what run_cli answers in strict mode with no sandbox
+
+    app, s = make_app(tmp_path, monkeypatch, programs=Programs())
+    app.state.voice_programs = no_sandbox
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 422
+    assert r.json()["detail"] == NO_SANDBOX_STRICT
+    assert list(inbox.iterdir()) == []
+
+
+def test_a_timeout_is_the_plain_took_too_long_sentence(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch, programs=Programs(fail="ERROR 'ffmpeg' timed out after 30s"))
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "That took too long. Try again with a shorter recording."
