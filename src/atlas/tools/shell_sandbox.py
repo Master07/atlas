@@ -184,13 +184,41 @@ class SandboxStatus(dict):
             raise AttributeError(name) from None
 
 
+def _loaded_settings_outside(settings) -> bool:
+    """True when the settings file Atlas loaded sits outside the hidden folders.
+
+    Those folders cannot be read. A settings file outside them is only on the
+    write-protected list, so programs can still read it. This looks at
+    :func:`blocked_places` and does not change it.
+    """
+    from ..config import find_config_file
+
+    found = find_config_file()
+    if found is None:
+        return False
+    hidden, read_only = blocked_places(settings)
+    forms = _forms(found)
+
+    def covered(places) -> bool:
+        return any(
+            form == place or form.startswith(place.rstrip("/") + "/")
+            for form in forms for place in places
+        )
+
+    return covered(read_only) and not covered(hidden)
+
+
 def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | None = None,
            has_bwrap: bool | None = None) -> SandboxStatus:
     """How programs run on this computer, in one plain sentence.
 
     Returns the mode, whether commands are wrapped, by what, and the sentence.
-    Never claims a sandbox that this computer does not have: whenever commands
-    are not wrapped the sentence says programs run without a sandbox. A sandbox
+    The sentence names the config and state folders, which programs cannot
+    read, and the protected files, which they cannot change. A settings file
+    loaded from outside those folders is only protected from changes, and the
+    sentence says so. Never claims a sandbox that this computer does not have:
+    whenever commands are not wrapped the sentence says programs run without a
+    sandbox. A sandbox
     that fails to start is only known when a program runs, so this never
     promises that a wrapped command will start.
     """
@@ -200,8 +228,10 @@ def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | 
     wrapped = kind is not None
     label = {"standard": "Standard", "strict": "Strict", "off": "Off"}.get(mode, mode)
     if wrapped:
-        sentence = (f"Programs run in a sandbox ({label}): they can't read Atlas's own settings "
-                    "or change its protected files")
+        sentence = (f"Programs run in a sandbox ({label}): they can't read Atlas's config and state folders, "
+                    "and they can't change its protected files")
+        if _loaded_settings_outside(settings):
+            sentence += ". A settings file outside those folders is only protected from changes"
     elif mode == "off":
         sentence = "Off is set, so programs run without a sandbox"
     else:

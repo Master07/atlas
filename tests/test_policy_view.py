@@ -61,6 +61,55 @@ def test_sandbox_status_agrees_with_sandboxed(tmp_path, mode, platform, has_exec
         assert "Programs run in a sandbox" in st["sentence"]
 
 
+def test_the_sandbox_sentence_matches_a_settings_file_inside_and_outside(tmp_path, monkeypatch):
+    """Config and state folders are hidden. A settings file outside them is only protected from changes."""
+    from atlas.config import default_config_dir
+    from atlas.tools.shell_sandbox import _forms, blocked_places, status
+
+    settings = _settings(tmp_path)
+    settings.policy.shell_sandbox = "standard"
+    monkeypatch.delenv("ATLAS_CONFIG", raising=False)
+    config_dir = default_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+    inside_file = config_dir / "config.toml"
+    inside_file.write_text("", encoding="utf-8")
+
+    def sentence():
+        return status(settings, platform_name="darwin", has_sandbox_exec=True, has_bwrap=False)["sentence"]
+
+    hidden_case = sentence()
+    assert "can't read Atlas's config and state folders" in hidden_case
+    assert "can't change its protected files" in hidden_case
+    assert "only protected from changes" not in hidden_case
+    assert "can't read Atlas's own settings" not in hidden_case
+
+    outside = tmp_path / "atlas.toml"
+    outside.write_text("", encoding="utf-8")
+    monkeypatch.setenv("ATLAS_CONFIG", str(outside))
+    outside_case = sentence()
+    assert "can't read Atlas's config and state folders" in outside_case
+    assert "can't change its protected files" in outside_case
+    assert "only protected from changes" in outside_case
+    assert "can't read Atlas's own settings" not in outside_case
+    hidden, read_only = blocked_places(settings)
+    forms = _forms(outside)
+    assert any(form in read_only for form in forms)
+    assert not any(
+        form == place or form.startswith(place.rstrip("/") + "/")
+        for form in forms for place in hidden
+    )
+
+    monkeypatch.delenv("ATLAS_CONFIG", raising=False)
+    inside_file.unlink()
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    (folder / "atlas.toml").write_text("", encoding="utf-8")
+    monkeypatch.chdir(folder)
+    workspace_case = sentence()
+    assert "only protected from changes" in workspace_case
+    assert "can't read Atlas's config and state folders" in workspace_case
+
+
 def test_sandbox_status_names_what_wraps(tmp_path):
     from atlas.tools.shell_sandbox import status
 
