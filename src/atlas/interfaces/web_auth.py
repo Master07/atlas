@@ -24,6 +24,7 @@ _PHONE_FORBIDDEN_PREFIXES = (
     "/api/lifecycle/resume",
     "/api/phone/pairing",
     "/api/phone/phones",
+    "/api/reset",
 )
 _PHONE_FORBIDDEN_SKILL_SUFFIXES = ("/enable", "/disable", "/test")
 
