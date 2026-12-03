@@ -95,6 +95,19 @@ test('no monthly cap does not invent a warning amount', () => {
   expect(r.container.textContent).not.toContain('warns you at');
 });
 
+test('a path keeps repeated spaces and still breaks at a slash', () => {
+  const value = '/work/my  file.txt';
+  const r = render(<PathText value={value} />);
+  const code = r.container.querySelector('code.path') as HTMLElement;
+  expect(code.textContent).toBe(value);
+  expect(code.textContent).toContain('my  file');
+  expect(code.style.whiteSpace).toBe('pre-wrap');
+  expect(code.querySelectorAll('wbr')).toHaveLength(value.split('/').length - 1);
+  r.unmount();
+  const tabbed = render(<PathText value={'/work/my\tfile.txt'} />);
+  expect(tabbed.container.querySelector('code.path')?.textContent).toBe('/work/my\tfile.txt');
+});
+
 test('paths break only at a slash and a name with _ and . stays exact', () => {
   const value = '~/Atlas/my_file.v2.txt';
   const r = render(<PathText value={value} />);

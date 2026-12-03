@@ -757,7 +757,7 @@ textarea {
 code.path {
   overflow-wrap: normal;
   word-break: normal;
-  white-space: normal;
+  white-space: pre-wrap;
 }
 .verbatim-value {
   margin: 0;

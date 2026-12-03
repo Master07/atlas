@@ -30,10 +30,14 @@ function fallbackGroups(policy: Data, key: string, title: string): Group[] {
     entries: items.map(p => ({ path: p, display: p, label: '' })) }] : [];
 }
 
-/** A path shown exactly, breaking only after a slash so no word is split. */
+/** A path shown exactly, breaking only after a slash so no word is split.
+
+Spaces, tabs and line breaks stay visible, so two paths that differ only
+there do not look the same.
+*/
 export function PathText({ value }: { value: string }) {
   const parts = value.split('/');
-  return <code class="path">{parts.map((part, i) => <Fragment key={i}>
+  return <code class="path" style={{ whiteSpace: 'pre-wrap' }}>{parts.map((part, i) => <Fragment key={i}>
     {i > 0 && <>/<wbr /></>}{part}
   </Fragment>)}</code>;
 }
