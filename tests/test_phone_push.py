@@ -250,3 +250,13 @@ def test_an_unreachable_push_service_is_logged(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="atlas.phone"):
         send_pushes(s, store=store, poster=Poster(status=0), now=2000.0)
     assert "couldn't reach Apple's push service" in caplog.text
+
+
+# found on the real check: a "last sent" time in the future (the clock moved back) silenced the phone
+def test_a_last_push_time_in_the_future_does_not_silence_the_phone(tmp_path):
+    from atlas.phone.push import send_pushes
+
+    s, store, _sid = phone_with_sub(tmp_path)
+    assert send_pushes(s, store=store, poster=Poster(), now=9000.0) == 1
+    poster = Poster()
+    assert send_pushes(s, store=store, poster=poster, now=2000.0) == 1

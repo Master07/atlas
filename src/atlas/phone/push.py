@@ -224,7 +224,7 @@ def send_pushes(settings, *, store=None, poster: Poster | None = None,
             continue
         seen_phones.add(phone)
         last = store.last_push_at(phone)
-        if last is not None and now - last < QUIET_SECONDS:
+        if last is not None and 0 <= now - last < QUIET_SECONDS:
             continue
         status = post(endpoint, _vapid_headers(endpoint, private, now), b"")
         if status in (404, 410):
