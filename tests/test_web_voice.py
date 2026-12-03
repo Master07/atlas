@@ -222,6 +222,37 @@ def test_a_chunked_body_without_a_length_is_refused_at_the_limit(tmp_path, monke
     assert app.state.voice_programs.calls == []
 
 
+@pytest.mark.parametrize("promised", ["10", "1"])  # a Content-Length smaller than the body is never trusted
+def test_a_content_length_that_lies_small_is_still_bounded(tmp_path, monkeypatch, promised):
+    app, _ = make_app(tmp_path, monkeypatch)
+    chunks = [b"x" * (64 * 1024)] * 800               # 50 MB, though it promised a few bytes
+    status, _, pulled = asgi_call(app, chunks, {
+        **auth_headers(app, content_type="audio/webm"), "content-length": promised})
+    assert status == 413
+    assert pulled <= 2 * 1024 * 1024 + 64 * 1024     # the measured body decides, not the promise
+    assert app.state.voice_programs.calls == []
+
+
+def test_a_content_length_that_lies_big_is_refused_without_reading(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    status, _, pulled = asgi_call(app, [b"x"], {
+        **auth_headers(app, content_type="audio/webm"), "content-length": str(10 * 1024 * 1024)})
+    assert status == 413 and pulled == 0             # an over-long promise is refused before reading
+
+
+def test_a_content_type_with_many_parts_is_refused_quickly(tmp_path, monkeypatch):
+    # §2.4: a 10 000-part Content-Type must not be quadratic; a parameter is ignored, but the
+    # wrong base type is refused at once, and nothing runs.
+    app, _ = make_app(tmp_path, monkeypatch)
+    hostile = "text/plain;" + ";".join(f"p{i}=v" for i in range(10_000))
+    started = time.perf_counter()
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": hostile})
+    elapsed = time.perf_counter() - started
+    assert r.status_code == 415
+    assert elapsed < 2.0                       # generous; a quadratic would be far worse
+    assert app.state.voice_programs.calls == []
+
+
 def test_an_empty_body_is_400_nothing_was_recorded(tmp_path, monkeypatch):
     app, _ = make_app(tmp_path, monkeypatch)
     r = bearer(app).post("/api/voice/transcribe", content=b"",
