@@ -166,7 +166,10 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
             return Heard(reason=COULDNT)
         if seconds > limit + LIMIT_GRACE:
             return Heard(reason=TOO_LONG, seconds=seconds)
-        text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run)
+        # Whisper writes its `.txt` into the recording's own folder, so one delete and the sweep
+        # cover the recording, the WAV and the transcript together (and a crash can't strand it).
+        text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run,
+                       out_dir=str(folder))
         if isinstance(text, str) and text.startswith("ERROR"):
             return Heard(reason=_failure_sentence(text, COULDNT), seconds=seconds)
         cleaned = " ".join((text or "").split())

@@ -283,6 +283,32 @@ def test_real_ffmpeg_turns_a_generated_webm_into_a_wav_of_about_three_seconds(tm
     assert source.exists()
 
 
+def test_whisper_writes_inside_the_recording_folder_and_nothing_is_left(tmp_path):
+    # rule 5: one delete covers the recording, the WAV and the text. Whisper is told to write into
+    # the recording's own folder, so a crash mid-transcription can't strand a plain-text transcript
+    # in the temp root where the sweep would never find it.
+    seen: dict[str, Path] = {}
+
+    def run(argv, timeout):
+        if argv[0] == "ffmpeg":
+            seen["folder"] = Path(argv[argv.index("-i") + 1]).parent
+            Path(argv[-1]).write_bytes(ffmpeg_wav(1.0))
+            return "(no output)"
+        out = Path(argv[argv.index("--output_dir") + 1])
+        seen["out"] = out
+        Path(out, Path(argv[1]).stem + ".txt").write_text("words", encoding="utf-8")
+        return "done"
+
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    heard = transcribe.transcribe(b"recording", "webm", run, model="base", limit=60,
+                                  root=inbox_dir)
+    assert heard.ok and heard.text == "words"
+    assert seen["out"] == seen["folder"]            # Whisper wrote where the recording lives
+    assert seen["folder"].name.startswith(inbox.PREFIX)
+    assert list(inbox_dir.iterdir()) == []          # the recording, WAV and text are all gone
+
+
 def test_seconds_reflect_the_decoded_length(tmp_path):
     heard, _ = transcribe_with(Runs(wav_seconds=3.0), "words", root=tmp_path / "inbox", limit=60)
     assert heard.ok and abs(heard.seconds - 3.0) < 0.05
