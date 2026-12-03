@@ -20,7 +20,7 @@ class Runner:
         pass
 
 
-def make_client(tmp_path, monkeypatch, on=True):
+def make_client(tmp_path, monkeypatch, on=True, runner=None):
     monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
     s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     s.web.port = 8765
@@ -31,7 +31,21 @@ def make_client(tmp_path, monkeypatch, on=True):
              "cockpit_port": 8765}), encoding="utf-8")
     from atlas.interfaces.web import build_app
 
-    return TestClient(build_app(s, runner=Runner()), base_url="http://127.0.0.1:8765"), s
+    return TestClient(build_app(s, runner=runner or Runner()),
+                      base_url="http://127.0.0.1:8765"), s
+
+
+class CountingRunner(Runner):
+    def __init__(self):
+        self.ran = []
+        self.resets = 0
+
+    def run(self, text, **kwargs):
+        self.ran.append(text)
+        return "ok"
+
+    def reset(self):
+        self.resets += 1
 
 
 def phone_cookie(s, name="Test phone"):
@@ -263,6 +277,47 @@ def test_push_signup_needs_a_live_phone_session(tmp_path, monkeypatch):
     from atlas.phone.devices import PhoneStore, phone_db_path
 
     assert PhoneStore(phone_db_path(s)).subscriptions() == []
+
+
+# finding 5: the default-conversation run refuses while Atlas is
+# suspended, for the computer and the phone alike (423, same message)
+def test_run_refuses_while_suspended_for_phone_and_computer(tmp_path, monkeypatch):
+    from atlas.lifecycle import suspension
+
+    runner = CountingRunner()
+    client, s = make_client(tmp_path, monkeypatch, runner=runner)
+    sid = phone_cookie(s)
+    phone = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    suspension.suspend(s, "away", by="test")
+    r = client.post("/api/run", json={"instruction": "do a secret thing"}, headers=phone)
+    assert r.status_code == 423, r.text
+    assert "suspended" in r.json()["detail"]
+    client.post("/api/login", json={"token": "test-secret"})
+    r2 = client.post("/api/run", json={"instruction": "do a secret thing"},
+                     headers={"Origin": "http://127.0.0.1:8765"})
+    assert r2.status_code == 423, r2.text
+    assert r2.json()["detail"] == r.json()["detail"]
+    assert runner.ran == []  # the instruction never ran
+    suspension.resume(s, "back", by="cockpit")
+    assert client.post("/api/run", json={"instruction": "hello"},
+                       headers={"Origin": "http://127.0.0.1:8765"}).status_code == 200
+    assert runner.ran == ["hello"]
+
+
+# finding 6: a phone may not wipe the default conversation
+def test_phone_cannot_reset_the_default_conversation(tmp_path, monkeypatch):
+    runner = CountingRunner()
+    client, s = make_client(tmp_path, monkeypatch, runner=runner)
+    sid = phone_cookie(s)
+    phone = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    r = client.post("/api/reset", headers=phone)
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == "Do this on your computer"
+    assert runner.resets == 0  # the conversation was not wiped
+    client.post("/api/login", json={"token": "test-secret"})
+    assert client.post("/api/reset", headers={
+        "Origin": "http://127.0.0.1:8765"}).status_code == 200
+    assert runner.resets == 1
 
 
 def test_pairing_code_response_only_on_loopback(tmp_path, monkeypatch):

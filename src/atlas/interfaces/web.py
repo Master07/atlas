@@ -755,6 +755,8 @@ def build_app(
 
     @app.post("/api/run")
     def run(body: RunBody) -> dict:
+        if suspension.is_suspended(settings):
+            raise HTTPException(423, suspension.message(settings))
         selected = manager.reserve(default_id)
         try:
             reply = execute(selected, default_id, body.instruction)
