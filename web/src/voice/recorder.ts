@@ -2,10 +2,11 @@
 // until the microphone button is tapped, stops every track however a recording ends, and gives
 // up by itself at the hard limit. Tests pass a stub so no test opens a real microphone.
 //
-// A recorder sends the whole recording to `onDone` when it ends. There are two ways a recording
-// ends: the person tapping Stop (and the limit timer, Escape, switching conversation and leaving
-// the page all call stop() first), or the browser ending it on its own. Either way the tracks are
-// stopped exactly once and exactly one of `onDone`/`onError` fires.
+// A recorder sends the whole recording to `onDone` when it ends. There are two ways recording
+// can end: kept (the person tapped Stop, or the limit timer stopped it) and thrown away (Escape,
+// switching conversation, leaving the page, unmounting, or a newer attempt). A thrown-away
+// recording frees the microphone but must never reach `onDone`, so it is never uploaded.
+// Either way the tracks are stopped exactly once and at most one of `onDone`/`onError` fires.
 
 export const LIMIT_SECONDS = 60;
 export const MAX_BYTES = 2 * 1024 * 1024;
@@ -20,7 +21,10 @@ export type RecorderCallbacks = {
 };
 
 export interface Recording {
+  // Keep the recording: stop the recorder and the tracks, then deliver it to `onDone`.
   stop(): void;
+  // Throw the recording away: stop the recorder and the tracks, and never deliver it.
+  cancel(): void;
   readonly stopped: boolean;
 }
 
@@ -79,6 +83,8 @@ export const mediaSeam: Seam = {
     const tracks = media.getTracks();
     let stopped = false;
     let settled = false;
+    // Set when the recording is thrown away: the tracks stop, but onDone never fires.
+    let discarded = false;
     let recorder: MediaRecorder | null = null;
     const startedAt = Date.now();
     const chunks: Blob[] = [];
@@ -88,6 +94,9 @@ export const mediaSeam: Seam = {
         return;
       }
       settled = true;
+      if (discarded) {
+        return;
+      }
       callbacks.onDone(new Blob(chunks, { type }), (Date.now() - startedAt) / 1000);
     };
 
@@ -113,12 +122,17 @@ export const mediaSeam: Seam = {
       }
     };
 
+    const cancelRecording = () => {
+      discarded = true;
+      stopRecording();
+    };
+
     try {
       recorder = new MediaRecorder(media, { mimeType: type });
     } catch {
       stopRecording();
       callbacks.onError(MESSAGES.unsupported);
-      return { stop: stopRecording, get stopped() { return stopped; } };
+      return { stop: stopRecording, cancel: cancelRecording, get stopped() { return stopped; } };
     }
     recorder.ondataavailable = event => {
       if (event.data && event.data.size > 0) {
@@ -145,7 +159,7 @@ export const mediaSeam: Seam = {
       stopRecording();
       callbacks.onError(MESSAGES.unsupported);
     }
-    return { stop: stopRecording, get stopped() { return stopped; } };
+    return { stop: stopRecording, cancel: cancelRecording, get stopped() { return stopped; } };
   }
 };
 
@@ -153,6 +167,9 @@ function finished(): Recording {
   return {
     stopped: true,
     stop() {
+      // already finished
+    },
+    cancel() {
       // already finished
     }
   };

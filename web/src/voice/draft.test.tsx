@@ -32,7 +32,11 @@ function stubSeam() {
       seam.calls += 1;
       held.push(callbacks);
       let stopped = false;
-      return { get stopped() { return stopped; }, stop() { stopped = true; } };
+      return {
+        get stopped() { return stopped; },
+        stop() { stopped = true; },
+        cancel() { stopped = true; }
+      };
     }
   };
   return { seam, held };

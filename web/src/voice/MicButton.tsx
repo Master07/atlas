@@ -48,23 +48,27 @@ export function MicButton(props: MicButtonProps) {
     }
   };
 
-  const stopTracks = () => {
+  // Throw a recording away (Escape, switching conversation, leaving the page, unmounting, or a
+  // failure): free the microphone without ever uploading it or adding its text to a draft.
+  const discard = () => {
     const active = recording.current;
     recording.current = null;
-    active?.stop();
+    active?.cancel();
   };
 
   const fail = (text: string) => {
     clearTimer();
-    stopTracks();
+    discard();
     setMessage(text);
     setState('error');
   };
 
-  // The recording ended (by Stop, the limit, Escape, switching conversation or leaving the page).
+  // The recording ended and is kept (Stop, or the limit): turn it into text.
   const ended = async (blob: Blob) => {
     clearTimer();
-    stopTracks();
+    const active = recording.current;
+    recording.current = null;
+    active?.stop();
     if (blob.size > MAX_BYTES) {
       fail(MESSAGES.tooBig);
       return;
@@ -119,7 +123,7 @@ export function MicButton(props: MicButtonProps) {
     }
     // Unmounted while the seam was starting: release the microphone, and never record on a gone screen.
     if (gone.current) {
-      stopTracks();
+      discard();
       return;
     }
     timer.current = setInterval(() => {
@@ -143,7 +147,7 @@ export function MicButton(props: MicButtonProps) {
     return () => {
       gone.current = true;
       clearTimer();
-      stopTracks();
+      discard();
     };
   }, []);
 
@@ -153,7 +157,7 @@ export function MicButton(props: MicButtonProps) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        stopTracks();
+        discard();
         clearTimer();
         setState('idle');
         setSeconds(0);
@@ -168,7 +172,7 @@ export function MicButton(props: MicButtonProps) {
   // lands in the starting conversation's draft.
   useEffect(() => {
     if (state === 'recording' && origin.current !== props.sessionId) {
-      stopTracks();
+      discard();
       clearTimer();
       setState('idle');
       setSeconds(0);
@@ -179,7 +183,7 @@ export function MicButton(props: MicButtonProps) {
   // Leaving the page throws the recording away and frees the microphone.
   useEffect(() => {
     const leave = () => {
-      stopTracks();
+      discard();
       clearTimer();
     };
     window.addEventListener('pagehide', leave);

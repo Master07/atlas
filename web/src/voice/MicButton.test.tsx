@@ -37,7 +37,7 @@ function seam(opts: { type?: string | null; fail?: string } = {}): Stub {
       heldList.push(callbacks);
       if (opts.fail) {
         callbacks.onError(opts.fail);
-        return { stopped: true, stop() {} };
+        return { stopped: true, stop() {}, cancel() {} };
       }
       let stopped = false;
       const recording: Recording = {
@@ -45,6 +45,11 @@ function seam(opts: { type?: string | null; fail?: string } = {}): Stub {
           return stopped;
         },
         stop() {
+          if (stopped) return;
+          stopped = true;
+          tracksStopped += 1;
+        },
+        cancel() {
           if (stopped) return;
           stopped = true;
           tracksStopped += 1;
@@ -60,6 +65,45 @@ function seam(opts: { type?: string | null; fail?: string } = {}): Stub {
 
 const blob = (size = 1000, type = 'audio/webm;codecs=opus') =>
   Object.assign(new Blob([new Uint8Array(size)], { type }), {});
+
+// A browser whose MediaRecorder delivers its whole recording whenever anything stops it, as a
+// real one does: `stop()` fires ondataavailable and then onstop. The button's default seam is
+// used, so these tests exercise the real recorder, not a stub.
+function stubBrowser() {
+  const tracks: { stopped: boolean; stop(): void }[] = [];
+  const recorders: {
+    state: string; onstop: (() => void) | null; ondataavailable: ((e: { data?: Blob }) => void) | null;
+    onerror: (() => void) | null; start(): void; stop(): void;
+  }[] = [];
+  class MediaRecorder {
+    static isTypeSupported() {
+      return true;
+    }
+    state = 'recording';
+    onstop: (() => void) | null = null;
+    ondataavailable: ((e: { data?: Blob }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(_stream: unknown, _cfg: { mimeType: string }) {
+      recorders.push(this);
+    }
+    start() {
+      // recording
+    }
+    stop() {
+      this.state = 'inactive';
+      this.ondataavailable?.({ data: new Blob(['clip'], { type: 'audio/webm' }) });
+      this.onstop?.();
+    }
+  }
+  const getUserMedia = async () => {
+    const track = { stopped: false, stop() { this.stopped = true; } };
+    tracks.push(track);
+    return { getTracks: () => [track] };
+  };
+  vi.stubGlobal('MediaRecorder', MediaRecorder);
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+  return { tracks, recorders };
+}
 
 function renderButton(props: Partial<Parameters<typeof MicButton>[0]> = {}) {
   const onText = vi.fn();
@@ -213,3 +257,56 @@ test('a suspended Atlas refuses before asking for the microphone', async () => {
   await waitFor(() => expect(r.getByRole('alert').textContent).toContain('suspended'));
   expect(s.calls).toHaveLength(0);
 });
+
+// Rule 11: a thrown-away recording is never uploaded and its text never reaches a draft. The
+// seam below is the real recorder over a stub browser: stopping it delivers its onstop, as a
+// MediaRecorder does, so a plain stop() would upload what the person threw away.
+test('Escape throws the recording away: nothing uploaded, no text, the microphone freed', async () => {
+  const { tracks } = stubBrowser();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 3 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy());
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  await waitFor(() => expect(r.getByLabelText('Record a voice message')).toBeTruthy());
+  await act(async () => { await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);   // the microphone was released
+  expect(upload).not.toHaveBeenCalled();             // nothing was uploaded
+  expect(onText).not.toHaveBeenCalled();             // no text reached a draft
+});
+
+test('switching conversation throws the recording away: nothing uploaded, no text', async () => {
+  const { tracks } = stubBrowser();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 3 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy());
+  r.rerender(<MicButton sessionId="b" suspended={false} disabled={false} onText={onText} upload={upload} />);
+  await act(async () => { await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(upload).not.toHaveBeenCalled();
+  expect(onText).not.toHaveBeenCalled();
+});
+
+test('leaving the page throws the recording away: nothing uploaded, no text', async () => {
+  const { tracks } = stubBrowser();
+  const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 3 });
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy());
+  await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+  await act(async () => { await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(upload).not.toHaveBeenCalled();
+  expect(onText).not.toHaveBeenCalled();
+});
+
+// Rule 11: no recording without a visible Stop. If the person throws the attempt away while the
+// microphone prompt is still open, the recording must be cancelled the moment it starts, not run
+// unseen on the idle button and upload at the limit.
+
