@@ -96,14 +96,6 @@ def phone_cookie(s, name="Test phone") -> str:
     return PhoneStore(phone_db_path(s)).create_session(name, now=time.time())
 
 
-def inbox_left(tmp_path) -> list[str]:
-    """Anything the route left in the per-user temp folder (pointed at the test's by TMPDIR)."""
-    import tempfile
-
-    return [p.name for p in Path(tempfile.gettempdir()).iterdir()
-            if p.name.startswith("atlas_voice_guard") or p.name.startswith("voice-guard")]
-
-
 # --- rule 1: only a signed-in session may upload; a refusal writes and runs nothing ---------------
 
 
@@ -570,6 +562,9 @@ def test_every_answer_carries_the_permissions_policy(tmp_path, monkeypatch):
         client.get("/", headers={"Host": "evil.example:8765"}),            # a 421
         client.post("/api/voice/transcribe", content=WEBM,
                     headers={"Content-Type": "audio/webm"}),              # a voice 401
+        # A response at the private phone door carries it too.
+        client.get("/api/health", headers={"Host": NAME,
+                                           "Cookie": "atlas_phone=" + phone_cookie(s)}),
     ]
     for response in cases:
         assert response.headers["permissions-policy"] == expected
@@ -645,6 +640,8 @@ def test_the_programs_run_under_the_cockpit_own_settings(tmp_path, monkeypatch):
 
 
 def test_strict_without_a_sandbox_is_refused_and_leaves_nothing(tmp_path, monkeypatch):
+    # This goes through the real `run_cli`, not a fake answer: strict mode with no sandbox must
+    # refuse both programs itself, and the upload must leave nothing behind.
     import tempfile
 
     from atlas.tools.shell_sandbox import NO_SANDBOX_STRICT
@@ -654,12 +651,14 @@ def test_strict_without_a_sandbox_is_refused_and_leaves_nothing(tmp_path, monkey
     inbox.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(inbox))
     monkeypatch.setenv("TMPDIR", str(inbox))
+    # No sandbox on this system, whatever the platform: run_cli must see it as unavailable.
+    monkeypatch.setattr("atlas.tools.shell_sandbox.sandboxed",
+                        lambda argv, settings: (list(argv), "unavailable: no sandbox for this test"))
 
-    def no_sandbox(argv, timeout):
-        return "ERROR " + NO_SANDBOX_STRICT  # what run_cli answers in strict mode with no sandbox
-
-    app, s = make_app(tmp_path, monkeypatch, programs=Programs())
-    app.state.voice_programs = no_sandbox
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    s = make_settings(tmp_path)
+    s.policy.shell_sandbox = "strict"
+    app = build_app(s, runner=Runner())          # no voice runner: the real run_cli is used
     r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
     assert r.status_code == 422
     assert r.json()["detail"] == NO_SANDBOX_STRICT
