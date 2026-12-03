@@ -92,7 +92,14 @@ def _when(ts) -> str:
 
 
 def _decided(reason) -> str:
-    if isinstance(reason, str) and reason.startswith("policy:"):
+    """One fixed category. Anything else, including a tampered reason, is not copied.
+
+    Must never write a path, a formula, a comma or a line break that arrived
+    in the activity log's reason.
+    """
+    from .audit import SHAREABLE_REASONS
+
+    if isinstance(reason, str) and reason in SHAREABLE_REASONS:
         return reason
     return "policy decision"
 

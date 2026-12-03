@@ -67,6 +67,34 @@ def test_export_drops_arguments_paths_ids_and_formulae(tmp_path):
     assert "activity_export" in saved or "Activity export" in saved
 
 
+def test_a_tampered_reason_stays_a_fixed_category(tmp_path):
+    from datetime import datetime, timezone
+
+    from atlas.audit_export import build_export
+
+    settings = _settings(tmp_path)
+    planted = 'policy: =1+1\n/Users/sam/.ssh/id_rsa, secret'
+    _name, body = build_export(
+        settings,
+        records=[
+            _record("fs_write", reason="policy: confirm", ts=2),
+            _record("fs_write", reason=planted, ts=1),
+        ],
+        now=lambda: datetime(2026, 12, 4, tzinfo=timezone.utc),
+    )
+    text = body.decode("utf-8")
+    assert "policy: confirm" in text
+    assert "=1+1" not in text
+    assert "id_rsa" not in text
+    assert "secret" not in text
+    rows = list(csv.reader(io.StringIO(text)))
+    decided = [row[4] for row in rows[1:]]
+    assert decided == ["policy: confirm", "policy decision"]
+    for row in rows[1:]:
+        for cell in row:
+            assert "\n" not in cell and "," not in cell
+
+
 def test_export_is_computer_only(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     write(settings, _record("fs_write"), {"path": "notes/a.txt"})

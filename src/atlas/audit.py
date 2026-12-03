@@ -6,12 +6,22 @@ from .approvals import _redact_args
 
 _lock = threading.Lock()
 
+# Only these wordings may leave the computer in an export. A reason that is
+# not one of them, even if it starts with "policy:", is not shareable.
+_REASON_CATEGORIES = (
+    'lifecycle suspended', 'lifecycle resumed', 'protected', 'deny', 'outside',
+    'allowlist', 'scope', 'disabled', 'readonly', 'confirm', 'safe', 'auto', 'rejected',
+)
+SHAREABLE_REASONS = frozenset(
+    {'policy decision', *(f'policy: {category}' for category in _REASON_CATEGORIES)}
+)
+
 
 def safe_reason(reason, args):
     # Policy messages can interpolate fragments of an argument, not just its
     # whole value. Only fixed categories are shareable; UI approvals retain
     # the full reason. Never persist exception messages here.
-    for category in ('lifecycle suspended', 'lifecycle resumed', 'protected', 'deny', 'outside', 'allowlist', 'scope', 'disabled', 'readonly', 'confirm', 'safe', 'auto', 'rejected'):
+    for category in _REASON_CATEGORIES:
         if category in reason.lower():
             return 'policy: ' + category
     return 'policy decision'
