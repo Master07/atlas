@@ -78,6 +78,9 @@ def wanted_argv(source: Path, out: Path, container: str, limit: int) -> list[str
         "-f", FFMPEG_FORMATS[container],
         "-i", str(source),
         "-t", str(int(limit) + DECODE_MARGIN),
+        # Output-side defence in depth: keep only audio. No video, subtitle or data stream, and no
+        # metadata from the upload, reaches the WAV.
+        "-vn", "-sn", "-dn", "-map_metadata", "-1",
         "-ac", "1", "-ar", "16000", "-f", "wav", str(out),
     ]
 

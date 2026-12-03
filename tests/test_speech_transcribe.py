@@ -93,6 +93,10 @@ def test_the_ffmpeg_argv_names_the_format_and_bounds_the_protocol(container, for
     assert argv[argv.index("-t") + 1] == "62"               # the limit plus two seconds
     assert "-ac" in argv and argv[argv.index("-ac") + 1] == "1"
     assert argv[argv.index("-ar") + 1] == "16000"
+    # Defence in depth: no video, subtitle or data stream, and no uploaded metadata, reaches the WAV.
+    for flag in ("-vn", "-sn", "-dn"):
+        assert flag in argv
+    assert argv[argv.index("-map_metadata") + 1] == "-1"
     assert not any(a.startswith(("http://", "https://")) for a in argv)  # no URL
 
 
