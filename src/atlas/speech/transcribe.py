@@ -17,6 +17,7 @@ calls this opens no connection either.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,28 @@ def wav_seconds(path: Path) -> float | None:
     return None
 
 
+def _log_failure(where: str, output: str) -> None:
+    """Write one line for a failed program to the service log: masked and cut, never the transcript.
+
+    Rule 10: the person sees only the fixed sentence; the program's own output (which may hold a
+    path or a secret) goes to `errors.log` through the same masking as every other log line, cut to
+    a few hundred characters. Logging must never break the answer, so any failure here is ignored."""
+    try:
+        from ..logs import append_log
+        from ..providers.errors import get_error_log, sanitize
+
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} [voice] {where} failed: {sanitize(output, 400)}"
+        path = get_error_log()
+        if path is not None:
+            append_log(path, line)
+        else:
+            import logging
+
+            logging.getLogger("atlas").error("%s", line)
+    except Exception:  # noqa: BLE001 - a log problem must not lose the plain sentence
+        pass
+
+
 def _is_timeout(output: str) -> bool:
     return "timed out" in output.lower()
 
@@ -163,6 +186,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
         wav = folder / "heard.wav"
         output = run(wanted_argv(source, wav, container, limit), FFMPEG_TIMEOUT)
         if output.startswith("ERROR"):
+            _log_failure("ffmpeg", output)
             return Heard(reason=_failure_sentence(output, COULDNT))
         seconds = wav_seconds(wav)
         if seconds is None:
@@ -174,6 +198,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
         text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run,
                        out_dir=str(folder))
         if isinstance(text, str) and text.startswith("ERROR"):
+            _log_failure("whisper", text)
             return Heard(reason=_failure_sentence(text, COULDNT), seconds=seconds)
         cleaned = " ".join((text or "").split())
         if not any(ch.isalnum() for ch in cleaned):

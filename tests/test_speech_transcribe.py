@@ -232,6 +232,29 @@ def test_a_secret_in_stderr_never_reaches_the_sentence(tmp_path):
     assert secret not in heard.reason and "/Users/someone" not in heard.reason
 
 
+def test_a_program_failure_logs_one_masked_cut_line_and_keeps_the_plain_sentence(tmp_path):
+    # rule 10: raw program output goes only to the service log, masked and cut, never to the answer.
+    from atlas.providers.errors import reset_known_secrets, set_error_log
+
+    reset_known_secrets()
+    log = tmp_path / "errors.log"
+    secret = "sk-live-VERY-SECRET-0123456789"
+    leaky = f"ERROR exit=1: path=/Users/someone/voice.wav key={secret} " + "x" * 2000
+    set_error_log(log)
+    try:
+        heard, _ = transcribe_with(Runs(ffmpeg=leaky), None, root=tmp_path / "inbox", limit=60)
+    finally:
+        set_error_log(None)
+    assert heard.reason == transcribe.COULDNT           # the plain sentence still comes back
+    assert secret not in heard.reason
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1                              # one line per failure
+    line = lines[0]
+    assert "path=/Users/someone/voice.wav" in line      # the output is kept for the service log…
+    assert secret not in line                           # …with the secret masked…
+    assert len(line) < 600                              # …and cut to a few hundred characters
+
+
 @posix
 def test_the_folder_is_owner_only_while_it_holds_the_recording(tmp_path):
     seen: dict[str, int] = {}
