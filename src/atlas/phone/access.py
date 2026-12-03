@@ -276,8 +276,12 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
     immediate store transaction close the shared door, bump its
     generation, and delete every pending code, guessing record,
     phone session, subscription and push record; only then remove
-    the manifest, the push key and only the serve entry Atlas
-    recorded, and list each step. It works when the private network
+    only the serve entry Atlas recorded, then the manifest (the
+    ownership record for that entry), then the push key, and list
+    each step. When
+    the serving entry's status cannot be checked, the entry is
+    left as it was and the record is kept, so a later `off` still
+    tries the removal. It works when the private network
     is gone, when the entry is already gone, and when run twice.
     It refuses: when the door wipe cannot commit — then it stops
     before the record, the key or the serving entry move, raises
@@ -314,19 +318,49 @@ def _turn_off_locked(settings, *, runner=None, now_fn=None) -> list[str]:
     lines.append("Closed the private door: the private name no longer reaches Atlas.")
     lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
     lines.append("Deleted any pending pairing code.")
-    wiped = True
-    closed = False
-    try:
-        manifest_path(settings).unlink()
-        closed = True
-    except FileNotFoundError:
-        if manifest is None and not wiped:
-            lines.append("Phone access was already off; nothing to undo.")
-        elif manifest is None:
-            lines.append("Phone access was already off; nothing to undo.")
-    except OSError:
-        lines.append("Couldn't remove the phone-access record; phone access is off in effect "
-                     "once Atlas restarts.")
+    # The serving entry next, while the record (the ownership record)
+    # is still there to name it. When the entry's status cannot be
+    # checked — the document is malformed where the entry would be,
+    # or the status cannot be read — the record is kept, so running
+    # `off` again still tries the removal.
+    keep_record = False
+    if manifest is not None and recorded_port is None:
+        lines.append("The phone-access record wasn't complete, so Atlas left the "
+                     "private network's serving entry as it was.")
+    elif recorded_port is not None:
+        outcome = tailnet.remove_serve_entry_checked(
+            runner=runner, cockpit_port=recorded_port,
+            private_name=_recorded_private_name(manifest))
+        if outcome == "removed":
+            lines.append("Removed the private network's serving entry for this computer.")
+        elif outcome == "not_atlas":
+            lines.append("Atlas left the private network's serving entry as it was: "
+                         "it wasn't serving this cockpit at the recorded name, or "
+                         "was already gone, so nothing was removed there.")
+        else:
+            keep_record = True
+            lines.append("Atlas left the private network's serving entry as it was: "
+                         "it wasn't serving this cockpit at the recorded name, or "
+                         "was already gone, so nothing was removed there.")
+            lines.append("Atlas couldn't check that entry, so it kept the "
+                         "phone-access record: run `atlas phone off` again "
+                         "to finish turning off.")
+    # The record goes after the serving entry it names: it is the
+    # ownership record, and whatever still needs it must be able to
+    # finish on a later `off`.
+    if keep_record:
+        pass
+    elif manifest is None:
+        lines.append("Phone access was already off; nothing to undo.")
+    else:
+        try:
+            manifest_path(settings).unlink()
+            lines.append("Removed the phone-access record.")
+        except FileNotFoundError:
+            pass  # already gone; nothing to claim
+        except OSError:
+            lines.append("Couldn't remove the phone-access record; run "
+                         "`atlas phone off` again to finish turning off.")
     try:
         from .push import delete_vapid_key
 
@@ -334,20 +368,6 @@ def _turn_off_locked(settings, *, runner=None, now_fn=None) -> list[str]:
         lines.append("Removed the phone-notification key.")
     except Exception:  # noqa: BLE001 - no push module/key yet is fine
         pass
-    if manifest is not None and recorded_port is None:
-        lines.append("The phone-access record wasn't complete, so Atlas left the "
-                     "private network's serving entry as it was.")
-    elif recorded_port is not None:
-        removed = tailnet.remove_serve_entry(
-            runner=runner, cockpit_port=recorded_port,
-            private_name=_recorded_private_name(manifest))
-        lines.append("Removed the private network's serving entry for this computer."
-                     if removed else
-                     "Atlas left the private network's serving entry as it was: "
-                     "it wasn't serving this cockpit at the recorded name, or "
-                     "was already gone, so nothing was removed there.")
-    if closed:
-        lines.append("Removed the phone-access record.")
     return [redact_secrets(line) for line in lines]
 
 

@@ -247,6 +247,30 @@ def test_remove_serve_exact_target_and_trailing_slash_remove():
         assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
 
 
+# fix round 3, finding 3: a malformed serve status is "not Atlas's
+# entry" — it never crashes and never triggers a removal
+@pytest.mark.parametrize("serve", [
+    {"Web": {f"{NAME}:443": {"Handlers": {"/": {"Proxy": {}}}}}},
+    {"Web": {f"{NAME}:443": {"Handlers": {"/": {"Proxy": []}}}}},
+    {"Web": {f"{NAME}:443": {"Handlers": {"/": {"Proxy": 8765}}}}},
+    {"Web": []},
+    {"Web": {f"{NAME}:443": []}},
+    {"Web": {f"{NAME}:443": {"Handlers": []}}},
+    {"Web": {f"{NAME}:443": {"Handlers": {"/": []}}}},
+    {"Web": {f"{NAME}:443": {}}},
+    {},
+    {"TCP": {"443": {"HTTPS": True}}},
+])
+def test_remove_serve_malformed_status_removes_nothing(serve):
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
 @pytest.mark.parametrize("dns", [
     "evil\nname.ts.net.", "a b.ts.net.", "../../evil", "bad_name.ts.net.",
     "-bad.ts.net.", "bad..ts.net.", "a" * 300 + ".ts.net.",

@@ -625,6 +625,36 @@ def test_failed_first_on_keeps_the_record_when_the_entry_stays(
     assert record["private_name"] == "my-mac.tailscale123.ts.net"
 
 
+# fix round 3, finding 3: a malformed serve status does not crash
+# `off`; the entry is left as it was, the record is kept, and a
+# retry still tries the removal
+@pytest.mark.parametrize("serve", [
+    {"Web": {"my-mac.tailscale123.ts.net:443": {"Handlers": {
+        "/": {"Proxy": {}}}}}},
+    {"Web": {"my-mac.tailscale123.ts.net:443": {"Handlers": []}}},
+    {"Web": []},
+])
+def test_off_with_malformed_serve_status_keeps_the_record(tmp_path, serve):
+    from atlas.phone.access import turn_off, turn_on
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    bad_runner, bad_calls = runner_for(serve=serve)
+    lines = turn_off(s, runner=bad_runner)
+    assert any("left the private network's serving entry as it was" in line
+               for line in lines), lines
+    assert not any("Removed the phone-access record" in line
+                   for line in lines), lines
+    assert (tmp_path / "state" / "phone-manifest.json").exists()
+    assert not any(c[:2] == ["serve", "--https=443"] for c in bad_calls), bad_calls
+    # a retry with a readable status still tries, and finishes
+    calls.clear()
+    lines = turn_off(s, runner=runner)
+    assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+
+
 def test_off_off_is_harmless(tmp_path):
     from atlas.phone.access import is_phone_on, turn_off, turn_on
     from atlas.phone.pairing import create_code, redeem_code

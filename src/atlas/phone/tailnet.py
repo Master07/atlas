@@ -193,52 +193,122 @@ def add_serve_entry(*, runner: Runner | None = None,
     return code == 0
 
 
-def _serves_cockpit_port(serve: dict, cockpit_port: int,
-                         private_name: str | None = None) -> bool:
-    """True only when the recorded name's HTTPS 443 entry is Atlas's.
+def _entry_verdict(entry, expected: set) -> str:
+    """One serve entry: "atlas", "other" (checked, not Atlas's) or
+    "unknown" (malformed where Atlas's entry would be, so the entry
+    cannot be checked at all — a non-string proxy target, a missing
+    handlers map, a list where a map is expected)."""
+    if not isinstance(entry, dict):
+        return "unknown"
+    if "Handlers" not in entry:
+        return "unknown"
+    handlers = entry.get("Handlers")
+    if not isinstance(handlers, dict):
+        return "unknown"
+    if "/" not in handlers:
+        return "other"
+    root = handlers.get("/")
+    if not isinstance(root, dict):
+        return "unknown"
+    if "Proxy" not in root:
+        return "other"
+    proxy = root.get("Proxy")
+    if not isinstance(proxy, str):
+        return "unknown"
+    return "atlas" if proxy in expected else "other"
 
-    It does: read the `Web` entry for `<private name>:443` (or, when
-    no name is given, any `*:443` entry), take its root (`/`) handler,
-    and compare that handler's whole proxy target with
-    `http://127.0.0.1:<cockpit_port>`. The trailing-slash spelling
-    `http://127.0.0.1:<cockpit_port>/` counts as the same target.
-    It refuses: a 443 entry proxying another port, a longer port the
-    recorded one is a prefix of (80 vs 8080), a target with an extra
-    path, the cockpit port mentioned on any other handler or entry,
-    and any entry for another private name.
+
+def _serve_entry_verdict(serve: dict, cockpit_port: int,
+                         private_name: str | None = None) -> str:
+    """Whether the recorded name's HTTPS 443 entry is Atlas's.
+
+    Returns "atlas" only when the `Web` entry for `<private name>:443`
+    (or, when no name is given, a `*:443` entry) has a root (`/`)
+    handler whose whole proxy target is `http://127.0.0.1:<cockpit_port>`
+    (the trailing-slash spelling counts as the same target); "other"
+    when the status was read and checked and the entry is not Atlas's
+    (another port, a longer port the recorded one is a prefix of, an
+    extra path, the cockpit port only on another handler or entry,
+    another private name, or no such entry at all); and "unknown"
+    when the document is malformed where the entry would be, so
+    nothing could be checked.
     """
+    if not isinstance(serve, dict):
+        return "unknown"
+    if "Web" not in serve:
+        return "other"
     web = serve.get("Web")
     if not isinstance(web, dict):
-        return False
+        return "unknown"
     expected = {f"http://127.0.0.1:{cockpit_port}",
                 f"http://127.0.0.1:{cockpit_port}/"}
     if private_name is not None:
         name = valid_private_name(private_name)
         if name is None:
-            return False
+            return "other"
         wanted = f"{name}:443"
-        entry = None
         for key, value in web.items():
             if isinstance(key, str) and key.lower() == wanted:
-                entry = value
-                break
-        if not isinstance(entry, dict):
-            return False
-        entries = [entry]
-    else:
-        entries = [value for key, value in web.items()
-                   if isinstance(key, str) and key.lower().endswith(":443")
-                   and isinstance(value, dict)]
+                return _entry_verdict(value, expected)
+        return "other"
+    entries = [value for key, value in web.items()
+               if isinstance(key, str) and key.lower().endswith(":443")]
+    if not entries:
+        return "other"
+    saw_unknown = False
     for entry in entries:
-        handlers = entry.get("Handlers")
-        if not isinstance(handlers, dict):
-            continue
-        root = handlers.get("/")
-        if not isinstance(root, dict):
-            continue
-        if root.get("Proxy") in expected:
-            return True
-    return False
+        verdict = _entry_verdict(entry, expected)
+        if verdict == "atlas":
+            return "atlas"
+        if verdict == "unknown":
+            saw_unknown = True
+    return "unknown" if saw_unknown else "other"
+
+
+def _serves_cockpit_port(serve: dict, cockpit_port: int,
+                         private_name: str | None = None) -> bool:
+    """True only when the recorded name's HTTPS 443 entry is Atlas's."""
+    return _serve_entry_verdict(
+        serve, cockpit_port, private_name=private_name) == "atlas"
+
+
+def remove_serve_entry_checked(*, runner: Runner | None = None,
+                               cockpit_port: int,
+                               private_name: str | None = None) -> str:
+    """Remove the HTTPS 443 serve entry, only if it is Atlas's own.
+
+    It does: read the serve status first, and run the removal only
+    when the HTTPS 443 handler for the recorded private name proxies
+    to exactly `http://127.0.0.1:<port>` (or that target with one
+    trailing slash). Returns "removed" when it removed Atlas's
+    entry; "not_atlas" when the status was read and checked and the
+    entry is not Atlas's (or is already gone); and "unknown" when
+    the program is missing, the status could not be read, the
+    document is malformed where the entry would be, or the removal
+    itself failed — callers keep their ownership record then, so a
+    retry still tries.
+    It must never: run a funnel command, or remove an entry it could
+    not check.
+    """
+    run = runner or default_runner
+    try:
+        code, out = run(["serve", "status", "--json"])
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return "unknown"
+    serve = _parse_json(out) if code == 0 else None
+    if serve is None:
+        return "unknown"
+    verdict = _serve_entry_verdict(
+        serve, cockpit_port, private_name=private_name)
+    if verdict == "unknown":
+        return "unknown"
+    if verdict != "atlas":
+        return "not_atlas"
+    try:
+        code, _ = run(["serve", "--https=443", "off"])
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return "unknown"
+    return "removed" if code == 0 else "unknown"
 
 
 def remove_serve_entry(*, runner: Runner | None = None,
@@ -246,28 +316,10 @@ def remove_serve_entry(*, runner: Runner | None = None,
                        private_name: str | None = None) -> bool:
     """Remove the HTTPS 443 serve entry, only if it is Atlas's own.
 
-    It does: read the serve status first, and run the removal only
-    when the HTTPS 443 handler for the recorded private name proxies
-    to exactly `http://127.0.0.1:<port>` (or that target with one
-    trailing slash). An entry serving anything else — another port,
-    a longer port, an extra path, or the cockpit port only on some
-    other handler — is not Atlas's to remove, so nothing is removed.
-    It must never: run a funnel command, or remove an entry it could
-    not check. True when it removed Atlas's entry; a missing program,
-    an unreadable status or an entry that is not Atlas's is False,
-    and callers carry on regardless.
+    True when it removed Atlas's entry; a missing program, an
+    unreadable or malformed status or an entry that is not Atlas's
+    is False, and callers carry on regardless.
     """
-    run = runner or default_runner
-    try:
-        code, out = run(["serve", "status", "--json"])
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
-    serve = _parse_json(out) if code == 0 else None
-    if serve is None or not _serves_cockpit_port(
-            serve, cockpit_port, private_name=private_name):
-        return False
-    try:
-        code, _ = run(["serve", "--https=443", "off"])
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
-    return code == 0
+    return remove_serve_entry_checked(
+        runner=runner, cockpit_port=cockpit_port,
+        private_name=private_name) == "removed"
