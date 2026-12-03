@@ -28,7 +28,8 @@ time, so the phase has two outside reviewers and a harness suite.
 - When something waits for the owner (a task or job approval, a task that ended, the budget warning, a
   suspension), the phone gets a notification that says only **"Atlas has something for you"**. Tapping it opens
   the cockpit's Waiting for you.
-- From the phone: chat, read tasks and conversations, approve or deny, stop a task, and suspend Atlas. Not from the
+- From the phone: chat, read tasks and conversations, approve or deny, start, stop and resume background tasks
+  (the owner, 2026-12-03), and suspend Atlas. Not from the
   phone: reviewing a tool Atlas wrote (that card says "Review on your computer"), resuming after a suspension,
   changing settings, and adding phones.
 - Settings on the computer lists every phone with its name, when it was added and last used, and a **Sign out**
@@ -90,7 +91,8 @@ time, so the phase has two outside reviewers and a harness suite.
   arrives from `127.0.0.1`, so there is no per-device source to count): after 5 failures in a minute, or 5 on one
   code, the code is withdrawn and pairing is locked for 15 minutes. Each failure, lockout, pairing and sign-out is
   written to the audit log, without the code.
-- **What a phone may do.** Read, chat, approve and deny, stop a task, suspend. A phone session gets 403 with a
+- **What a phone may do.** Read, chat, approve and deny, start, stop, resume, discard and clear background tasks
+  (the owner, 2026-12-03: "phones should be able to start tasks"; a task's risky actions still ask), suspend. A phone session gets 403 with a
   plain-English reason ("Do this on your computer") for: approving a `tool_propose` card, resuming, every settings
   write, adding or signing out phones, turning phone access on, and rotating the token. These are refused by the
   server, not only hidden. Denying a `tool_propose` card from the phone is allowed.
