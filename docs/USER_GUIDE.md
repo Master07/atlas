@@ -157,6 +157,23 @@ your **Start**, with limits you can change first (time, steps, spending cap, ext
 in its own folder (`workspace/tasks/<id>/`); anywhere else it asks, and its requests show in **Waiting for you**
 with the task's name. Its last reply is its report. Full guide: `docs/tasks/TASKS.md`.
 
+### Background tasks from Telegram
+In your private chat with the bot — the chat that's just you and Atlas — you can also keep an eye on tasks. In a
+group chat these commands only ask you to use your private chat instead.
+
+- `/tasks` lists your tasks: each one's short id, title and how it's getting on, with its last step while it's
+  running. A task Atlas suggested in a conversation is listed too, and says to start it from the cockpit.
+- `/task <goal>` suggests a task from your goal. The reply shows its title, its limits and its folder, with
+  **Start** and **Discard** buttons. Nothing runs until you press **Start**, and starting works the same way as
+  on **Background tasks**: it won't start while Atlas is suspended, and only a task you suggested here can be
+  started here.
+- `/stop <id>` stops a task, using its full id or just the first few characters of it, as long as they match
+  only one task. A task waiting in line stops straight away; one that's working stops a moment later.
+
+Tasks run while the cockpit is open, so a task you start from Telegram waits in line and runs when the cockpit
+is open. When a task finishes, stops or fails, you get a short message with its title and how it ended — open
+the cockpit to read the report.
+
 ### Suspending Atlas
 One switch stops everything Atlas is doing: **Suspend Atlas** at the bottom of the cockpit's menu,
 `atlas suspend --reason "…"` in a terminal, or `/suspend <reason>` on Telegram. Running commands end at once, waiting
@@ -315,7 +332,9 @@ Provider keys (`OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API
 - **Web cockpit** — `atlas web` → `http://127.0.0.1:8765`. Approval cards, live log, new session.
   A non-loopback bind requires `ATLAS_WEB_TOKEN`.
 - **Telegram** — off by default. Needs `telegram.enabled = true`, a bot token, and numeric
-  `allow_users`. Do not share a token with another poller (e.g. OpenClaw).
+  `allow_users`. Do not share a token with another poller (e.g. OpenClaw). In your private chat you can
+  also list, suggest and stop background tasks (`/tasks`, `/task`, `/stop`); see **Background tasks from
+  Telegram** above.
 - **Voice** — press Enter, speak, pause: it stops on silence, transcribes with Whisper, acts, and
   speaks the reply. Optional `wake_word` drops transcripts that don't contain it.
 - **Scheduler** — cron jobs + heartbeat from config; output is logged and (if Telegram is enabled)
