@@ -203,3 +203,50 @@ def test_phone_notifications_switch_turns_off(tmp_path):
     notify = make_notify_fn(s, store=store, poster=poster, now_fn=lambda: 2000.0)
     notify("Atlas", "anything")
     assert poster.calls == []
+
+
+# found on a real iPad: Apple refuses ("BadJwtToken") a subject whose email has no real-looking domain
+def test_signature_subject_is_an_address_push_services_accept_and_names_no_person(tmp_path):
+    import base64
+    import json
+
+    from atlas.phone.push import send_pushes
+
+    s, store, _sid = phone_with_sub(tmp_path)
+    poster = Poster()
+    assert send_pushes(s, store=store, poster=poster, now=2000.0) == 1
+    auth = poster.calls[0][1]["Authorization"]
+    token = auth.split("t=", 1)[1].split(",", 1)[0]
+    body = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    subject = claims["sub"]
+    assert subject.startswith("mailto:")
+    domain = subject.rsplit("@", 1)[1]
+    assert "." in domain and domain != "localhost"
+    # a domain reserved for examples: it names no person and says nothing about this computer
+    assert domain == "example.com"
+
+
+# found on a real iPad: a refused push left no trace anywhere
+def test_a_refused_push_is_logged_in_plain_words_without_the_address(tmp_path, caplog):
+    import logging
+
+    from atlas.phone.push import send_pushes
+
+    s, store, _sid = phone_with_sub(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="atlas.phone"):
+        assert send_pushes(s, store=store, poster=Poster(status=403), now=2000.0) == 0
+    text = caplog.text
+    assert "Apple's push service refused a notification (answer 403)" in text
+    assert "abc123" not in text and "web.push.apple.com/" not in text
+
+
+def test_an_unreachable_push_service_is_logged(tmp_path, caplog):
+    import logging
+
+    from atlas.phone.push import send_pushes
+
+    s, store, _sid = phone_with_sub(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="atlas.phone"):
+        send_pushes(s, store=store, poster=Poster(status=0), now=2000.0)
+    assert "couldn't reach Apple's push service" in caplog.text

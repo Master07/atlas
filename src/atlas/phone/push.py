@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import time
 from typing import Callable
 from urllib.parse import urlsplit
 
 VAPID_PRIVATE_NAME = "ATLAS_PHONE_VAPID_PRIVATE"
-VAPID_SUBJECT = "mailto:atlas@localhost"  # names no person
+# Push services refuse a subject without a real-looking domain (Apple answers
+# "BadJwtToken" to atlas@localhost). example.com is reserved for examples, so
+# it names no person and says nothing about this computer.
+VAPID_SUBJECT = "mailto:atlas@example.com"
 QUIET_SECONDS = 60
 
 # Security guard (rule 11): the fixed push-service hosts. A
@@ -33,6 +37,13 @@ PUSH_HOSTS = frozenset({
 })
 
 Poster = Callable[[str, dict, bytes], int]
+
+_log = logging.getLogger("atlas.phone")
+_SERVICE_NAMES = {
+    "web.push.apple.com": "Apple's push service",
+    "fcm.googleapis.com": "Google's push service",
+    "updates.push.services.mozilla.com": "Mozilla's push service",
+}
 
 
 class PushError(ValueError):
@@ -222,6 +233,14 @@ def send_pushes(settings, *, store=None, poster: Poster | None = None,
         if 200 <= status < 300:
             store.mark_pushed(phone, now)
             sent += 1
+            continue
+        # One plain line so a refused push isn't invisible. Never the
+        # address: it is what lets anyone notify that phone.
+        service = _SERVICE_NAMES.get(urlsplit(endpoint).hostname or "", "The push service")
+        if status == 0:
+            _log.warning("Atlas couldn't reach %s to notify a phone.", service)
+        else:
+            _log.warning("%s refused a notification (answer %s).", service, status)
     return sent
 
 
