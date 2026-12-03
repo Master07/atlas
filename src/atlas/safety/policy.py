@@ -195,6 +195,15 @@ def _protected_paths(settings: Settings) -> list[Path]:
     ]
 
 
+def protected_paths(settings: Settings) -> list[Path]:
+    """Workspace control files that tools may read but never write.
+
+    The public name for :func:`_protected_paths`, for screens and descriptions
+    that list the files without reaching into a private name.
+    """
+    return _protected_paths(settings)
+
+
 def _folder_mode(path: Path, folders: dict) -> str | None:
     """Longest matching folder wins."""
     best: str | None = None

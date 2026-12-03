@@ -78,7 +78,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
 | `/api/jobs` | GET | Auth | no | `{jobs}` |
-| `/api/policy` | GET | Auth | no | effective policy and config edit path |
+| `/api/policy` | GET | Auth | no | effective policy, `workspace`, `sandbox` and plain `groups` over the exact lists, plus the config edit path |
 | `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |
 | `/api/browser/state` | GET | Auth | no | `{open,taken_over,url,closed_by_you}`; never starts the browser |
 | `/api/browser/takeover` | POST | Auth | yes | you have the browser: nothing is blocked, Atlas's browser tools wait |
@@ -158,7 +158,7 @@ wait (24 hours by default).
 
 | Route | What it does |
 |---|---|
-| `GET /api/lifecycle` | `{suspended, since, reason, by, trigger, history, budget:{budget_usd, spend_usd, complete, warn, reached}}` |
+| `GET /api/lifecycle` | `{suspended, since, reason, by, trigger, history, budget:{budget_usd, spend_usd, complete, warn_at, warn_usd, warn, reached}}` |
 | `POST /api/lifecycle/suspend` | `{reason}`: suspend Atlas; everything running stops |
 | `POST /api/lifecycle/resume` | `{reason}`: resume; 400 without a reason |
 

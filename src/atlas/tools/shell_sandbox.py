@@ -151,20 +151,82 @@ def _linux_args(bwrap: str, hidden: list[str], read_only: list[str]) -> list[str
     return args
 
 
-def sandboxed(argv: list[str], settings) -> tuple[list[str], str]:
+def _capability(platform_name: str, has_sandbox_exec: bool, has_bwrap: bool) -> str | None:
+    """What can wrap commands on this computer: "macOS sandbox", "Linux bubblewrap" or None.
+
+    The one decision both :func:`status` and :func:`sandboxed` use, so the Settings
+    line can never claim more than the wrapper does.
+    """
+    if platform_name == "darwin" and has_sandbox_exec:
+        return "macOS sandbox"
+    if platform_name.startswith("linux") and has_bwrap:
+        return "Linux bubblewrap"
+    return None
+
+
+def _detect(platform_name: str | None, has_sandbox_exec: bool | None,
+            has_bwrap: bool | None) -> tuple[str, bool, bool]:
+    name = platform_name if platform_name is not None else sys.platform
+    if has_sandbox_exec is None:
+        has_sandbox_exec = Path("/usr/bin/sandbox-exec").exists()
+    if has_bwrap is None:
+        has_bwrap = any(os.path.exists(b) for b in _BWRAP)
+    return name, has_sandbox_exec, has_bwrap
+
+
+class SandboxStatus(dict):
+    """The sandbox as Settings shows it: a mapping that also allows attribute access."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | None = None,
+           has_bwrap: bool | None = None) -> SandboxStatus:
+    """How programs run on this computer, in one plain sentence.
+
+    Returns the mode, whether commands are wrapped, by what, and the sentence.
+    Never claims a sandbox that this computer does not have: whenever commands
+    are not wrapped the sentence says programs run without a sandbox. A sandbox
+    that fails to start is only known when a program runs, so this never
+    promises that a wrapped command will start.
+    """
+    name, has_exec, has_wrap = _detect(platform_name, has_sandbox_exec, has_bwrap)
+    mode = settings.policy.shell_sandbox
+    kind = None if mode == "off" else _capability(name, has_exec, has_wrap)
+    wrapped = kind is not None
+    label = {"standard": "Standard", "strict": "Strict", "off": "Off"}.get(mode, mode)
+    if wrapped:
+        sentence = (f"Programs run in a sandbox ({label}): they can't read Atlas's own settings "
+                    "or change its protected files")
+    elif mode == "off":
+        sentence = "Off is set, so programs run without a sandbox"
+    else:
+        sentence = (f"{label} is set, but this computer has no sandbox Atlas can use, "
+                    "so programs run without a sandbox")
+    return SandboxStatus(mode=mode, wrapped=wrapped, kind=kind, sentence=sentence)
+
+
+def sandboxed(argv: list[str], settings, platform_name: str | None = None,
+              has_sandbox_exec: bool | None = None, has_bwrap: bool | None = None) -> tuple[list[str], str]:
     """The command wrapped in the sandbox for this mode, and a few words for the audit log."""
     mode = settings.policy.shell_sandbox
     if mode == "off":
         return argv, "off"
+    name, has_exec, has_wrap = _detect(platform_name, has_sandbox_exec, has_bwrap)
+    kind = _capability(name, has_exec, has_wrap)
+    if kind is None:
+        if name.startswith("linux"):
+            return argv, "unavailable: bubblewrap isn't installed"
+        return argv, "unavailable: no sandbox for this system"
     hidden, read_only = blocked_places(settings)
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+    if kind == "macOS sandbox":
         return ["/usr/bin/sandbox-exec", "-p", _macos_profile(hidden, read_only), *argv], f"{mode}: macOS sandbox"
-    if sys.platform.startswith("linux"):
-        bwrap = next((b for b in _BWRAP if os.path.exists(b)), None)
-        if bwrap:
-            return [*_linux_args(bwrap, hidden, read_only), "--", *argv], f"{mode}: Linux bubblewrap"
-        return argv, "unavailable: bubblewrap isn't installed"
-    return argv, "unavailable: no sandbox for this system"
+    bwrap = next((b for b in _BWRAP if os.path.exists(b)), None) or _BWRAP[0]
+    return [*_linux_args(bwrap, hidden, read_only), "--", *argv], f"{mode}: Linux bubblewrap"
 
 
 def refuses_without_sandbox(settings, label: str) -> bool:

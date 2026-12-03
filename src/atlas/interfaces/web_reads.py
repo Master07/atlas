@@ -145,19 +145,21 @@ def install_read_routes(app, settings):
 
     @app.get('/api/policy')
     def policy():
-        from ..safety.policy import _protected_paths
-        from ..secrets import source_of, _known_secret_names
+        from ..policy_view import describe_policy
+        from ..safety.policy import protected_paths
+        from ..secrets import known_secret_names, source_of
         p = settings.policy
         return dict(mode=p.mode, shell_allowlist=p.shell_allowlist,
                     allowed_roots=[str(p) for p in settings.allowed_roots()],
                     deny_paths=[str(p) for p in settings.deny_roots()],
-                    protected_paths=[str(p) for p in _protected_paths(settings)],
+                    protected_paths=[str(p) for p in protected_paths(settings)],
                     browser_allowlist=p.browser_allowlist, app_allowlist=p.app_allowlist,
                     allow_browser=p.allow_browser, security_enabled=p.security_enabled,
                     surfaces=settings.surfaces.model_dump(), provider=settings.provider,
                     model=settings.model, platform=effective_platform(), version=__version__,
                     config_file=str(find_config_file() or default_config_dir()/'config.toml'),
-                    secrets={name: source_of(name) or 'unset' for name in _known_secret_names(settings)})
+                    secrets={name: source_of(name) or 'unset' for name in known_secret_names(settings)},
+                    **describe_policy(settings))
 
     @app.get('/api/fieldtest/summary')
     def fieldtest_summary(dir: str | None = None):
