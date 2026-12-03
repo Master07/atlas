@@ -103,6 +103,35 @@ def test_phone_store_file_is_owner_only_on_posix(tmp_path):
     assert stat.S_IMODE((tmp_path / "phone.db").stat().st_mode) == 0o600
 
 
+# finding 3: expired phones are pruned with the injected clock, so
+# they never block the cap, their name, or the phones list
+def test_expired_phones_do_not_block_the_cap_or_their_name(tmp_path):
+    s = store(tmp_path)
+    for i in range(5):
+        s.create_session(f"Phone {i}", now=1000.0)
+    later = 1000.0 + 31 * 24 * 3600
+    # the name is free again and a slot is free, in the same write
+    sid = s.create_session("Phone 0", now=later)
+    assert s.validate_session(sid, now=later) is not None
+    assert [p["name"] for p in s.list_phones(now=later)] == ["Phone 0"]
+
+
+def test_list_phones_prunes_expired_sessions_subscriptions_and_push_state(tmp_path):
+    import sqlite3
+
+    s = store(tmp_path)
+    sid = s.create_session("Old phone", now=1000.0)
+    s.add_subscription(sid, "https://web.push.apple.com/x", "p", "a", now=1000.0)
+    digest = s.subscriptions()[0]["session_hash"]
+    s.mark_pushed(digest, 1000.0)
+    later = 1000.0 + 31 * 24 * 3600
+    assert s.list_phones(now=later) == []
+    assert s.subscriptions() == []
+    conn = sqlite3.connect(tmp_path / "phone.db")
+    assert conn.execute("SELECT * FROM phone_sessions").fetchall() == []
+    assert conn.execute("SELECT * FROM push_state").fetchall() == []
+
+
 def test_list_has_no_secret(tmp_path):
     s = store(tmp_path)
     sid = s.create_session("Listed phone", now=1000.0)

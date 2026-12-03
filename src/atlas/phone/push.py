@@ -175,9 +175,11 @@ def send_pushes(settings, *, store=None, poster: Poster | None = None,
 
     It does: at most one push per phone per minute, only while phone
     notifications are on, and drops a subscription the push service
-    says is gone (404/410). It refuses: to send anything at all when
-    `notifications.phone` is off. It must never: put Atlas text in the
-    body or headers — the body is empty, always.
+    says is gone (404/410). Expired phones are pruned, with their
+    subscriptions and push records, before anything is sent. It
+    refuses: to send anything at all when `notifications.phone` is
+    off. It must never: put Atlas text in the body or headers — the
+    body is empty, always.
     """
     if not settings.notifications.phone:
         return 0
@@ -185,6 +187,9 @@ def send_pushes(settings, *, store=None, poster: Poster | None = None,
         from .devices import PhoneStore, phone_db_path
 
         store = PhoneStore(phone_db_path(settings))
+    # Only live phones are ever pushed to: expired sessions and
+    # everything that belongs to them go first, on the caller's clock.
+    store.prune_expired(now)
     subscriptions = store.subscriptions()
     if not subscriptions:
         return 0

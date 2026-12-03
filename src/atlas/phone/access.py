@@ -316,7 +316,7 @@ def phone_status(settings, *, runner=None) -> str:
     try:
         from .devices import PhoneStore, format_when, phone_db_path
 
-        phones = PhoneStore(phone_db_path(settings)).list_phones()
+        phones = PhoneStore(phone_db_path(settings)).list_phones(now=time.time())
         if not phones:
             lines.append("No phones yet. Add one in Settings → Phone access, or with `atlas phone add`.")
         for phone in phones:

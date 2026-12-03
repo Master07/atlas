@@ -510,10 +510,13 @@ def build_app(
 
     @app.get("/api/phone/status")
     def phone_status_route(request: Request):
+        import time as _time
+
         from ..phone.access import is_phone_on, phone_address
         from ..phone.devices import PhoneStore, phone_db_path
 
-        phones = PhoneStore(phone_db_path(settings)).list_phones() if is_phone_on(settings) else []
+        phones = PhoneStore(phone_db_path(settings)).list_phones(
+            now=_time.time()) if is_phone_on(settings) else []
         return {"on": is_phone_on(settings), "address": phone_address(settings),
                 "caller": request.scope.get("atlas_caller", "computer"),
                 "phones": [{"name": p["name"], "added": p["created_at"],

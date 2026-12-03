@@ -200,8 +200,23 @@ class PhoneStore:
             return {"name": name, "created_at": created, "last_used": now,
                     "expires_at": expires, "id_hash": digest}
 
-    def list_phones(self) -> list[dict]:
-        """Every signed-in phone: name, added, last used. No session id."""
+    def prune_expired(self, now: float) -> None:
+        """Drop every expired session, with its subscriptions and push records.
+
+        Uses the caller's clock, so a phone that quietly ran out never
+        keeps a slot, a subscription or a push record behind.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _prune_expired_on(conn, now)
+
+    def list_phones(self, now: float | None = None) -> list[dict]:
+        """Every signed-in phone: name, added, last used. No session id.
+
+        With a clock, expired phones are pruned first and never listed.
+        """
+        if now is not None:
+            self.prune_expired(now)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT name, created_at, last_used, expires_at FROM phone_sessions "

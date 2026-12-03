@@ -180,6 +180,20 @@ def test_gone_subscription_removed_on_410(tmp_path):
     assert store.subscriptions() == []
 
 
+# finding 3: pushes go only to live phones; expired ones are pruned
+# (with the injected clock) before anything is sent
+def test_expired_phone_gets_no_push_and_is_pruned(tmp_path):
+    from atlas.phone.push import send_pushes
+
+    s, store, _sid = phone_with_sub(tmp_path)
+    poster = Poster()
+    later = 1000.0 + 30 * 24 * 3600 + 1
+    assert send_pushes(s, store=store, poster=poster, now=later) == 0
+    assert poster.calls == []
+    assert store.subscriptions() == []
+    assert store.list_phones(now=later) == []
+
+
 def test_phone_notifications_switch_turns_off(tmp_path):
     from atlas.phone.push import make_notify_fn
 
