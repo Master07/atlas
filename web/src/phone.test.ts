@@ -2,6 +2,7 @@
    the address only. */
 import { describe, expect, test } from 'vitest';
 import { qrMatrix, qrPath } from './qr';
+import { atPrivateName } from './Phone';
 
 describe('QR encoder (the address only, never the code)', () => {
   test('a short address makes a version-sized square with finder patterns', () => {
@@ -236,6 +237,15 @@ function decodeQr(matrix: boolean[][]): string {
   for (let i = 0; i < length; i++) bytes[i] = read(12 + i * 8, 8);
   return new TextDecoder().decode(bytes);
 }
+
+describe('the private name (finding 7)', () => {
+  test('only a non-loopback name is the private door', () => {
+    expect(atPrivateName('my-mac.tailscale123.ts.net')).toBe(true);
+    expect(atPrivateName('127.0.0.1')).toBe(false);
+    expect(atPrivateName('localhost')).toBe(false);
+    expect(atPrivateName('::1')).toBe(false);
+  });
+});
 
 describe('QR independent decoder (finding 4)', () => {
   test('a typical private address decodes back exactly, syndromes zero', () => {

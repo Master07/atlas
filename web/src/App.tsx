@@ -10,7 +10,7 @@ import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
 import { Home } from './Home';
-import { PairPage } from './Phone';
+import { PairPage, atPrivateName } from './Phone';
 import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
@@ -142,6 +142,10 @@ export function App({ loginError = false }: { loginError?: boolean }) {
     };
   }, []);
   if (location.hash.startsWith('#pair')) return <PairPage />;
+  // At the private name there is no token login (the private door
+  // refuses it), so a phone whose session has ended gets the pairing
+  // page again, never the computer's token box.
+  if (!auth && atPrivateName(location.hostname)) return <PairPage signedOut />;
   return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login
     initialError={fragmentError ? loginFailure : ''}
     onLogin={() => setAuth(true)}

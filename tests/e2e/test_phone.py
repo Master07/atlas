@@ -87,6 +87,22 @@ def test_tool_propose_says_review_on_computer(phone_page, cockpit):
     expect(phone_page.locator(".review-on-computer")).to_contain_text("Review on your computer")
 
 
+def test_signed_out_phone_sees_the_pairing_page(phone_page, cockpit):
+    # The phone's session ends (signed out from the computer): at the
+    # private name it must get the pairing page again, never the
+    # computer's token box, which the private door refuses anyway.
+    from pathlib import Path
+
+    from atlas.phone.devices import PhoneStore
+
+    PhoneStore(Path(cockpit.state_dir) / "phone.db").revoke_by_name("Browser phone")
+    phone_page.goto(cockpit.base + "/#chat")
+    expect(phone_page.get_by_text(
+        "This phone is signed out. Add it again from your computer.")).to_be_visible()
+    expect(phone_page.get_by_label("Login token")).to_have_count(0)
+    expect(phone_page.get_by_label("Pairing code")).to_be_visible()
+
+
 def test_worker_caches_only_the_shell(phone_page, cockpit):
     phone_page.goto(cockpit.base + "/#chat")
     phone_page.wait_for_function(

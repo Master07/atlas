@@ -69,7 +69,12 @@ export function PhoneAccess() {
   </article>;
 }
 
-export function PairPage() {
+/** True when the cockpit was opened at the private name, not on the computer. */
+export function atPrivateName(hostname: string): boolean {
+  return !['127.0.0.1', 'localhost', '::1', '[::1]', ''].includes(hostname.toLowerCase());
+}
+
+export function PairPage({ signedOut = false }: { signedOut?: boolean }) {
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [done, setDone] = useState(false);
@@ -91,6 +96,7 @@ export function PairPage() {
   </main>;
   return <main class="pair-page stack">
     <h1>Add this phone</h1>
+    {signedOut && <p>This phone is signed out. Add it again from your computer.</p>}
     <p>Give this phone a name, and enter the one-time code shown on the computer. It works once, for five minutes.</p>
     {error && <p role="alert" class="errorline">{error}</p>}
     <label>Phone name <input value={name} onInput={e => setName((e.target as HTMLInputElement).value)}
