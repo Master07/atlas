@@ -710,3 +710,33 @@ def test_off_off_is_harmless(tmp_path):
     turn_on(s, runner=runner)
     code = create_code(s, now=3000.0)
     assert redeem_code(s, code, "Back phone", now=3001.0)
+
+
+def test_repeat_on_for_a_different_port_changes_nothing(tmp_path, monkeypatch):
+    # Both reviewers' last finding: a repeat `on` after the cockpit's port
+    # changed re-pointed the serving entry, then (when opening the door
+    # failed) restored the old record, so `off` left the new entry behind.
+    # A repeat `on` for a different port now refuses before touching
+    # anything: off first, then on.
+    import sqlite3
+
+    from atlas.phone.access import PhoneError, turn_on
+    from atlas.phone.devices import PhoneStore
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    manifest = tmp_path / "state" / "phone-manifest.json"
+    before = manifest.read_text(encoding="utf-8")
+
+    def locked_open(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(PhoneStore, "open_door", locked_open)
+    s.web.port = s.web.port + 1
+    calls.clear()
+    with pytest.raises(PhoneError) as raised:
+        turn_on(s, runner=runner)
+    assert "atlas phone off" in str(raised.value)
+    assert not any(c and c[0] == "serve" and "status" not in c for c in calls), calls
+    assert manifest.read_text(encoding="utf-8") == before

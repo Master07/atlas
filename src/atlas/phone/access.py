@@ -170,8 +170,9 @@ def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
     manifest and the serve entry are in place. It refuses: when
     `web.host` isn't on this computer (naming the setting), and when
     the network is missing, not signed in, unreadable or sharing to
-    the internet — writing nothing and asking for no serve entry
-    then. If opening the door fails after the serving entry was
+    the internet, and when access is already on for a different
+    cockpit port or private name (off first) — writing nothing and
+    asking for no serve entry then. If opening the door fails after the serving entry was
     added, a record that was already there is restored untouched;
     on a first `on` the entry is rolled back, or the new record is
     kept as the ownership record so `off` can remove the entry.
@@ -194,6 +195,15 @@ def _turn_on_locked(settings, *, runner=None, now_fn=None) -> list[str]:
     if reason is not None:
         raise PhoneError(f"Phone access isn't on: {reason}")
     assert status.dns_name is not None
+    prior = _read_manifest(settings)
+    if prior is not None and (prior.get("cockpit_port") != settings.web.port
+                              or prior.get("private_name") != status.dns_name):
+        # A repeat `on` for a different port or private name would point
+        # the serving entry somewhere the record doesn't name, so a later
+        # `off` couldn't remove it. Change nothing; off first, then on.
+        raise PhoneError(
+            "Phone access is already on for a different cockpit port or private "
+            "name. Run `atlas phone off` first, then `atlas phone on`.")
     if not tailnet.add_serve_entry(runner=runner, cockpit_port=settings.web.port):
         raise PhoneError(
             "Phone access isn't on: the private network couldn't start serving "
@@ -206,7 +216,6 @@ def _turn_on_locked(settings, *, runner=None, now_fn=None) -> list[str]:
         "serve": {"https_port": 443, "target": f"http://127.0.0.1:{settings.web.port}"},
         "created_at": (now_fn or time.time)(),
     }
-    prior = _read_manifest(settings)
     _write_manifest(settings, record)
     # Open the shared door last: pairing may proceed only once the
     # manifest and the serve entry are both in place.

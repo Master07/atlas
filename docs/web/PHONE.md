@@ -101,6 +101,11 @@ twice is fine. Phone access also turns itself off if the private
 network starts sharing this computer to the internet (Atlas
 checks at every start, and never shares anything itself).
 
+If you change the cockpit's port (or the computer's private name
+changes) while phone access is on, `atlas phone on` refuses and
+asks you to run `atlas phone off` first, then `atlas phone on`, so
+the record always names the entry Atlas set up.
+
 If a step fails, `off` stops and says what was and wasn't done,
 and never reports a step that didn't happen. If Atlas can't sign
 the phones out (the phone store is busy, say), it leaves the
