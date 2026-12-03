@@ -141,8 +141,13 @@ def drop_blocked_additions(settings: Settings, current: str, proposal: str) -> s
 
 
 def _key(line: str) -> str:
+    """The line used for matching: bullets and surrounding spaces removed, case folded.
+
+    A blank line and a bullet with no words are empty. Must finish on those,
+    and must never treat a shorter line as the same as a longer one.
+    """
     text = line.strip()
-    while text[:1] in "-*•":
+    while text and text[0] in "-*•":
         text = text[1:].lstrip()
     return text.casefold()
 

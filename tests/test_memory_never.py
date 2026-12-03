@@ -296,6 +296,48 @@ def test_never_on_a_missing_approval_writes_nothing(tmp_path, monkeypatch):
     assert not list_path(settings).exists()
 
 
+def _finishes(fn, seconds=2):
+    """Run ``fn`` on this thread, and fail if it is still going after ``seconds``.
+
+    A signal interrupts a loop that would otherwise hang the run.
+    """
+    import signal
+
+    def _raise(signum, frame):
+        raise TimeoutError("did not finish")
+
+    previous = signal.signal(signal.SIGALRM, _raise)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        fn()
+    except TimeoutError:
+        raise AssertionError(f"did not finish within {seconds} seconds") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_blank_line_and_a_bullet_only_line_finish(tmp_path):
+    """A blank line in memory or a proposal, and a bullet with no words, must finish."""
+    from atlas.memory_never import NeverError, add, drop_blocked_additions
+
+    settings = _settings(tmp_path)
+    add(settings, "likes tea")
+    current = HEADER + "\n\n- likes tea\n"
+    proposal = HEADER + "\n\n- likes tea\n- a new fact\n"
+
+    def run():
+        drop_blocked_additions(settings, current, proposal)
+        kept = drop_blocked_additions(settings, HEADER + "\n- likes tea\n", proposal)
+        assert "a new fact" in kept
+        try:
+            add(settings, "-")
+        except NeverError:
+            pass
+
+    _finishes(run)
+
+
 def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
     from atlas.job_approvals import get
     from atlas.memory_never import entries
