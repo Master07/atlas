@@ -111,7 +111,7 @@ def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
     from fastapi import FastAPI, HTTPException, Query
-    from fastapi.responses import FileResponse, PlainTextResponse
+    from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
     settings = settings.for_surface("web")
     broker = broker if broker is not None else ApprovalBroker(
@@ -569,11 +569,19 @@ def build_app(
         return {"ok": True}
 
     @app.get("/")
-    def index():
+    def index(request: Request):
         path = WEB_UI / "index.html"
         if not path.is_file():
             return PlainTextResponse("Cockpit build missing. Run cd web && npm run build.", status_code=503,
                                      headers={"Cache-Control": "no-store"})
+        if request.scope.get("atlas_private"):
+            # The page tells the app which door it came through, so a phone
+            # whose session has ended gets the pairing page, never the token
+            # box (token login is refused at the private door). Decided by
+            # the server's door, not guessed from the address in the browser.
+            html = path.read_text(encoding="utf-8").replace(
+                "<head>", '<head>\n    <meta name="atlas-door" content="phone" />', 1)
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         return FileResponse(path, media_type="text/html", headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/{file:path}")

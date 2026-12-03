@@ -2,7 +2,7 @@
    the address only. */
 import { describe, expect, test } from 'vitest';
 import { qrMatrix, qrPath } from './qr';
-import { atPrivateName } from './Phone';
+import { atPhoneDoor } from './Phone';
 
 describe('QR encoder (the address only, never the code)', () => {
   test('a short address makes a version-sized square with finder patterns', () => {
@@ -238,12 +238,17 @@ function decodeQr(matrix: boolean[][]): string {
   return new TextDecoder().decode(bytes);
 }
 
-describe('the private name (finding 7)', () => {
-  test('only a non-loopback name is the private door', () => {
-    expect(atPrivateName('my-mac.tailscale123.ts.net')).toBe(true);
-    expect(atPrivateName('127.0.0.1')).toBe(false);
-    expect(atPrivateName('localhost')).toBe(false);
-    expect(atPrivateName('::1')).toBe(false);
+describe('the phone door (finding 7)', () => {
+  test('only a page the server marked as served through the phone door counts', () => {
+    const doc = document.implementation.createHTMLDocument('t');
+    expect(atPhoneDoor(doc)).toBe(false);
+    const meta = doc.createElement('meta');
+    meta.name = 'atlas-door';
+    meta.content = 'computer';
+    doc.head.appendChild(meta);
+    expect(atPhoneDoor(doc)).toBe(false);
+    meta.content = 'phone';
+    expect(atPhoneDoor(doc)).toBe(true);
   });
 });
 

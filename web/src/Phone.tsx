@@ -69,9 +69,11 @@ export function PhoneAccess() {
   </article>;
 }
 
-/** True when the cockpit was opened at the private name, not on the computer. */
-export function atPrivateName(hostname: string): boolean {
-  return !['127.0.0.1', 'localhost', '::1', '[::1]', ''].includes(hostname.toLowerCase());
+/** True when the server served this page through the phone door (the
+ * private name). The server decides, by the door the request came through;
+ * the address in the browser is never used to guess it. */
+export function atPhoneDoor(doc: Document = document): boolean {
+  return doc.querySelector('meta[name="atlas-door"]')?.getAttribute('content') === 'phone';
 }
 
 export function PairPage({ signedOut = false }: { signedOut?: boolean }) {

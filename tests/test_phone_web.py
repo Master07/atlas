@@ -330,3 +330,19 @@ def test_pairing_code_response_only_on_loopback(tmp_path, monkeypatch):
     # the code is not in the phone list/status
     status = client.get("/api/phone/status", headers={"Origin": "http://127.0.0.1:8765"})
     assert code not in status.text
+
+
+def test_page_says_which_door_it_was_served_through(tmp_path, monkeypatch):
+    # The lead's finding after the fix round: the app chose the pairing page by
+    # guessing from the browser's address, which also hid the token box from
+    # `atlas web` on a home-network address. The server now marks the page it
+    # serves through the phone door; the computer's page carries no mark.
+    client, s = make_client(tmp_path, monkeypatch)
+    port = s.web.port
+    phone = client.get("/", headers={"Host": NAME})
+    assert phone.status_code == 200
+    assert '<meta name="atlas-door" content="phone" />' in phone.text
+    assert phone.headers["cache-control"] == "no-store"
+    computer = client.get("/", headers={"Host": f"127.0.0.1:{port}"})
+    assert computer.status_code == 200
+    assert "atlas-door" not in computer.text
