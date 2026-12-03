@@ -128,7 +128,8 @@ Last updated 2026-11-29.
 - **Generic approval cards show the raw request** ("Allow screen_capture(path=…)? (requires confirmation)") under
   the plain title. It's the same for every built-in tool without its own card. Closes when: approval questions
   are written in plain English for each tool.
-- **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
+- **This computer only (until you turn phone access on).** The cockpit binds loopback only; with
+  `atlas phone on` it also answers at this computer's private name, to phone sessions only (P5b).
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
@@ -170,6 +171,19 @@ Last updated 2026-11-29.
   they haven't run on a real Linux or Windows login yet. Closes when: the testing pause's real-machine checks.
 - **Atlas on an external drive won't start at login while the drive is disconnected:** install warns about
   this in plain English, because the service entry names the Python on that drive by its full path.
+
+## Atlas on your phone (P5b)
+- **Phone access needs Tailscale on the computer and the phone;** nothing else is supported.
+- **Phone notifications say only "Atlas has something for you";** the details are in the cockpit.
+- **On iPhone, notifications need the cockpit added to the home screen.**
+- **If the computer sleeps or Atlas isn't running in the background, the phone can't reach it.**
+- **Until checked on a real private network, phone access is "built, not yet tried for real":** Tailscale
+  isn't installed on the build machine, so the exact `tailscale serve` arguments, the JSON shapes of
+  `tailscale status --json` and the serve/funnel status, the headers `tailscale serve` passes, home-screen
+  Web Push on iOS, and each push service accepting an empty push with the chosen VAPID subject are
+  assumptions from the documentation, listed in `src/atlas/phone/README.md`. Closes when: the lead runs
+  that list on a machine where the owner has installed Tailscale, or the owner decides to merge with this
+  limit standing.
 
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is

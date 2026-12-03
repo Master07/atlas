@@ -1,0 +1,84 @@
+# atlas.phone — Atlas on your phone
+
+What it's for: reaching your own Atlas cockpit from your phone, over
+your private network (Tailscale), with an installable app and empty
+notifications. No employee ever gets a phone link from this package.
+The owner control process (E3b in the employee plan) is meant to host
+this same package later instead of rebuilding it, which is why it
+imports nothing from `atlas.interfaces`: the cockpit calls into it.
+
+## What each module does (one job each)
+
+| Module | Job | Rules it keeps |
+|---|---|---|
+| `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry | 2, 5 |
+| `access.py` | Phone access on/off, its manifest record, status, the undo | 1, 2, 13, 14 |
+| `devices.py` | Stored phone sessions (hashed, 30 days, at most 5) and their push subscriptions | 8 |
+| `pairing.py` | One-time pairing codes (10 chars, 5 minutes) and the guessing limit (5 tries → 15-minute lock) | 6, 7 |
+| `push.py` | VAPID keys in the keyring, the endpoint allowlist, the empty push, the quiet minute | 11, 12 |
+
+The front door itself (`WebGuard`/`WebAuth`, rules 3, 4, 5, 9) stays in
+`interfaces/web_auth.py` and uses only the functions named in
+`atlas/phone/__init__.py` and each module's docstrings. Every public
+function's docstring says what it does, what it refuses, and what it
+must never do.
+
+## Seams (tests never touch the real thing)
+
+- the `tailscale` runner: `runner(argv) -> (exit code, output)`, one
+  call, with a timeout, in `tailnet.default_runner`;
+- the push poster: `poster(url, headers, body) -> status code` in
+  `push.default_poster` (httpx);
+- the keyring: `atlas.secrets` (a null-but-recording fake in tests);
+- the clock: a `now`/`now_fn` argument everywhere time matters;
+- the random source: the pairing code's `choice_fn`.
+
+## How to run its tests
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+  PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+  .venv/bin/python -m pytest -q -p no:cacheprovider \
+  tests/test_phone_tailnet.py tests/test_phone_access.py \
+  tests/test_phone_devices.py tests/test_phone_pairing.py \
+  tests/test_phone_web.py tests/test_phone_app.py tests/test_phone_push.py \
+  tests/test_phone_e2e_path.py
+```
+
+## Tailscale assumptions (not probed — Tailscale isn't installed here)
+
+Coded against the documentation, to be checked on a real setup before
+this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
+
+1. `tailscale status --json` reports `BackendState` (`"Running"` when
+   signed in) and `Self.DNSName` like `machine.tailnet.ts.net.`
+2. `tailscale serve status --json` reports the serve entries, with any
+   internet sharing (funnel) marked by an `AllowFunnel` entry naming
+   the port. Atlas also scans the document for funnel markers naming
+   port 443 or the cockpit's port; anything unparseable is "not safe".
+3. `tailscale serve --bg --https=443 http://127.0.0.1:<port>` serves
+   HTTPS on 443 at the private name to the loopback cockpit, and
+   `tailscale serve --https=443 off` removes exactly that entry.
+4. Requests passed through arrive at the cockpit from loopback with
+   the private name as Host (with or without `:443`); the phone's
+   browser sends `Origin: https://<private name>` for writes.
+5. Only devices signed in to the same tailnet can resolve or reach
+   the private name. Atlas never runs a funnel command.
+
+## Known limits
+
+- Phone notifications say only "Atlas has something for you"; the
+  details are in the cockpit. On iPhone they need the cockpit added
+  to the home screen.
+- If the computer sleeps or Atlas isn't running in the background,
+  the phone can't reach it.
+- Until the list above is checked on a real private network, phone
+  access is "built, not yet tried for real".
+
+## Where it's used
+
+`atlas phone on|off|status|add|remove` (`cli.py`), the cockpit's
+second door and `/api/phone/*` routes (`interfaces/web_auth.py`,
+`interfaces/web.py`), Settings → Phone access and the pairing page
+(`web/src/Phone.tsx`), and the background service's notification
+fan-out (`service/run.py`, `notifier.py`).
