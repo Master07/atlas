@@ -205,19 +205,26 @@ def test_nothing_heard_is_a_plain_sentence(tmp_path, transcript):
 
 
 def test_an_empty_body_is_nothing_recorded(tmp_path):
-    heard = transcribe.transcribe(b"", "webm", Runs(), model="base", limit=60, root=tmp_path,
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    heard = transcribe.transcribe(b"", "webm", Runs(), model="base", limit=60, root=inbox_dir,
                                   transcribe_file=lambda *a, **k: "x")
     assert heard.reason == transcribe.NOTHING_RECORDED
-    assert inbox_of(tmp_path / "inbox") == []
+    assert inbox_of(inbox_dir) == []            # no folder is even made for an empty body
 
 
 def test_an_exception_inside_the_runner_still_deletes_the_folder(tmp_path):
+    # The folder is made inside `root`, so this test must look there: the old version checked a
+    # folder that never existed and could not fail.
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+
     def explode(argv, timeout):
         raise RuntimeError("the program blew up")
     with pytest.raises(RuntimeError):
-        transcribe.transcribe(b"recording", "webm", explode, model="base", limit=60, root=tmp_path,
+        transcribe.transcribe(b"recording", "webm", explode, model="base", limit=60, root=inbox_dir,
                               transcribe_file=lambda *a, **k: "x")
-    assert inbox_of(tmp_path / "inbox") == []
+    assert inbox_of(inbox_dir) == []
 
 
 def test_a_secret_in_stderr_never_reaches_the_sentence(tmp_path):
