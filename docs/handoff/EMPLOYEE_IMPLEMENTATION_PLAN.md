@@ -314,7 +314,9 @@ exists and is reused.
 | E8 Next roles | E6; D for Workday | after the pilot |
 | E9 Review and change | E6 | after the pilot |
 
-The P6 team board and phone control (P5b) build on E2b to E5 and come after the pilot. `P6_PLAN.md` still assumes
+The P6 team board and phone control for employees build on E2b to E5 and come after the pilot. The owner's own
+phone link (P5b) is built earlier, as leftovers phase 5 (the owner, 2026-12-03), in its own package that the owner
+control process takes over in E3b. `P6_PLAN.md` still assumes
 each employee serves its own cockpit; it will be updated so the board goes through the owner's control process.
 
 ## Decisions for the owner

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { Icon } from './Icons';
 import { ApprovalCard } from './Chat';
 import { api } from './api';
+import { PhoneAccess, PhoneNotifications, atPhoneDoor } from './Phone';
 import { capital, englishValue, toolName, words } from './ToolLanguage';
 import type { Approval, BrowserSite, Data, LifecycleState, UsageSummary } from './types';
 import { fillClass } from './Meter';
@@ -986,6 +987,7 @@ export function Settings({
       budget={budget}
       browserCard={<BrowserSites policy={policy} />}
     />
+    {atPhoneDoor() ? <PhoneNotifications /> : <PhoneAccess />}
   </div>;
 }
 

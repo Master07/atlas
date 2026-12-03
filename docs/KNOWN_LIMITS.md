@@ -128,7 +128,8 @@ Last updated 2026-11-29.
 - **Generic approval cards show the raw request** ("Allow screen_capture(path=…)? (requires confirmation)") under
   the plain title. It's the same for every built-in tool without its own card. Closes when: approval questions
   are written in plain English for each tool.
-- **This computer only.** The cockpit accepts loopback connections only, so phone access waits for P5b.
+- **This computer only (until you turn phone access on).** The cockpit binds loopback only; with
+  `atlas phone on` it also answers at this computer's private name, to phone sessions only (P5b).
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
 
@@ -145,8 +146,8 @@ Last updated 2026-11-29.
 - **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
   it at that moment isn't held back.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
-- **No cockpit on your phone yet:** P5b. Background tasks can be listed, suggested and stopped from
-  Telegram (P5c), but a task's requests still need your OK in the cockpit's **Waiting for you**.
+- **A task's requests need your OK in the cockpit's Waiting for you,** on the computer or, with phone access on,
+  on your phone (P5b). Telegram (P5c) can list, suggest and stop tasks but doesn't answer their requests.
 - **Telegram and background tasks (P5c):** a task started from Telegram runs only while the cockpit
   (`atlas web`) is open; until then it waits in the queue. Telegram can start only a task it proposed itself;
   a task Atlas suggested in a chat is started from the cockpit, where its folders are shown. A running task
@@ -170,6 +171,18 @@ Last updated 2026-11-29.
   they haven't run on a real Linux or Windows login yet. Closes when: the testing pause's real-machine checks.
 - **Atlas on an external drive won't start at login while the drive is disconnected:** install warns about
   this in plain English, because the service entry names the Python on that drive by its full path.
+
+## Atlas on your phone (P5b)
+- **Phone access needs Tailscale on the computer and the phone;** nothing else is supported.
+- **Phone notifications say only "Atlas has something for you";** the details are in the cockpit.
+- **On iPhone, notifications need the cockpit added to the home screen.**
+- **If the computer sleeps or Atlas isn't running in the background, the phone can't reach it.**
+- **Tried for real on a Mac and an iPad only (2026-12-04, Tailscale 1.104.7):** turning on, pairing by QR
+  code, the cockpit from the iPad's home screen, an empty push from Apple's service, tapping it to open Waiting
+  for you, and turning off (which removed the serving entry) all worked. Not yet tried for real: an Android
+  phone (Google's and Mozilla's push services), an iPhone, and Atlas refusing to turn on while internet sharing
+  (funnel) is switched on, which is checked only against the documented status shape. Closes when: someone
+  pairs an Android phone and an iPhone, and the refusal is seen with funnel on.
 
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is

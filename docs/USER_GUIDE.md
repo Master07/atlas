@@ -200,6 +200,14 @@ never carry a report or anything secret. Turn them off with `notifications.deskt
 notification settings for the program that displays it, which Atlas can't read; on Windows desktop
 notifications aren't there yet.
 
+### Atlas on your phone
+With Tailscale on the computer and the phone, `atlas phone on` lets the phone reach the cockpit at this
+computer's private name — nothing is open to the internet, and Atlas checks that stays true. Add a phone in
+Settings → **Phone access** with a one-time code, add the cockpit to the home screen, and waiting items send
+a notification that says only "Atlas has something for you". From the phone you can chat, read, approve or
+deny, stop a task and suspend; reviewing tools Atlas wrote, resuming and changing settings stay on the
+computer. Full guide: [docs/web/PHONE.md](web/PHONE.md). Turn it all off with `atlas phone off`.
+
 ### Suspending Atlas
 One switch stops everything Atlas is doing: **Suspend Atlas** at the bottom of the cockpit's menu,
 `atlas suspend --reason "…"` in a terminal, or `/suspend <reason>` on Telegram. Running commands end at once, waiting

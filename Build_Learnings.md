@@ -248,6 +248,16 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** call each reviewer by its full path; check quotas and a one-line headless read before the phase's
   review starts (§1.9, §1.20); keep one more family ready (a coding CLI with other models served in phase 4).
 
+### 1.24 Tests the builder can't run are drafts, and so is anything checked only against itself
+- **What happened:** in phase 5 the builder had no browser, so it wrote the phone-size browser tests against a
+  stand-in it couldn't try: three of four failed in the lead's first gate, all test faults (a browser route can't
+  change the Host header). Its home-made QR encoder passed its own tests twice while producing codes a camera
+  couldn't read: first a reversed error-correction polynomial (caught in its review round), then overwritten
+  finder squares and missing alignment squares (caught by both outside reviewers, who decoded it independently).
+- **Apply:** when a builder can't run a kind of test, the lead runs it before review and fixes the stand-in
+  first. Anything that encodes a format another program reads (QR, signatures, file formats) is checked by an
+  independent decoder in the tests, not only by golden values from the same code.
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
@@ -416,6 +426,34 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** whenever a feature gives the model a new way to see a screen, a page or an app, ask what the person
   might have typed there, and test that it's hidden. Hide by element (that field's own line), not by searching for
   the value, and keep a value search only for long values. Look inside nested structures (frames, shadow roots).
+
+### 2.7 Turning access off is where the holes are: one record decides, and a failed step stops
+- **What happened:** phase 5 (the cockpit on a phone) passed its builder's review round with ten fixes, then took
+  three outside review rounds, and almost every finding after the first was in turning phone access off: sessions
+  ended before the door closed, a pairing code made before "off" still worked after "on", an "add" in flight
+  created a code after "off", a quick "on" between "off"'s steps revived an old code, "off" removed a network entry
+  that wasn't Atlas's (a substring match on the port), and a failed step carried on as if it had worked, so a
+  signed-out phone could come back. Each step was right on its own; the order and the failures between them were
+  not. The same phase's review round also found the brief's own list of "computer only" actions incomplete (a
+  phone could save skills and change memory through approvals).
+- **Apply:** for any switch that grants access, keep one record in one store that decides it, changed in one
+  transaction (close, bump a generation, delete everything it granted), and check that record inside every
+  transaction that grants access. Serialise on and off. For each step of "off", write down what happens if the
+  process dies or the step fails right after it: stop, keep what's needed to finish later, and say so in plain
+  English. Match what you own exactly, never by substring. And never trust a brief's list of what to refuse:
+  ask for every route reachable through the new door, with who may call it.
+
+### 2.8 A real device finds what four review rounds and every test missed
+- **What happened:** phase 5 passed its gate and three outside review rounds, then half an hour on a real iPad and
+  a real private network found three problems no test could: the installed phone app had no button to turn
+  notifications on (iOS asks only after a tap), Apple refused every push because the signature's sender address
+  had no real-looking domain, and a refused push left no trace anywhere, so the cause was invisible. A manual
+  probe also showed that a "last sent" time in the future silenced the phone's pushes until the clock caught up.
+  The Tailscale facts coded from the documentation all held.
+- **Apply:** for anything that talks to an outside service or a real device, plan the real check as part of the
+  phase, not after it, and run it before asking to merge. Read the outside service's refusal reason before
+  guessing. Make every refusal from an outside service leave one plain log line (without secrets), so the next
+  failure explains itself. After a manual probe, check what state it left behind.
 
 ---
 

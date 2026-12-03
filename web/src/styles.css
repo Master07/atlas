@@ -1929,6 +1929,20 @@ pre.code.task-goal {
   }
 }
 
+/* Phone access (P5b) and the phone-width pass at 375px */
+.qr { background: #fff; border-radius: 8px; }
+.pair-code { font-size: 1.6rem; letter-spacing: 0.2em; font-weight: bold; }
+.pair-page { max-width: 26rem; margin: 2rem auto; padding: 1rem; }
+.pair-page input { width: 100%; }
+.phone-list li { display: flex; justify-content: space-between; gap: 1rem; align-items: center; }
+@media (max-width: 480px) {
+  .ask.approval .choices { flex-wrap: wrap; }
+  .ask.approval .choices .btn { flex: 1 1 auto; min-height: 2.75rem; }
+  .card.pad { padding: 0.75rem; }
+  .pair-code { font-size: 1.3rem; }
+  .qr { width: 150px; height: 150px; }
+}
+
 /* Meter fill widths (no inline styles allowed): see Meter.tsx */
 .meter span.w0 { width: 0%; }
 .meter span.w5 { width: 5%; }

@@ -169,6 +169,7 @@ class NotificationsConfig(BaseModel):
     """Desktop notifications from the background service (phase 4c)."""
 
     desktop: bool = True
+    phone: bool = True  # empty phone notifications (P5b); says nothing itself
 
 
 class BrowserConfig(BaseModel):

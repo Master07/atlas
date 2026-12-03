@@ -111,7 +111,7 @@ def build_app(
     settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
 ):
     from fastapi import FastAPI, HTTPException, Query
-    from fastapi.responses import FileResponse, PlainTextResponse
+    from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
     settings = settings.for_surface("web")
     broker = broker if broker is not None else ApprovalBroker(
@@ -448,18 +448,143 @@ def build_app(
 
     @app.post("/api/logout")
     def logout(request: Request):
+        if request.scope.get("atlas_private"):
+            # A phone signing out ends its own phone session, not a
+            # computer session it does not hold.
+            cookie = request.cookies.get("atlas_phone")
+            if cookie:
+                from ..phone.devices import PhoneStore, phone_db_path
+
+                PhoneStore(phone_db_path(settings)).revoke_session(cookie)
+            response = JSONResponse({"ok": True})
+            response.delete_cookie("atlas_phone", path="/")
+            response.delete_cookie("atlas_session", path="/")
+            return response
         with auth.lock:
             auth.sessions.pop(request.cookies.get("atlas_session"), None)
         response = JSONResponse({"ok": True})
         response.delete_cookie("atlas_session", path="/")
         return response
 
+    # --- Phone access (P5b): pairing, the phone list, push -----------------
+    # Thin routes over atlas.phone's stated interface; the door rules
+    # (who may call these, from where) live in WebGuard.
+    @app.post("/api/phone/pairing")
+    def phone_pairing(request: Request):
+        import time as _time
+
+        from ..phone import pairing
+
+        try:
+            code = pairing.create_code(settings, now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        from ..phone.access import phone_address
+
+        return {"code": code, "address": phone_address(settings), "expires_in": 300}
+
+    @app.post("/api/phone/pair")
+    async def phone_pair(request: Request):
+        import time as _time
+
+        if not request.scope.get("atlas_private"):
+            raise HTTPException(403, "Pairing only works at the phone address. "
+                                     "Open it on the phone and try again.")
+        raw = await request.body()
+        if len(raw) > 65536:  # measured, never the promised length
+            raise HTTPException(413, "That request is too big.")
+        try:
+            data = json.loads(raw) if raw else None
+        except Exception:
+            raise HTTPException(400, "That code isn't right. Check it and try again.")
+        if not isinstance(data, dict):
+            raise HTTPException(400, "That code isn't right. Check it and try again.")
+        from ..phone import pairing
+
+        try:
+            session_id = pairing.redeem_code(
+                settings, data.get("code"), data.get("name"), now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        response = JSONResponse({"ok": True})
+        response.set_cookie("atlas_phone", session_id, httponly=True, secure=True,
+                            samesite="strict", path="/", max_age=30 * 24 * 3600)
+        return response
+
+    @app.get("/api/phone/status")
+    def phone_status_route(request: Request):
+        import time as _time
+
+        from ..phone.access import is_phone_on, phone_address
+        from ..phone.devices import PhoneStore, phone_db_path
+
+        phones = PhoneStore(phone_db_path(settings)).list_phones(
+            now=_time.time()) if is_phone_on(settings) else []
+        return {"on": is_phone_on(settings), "address": phone_address(settings),
+                "caller": request.scope.get("atlas_caller", "computer"),
+                "phones": [{"name": p["name"], "added": p["created_at"],
+                            "last_used": p["last_used"]} for p in phones]}
+
+    @app.get("/api/phone/push/key")
+    def phone_push_key():
+        from ..phone.push import public_key_b64
+
+        return {"public_key": public_key_b64(settings)}
+
+    @app.post("/api/phone/push/subscribe")
+    async def phone_push_subscribe(request: Request):
+        import time as _time
+
+        raw = await request.body()
+        if len(raw) > 65536:  # measured, never the promised length
+            raise HTTPException(413, "That request is too big.")
+        try:
+            data = json.loads(raw) if raw else None
+        except Exception:
+            raise HTTPException(400, "That notification sign-up isn't usable.")
+        if not isinstance(data, dict):
+            raise HTTPException(400, "That notification sign-up isn't usable.")
+        keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+        from ..phone.devices import PhoneStore, phone_db_path
+        from ..phone.push import PushError, validate_endpoint
+
+        try:
+            endpoint = validate_endpoint(data.get("endpoint"))
+        except PushError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        cookie = request.cookies.get("atlas_phone")
+        if not cookie:
+            raise HTTPException(401, "Pair this phone first.")
+        try:
+            PhoneStore(phone_db_path(settings)).add_subscription(
+                cookie, endpoint, str(keys.get("p256dh", "")), str(keys.get("auth", "")),
+                now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(401, str(exc)) from exc
+        return {"ok": True}
+
+    @app.delete("/api/phone/phones/{name}")
+    def phone_remove_route(name: str):
+        from ..phone.devices import PhoneStore, phone_db_path
+
+        if not PhoneStore(phone_db_path(settings)).revoke_by_name(name):
+            raise HTTPException(404, "No signed-in phone with that name.")
+        return {"ok": True}
+
     @app.get("/")
-    def index():
+    def index(request: Request):
         path = WEB_UI / "index.html"
         if not path.is_file():
             return PlainTextResponse("Cockpit build missing. Run cd web && npm run build.", status_code=503,
                                      headers={"Cache-Control": "no-store"})
+        if request.scope.get("atlas_private"):
+            # The page tells the app which door it came through, so a phone
+            # whose session has ended gets the pairing page, never the token
+            # box (token login is refused at the private door). Decided by
+            # the server's door, not guessed from the address in the browser.
+            html = path.read_text(encoding="utf-8").replace(
+                "<head>", '<head>\n    <meta name="atlas-door" content="phone" />', 1)
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         return FileResponse(path, media_type="text/html", headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/{file:path}")
@@ -476,6 +601,40 @@ def build_app(
         if not exists:
             raise HTTPException(404, "not found")
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        path = WEB_UI / "manifest.webmanifest"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="application/manifest+json",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/sw.js")
+    def service_worker():
+        path = WEB_UI / "sw.js"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        # The worker's cache name carries this build's mark, so a new
+        # build replaces the old shell instead of serving it for ever.
+        import hashlib
+
+        index = WEB_UI / "index.html"
+        source = index.read_bytes() if index.is_file() else b""
+        assets = WEB_UI / "assets"
+        names = ",".join(sorted(p.name for p in assets.iterdir())) if assets.is_dir() else ""
+        mark = hashlib.sha256(source + names.encode("utf-8")).hexdigest()[:12]
+        body = path.read_text(encoding="utf-8").replace("__ATLAS_BUILD__", mark)
+        return Response(content=body, media_type="text/javascript",
+                        headers={"Cache-Control": "no-store", "Service-Worker-Allowed": "/"})
+
+    @app.get("/icon.svg")
+    def app_icon():
+        path = WEB_UI / "icon.svg"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="image/svg+xml",
                             headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     @app.get("/api/events")
@@ -559,9 +718,30 @@ def build_app(
     def resolve_approval(
         approval_id: str,
         body: ApprovalBody,
+        request: Request,
     ) -> dict:
         if body.decision not in {"allow", "session", "deny"}:
             raise HTTPException(400, "invalid decision")
+        if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
+            # Rule 9 (security guard): a phone may deny any card, but
+            # allowing one that would save a skill or tool, change what
+            # Atlas remembers, let its browser use a new site, or allow
+            # a tool for the whole conversation needs the computer.
+            pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
+            record = None
+            if pending is None or not ((pending or {}).get("tool") or (pending or {}).get("kind")):
+                from .. import job_approvals
+
+                record = job_approvals.get(settings, approval_id)
+            tool = (pending or {}).get("tool") or (record or {}).get("tool")
+            kind = (pending or {}).get("kind") or (record or {}).get("kind")
+            if (body.decision == "session"
+                    or tool in {"tool_propose", "skill_propose", "skill_forget",
+                                "memory_apply", "browser_allow_site"}
+                    or kind in {"tool_propose", "memory_proposal", "browser_site"}):
+                detail = ("Review on your computer" if tool == "tool_propose"
+                          or kind == "tool_propose" else "Do this on your computer")
+                raise HTTPException(403, detail)
         try:
             resolved = broker.resolve(approval_id, body.decision)
         except ValueError as exc:
@@ -586,6 +766,8 @@ def build_app(
 
     @app.post("/api/run")
     def run(body: RunBody) -> dict:
+        if suspension.is_suspended(settings):
+            raise HTTPException(423, suspension.message(settings))
         selected = manager.reserve(default_id)
         try:
             reply = execute(selected, default_id, body.instruction)

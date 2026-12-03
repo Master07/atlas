@@ -253,6 +253,12 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         register_known_secrets(settings)
     except Exception:  # noqa: BLE001 - a locked keyring must not stop Atlas
         pass
+    try:
+        from ..phone.access import disable_if_unsafe
+
+        disable_if_unsafe(settings)
+    except Exception:  # noqa: BLE001 - the check must not stop Atlas starting
+        pass
 
     # A bot that is switched on but not ready is a part that cannot run:
     # say so and stop before anything starts, never run without it quietly.
@@ -284,13 +290,40 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         else:
             threads.append(_run_component("telegram", _telegram_main, settings, stop, failure))
 
-        if settings.notifications.desktop:
+        if settings.notifications.desktop or settings.notifications.phone:
             from ..notifier import DesktopNotifier
             from ..tasks.store import TaskStore
 
-            notifier = DesktopNotifier(settings, TaskStore(settings), notify_fn=notify_fn,
+            # One notify_fn for every surface (the notifier's existing
+            # seam): desktop where it's on, and the empty phone push
+            # where that's on. The phone side ignores the text entirely.
+            desktop_fn = notify_fn
+            if desktop_fn is None and settings.notifications.desktop:
+                from ..platform import notify as desktop_fn  # noqa: F811
+            phone_fn = None
+            if settings.notifications.phone:
+                from ..phone.push import make_notify_fn
+
+                phone_fn = make_notify_fn(settings, now_fn=notifier_now_fn)
+
+            def fan_out(title: str, body: str) -> bool:
+                done = False
+                if settings.notifications.desktop and desktop_fn is not None:
+                    try:
+                        done = bool(desktop_fn(title, body)) or done
+                    except Exception:  # noqa: BLE001 - one surface must not stop the other
+                        pass
+                if phone_fn is not None:
+                    try:
+                        done = bool(phone_fn(title, body)) or done
+                    except Exception:  # noqa: BLE001 - one surface must not stop the other
+                        pass
+                return done
+
+            notifier = DesktopNotifier(settings, TaskStore(settings), notify_fn=fan_out,
                                        now_fn=notifier_now_fn,
-                                       interval=notifier_interval)
+                                       interval=notifier_interval,
+                                       phone_enabled=settings.notifications.phone)
             threads.append(_run_component("notifier",
                                           lambda s, st: notifier.run(st),
                                           settings, stop, failure))

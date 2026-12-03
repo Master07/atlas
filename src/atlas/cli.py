@@ -201,6 +201,8 @@ jobs_app = typer.Typer(help="List scheduled jobs.")
 app.add_typer(jobs_app, name="jobs")
 service_app = typer.Typer(help="Run Atlas in the background, starting at login.")
 app.add_typer(service_app, name="service")
+phone_app = typer.Typer(help="Reach Atlas from your phone over your private network.")
+app.add_typer(phone_app, name="phone")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -1030,6 +1032,79 @@ def service_run() -> None:
     code = run_service(settings)
     if code:
         raise typer.Exit(code)
+
+
+@phone_app.command("on")
+def phone_on() -> None:
+    """Turn phone access on: check the private network and serve the cockpit to it."""
+    from atlas.phone.access import PhoneError, turn_on
+
+    try:
+        lines = turn_on(load_settings())
+    except PhoneError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(line)
+
+
+@phone_app.command("off")
+def phone_off() -> None:
+    """Turn phone access off and undo everything turning it on set up."""
+    from atlas.phone.access import PhoneError, turn_off
+
+    try:
+        lines = turn_off(load_settings())
+    except PhoneError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(line)
+
+
+@phone_app.command("add")
+def phone_add() -> None:
+    """Make a one-time pairing code (shown once, here) for a new phone."""
+    import time
+
+    from atlas.phone.access import PhoneError, is_phone_on, phone_address
+    from atlas.phone.pairing import create_code
+
+    settings = load_settings()
+    if not is_phone_on(settings):
+        console.print("[red]Phone access is off. Turn it on with `atlas phone on` first.[/red]")
+        raise typer.Exit(1)
+    try:
+        code = create_code(settings, now=time.time())
+    except ValueError as exc:
+        # The door closed between the check above and making the
+        # code (an `off` finished in between): say so, plainly.
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    console.print(f"Open {phone_address(settings)} on the phone, then enter this code within five minutes:")
+    console.print(f"[bold]{code}[/bold]")
+    console.print("The code works once. It is not written down anywhere else.")
+
+
+@phone_app.command("remove")
+def phone_remove(name: str = typer.Argument(..., help="The phone's name, as listed by `atlas phone status`.")) -> None:
+    """Sign one phone out (its push subscription goes with it)."""
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    settings = load_settings()
+    removed = PhoneStore(phone_db_path(settings)).revoke_by_name(name)
+    if not removed:
+        console.print(f"[red]No signed-in phone named {name}. See `atlas phone status`.[/red]")
+        raise typer.Exit(1)
+    console.print(f"Signed out {name}. It will need a new pairing code to come back.")
+
+
+@phone_app.command("status")
+def phone_status_command() -> None:
+    """Whether phone access is on, its address, and the signed-in phones."""
+    from atlas.phone.access import phone_status
+
+    console.print(phone_status(load_settings()))
 
 
 @app.command()

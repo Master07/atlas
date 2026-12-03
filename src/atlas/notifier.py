@@ -61,9 +61,13 @@ class DesktopNotifier:
                  notify_fn: Callable[[str, str], bool] | None = None,
                  budget_status_fn: Callable | None = None,
                  now_fn: Callable[[], float] | None = None,
-                 interval: float = 3.0) -> None:
+                 interval: float = 3.0,
+                 phone_enabled: bool = False) -> None:
         self.settings = settings
         self.store = store
+        # Phone pushes ride the same event seam (P5b): the service says
+        # so here, so a desktop-only notifier keeps its old contract.
+        self._phone_enabled = phone_enabled
         if notify_fn is None:
             from .platform import notify as platform_notify
 
@@ -113,7 +117,7 @@ class DesktopNotifier:
         It must never: send an event from before the notifier started, or
         one it has already recorded as sent.
         """
-        if not self.settings.notifications.desktop:
+        if not self.settings.notifications.desktop and not self._phone_enabled:
             return 0
         now = self._now()
         if self._started_at is None:

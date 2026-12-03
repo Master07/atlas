@@ -124,6 +124,16 @@ export const api = {
   jobs: () => request<{
     jobs: Data[];
   }>('jobs'),
+  phoneStatus: () => request<{
+    on: boolean; address: string | null; caller: string;
+    phones: { name: string; added: number; last_used: number }[];
+  }>('phone/status'),
+  phonePairing: () => request<{ code: string; address: string; expires_in: number }>('phone/pairing', 'POST', {}),
+  phonePair: (code: string, name: string) => request<{ ok: boolean }>('phone/pair', 'POST', { code, name }),
+  phoneRemove: (phoneName: string) => request('phone/phones/' + name(phoneName), 'DELETE'),
+  pushKey: () => request<{ public_key: string }>('phone/push/key'),
+  pushSubscribe: (sub: unknown) =>
+    request('phone/push/subscribe', 'POST', sub as Record<string, unknown>),
   policy: () => request<Data>('policy'),
   fieldtest: () => request<{
     summary: Data;

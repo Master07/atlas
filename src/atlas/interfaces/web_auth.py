@@ -1,4 +1,11 @@
-"""Shared web boundary: exact authorities, credentials, and cookie CSRF checks."""
+"""Shared web boundary: exact authorities, credentials, and cookie CSRF checks.
+
+Two doors, never more: the loopback door (computer sessions and the
+cockpit token, exactly as before) and — only while phone access is on —
+the private-name door, where the only way in is a phone session. The
+cockpit never binds beyond loopback; the private network passes HTTPS
+requests for the private name to the loopback cockpit.
+"""
 from __future__ import annotations
 
 import secrets
@@ -7,9 +14,19 @@ import time
 from collections import OrderedDict
 
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from ..secrets import get_secret, set_secret
+
+# Paths a phone session may not write (rule 9): resuming, settings
+# writes, and phone administration. Refused by the server, not hidden.
+_PHONE_FORBIDDEN_PREFIXES = (
+    "/api/lifecycle/resume",
+    "/api/phone/pairing",
+    "/api/phone/phones",
+    "/api/reset",
+)
+_PHONE_FORBIDDEN_SKILL_SUFFIXES = ("/enable", "/disable", "/test")
 
 
 class WebAuth:
@@ -20,6 +37,7 @@ class WebAuth:
         self.token = '' if rotate else get_secret(settings.web.token_env, '')
         if not self.token:
             self.rotate()
+        self._phone_store = None
 
     def rotate(self):
         with self.lock:
@@ -58,6 +76,54 @@ class WebAuth:
             self.sessions.move_to_end(sid)
             return True
 
+    # -- the private door (atlas.phone's stated interface only) -----------
+
+    def phone_private_name(self):
+        """This computer's private name while phone access is on, else None."""
+        try:
+            from ..phone.access import private_name
+
+            return private_name(self.settings)
+        except Exception:  # noqa: BLE001 - no phone package state, no door
+            return None
+
+    def phone_session(self, cookie):
+        """The phone record for an `atlas_phone` cookie, else None. Fresh read."""
+        if not cookie:
+            return None
+        try:
+            from ..phone.devices import PhoneStore, phone_db_path
+
+            if self._phone_store is None:
+                self._phone_store = PhoneStore(phone_db_path(self.settings))
+            return self._phone_store.validate_session(cookie, now=time.time())
+        except Exception:  # noqa: BLE001 - a bad store means no phone gets in
+            return None
+
+
+def _canonical_authority(authority: str) -> str:
+    """A Host or Origin host part compared case-insensitively.
+
+    Domain names do not differ by case or by a trailing dot, so those
+    spellings name the same computer; any other port or name does not.
+    """
+    value = authority.strip().lower()
+    if value.startswith('['):
+        return value
+    host, sep, port = value.rpartition(':')
+    if sep and port.isdigit():
+        return f"{host.rstrip('.')}:{port}"
+    return value.rstrip('.')
+
+
+def _canonical_origin(origin: str | None) -> str | None:
+    if origin is None:
+        return None
+    value = origin.strip().lower()
+    if value.startswith('https://'):
+        return 'https://' + _canonical_authority(value[len('https://'):])
+    return value
+
 
 class WebGuard:
     def __init__(self, app, auth):
@@ -73,22 +139,94 @@ class WebGuard:
         if host not in {'127.0.0.1', 'localhost', '::1'}:
             allowed.add(f'{host}:{port}')
         authority = request.headers.get('host', '')
-        status = None
         api = scope['path'].startswith('/api/')
-        if authority not in allowed or len(request.headers.getlist('host')) != 1:
+        private_name = self.auth.phone_private_name()
+        canonical_name = _canonical_authority(private_name) if private_name else None
+        private = bool(canonical_name) and _canonical_authority(authority) in {
+            canonical_name, f'{canonical_name}:443'}
+        status = None
+        detail = None
+        if len(request.headers.getlist('host')) != 1:
             status = 421
-        elif (api and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}
+        elif private:
+            status, detail = self._private_door(scope, request, private_name)
+            if status is None:
+                scope['atlas_caller'] = 'phone'
+                scope['atlas_private'] = True
+        elif authority not in allowed:
+            status = 421
+        else:
+            scope['atlas_caller'] = 'computer'
+            status = self._loopback_door(scope, request, authority)
+        return await self._reply(scope, receive, send, status, detail, api)
+
+    # -- the private door: phone sessions only, HTTPS origins only ---------
+
+    def _private_door(self, scope, request, private_name):
+        """(status, detail) to refuse with, or (None, None) to let through.
+
+        Security guards (rules 4, 5, 9): the cockpit token, a Bearer
+        header and a computer session are all refused here (only the
+        `atlas_phone` cookie is even read); a write needs
+        `Origin: https://<private name>` exactly; computer-only paths
+        are refused for phone sessions. Switching any check off makes
+        its rule's tests fail.
+        """
+        path = scope['path']
+        method = scope['method']
+        canonical_name = _canonical_authority(private_name)
+        https_origins = {f'https://{canonical_name}', f'https://{canonical_name}:443'}
+        if not path.startswith('/api/'):
+            return None, None  # the app shell: HTML, assets, manifest, worker
+        if path == '/api/phone/pair' and method == 'POST':
+            if _canonical_origin(request.headers.get('origin')) not in https_origins:
+                return 403, 'Pairing needs the phone address in your browser.'
+            return None, None
+        if path == '/api/login':
+            return 403, 'Sign in on this computer, or pair this phone.'
+        record = self.auth.phone_session(request.cookies.get('atlas_phone'))
+        if record is None:
+            return 401, None
+        scope['atlas_phone_name'] = record['name']
+        if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+            if (path.startswith(_PHONE_FORBIDDEN_PREFIXES)
+                    or (path.startswith('/api/skills/')
+                        and path.endswith(_PHONE_FORBIDDEN_SKILL_SUFFIXES))
+                    or path.startswith('/api/browser/')
+                    # Background tasks may be started, stopped, resumed,
+                    # discarded and cleared from a phone (the owner,
+                    # 2026-12-03); a task's risky actions still ask.
+                    or (method == 'DELETE' and path.startswith('/api/sessions/'))):
+                return 403, 'Do this on your computer'
+            if _canonical_origin(request.headers.get('origin')) not in https_origins:
+                return 403, None
+        elif path == '/api/events':
+            origin = request.headers.get('origin')
+            if origin is not None:
+                if _canonical_origin(origin) not in https_origins:
+                    return 403, None
+            elif request.headers.get('sec-fetch-site') != 'same-origin':
+                return 403, None
+        return None, None
+
+    # -- the loopback door: unchanged ---------------------------------------
+
+    def _loopback_door(self, scope, request, authority):
+        api = scope['path'].startswith('/api/')
+        if (api and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}
               and request.headers.get('origin') is not None
               and request.headers['origin'] != f"{scope['scheme']}://{authority}"):
-            status = 403
-        elif api and scope['path'] != '/api/login':
+            return 403
+        if api and scope['path'] != '/api/login':
             authorization = request.headers.get('authorization', '')
             bearer = authorization.startswith('Bearer ') and self.auth.matches(authorization[7:])
+            # A phone cookie alone never opens the loopback door (rule 4):
+            # only the Bearer token or a computer session is read here.
             if not bearer and not self.auth.cookie_valid(request.cookies.get('atlas_session')):
-                status = 401
-            elif not bearer and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+                return 401
+            if not bearer and scope['method'] in {'POST', 'PUT', 'PATCH', 'DELETE'}:
                 if request.headers.get('origin') != f"{scope['scheme']}://{authority}":
-                    status = 403
+                    return 403
             elif not bearer and scope['path'] == '/api/events':
                 # Browsers omit Origin on a same-origin GET, which is what EventSource
                 # sends, so require either our exact Origin or the browser's own
@@ -97,10 +235,12 @@ class WebGuard:
                 origin = request.headers.get('origin')
                 if origin is not None:
                     if origin != f"{scope['scheme']}://{authority}":
-                        status = 403
+                        return 403
                 elif request.headers.get('sec-fetch-site') != 'same-origin':
-                    status = 403
+                    return 403
+        return None
 
+    async def _reply(self, scope, receive, send, status, detail, api):
         async def secure_send(message):
             if message['type'] == 'http.response.start':
                 headers = list(message.get('headers', []))
@@ -111,7 +251,8 @@ class WebGuard:
                 message['headers'] = headers
             await send(message)
         if status:
-            return await Response(status_code=status)(scope, receive, secure_send)
+            body = JSONResponse({'detail': detail}, status_code=status) if detail else Response(status_code=status)
+            return await body(scope, receive, secure_send)
         started = False
         async def tracked_send(message):
             nonlocal started
