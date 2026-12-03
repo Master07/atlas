@@ -398,6 +398,9 @@ export function ApprovalCard({
         </fieldset>}
       </>
       : isJob ? <>
+        {typeof a.question === 'string' && a.question !== '' && (
+          <p class="plain-text approval-question">{a.question}</p>
+        )}
         {jobFacts.length > 0 && <div class="facts">
           {jobFacts.map(([label, val]) => <div key={label}>
             <small>{label}</small>

@@ -31,6 +31,25 @@ test('a job card names the job and not a name from the arguments', () => {
   expect(r.container.textContent).not.toContain('requires confirmation');
 });
 
+test('a job card shows the question exactly as it was sent', () => {
+  const question = 'Run this program: echo hi_there\n"quoted" in /tmp/notes_dir?';
+  const r = render(<ApprovalCard
+    approval={{
+      id: 'j2',
+      tool: 'shell_run',
+      surface: 'schedule',
+      job_name: 'Morning notes',
+      question,
+      args: { command: '<str:12>', cwd: '<str:14>' },
+      reason: 'requires confirmation',
+    } as never}
+    queue
+    queueKind="jobs"
+    decide={async () => undefined}
+  />);
+  expect(r.container.querySelector('.approval-question')?.textContent).toBe(question);
+});
+
 test('a job line says Waiting for you only while an approval is pending', async () => {
   vi.spyOn(api, 'jobs').mockResolvedValue({
     jobs: [
