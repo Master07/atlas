@@ -75,6 +75,8 @@ review round and the lead check:
 | 7 | **Custom providers and a model per task** | OpenAI-compatible services by base URL with a keyring key; a model per skill or job, with a fallback | Yes: keys and endpoints |
 | 8 | **Voice in the cockpit** | The microphone button works, through the existing speech-to-text step | Yes: microphone permission |
 
+Phase 5 builds the owner's own phone link only (the owner, 2026-12-03: now, not after the employee pilot), in a
+package the employee plan's owner control process takes over later; brief: [P5B_PHONE_PROMPT.md](P5B_PHONE_PROMPT.md).
 Phases 4 and 5 overlap the employee plan's E2a (one Atlas process run as a service). Phase 4's brief is written
 against E2a's design, so the service isn't built twice.
 
