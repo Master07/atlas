@@ -52,11 +52,21 @@ def validate_endpoint(endpoint) -> str:
     """
     if not isinstance(endpoint, str) or len(endpoint) > 2048:
         raise PushError("That notification address isn't one Atlas can use.")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in endpoint):
+        raise PushError("That notification address isn't one Atlas can use.")
     parts = urlsplit(endpoint)
     host = (parts.hostname or "").lower()
     if parts.scheme != "https" or not host:
         raise PushError("Notifications only go over HTTPS to a push service.")
-    if host not in PUSH_HOSTS and not host.endswith(".push.apple.com"):
+    if parts.username or parts.password or parts.fragment:
+        raise PushError("That notification address isn't one Atlas can use.")
+    try:
+        port = parts.port
+    except ValueError:
+        raise PushError("That notification address isn't one Atlas can use.") from None
+    if port not in (None, 443):
+        raise PushError("That notification address isn't one Atlas can use.")
+    if host not in PUSH_HOSTS:
         raise PushError("Notifications only go to Apple, Google or Mozilla push services.")
     return endpoint
 
@@ -132,7 +142,7 @@ def _vapid_headers(endpoint: str, private, now: float) -> dict:
 
     parts = urlsplit(endpoint)
     header = {"typ": "JWT", "alg": "ES256"}
-    payload = {"aud": f"{parts.scheme}://{parts.netloc}",
+    payload = {"aud": f"{parts.scheme}://{parts.hostname}",
                "exp": int(now) + 12 * 3600, "sub": VAPID_SUBJECT}
     signing = ".".join((
         _b64url(json.dumps(header, separators=(",", ":")).encode()),
@@ -150,7 +160,8 @@ def default_poster(url: str, headers: dict, body: bytes) -> int:
     import httpx
 
     try:
-        return httpx.post(url, content=body, headers=headers, timeout=10).status_code
+        return httpx.post(url, content=body, headers=headers, timeout=10,
+                          follow_redirects=False).status_code
     except Exception:  # noqa: BLE001 - a failed push is dropped, never retried loudly
         return 0
 
@@ -188,14 +199,14 @@ def send_pushes(settings, *, store=None, poster: Poster | None = None,
     seen_phones: set[str] = set()
     for sub in subscriptions:
         phone = sub["session_hash"]
-        if phone in seen_phones:
-            continue
-        seen_phones.add(phone)
         try:
             endpoint = validate_endpoint(sub["endpoint"])
         except PushError:
             store.delete_subscription(sub["endpoint"])
             continue
+        if phone in seen_phones:
+            continue
+        seen_phones.add(phone)
         last = store.last_push_at(phone)
         if last is not None and now - last < QUIET_SECONDS:
             continue

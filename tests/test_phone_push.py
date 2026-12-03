@@ -68,6 +68,66 @@ def test_listed_hosts_accepted(endpoint):
     validate_endpoint(endpoint)
 
 
+# review: an address a page chose must name the push service itself,
+# with no one else's credentials, port or look-alike host in it
+@pytest.mark.parametrize("endpoint", [
+    "https://user:pass@web.push.apple.com/abc",
+    "https://evil.example@web.push.apple.com/abc",
+    "https://web.push.apple.com:8443/abc",
+    "https://web.push.apple.com:notaport/abc",
+    "https://sub.web.push.apple.com/abc",
+    "https://web.push.apple.com/abc#fragment",
+])
+def test_subscription_with_credentials_odd_port_or_subhost_refused(endpoint):
+    from atlas.phone.push import PushError, validate_endpoint
+
+    with pytest.raises(PushError):
+        validate_endpoint(endpoint)
+
+
+def test_valid_subscription_on_standard_port_accepted():
+    from atlas.phone.push import validate_endpoint
+
+    assert validate_endpoint("https://web.push.apple.com:443/abc") == \
+        "https://web.push.apple.com:443/abc"
+    assert validate_endpoint("https://WEB.PUSH.APPLE.COM/abc")
+
+
+def test_poster_does_not_follow_redirects(monkeypatch):
+    import httpx
+
+    from atlas.phone import push
+
+    seen = {}
+
+    class Reply:
+        status_code = 201
+
+    def fake_post(url, **kwargs):
+        seen.update(kwargs)
+        seen["url"] = url
+        return Reply()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert push.default_poster("https://web.push.apple.com/abc", {}, b"") == 201
+    assert seen.get("follow_redirects") is False
+    assert seen.get("timeout") is not None
+
+
+def test_one_valid_subscription_still_gets_its_push(tmp_path):
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.push import send_pushes
+
+    s = env(tmp_path)
+    store = PhoneStore(phone_db_path(s))
+    sid = store.create_session("Two-address phone", now=1000.0)
+    store.add_subscription(sid, "https://example.com/not-a-service", "p", "a", now=1000.0)
+    store.add_subscription(sid, "https://web.push.apple.com/good", "p", "a", now=1000.0)
+    poster = Poster()
+    assert send_pushes(s, store=store, poster=poster, now=2000.0) == 1
+    assert poster.calls[0][0] == "https://web.push.apple.com/good"
+
+
 def test_secret_shaped_title_never_reaches_poster(tmp_path):
     from atlas.phone.push import make_notify_fn
 
