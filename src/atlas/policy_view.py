@@ -145,6 +145,7 @@ def describe_policy(settings, home: Path | None = None) -> dict:
 
     return {
         "workspace": str(settings.workspace),
+        "workspace_display": short_path(str(settings.workspace), home),
         "sandbox": dict(status(settings)),
         "groups": policy_groups(settings, home=home),
     }

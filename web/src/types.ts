@@ -185,5 +185,6 @@ export interface LifecycleState {
   reason: string;
   by: string;
   trigger: string;
-  budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean };
+  budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean;
+    warn_at?: number; warn_usd?: number };
 }

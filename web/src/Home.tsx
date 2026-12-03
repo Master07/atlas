@@ -72,9 +72,11 @@ export function Home({
   onFill: (text: string) => void;
   onTeach: () => void;
 }) {
-  const workspace = typeof policy?.workspace === 'string' && policy.workspace.trim()
-    ? policy.workspace.trim()
-    : '';
+  const workspace = typeof policy?.workspace_display === 'string' && policy.workspace_display.trim()
+    ? policy.workspace_display.trim()
+    : typeof policy?.workspace === 'string' && policy.workspace.trim()
+      ? policy.workspace.trim()
+      : '';
   const recent = (Array.isArray(sessions) ? sessions : []).slice(0, 3);
 
   return <div class="welcome" id="home">
