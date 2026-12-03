@@ -38,14 +38,16 @@ about tasks, approvals or files passes through Apple's, Google's or
 Mozilla's push servers. Tapping it opens **Waiting for you**.
 
 From the phone you can: chat, read tasks and conversations, approve
-or deny, stop a task, and suspend Atlas.
+or deny, start, stop, resume and clear background tasks (a task
+started from the phone still asks before anything risky, as one
+started on the computer does), and suspend Atlas.
 
 Not from the phone (the server refuses these, they aren't just
 hidden): reviewing a tool Atlas wrote (its card says **"Review on
 your computer"** — you can still deny it), saving a skill, changing
 what Atlas remembers, letting its browser use a new site, allowing a
 tool for the whole conversation, resuming after a suspension,
-starting or changing a background task (stopping one is fine),
+controlling Atlas's browser window, deleting a conversation,
 changing settings, and adding or signing out other phones. Signing
 out on the phone itself ends that phone's own sign-in. Each phone
 needs its own name, so signing one out by name signs out one phone.

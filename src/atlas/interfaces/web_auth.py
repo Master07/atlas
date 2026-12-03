@@ -192,8 +192,9 @@ class WebGuard:
                     or (path.startswith('/api/skills/')
                         and path.endswith(_PHONE_FORBIDDEN_SKILL_SUFFIXES))
                     or path.startswith('/api/browser/')
-                    or path == '/api/tasks'
-                    or (path.startswith('/api/tasks/') and not path.endswith('/stop'))
+                    # Background tasks may be started, stopped, resumed,
+                    # discarded and cleared from a phone (the owner,
+                    # 2026-12-03); a task's risky actions still ask.
                     or (method == 'DELETE' and path.startswith('/api/sessions/'))):
                 return 403, 'Do this on your computer'
             if _canonical_origin(request.headers.get('origin')) not in https_origins:

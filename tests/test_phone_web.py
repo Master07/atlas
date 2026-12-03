@@ -162,22 +162,32 @@ def test_computer_can_still_resume(tmp_path, monkeypatch):
 
 
 # rule 9 (review): writes a phone was never meant to reach (security guard)
-def test_phone_cannot_start_or_change_tasks_or_browser(tmp_path, monkeypatch):
+def test_phone_cannot_control_browser_or_delete_conversations(tmp_path, monkeypatch):
     client, s = make_client(tmp_path, monkeypatch)
     sid = phone_cookie(s)
     h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
-    # proposing, starting, discarding or clearing a background task
-    assert client.post("/api/tasks", json={"title": "t", "goal": "g"}, headers=h).status_code == 403
-    assert client.post("/api/tasks/aaaaaaaaaaaa/start", json={}, headers=h).status_code == 403
-    assert client.post("/api/tasks/aaaaaaaaaaaa/discard", headers=h).status_code == 403
-    assert client.post("/api/tasks/aaaaaaaaaaaa/clear", headers=h).status_code == 403
     # controlling the browser window or deleting a conversation
     assert client.post("/api/browser/takeover", headers=h).status_code == 403
     assert client.post("/api/browser/handback", headers=h).status_code == 403
     assert client.post("/api/browser/close", headers=h).status_code == 403
     assert client.delete("/api/sessions/some-session", headers=h).status_code == 403
-    # stopping a task stays allowed from a phone (it reaches the handler)
-    assert client.post("/api/tasks/aaaaaaaaaaaa/stop", headers=h).status_code == 404
+
+
+def test_phone_can_start_and_manage_background_tasks(tmp_path, monkeypatch):
+    # The owner, 2026-12-03: phones should be able to start tasks. Every task
+    # route reaches its handler (a made-up task id gets the handler's own
+    # answer, never the door's 403), and proposing a task works.
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    r = client.post("/api/tasks", json={"title": "t", "goal": "g"}, headers=h)
+    assert r.status_code != 403, r.text
+    for action in ("start", "stop", "resume", "discard", "clear"):
+        r = client.post(f"/api/tasks/aaaaaaaaaaaa/{action}", json={}, headers=h)
+        assert r.status_code != 403, (action, r.status_code, r.text)
+    # the door still wants the exact https Origin for these writes
+    bad = dict(h, Origin=f"http://{NAME}")
+    assert client.post("/api/tasks", json={"title": "t", "goal": "g"}, headers=bad).status_code == 403
 
 
 def test_phone_cannot_approve_persistent_changes_or_grant_for_session(tmp_path, monkeypatch):
