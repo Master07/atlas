@@ -201,6 +201,8 @@ jobs_app = typer.Typer(help="List scheduled jobs.")
 app.add_typer(jobs_app, name="jobs")
 service_app = typer.Typer(help="Run Atlas in the background, starting at login.")
 app.add_typer(service_app, name="service")
+phone_app = typer.Typer(help="Reach Atlas from your phone over your private network.")
+app.add_typer(phone_app, name="phone")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -1030,6 +1032,37 @@ def service_run() -> None:
     code = run_service(settings)
     if code:
         raise typer.Exit(code)
+
+
+@phone_app.command("on")
+def phone_on() -> None:
+    """Turn phone access on: check the private network and serve the cockpit to it."""
+    from atlas.phone.access import PhoneError, turn_on
+
+    try:
+        lines = turn_on(load_settings())
+    except PhoneError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(line)
+
+
+@phone_app.command("off")
+def phone_off() -> None:
+    """Turn phone access off and undo everything turning it on set up."""
+    from atlas.phone.access import turn_off
+
+    for line in turn_off(load_settings()):
+        console.print(line)
+
+
+@phone_app.command("status")
+def phone_status_command() -> None:
+    """Whether phone access is on, its address, and the signed-in phones."""
+    from atlas.phone.access import phone_status
+
+    console.print(phone_status(load_settings()))
 
 
 @app.command()

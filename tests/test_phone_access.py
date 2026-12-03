@@ -1,0 +1,160 @@
+"""Section 2: atlas.phone.access + `atlas phone` (rules 1, 2, 13, 14)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from atlas.config import Settings
+
+GOOD = {"BackendState": "Running", "Self": {"DNSName": "my-mac.tailscale123.ts.net.", "Online": True}}
+
+
+def settings(tmp_path, host="127.0.0.1"):
+    s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    s.web.host = host
+    s.web.port = 8765
+    return s
+
+
+def runner_for(status=GOOD, serve=None, calls=None, missing=False):
+    calls = calls if calls is not None else []
+
+    def runner(argv):
+        calls.append(list(argv))
+        if missing:
+            return (127, "")
+        if argv[0] == "status":
+            return (0, json.dumps(status))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps(serve if serve is not None else {"TCP": {"443": {"HTTPS": True}}}))
+        return (0, "")
+
+    return runner, calls
+
+
+# rule 1: loopback bind, always  (security guard)
+def test_phone_on_refuses_non_loopback_host(tmp_path):
+    from atlas.phone.access import PhoneError, turn_on
+
+    runner, calls = runner_for()
+    with pytest.raises(PhoneError) as exc:
+        turn_on(settings(tmp_path, host="0.0.0.0"), runner=runner)
+    assert "web.host" in str(exc.value)
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+    assert calls == []  # nothing asked of the private network either
+
+
+def test_no_listener_binds_beyond_loopback_in_new_code():
+    root = Path(__file__).parent.parent / "src" / "atlas" / "phone"
+    text = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py"))
+    assert "0.0.0.0" not in text
+    assert ".bind(" not in text
+    assert "uvicorn" not in text
+
+
+# rule 2: no internet exposure
+@pytest.mark.parametrize("status,serve,missing", [
+    (GOOD, {}, True),
+    ({"BackendState": "NeedsLogin", "Self": {"DNSName": "x.ts.net."}}, {}, False),
+    (GOOD, {"AllowFunnel": {"my-mac.tailscale123.ts.net:443": True}}, False),
+    (GOOD, {"Web": {"h:8765": {"AllowFunnel": True}}}, False),
+])
+def test_phone_on_refuses_unsafe_network(tmp_path, status, serve, missing):
+    from atlas.phone.access import PhoneError, turn_on
+
+    runner, calls = runner_for(status=status, serve=serve, missing=missing)
+    with pytest.raises(PhoneError):
+        turn_on(settings(tmp_path), runner=runner)
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+    # no serve entry was added; recorded commands never share to the internet
+    assert all(c[:2] != ["serve", "--bg"] for c in calls)
+    assert all("funnel" not in " ".join(c) or c[1:2] == ["status"] for c in calls)
+
+
+def test_phone_on_success_records_manifest(tmp_path):
+    from atlas.phone.access import is_phone_on, private_name, turn_on
+
+    runner, calls = runner_for()
+    lines = turn_on(settings(tmp_path), runner=runner)
+    assert is_phone_on(settings(tmp_path)) is True
+    assert private_name(settings(tmp_path)) == "my-mac.tailscale123.ts.net"
+    assert any("my-mac.tailscale123.ts.net" in line for line in lines)
+    assert any(c[:2] == ["serve", "--bg"] for c in calls)
+
+
+def test_service_start_check_turns_off_when_funnel_appears(tmp_path):
+    from atlas.phone.access import disable_if_unsafe, is_phone_on, turn_on
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    bad, _ = runner_for(serve={"AllowFunnel": {"my-mac.tailscale123.ts.net:443": True}})
+    assert disable_if_unsafe(s, runner=bad) is True
+    assert is_phone_on(s) is False
+
+
+# rule 13: off undoes everything, and only what Atlas did
+def test_phone_off_undoes_and_lists(tmp_path):
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    calls.clear()
+    lines = turn_off(s, runner=runner)
+    assert is_phone_on(s) is False
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+    assert lines  # each step listed
+    removals = [c for c in calls if c[:2] == ["serve", "--https=443"]]
+    assert removals, calls
+
+
+def test_phone_off_twice_and_without_network(tmp_path):
+    from atlas.phone.access import turn_off
+
+    runner, _ = runner_for(missing=True)
+    lines = turn_off(settings(tmp_path), runner=runner)
+    assert lines
+    lines2 = turn_off(settings(tmp_path), runner=runner_for(missing=True)[0])
+    assert lines2
+
+
+def test_phone_off_ignores_manifest_path_outside_state(tmp_path):
+    from atlas.phone.access import turn_off, turn_on
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me", encoding="utf-8")
+    manifest = tmp_path / "state" / "phone-manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["files"] = [str(outside)]
+    data["cockpit_port"] = 9999  # a port Atlas did not record at turn-on time is still only its own entry
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    turn_off(s, runner=runner)
+    assert outside.read_text(encoding="utf-8") == "keep me"
+
+
+# rule 14: no secret in what a user sees  (security guard)
+def test_phone_status_hides_secrets_and_raw_output(tmp_path):
+    from atlas.phone.access import phone_status, turn_on
+    from atlas.providers.errors import register_secret
+
+    secret = "tskey-client-SECRETVALUE123456"
+    register_secret(secret)
+    status = {"BackendState": "Running", "Self": {"DNSName": f"{secret}.ts.net.", "Online": True}}
+    runner, _ = runner_for(status=status)
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    text = phone_status(s)
+    assert secret not in text
+    assert "BackendState" not in text  # never raw program output
+
+
+def test_phone_status_off(tmp_path):
+    from atlas.phone.access import phone_status
+
+    assert "off" in phone_status(settings(tmp_path)).lower()

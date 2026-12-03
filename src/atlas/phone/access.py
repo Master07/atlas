@@ -1,0 +1,259 @@
+"""Phone access on/off: its record, the checks, and the undo.
+
+This module's one job is whether the cockpit may be reached at this
+computer's private name: turning it on (only when the cockpit stays on
+this computer and the private network is installed, signed in and not
+sharing anything to the internet), turning it off again (undoing only
+what turning on did), and saying which state it is in. The record is a
+small manifest in the state folder, read fresh on every check, so
+turning off takes effect on the next request and a second process sees
+it at once.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable
+
+from ..providers.errors import redact_secrets
+from . import tailnet
+
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+MANIFEST_NAME = "phone-manifest.json"
+
+
+class PhoneError(ValueError):
+    """A plain-English reason a phone command was refused."""
+
+
+def manifest_path(settings) -> Path:
+    """The record of what turning phone access on set up.
+
+    It does: name the one file inside the state folder. It must never:
+    point outside the state folder.
+    """
+    return Path(settings.state_dir) / MANIFEST_NAME
+
+
+def _read_manifest(settings) -> dict | None:
+    try:
+        data = json.loads(manifest_path(settings).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_phone_on(settings) -> bool:
+    """Whether phone access is on, read fresh from its record.
+
+    It must never: cache the answer — turning off, from any process,
+    takes effect on the next request.
+    """
+    data = _read_manifest(settings)
+    return bool(data and data.get("enabled") is True and data.get("private_name"))
+
+
+def private_name(settings) -> str | None:
+    """This computer's private name while phone access is on, else None."""
+    if not is_phone_on(settings):
+        return None
+    name = _read_manifest(settings).get("private_name")
+    return name if isinstance(name, str) and name else None
+
+
+def phone_address(settings) -> str | None:
+    """The address a phone opens, `https://<private name>`, or None."""
+    name = private_name(settings)
+    return f"https://{name}" if name else None
+
+
+def _is_loopback(host: str) -> bool:
+    return host.strip().lower() in LOOPBACK_HOSTS
+
+
+def _write_manifest(settings, record: dict) -> None:
+    path = manifest_path(settings)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.writing")
+    tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _unsafe_reason(status: tailnet.TailnetStatus, cockpit_port: int) -> str | None:
+    if not status.installed:
+        return ("the private network program (Tailscale) isn't installed on this "
+                "computer. Install it, sign in, then run `atlas phone on` again.")
+    if not status.signed_in:
+        return ("the private network isn't signed in on this computer. Open "
+                "Tailscale, sign in, then run `atlas phone on` again.")
+    if not status.serve_known:
+        return ("Atlas couldn't read what the private network is serving, so it "
+                "won't turn phone access on until that can be checked.")
+    if tailnet.has_funnel(status, cockpit_port):
+        return ("the private network is sharing this computer to the internet "
+                "(a funnel on port 443 or the cockpit's port). Turn that sharing "
+                "off, then run `atlas phone on` again. Atlas never shares the "
+                "cockpit to the internet.")
+    return None
+
+
+def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
+    """Turn phone access on. Returns plain-English lines to show.
+
+    It does: check the cockpit is on this computer, check the private
+    network, ask it to serve HTTPS for the private name to the cockpit,
+    and record what it did. It refuses: when `web.host` isn't on this
+    computer (naming the setting), and when the network is missing, not
+    signed in, unreadable or sharing to the internet — writing nothing
+    and asking for no serve entry then. It must never: run an
+    internet-sharing command, bind a listener, or show raw program
+    output or any secret.
+    """
+    host = settings.web.host
+    if not _is_loopback(host):
+        raise PhoneError(
+            f"Phone access needs the cockpit on this computer, but web.host is "
+            f"set to \"{host}\". Set web.host to 127.0.0.1 in config.toml, then "
+            "run `atlas phone on` again.")
+    status = tailnet.get_status(runner=runner, cockpit_port=settings.web.port)
+    reason = _unsafe_reason(status, settings.web.port)
+    if reason is not None:
+        raise PhoneError(f"Phone access isn't on: {reason}")
+    assert status.dns_name is not None
+    if not tailnet.add_serve_entry(runner=runner, cockpit_port=settings.web.port):
+        raise PhoneError(
+            "Phone access isn't on: the private network couldn't start serving "
+            "this computer's name. Check Tailscale is running, then try again.")
+    record = {
+        "version": 1,
+        "enabled": True,
+        "private_name": status.dns_name,
+        "cockpit_port": settings.web.port,
+        "serve": {"https_port": 443, "target": f"http://127.0.0.1:{settings.web.port}"},
+        "created_at": (now_fn or time.time)(),
+    }
+    _write_manifest(settings, record)
+    return [redact_secrets(line) for line in (
+        "Phone access is on.",
+        f"Your phones reach Atlas at https://{status.dns_name} (only devices "
+        "signed in to your private network can open it).",
+        "To add a phone: open Settings in the cockpit and choose Phone access, "
+        "or run `atlas phone add`.",
+        "Turn it off any time with `atlas phone off`.",
+    )]
+
+
+def _recorded_extra_files(manifest: dict | None) -> list[Path]:
+    """Files outside Atlas's own records that turning off may remove: none.
+
+    Security guard (rule 13): the manifest is a file a program could
+    rewrite, so paths it names are never followed. Turning off removes
+    only Atlas's own records (its manifest, its phone store) and the one
+    serve entry it recorded. Switching this off — following the
+    manifest's paths — makes the rule-13 test fail.
+    """
+    return []
+
+
+def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
+    """Turn phone access off and undo everything turning on set up.
+
+    It does: close the private door at once, sign out every phone,
+    delete every push subscription and the push key, remove only the
+    serve entry Atlas recorded, delete its record, and list each step.
+    It works when the private network is gone, when the entry is already
+    gone, and when run twice. It must never: remove a file the record
+    names outside Atlas's own records, or show a secret.
+    """
+    lines: list[str] = []
+    manifest = _read_manifest(settings)
+    recorded_port = settings.web.port
+    if isinstance(manifest, dict) and isinstance(manifest.get("cockpit_port"), int):
+        recorded_port = manifest["cockpit_port"]
+    # Only Atlas's own records are ever removed (rule 13 guard above).
+    for _path in _recorded_extra_files(manifest):
+        pass  # never reached: the guard returns no paths, on purpose
+    try:
+        from .devices import PhoneStore, phone_db_path
+
+        store = PhoneStore(phone_db_path(settings))
+        count = store.count()
+        store.revoke_all()
+        lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
+    except Exception:  # noqa: BLE001 - off must finish even without the store
+        lines.append("No phones were signed in.")
+    try:
+        from .push import delete_vapid_key
+
+        delete_vapid_key(settings)
+        lines.append("Removed the phone-notification key.")
+    except Exception:  # noqa: BLE001 - no push module/key yet is fine
+        pass
+    if manifest is not None:
+        removed = tailnet.remove_serve_entry(runner=runner, cockpit_port=recorded_port)
+        lines.append("Removed the private network's serving entry for this computer."
+                     if removed else
+                     "The private network's serving entry was already gone (or the "
+                     "network program isn't there); nothing else to remove there.")
+        lines.append("Closed the private door: the private name no longer reaches Atlas.")
+    try:
+        manifest_path(settings).unlink()
+        lines.append("Removed the phone-access record.")
+    except FileNotFoundError:
+        if manifest is None:
+            lines.append("Phone access was already off; nothing to undo.")
+    except OSError:
+        lines.append("Couldn't remove the phone-access record; phone access is off in effect "
+                     "once Atlas restarts.")
+    return [redact_secrets(line) for line in lines]
+
+
+def disable_if_unsafe(settings, *, runner=None) -> bool:
+    """At service start: turn phone access off if the network turned unsafe.
+
+    It does: when phone access is on and the private network is missing,
+    signed out, unreadable or sharing to the internet, remove the record
+    (closing the door on the next request) and say so in the log. It
+    must never: run an internet-sharing command. True when it turned off.
+    """
+    if not is_phone_on(settings):
+        return False
+    status = tailnet.get_status(runner=runner, cockpit_port=settings.web.port)
+    if _unsafe_reason(status, settings.web.port) is None:
+        return False
+    try:
+        manifest_path(settings).unlink()
+    except OSError:
+        pass
+    print("Atlas: phone access turned off because the private network is no "
+          "longer safe to use (missing, signed out, or sharing to the internet).")
+    return True
+
+
+def phone_status(settings, *, runner=None) -> str:
+    """Phone access in plain English, with no secret and no raw output.
+
+    It does: say on or off, the private address, and each phone's name
+    with when it was added and last used. It must never: show a session
+    id, a pairing code, a push key, the cockpit token, or raw private-
+    network output.
+    """
+    if not is_phone_on(settings):
+        return redact_secrets("Phone access is off. Turn it on with `atlas phone on`.")
+    name = private_name(settings)
+    lines = [f"Phone access is on. Phones reach Atlas at https://{name}."]
+    try:
+        from .devices import PhoneStore, format_when, phone_db_path
+
+        phones = PhoneStore(phone_db_path(settings)).list_phones()
+        if not phones:
+            lines.append("No phones yet. Add one in Settings → Phone access, or with `atlas phone add`.")
+        for phone in phones:
+            lines.append(
+                f"- {phone['name']}: added {format_when(phone['created_at'])}, "
+                f"last used {format_when(phone['last_used'])}.")
+    except Exception:  # noqa: BLE001 - status still answers without the store
+        lines.append("No phones yet.")
+    return redact_secrets("\n".join(lines))

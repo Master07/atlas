@@ -253,6 +253,12 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
         register_known_secrets(settings)
     except Exception:  # noqa: BLE001 - a locked keyring must not stop Atlas
         pass
+    try:
+        from ..phone.access import disable_if_unsafe
+
+        disable_if_unsafe(settings)
+    except Exception:  # noqa: BLE001 - the check must not stop Atlas starting
+        pass
 
     # A bot that is switched on but not ready is a part that cannot run:
     # say so and stop before anything starts, never run without it quietly.

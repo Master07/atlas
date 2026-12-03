@@ -161,12 +161,27 @@ def uninstall_service(settings, *, runner: Runner | None = None, home: Path | No
             run(["schtasks", "/End", "/TN", TASK_NAME])
             run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
     if not present:
-        return ["Atlas is not set to start at login; nothing to remove."]
+        lines = ["Atlas is not set to start at login; nothing to remove."]
+        try:
+            from ..phone.access import is_phone_on
+
+            if is_phone_on(settings):
+                lines.append("Phone access is still on; turn it off with `atlas phone off`.")
+        except Exception:  # noqa: BLE001 - the note must not break uninstall
+            pass
+        return lines
     lines = remove_recorded_files(settings, manifest, fallback,
                                   _expected_files(home, settings))
     if name == "linux":
         run(["systemctl", "--user", "daemon-reload"])
     lines.append(f"Kept the log at {log_path(settings)}; delete it if you don't need it.")
+    try:
+        from ..phone.access import is_phone_on
+
+        if is_phone_on(settings):
+            lines.append("Phone access is still on; turn it off with `atlas phone off`.")
+    except Exception:  # noqa: BLE001 - the note must not break uninstall
+        pass
     return lines
 
 
