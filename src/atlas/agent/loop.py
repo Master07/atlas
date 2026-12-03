@@ -623,7 +623,7 @@ class Agent:
                 if self._stopped():
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
-            if confirmation.approval_decision == "allow_read":
+            if self.confirm_detail_fn is not None and confirmation.approval_decision == "allow_read":
                 # Only ever lowers an act-level site grant to reading. Must never
                 # pass the asked level through, and must never raise a level.
                 if name != "browser_allow_site" or str(args.get("level")) != "act":
