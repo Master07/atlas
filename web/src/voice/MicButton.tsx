@@ -8,8 +8,9 @@ import {
   LIMIT_SECONDS, MAX_BYTES, MESSAGES, mediaSeam, type Recording, type Seam, formatTime
 } from './recorder';
 
-// The states the button (and its one line of help) can be in.
-type State = 'idle' | 'recording' | 'transcribing' | 'error';
+// The states the button (and its one line of help) can be in. 'waiting' is the microphone request
+// still open: it has its own label and can be cancelled, and the clock has not started yet.
+type State = 'idle' | 'waiting' | 'recording' | 'transcribing' | 'error';
 
 export interface MicButtonProps {
   // The conversation the recording started in; the text lands in that draft even if the person
@@ -100,8 +101,18 @@ export function MicButton(props: MicButtonProps) {
     }
   };
 
+  // Cancel a microphone request that is still open; when it is answered the attempt number no
+  // longer matches, so the recording is thrown away at once and nothing is uploaded.
+  const cancelPending = () => {
+    pending.current = null;
+    attempt.current += 1;
+    setState('idle');
+    setSeconds(0);
+    setMessage('');
+  };
+
   const begin = async () => {
-    if (state === 'recording' || state === 'transcribing') {
+    if (state === 'waiting' || state === 'recording' || state === 'transcribing') {
       return;
     }
     // A second tap while the first microphone request is still open must not start a second
@@ -119,16 +130,23 @@ export function MicButton(props: MicButtonProps) {
       fail(MESSAGES.unsupported);
       return;
     }
+    attempt.current += 1;
     const mine = attempt.current;
     pending.current = mine;
     origin.current = props.sessionId;
     setMessage('');
     setSeconds(0);
-    startedAt.current = Date.now();
-    setState('recording');
+    // The microphone is not ours yet: show the waiting state, with no clock and no limit timer.
+    setState('waiting');
     const held = await seam.start(type, {
-      onDone: blob => void ended(blob),
-      onError: text => fail(text)
+      onDone: blob => {
+        if (gone.current || attempt.current !== mine) return;
+        void ended(blob);
+      },
+      onError: text => {
+        if (gone.current || attempt.current !== mine) return;
+        fail(text);
+      }
     });
     if (pending.current === mine) {
       pending.current = null;
@@ -138,13 +156,18 @@ export function MicButton(props: MicButtonProps) {
       return;
     }
     // The microphone was asked for and answered, but nobody wants it any more: Escape, a switch,
-    // unmounting or a newer attempt threw this one away while it was pending. Stop it at once; no
-    // recording on an idle screen past the limit, and nothing is uploaded.
+    // unmounting, a tap on Stop or a newer attempt threw this one away while it was pending. Stop
+    // it at once; no recording on an idle screen past the limit, and nothing is uploaded.
     if (gone.current || attempt.current !== mine) {
       held.cancel();
       return;
     }
     recording.current = held;
+    // The clock and the limit timer start only now, when the microphone was actually granted: time
+    // spent at the browser's prompt must not count toward the 60 s limit.
+    startedAt.current = Date.now();
+    setSeconds(0);
+    setState('recording');
     timer.current = setInterval(() => {
       const elapsed = (Date.now() - startedAt.current) / 1000;
       setSeconds(elapsed);
@@ -172,7 +195,7 @@ export function MicButton(props: MicButtonProps) {
 
   // Escape throws the recording away and frees the microphone; nothing is uploaded.
   useEffect(() => {
-    if (state !== 'recording') return;
+    if (state !== 'recording' && state !== 'waiting') return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -190,7 +213,7 @@ export function MicButton(props: MicButtonProps) {
   // Switching conversation during a recording throws it away; during a transcription it still
   // lands in the starting conversation's draft.
   useEffect(() => {
-    if (state === 'recording' && origin.current !== props.sessionId) {
+    if ((state === 'recording' || state === 'waiting') && origin.current !== props.sessionId) {
       discard();
       clearTimer();
       setState('idle');
@@ -220,6 +243,24 @@ export function MicButton(props: MicButtonProps) {
         ? 'Transcribing…'
         : 'Record a voice message';
 
+  if (state === 'waiting') {
+    const waiting = 'Waiting for the microphone…';
+    return (
+      <span class="voice">
+        <button
+          type="button"
+          class="btn danger"
+          aria-label={waiting}
+          title="Cancel the microphone request"
+          onClick={cancelPending}
+        >
+          <Icon name="stop" />
+          {waiting}
+        </button>
+        {message && <span class="voice-note" role="status">{message}</span>}
+      </span>
+    );
+  }
   if (state === 'recording') {
     return (
       <span class="voice">

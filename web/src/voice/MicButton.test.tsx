@@ -393,6 +393,44 @@ test('Escape while the microphone prompt is open: the recording is cancelled whe
   expect(r.getByLabelText('Record a voice message')).toBeTruthy();
 });
 
+test('a tap on Stop while the microphone prompt is open cancels the pending attempt', async () => {
+  // Finding B: the clock used to start before the microphone was granted, so a tap on Stop during
+  // the prompt was lost. The waiting state has its own Stop that cancels the pending request.
+  vi.useFakeTimers();
+  const { seam, release, tracks, made } = pendingSeam();
+  const upload = vi.fn();
+  const { r } = renderButton({ seam, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const cancel = r.getByLabelText('Waiting for the microphone…');
+  await act(async () => { fireEvent.click(cancel); });
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();  // back to idle at once
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(tracks.every(t => t.stopped)).toBe(true);
+  expect(made()?.cancels).toBe(1);
+  expect(made()?.stops).toBe(0);
+  await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+  expect(upload).not.toHaveBeenCalled();
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+});
+
+test('time spent waiting for the microphone does not count toward the limit', async () => {
+  // Finding B: prompt time used to eat the 60 s. The clock starts only when the microphone is granted.
+  vi.useFakeTimers();
+  const { seam, release, made } = pendingSeam();
+  const upload = vi.fn().mockResolvedValue({ text: 'words', seconds: 1 });
+  const { r } = renderButton({ seam, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(r.getByLabelText('Waiting for the microphone…')).toBeTruthy();  // still waiting
+  await act(async () => { release(); await Promise.resolve(); });
+  expect(r.container.textContent).toContain('0:00 of 1:00');             // clock starts at the grant
+  await act(async () => { await vi.advanceTimersByTimeAsync(59_000); });
+  expect(made()?.stopped).toBe(false);                                   // prompt time didn't count
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+  expect(made()?.stopped).toBe(true);                                    // the full limit from the grant
+});
+
 test('switching conversation while the microphone prompt is open cancels when it starts', async () => {
   vi.useFakeTimers();
   const { seam, release, tracks, made } = pendingSeam();
