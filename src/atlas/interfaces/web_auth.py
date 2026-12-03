@@ -100,6 +100,30 @@ class WebAuth:
             return None
 
 
+def _canonical_authority(authority: str) -> str:
+    """A Host or Origin host part compared case-insensitively.
+
+    Domain names do not differ by case or by a trailing dot, so those
+    spellings name the same computer; any other port or name does not.
+    """
+    value = authority.strip().lower()
+    if value.startswith('['):
+        return value
+    host, sep, port = value.rpartition(':')
+    if sep and port.isdigit():
+        return f"{host.rstrip('.')}:{port}"
+    return value.rstrip('.')
+
+
+def _canonical_origin(origin: str | None) -> str | None:
+    if origin is None:
+        return None
+    value = origin.strip().lower()
+    if value.startswith('https://'):
+        return 'https://' + _canonical_authority(value[len('https://'):])
+    return value
+
+
 class WebGuard:
     def __init__(self, app, auth):
         self.app, self.auth = app, auth
@@ -116,7 +140,9 @@ class WebGuard:
         authority = request.headers.get('host', '')
         api = scope['path'].startswith('/api/')
         private_name = self.auth.phone_private_name()
-        private = bool(private_name) and authority in {private_name, f'{private_name}:443'}
+        canonical_name = _canonical_authority(private_name) if private_name else None
+        private = bool(canonical_name) and _canonical_authority(authority) in {
+            canonical_name, f'{canonical_name}:443'}
         status = None
         detail = None
         if len(request.headers.getlist('host')) != 1:
@@ -147,11 +173,12 @@ class WebGuard:
         """
         path = scope['path']
         method = scope['method']
-        https_origins = {f'https://{private_name}', f'https://{private_name}:443'}
+        canonical_name = _canonical_authority(private_name)
+        https_origins = {f'https://{canonical_name}', f'https://{canonical_name}:443'}
         if not path.startswith('/api/'):
             return None, None  # the app shell: HTML, assets, manifest, worker
         if path == '/api/phone/pair' and method == 'POST':
-            if request.headers.get('origin') not in https_origins:
+            if _canonical_origin(request.headers.get('origin')) not in https_origins:
                 return 403, 'Pairing needs the phone address in your browser.'
             return None, None
         if path == '/api/login':
@@ -164,15 +191,17 @@ class WebGuard:
             if (path.startswith(_PHONE_FORBIDDEN_PREFIXES)
                     or (path.startswith('/api/skills/')
                         and path.endswith(_PHONE_FORBIDDEN_SKILL_SUFFIXES))
-                    or (path.startswith('/api/browser/sites/') and method == 'DELETE')
-                    or (path.startswith('/api/tasks/') and path.endswith('/resume'))):
+                    or path.startswith('/api/browser/')
+                    or path == '/api/tasks'
+                    or (path.startswith('/api/tasks/') and not path.endswith('/stop'))
+                    or (method == 'DELETE' and path.startswith('/api/sessions/'))):
                 return 403, 'Do this on your computer'
-            if request.headers.get('origin') not in https_origins:
+            if _canonical_origin(request.headers.get('origin')) not in https_origins:
                 return 403, None
         elif path == '/api/events':
             origin = request.headers.get('origin')
             if origin is not None:
-                if origin not in https_origins:
+                if _canonical_origin(origin) not in https_origins:
                     return 403, None
             elif request.headers.get('sec-fetch-site') != 'same-origin':
                 return 403, None

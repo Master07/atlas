@@ -448,6 +448,18 @@ def build_app(
 
     @app.post("/api/logout")
     def logout(request: Request):
+        if request.scope.get("atlas_private"):
+            # A phone signing out ends its own phone session, not a
+            # computer session it does not hold.
+            cookie = request.cookies.get("atlas_phone")
+            if cookie:
+                from ..phone.devices import PhoneStore, phone_db_path
+
+                PhoneStore(phone_db_path(settings)).revoke_session(cookie)
+            response = JSONResponse({"ok": True})
+            response.delete_cookie("atlas_phone", path="/")
+            response.delete_cookie("atlas_session", path="/")
+            return response
         with auth.lock:
             auth.sessions.pop(request.cookies.get("atlas_session"), None)
         response = JSONResponse({"ok": True})
@@ -684,18 +696,25 @@ def build_app(
         if body.decision not in {"allow", "session", "deny"}:
             raise HTTPException(400, "invalid decision")
         if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
-            # Rule 9 (security guard): a phone may deny a tool-propose
-            # card, never approve one — reviewing code needs the computer.
+            # Rule 9 (security guard): a phone may deny any card, but
+            # allowing one that would save a skill or tool, change what
+            # Atlas remembers, let its browser use a new site, or allow
+            # a tool for the whole conversation needs the computer.
             pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
             record = None
-            if pending is None:
+            if pending is None or not ((pending or {}).get("tool") or (pending or {}).get("kind")):
                 from .. import job_approvals
 
                 record = job_approvals.get(settings, approval_id)
             tool = (pending or {}).get("tool") or (record or {}).get("tool")
             kind = (pending or {}).get("kind") or (record or {}).get("kind")
-            if tool == "tool_propose" or kind == "tool_propose":
-                raise HTTPException(403, "Review on your computer")
+            if (body.decision == "session"
+                    or tool in {"tool_propose", "skill_propose", "skill_forget",
+                                "memory_apply", "browser_allow_site"}
+                    or kind in {"tool_propose", "memory_proposal", "browser_site"}):
+                detail = ("Review on your computer" if tool == "tool_propose"
+                          or kind == "tool_propose" else "Do this on your computer")
+                raise HTTPException(403, detail)
         try:
             resolved = broker.resolve(approval_id, body.decision)
         except ValueError as exc:

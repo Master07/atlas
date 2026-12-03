@@ -161,6 +161,86 @@ def test_computer_can_still_resume(tmp_path, monkeypatch):
     assert r.status_code == 200
 
 
+# rule 9 (review): writes a phone was never meant to reach (security guard)
+def test_phone_cannot_start_or_change_tasks_or_browser(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    # proposing, starting, discarding or clearing a background task
+    assert client.post("/api/tasks", json={"title": "t", "goal": "g"}, headers=h).status_code == 403
+    assert client.post("/api/tasks/aaaaaaaaaaaa/start", json={}, headers=h).status_code == 403
+    assert client.post("/api/tasks/aaaaaaaaaaaa/discard", headers=h).status_code == 403
+    assert client.post("/api/tasks/aaaaaaaaaaaa/clear", headers=h).status_code == 403
+    # controlling the browser window or deleting a conversation
+    assert client.post("/api/browser/takeover", headers=h).status_code == 403
+    assert client.post("/api/browser/handback", headers=h).status_code == 403
+    assert client.post("/api/browser/close", headers=h).status_code == 403
+    assert client.delete("/api/sessions/some-session", headers=h).status_code == 403
+    # stopping a task stays allowed from a phone (it reaches the handler)
+    assert client.post("/api/tasks/aaaaaaaaaaaa/stop", headers=h).status_code == 404
+
+
+def test_phone_cannot_approve_persistent_changes_or_grant_for_session(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    broker = client.app.state.broker
+    from atlas.approvals import Approval, Confirmation
+
+    h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    cases = [
+        ("skill_propose", "", "allow"),
+        ("skill_forget", "", "allow"),
+        ("memory_apply", "", "allow"),
+        ("browser_allow_site", "browser_site", "allow"),
+        ("fs_write", "", "session"),
+    ]
+    for index, (tool, kind, decision) in enumerate(cases):
+        pending = Approval(id=f"rev{index}xxxx", surface="web",
+                           confirmation=Confirmation(tool=tool, kind=kind, question="Do it?"))
+        broker._pending[pending.id] = pending
+        r = client.post(f"/api/approvals/{pending.id}", json={"decision": decision}, headers=h)
+        assert r.status_code == 403, (tool, kind, decision, r.status_code)
+        assert pending.decision is None, (tool, kind, decision)
+        # denying the same card from a phone still works
+        assert client.post(f"/api/approvals/{pending.id}",
+                           json={"decision": "deny"}, headers=h).status_code == 200
+
+
+def test_phone_cannot_allow_a_memory_change(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    from atlas import job_approvals
+    from atlas.memory_maintenance import MEMORY_PROPOSAL_KIND
+
+    aid = job_approvals.request(
+        s, "memory_apply", {}, "test", timeout=300,
+        extra={"kind": MEMORY_PROPOSAL_KIND, "proposal_sha256": "x", "memory_sha256": "y"})
+    h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    r = client.post(f"/api/approvals/{aid}", json={"decision": "allow"}, headers=h)
+    assert r.status_code == 403
+    assert job_approvals.get(s, aid)["status"] == "pending"  # the action didn't happen
+
+
+def test_phone_sign_out_ends_its_own_session(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    h = {"Host": NAME, "Cookie": f"atlas_phone={sid}", "Origin": f"https://{NAME}"}
+    assert client.get("/api/health", headers=h).status_code == 200
+    assert client.post("/api/logout", headers=h).status_code == 200
+    assert client.get("/api/health", headers=h).status_code == 401
+
+
+def test_private_name_host_case_and_trailing_dot(tmp_path, monkeypatch):
+    client, s = make_client(tmp_path, monkeypatch)
+    sid = phone_cookie(s)
+    for host in (NAME.upper(), f"{NAME}.", f"{NAME.upper()}:443"):
+        r = client.get("/api/health", headers={"Host": host, "Cookie": f"atlas_phone={sid}"})
+        assert r.status_code == 200, (host, r.status_code)
+    # a different port stays refused, as does another name
+    assert client.get("/api/health", headers={"Host": f"{NAME}:8443",
+                                              "Cookie": f"atlas_phone={sid}"}).status_code == 421
+
+
 def test_pairing_code_response_only_on_loopback(tmp_path, monkeypatch):
     client, s = make_client(tmp_path, monkeypatch)
     client.post("/api/login", json={"token": "test-secret"})
