@@ -105,12 +105,19 @@ def sweep(root: str | os.PathLike | None = None, now: float | None = None,
             continue
         if clock - info.st_mtime < stale_seconds:
             continue
-        if entry.is_symlink() or not stat.S_ISDIR(info.st_mode):
-            _unlink(Path(entry.path))
-            removed.append(entry.path)
-            continue
+        # Check the owner for every entry, links included, before anything is removed.
         if hasattr(os, "getuid") and info.st_uid != os.getuid():
             continue
-        shutil.rmtree(entry.path, ignore_errors=True)
-        removed.append(entry.path)
+        path = Path(entry.path)
+        if entry.is_symlink() or not stat.S_ISDIR(info.st_mode):
+            _unlink(path)
+            if not os.path.lexists(path):
+                removed.append(entry.path)
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            pass
+        if not os.path.lexists(path):
+            removed.append(entry.path)
     return removed

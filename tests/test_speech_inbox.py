@@ -113,6 +113,41 @@ def test_the_sweep_follows_no_link_and_never_raises(tmp_path):
     assert inbox.sweep(tmp_path / "missing", now=time.time()) == []
 
 
+@posix
+def test_the_sweep_checks_the_owner_of_a_link_too(tmp_path, monkeypatch):
+    # rule 5: the owner is checked for every entry, before a link is unlinked. A stale link owned
+    # by someone else is kept, just as a folder would be.
+    target = tmp_path / "outside.txt"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / (inbox.PREFIX + "foreign-link")
+    os.symlink(target, link)
+    stamp = time.time() - 4 * 3600
+    os.utime(link, (stamp, stamp), follow_symlinks=False)
+    real = os.getuid
+    monkeypatch.setattr("atlas.speech.inbox.os.getuid", lambda: real() + 1)
+    removed = inbox.sweep(tmp_path, now=time.time())
+    assert link.exists()
+    assert str(link) not in removed
+
+
+def test_a_delete_that_fails_is_not_reported_as_removed(tmp_path, monkeypatch):
+    # rule 5: the sweep lists only what is really gone. A delete that failed leaves the entry, so
+    # it must not be named as removed.
+    now = time.time()
+    stray = tmp_path / (inbox.PREFIX + "stuck")
+    stray.write_text("x", encoding="utf-8")
+    stamp = now - 4 * 3600
+    os.utime(stray, (stamp, stamp))
+
+    def refuse(path):
+        raise OSError("delete refused")
+
+    monkeypatch.setattr("atlas.speech.inbox.os.unlink", refuse)
+    removed = inbox.sweep(tmp_path, now=now)
+    assert stray.exists()
+    assert str(stray) not in removed
+
+
 def test_the_sweep_leaves_an_old_atlas_voice_folder_alone(tmp_path):
     # `atlas voice` records in its own long-lived `atlas-voice-` folder; the cockpit's sweep must
     # never treat that as a leftover recording, even when it has been idle for hours.
