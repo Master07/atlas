@@ -10,7 +10,8 @@ afterEach(() => {
 
 type Event = { data?: Blob };
 
-function stubBrowser(options: { types?: string[]; getUserMedia?: (c: unknown) => Promise<unknown> } = {}) {
+function stubBrowser(options: { types?: string[]; getUserMedia?: (c: unknown) => Promise<unknown>;
+  startThrows?: boolean } = {}) {
   const supported = options.types ?? TYPES;
   const recorders: { state: string; onstop: (() => void) | null; ondataavailable: ((e: Event) => void) | null;
     onerror: (() => void) | null; stop: () => void }[] = [];
@@ -28,7 +29,7 @@ function stubBrowser(options: { types?: string[]; getUserMedia?: (c: unknown) =>
     }
     type = '';
     start() {
-      // recording
+      if (options.startThrows) throw new Error('start failed');
     }
     stop() {
       this.state = 'inactive';
@@ -83,6 +84,29 @@ test('stopping twice only stops the tracks once and settles once', async () => {
   recording.stop();
   expect(tracks.filter(t => t.stopped).length).toBe(1);
   expect(onDone).toHaveBeenCalledTimes(1);
+});
+
+test('a recorder that fails to start frees every track and reports one error', async () => {
+  const { tracks } = stubBrowser({ startThrows: true });
+  const onError = vi.fn();
+  const onDone = vi.fn();
+  const recording = await mediaSeam.start('audio/webm', { onDone, onError });
+  expect(tracks.every(track => track.stopped)).toBe(true);  // the microphone is released
+  expect(onError).toHaveBeenCalledWith(MESSAGES.unsupported);
+  expect(onDone).not.toHaveBeenCalled();
+  expect(recording.stopped).toBe(true);
+});
+
+test('a recorder error frees the microphone and settles once, without also delivering audio', async () => {
+  const { tracks, recorders } = stubBrowser();
+  const onError = vi.fn();
+  const onDone = vi.fn();
+  const recording = await mediaSeam.start('audio/webm', { onDone, onError });
+  recorders[0].onerror?.();
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(onDone).not.toHaveBeenCalled();   // exactly one of onDone/onError fires
+  expect(tracks.every(track => track.stopped)).toBe(true);
+  expect(recording.stopped).toBe(true);
 });
 
 test('a refused microphone gives the fixed sentence and asks for no recording', async () => {

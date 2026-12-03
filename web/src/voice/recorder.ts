@@ -127,10 +127,24 @@ export const mediaSeam: Seam = {
     };
     recorder.onstop = finish;
     recorder.onerror = () => {
+      // The browser may also fire onstop after an error; settle first so exactly one of
+      // onDone/onError reaches the button, and a broken recording is never uploaded.
+      if (settled) {
+        return;
+      }
+      settled = true;
       stopRecording();
       callbacks.onError(MESSAGES.unknown);
     };
-    recorder.start();
+    try {
+      recorder.start();
+    } catch {
+      // Starting can fail (an unsupported type in an unusual browser). Release the microphone
+      // and report it; never leave tracks running on a failed start.
+      settled = true;
+      stopRecording();
+      callbacks.onError(MESSAGES.unsupported);
+    }
     return { stop: stopRecording, get stopped() { return stopped; } };
   }
 };
