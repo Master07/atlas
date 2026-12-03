@@ -79,10 +79,9 @@ def install_voice_routes(app, settings, run=None) -> None:
         # The worker thread takes the lock itself (see `_work`): if this request is cancelled
         # because the client went away, the thread keeps running ffmpeg/Whisper and must keep the
         # lock for as long as it does. A `None` means another transcription already holds it.
-        heard = await asyncio.to_thread(_work, settings, body, container, program, lock)
+        heard = await asyncio.to_thread(_work, settings, body, container, program, lock, caller)
         if heard is None:
             return JSONResponse({"detail": busy_sentence()}, status_code=429)
-        _audit(settings, caller, heard.seconds, heard.ok)
         if not heard.ok:
             return JSONResponse({"detail": heard.reason}, status_code=422)
         # rule 12: the transcript is the person's own words; it leaves through the same mask as
@@ -94,7 +93,7 @@ def install_voice_routes(app, settings, run=None) -> None:
     app.state.voice_programs = run  # the injected runner, so a test can see what ran
 
 
-def _work(settings, body: bytes, container: str, program, lock):
+def _work(settings, body: bytes, container: str, program, lock, caller: str):
     """The blocking part, off the event loop's thread: decode and transcribe in the helper sandbox
     with the cockpit's own settings (`run_cli` reads the settings from this context).
 
@@ -109,7 +108,12 @@ def _work(settings, body: bytes, container: str, program, lock):
         from ..browser.actions import using_settings
 
         with using_settings(settings):
-            return speech.transcribe(body, container, program, model=settings.voice.stt_model,
-                                     limit=speech.MAX_SECONDS)
+            heard = speech.transcribe(body, container, program, model=settings.voice.stt_model,
+                                      limit=speech.MAX_SECONDS)
+        # The audit line is written here, in the worker, not in the route: if the client goes away
+        # the route's coroutine is cancelled, but this thread keeps running and must still record
+        # the transcription. It holds who, how long, and whether it worked; never the text.
+        _audit(settings, caller, heard.seconds, heard.ok)
+        return heard
     finally:
         lock.release()

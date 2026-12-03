@@ -451,6 +451,57 @@ def test_a_cancelled_request_keeps_the_lock_until_the_work_ends(tmp_path, monkey
     assert after == 200
 
 
+def test_a_request_cancelled_mid_transcription_still_writes_one_audit_line(tmp_path, monkeypatch):
+    # rule 12: the audit line is written by the worker itself, so a client that goes away during
+    # transcription still leaves exactly one voice line (never the text).
+    import asyncio
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class SlowOnce(Programs):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocked = False
+
+        def __call__(self, argv, timeout):
+            if argv[0] == "whisper" and not self.blocked:
+                self.blocked = True
+                started.set()
+                release.wait(10)
+            return super().__call__(argv, timeout)
+
+    app, s = make_app(tmp_path, monkeypatch, programs=SlowOnce())
+
+    async def scenario():
+        async def receive():
+            return {"type": "http.request", "body": WEBM, "more_body": False}
+
+        async def send(_message):
+            pass
+
+        first = asyncio.create_task(app(voice_scope(app), receive, send))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5)
+        first.cancel()   # the client goes away mid-transcription
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+        release.set()    # let the worker finish on its own
+
+    asyncio.run(scenario())
+    audit = s.state_dir / "audit.jsonl"
+    for _ in range(300):
+        if audit.exists() and audit.read_text(encoding="utf-8").strip():
+            break
+        time.sleep(0.01)
+    rows = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    voice = [row for row in rows if row.get("tool") == "atlas_voice"]
+    assert len(voice) == 1
+    assert voice[0]["verdict"] == "transcribed"
+    assert PHRASE not in audit.read_text(encoding="utf-8")
+
+
 def test_an_upload_while_suspended_writes_and_runs_nothing(tmp_path, monkeypatch):
     from atlas.lifecycle import suspension
 
