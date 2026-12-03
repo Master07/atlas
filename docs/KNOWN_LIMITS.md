@@ -146,8 +146,8 @@ Last updated 2026-11-29.
 - **Moving or deleting a whole folder** locks the folder, not every file inside it, so a task writing a file inside
   it at that moment isn't held back.
 - **A task's own folder is under the workspace,** so a chat (not a task) can still write there with your OK.
-- **No cockpit on your phone yet:** P5b. Background tasks can be listed, suggested and stopped from
-  Telegram (P5c), but a task's requests still need your OK in the cockpit's **Waiting for you**.
+- **A task's requests need your OK in the cockpit's Waiting for you,** on the computer or, with phone access on,
+  on your phone (P5b). Telegram (P5c) can list, suggest and stop tasks but doesn't answer their requests.
 - **Telegram and background tasks (P5c):** a task started from Telegram runs only while the cockpit
   (`atlas web`) is open; until then it waits in the queue. Telegram can start only a task it proposed itself;
   a task Atlas suggested in a chat is started from the cockpit, where its folders are shown. A running task
