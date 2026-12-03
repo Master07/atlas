@@ -30,3 +30,35 @@ test('the button asks for permission on a tap and signs this phone up', async ()
   expect(requestPermission).toHaveBeenCalledTimes(1);
   expect(r.container.textContent).toContain('Notifications are on');
 });
+
+/* The code reviewer: the tests above bypass Settings and its door check. */
+import { Settings } from './ReadScreens';
+
+function servedThroughPhoneDoor() {
+  const meta = document.createElement('meta');
+  meta.name = 'atlas-door';
+  meta.content = 'phone';
+  document.head.appendChild(meta);
+  return meta;
+}
+
+test('Settings on the phone shows the notifications card, not phone access', async () => {
+  vi.spyOn(api, 'fieldtest').mockResolvedValue({ summary: {}, no_results: true } as never);
+  const status = vi.spyOn(api, 'phoneStatus');
+  const meta = servedThroughPhoneDoor();
+  try {
+    const r = render(<Settings policy={{ mode: 'normal' }} />);
+    await waitFor(() => expect(r.container.textContent).toContain('Add to Home Screen'));
+    expect(r.queryByRole('button', { name: 'Add a phone' })).toBeNull();
+    expect(status).not.toHaveBeenCalled();
+  } finally { meta.remove(); }
+});
+
+test('Settings on the computer shows phone access, not the notifications card', async () => {
+  vi.spyOn(api, 'fieldtest').mockResolvedValue({ summary: {}, no_results: true } as never);
+  const status = vi.spyOn(api, 'phoneStatus').mockResolvedValue({ on: false } as never);
+  const r = render(<Settings policy={{ mode: 'normal' }} />);
+  await waitFor(() => expect(status).toHaveBeenCalled());
+  expect(r.container.textContent).not.toContain('Add to Home Screen');
+  expect(r.queryByRole('button', { name: 'Turn on notifications' })).toBeNull();
+});
