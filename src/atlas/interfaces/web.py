@@ -624,6 +624,7 @@ def run_web(
     print_login: bool = False,
     rotate_token: bool = False,
     on_listening: Callable[[int], None] | None = None,
+    login_url: bool = True,
 ) -> None:
     """Serve the cockpit. ``on_listening(port)`` fires only after the bind succeeds (F4)."""
     from ..providers.errors import set_error_log
@@ -656,7 +657,10 @@ def run_web(
         raise
     with sock:
         settings.web.port = sock.getsockname()[1]
-        print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
+        if login_url:
+            # Never under the background service: its stdout is a log file on
+            # disk, so the token must not be printed there (phase 4c).
+            print(f"Login: http://127.0.0.1:{settings.web.port}/#token={app.state.auth.token}")
         # The CLI's "ready" banner (and anything else that should only
         # happen once the socket is actually accepting connections) fires
         # here — after the bind, before the server starts serving.

@@ -4,6 +4,7 @@ from atlas.providers.errors import (
 )
 
 import copy
+from contextlib import contextmanager, nullcontext
 import difflib
 import io
 import os
@@ -198,6 +199,8 @@ skills_app = typer.Typer(help="Teach, list and manage skills.")
 app.add_typer(skills_app, name="skills")
 jobs_app = typer.Typer(help="List scheduled jobs.")
 app.add_typer(jobs_app, name="jobs")
+service_app = typer.Typer(help="Run Atlas in the background, starting at login.")
+app.add_typer(service_app, name="service")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -951,24 +954,103 @@ def secrets_list() -> None:
     console.print(table)
 
 
+@contextmanager
+def _holding_service_lock(settings):
+    """Hold the one-Atlas lock for a hand-started command's whole run.
+
+    Checking the lock is not enough: a background service started a moment
+    later would run a second scheduler or bot alongside this one. Whoever
+    holds the lock (a hand-started command or the service) is the one Atlas.
+    """
+    from atlas.service.common import ALREADY_RUNNING, ServiceError, hold_service_lock
+
+    try:
+        with hold_service_lock(settings):
+            yield
+    except ServiceError:
+        console.print(f"[red]{ALREADY_RUNNING}[/red]")
+        raise typer.Exit(1) from None
+
+
+@service_app.command("install")
+def service_install() -> None:
+    """Make Atlas start when you log in, and keep it running in the background."""
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import install_service
+
+    settings = load_settings()
+    try:
+        lines = install_service(settings)
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        # Plain English only: paths and words are shown literally, never
+        # read as console markup.
+        console.print(escape(line))
+
+
+@service_app.command("uninstall")
+def service_uninstall() -> None:
+    """Stop Atlas's background service and remove everything install wrote."""
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import uninstall_service
+
+    settings = load_settings()
+    try:
+        lines = uninstall_service(settings)
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    for line in lines:
+        console.print(escape(line))
+
+
+@service_app.command("status")
+def service_status_command() -> None:
+    """Whether Atlas starts at login, whether it's running, and where its log is."""
+    from atlas.service.common import ServiceError
+    from atlas.service.manage import service_status
+
+    try:
+        text = service_status(load_settings())
+    except ServiceError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(escape(text))
+
+
+@service_app.command("run")
+def service_run() -> None:
+    """Run Atlas in the background: cockpit, scheduler, Telegram bot and
+    notifications in one process. The service manager starts this."""
+    from atlas.service.run import run_service
+
+    settings = load_settings()
+    code = run_service(settings)
+    if code:
+        raise typer.Exit(code)
+
+
 @app.command()
 def telegram() -> None:
     """Run the Telegram bot (needs Telegram config + a bot token)."""
     settings = load_settings()
-    from atlas.interfaces.telegram import run_telegram, validate_telegram
+    with _holding_service_lock(settings):
+        from atlas.interfaces.telegram import run_telegram, validate_telegram
 
-    problem = validate_telegram(settings)
-    if problem:
-        console.print(f"[red]{escape(problem)}[/red]")
-        raise typer.Exit(1)
-    console.print("[bold]Atlas Telegram bot[/bold] running — Ctrl-C to stop.")
-    try:
-        run_telegram(settings)
-    except KeyboardInterrupt:
-        console.print("\n[dim]stopped[/dim]")
-    except ProviderError as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(1)
+        problem = validate_telegram(settings)
+        if problem:
+            console.print(f"[red]{escape(problem)}[/red]")
+            raise typer.Exit(1)
+        console.print("[bold]Atlas Telegram bot[/bold] running — Ctrl-C to stop.")
+        try:
+            run_telegram(settings)
+        except KeyboardInterrupt:
+            console.print("\n[dim]stopped[/dim]")
+        except ProviderError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1)
 
 
 def _job_source(job: dict) -> str:
@@ -1071,21 +1153,22 @@ def status() -> None:
 def schedule() -> None:
     """Run scheduled jobs and the heartbeat (blocks)."""
     settings = load_settings()
-    from atlas.scheduler import run_scheduler
+    with _holding_service_lock(settings):
+        from atlas.scheduler import run_scheduler
 
-    if not any(j.enabled for j in settings.jobs) and not settings.heartbeat.enabled:
-        console.print(
-            "[yellow]Nothing scheduled — add a jobs entry or enable heartbeat in config.toml.[/yellow]"
-        )
-        raise typer.Exit(1)
-    console.print("[bold]Atlas scheduler[/bold] running — Ctrl-C to stop.")
-    try:
-        run_scheduler(settings)
-    except KeyboardInterrupt:
-        console.print("\n[dim]stopped[/dim]")
-    except (ProviderError, ValueError) as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(1)
+        if not any(j.enabled for j in settings.jobs) and not settings.heartbeat.enabled:
+            console.print(
+                "[yellow]Nothing scheduled — add a jobs entry or enable heartbeat in config.toml.[/yellow]"
+            )
+            raise typer.Exit(1)
+        console.print("[bold]Atlas scheduler[/bold] running — Ctrl-C to stop.")
+        try:
+            run_scheduler(settings)
+        except KeyboardInterrupt:
+            console.print("\n[dim]stopped[/dim]")
+        except (ProviderError, ValueError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1)
 
 
 @app.command()
@@ -1113,32 +1196,37 @@ def web(
 ) -> None:
     """Serve the local web cockpit (loopback by default)."""
     settings = load_settings()
-    if host:
-        settings.web.host = host
-    if port:
-        settings.web.port = port
-    from atlas.interfaces.web import run_web
+    # --print-login only reads and prints the login link; it starts no
+    # server, so it stays available while the background service runs
+    # (install and status point the user at it). Serving holds the lock.
+    lock = nullcontext() if print_login else _holding_service_lock(settings)
+    with lock:
+        if host:
+            settings.web.host = host
+        if port:
+            settings.web.port = port
+        from atlas.interfaces.web import run_web
 
-    def announce_listening(bound_port: int) -> None:
-        # Only printed once the socket is actually bound (F4): a failed bind
-        # (F3) never shows a banner implying the server is up.
-        console.print(
-            f"[bold]Atlas web[/bold] → http://{settings.web.host}:{bound_port}  "
-            "[dim](Ctrl-C to stop)[/dim]"
-        )
+        def announce_listening(bound_port: int) -> None:
+            # Only printed once the socket is actually bound (F4): a failed bind
+            # (F3) never shows a banner implying the server is up.
+            console.print(
+                f"[bold]Atlas web[/bold] → http://{settings.web.host}:{bound_port}  "
+                "[dim](Ctrl-C to stop)[/dim]"
+            )
 
-    try:
-        run_web(
-            settings,
-            print_login=print_login,
-            rotate_token=rotate_token,
-            on_listening=None if print_login else announce_listening,
-        )
-    except KeyboardInterrupt:
-        console.print("\n[dim]stopped[/dim]")
-    except (ProviderError, RuntimeError) as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(1)
+        try:
+            run_web(
+                settings,
+                print_login=print_login,
+                rotate_token=rotate_token,
+                on_listening=None if print_login else announce_listening,
+            )
+        except KeyboardInterrupt:
+            console.print("\n[dim]stopped[/dim]")
+        except (ProviderError, RuntimeError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1)
 
 
 @app.command()

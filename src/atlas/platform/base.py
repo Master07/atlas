@@ -338,6 +338,7 @@ class Platform(Protocol):
     def screenshot(self, path: Path, app: str | None = None) -> str: ...
     def image_text(self, path: Path) -> str | None: ...
     def list_apps(self) -> list[str]: ...
+    def notify(self, title: str, body: str) -> bool: ...
 
 
 class BasePlatform:
@@ -444,6 +445,12 @@ class BasePlatform:
     def image_text(self, path: Path) -> str | None:
         """The text in an image, read on this machine; None where Atlas can't read it."""
         return None
+
+    def notify(self, title: str, body: str) -> bool:
+        """Show one desktop notification (phase 4c); see platform.notify."""
+        from .notify import notify
+
+        return notify(title, body, platform_name=self.name)
 
     def list_apps(self) -> list[str]:
         names = {

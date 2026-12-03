@@ -28,6 +28,28 @@ Each role has a named fallback in the brief's run notes, in case a quota or cred
 2. **Build:** the builder works section by section in a worktree under `/Volumes/External_SSD/atlas-work/worktrees`,
    saves a patch after each section (§1.3), runs each new rule's test against the base commit first (§2.3), and
    reviews its own diff against the brief before reporting.
+2a. **The builder's review round** (the owner, 2026-12-03): a separate run, after the build, in which the builder
+   reviews its own work for correctness and regressions as a reviewer would, fixes what it finds (failing-first
+   tests as usual), and posts its review with each finding paired with its fix. It checks at least: every way each
+   part can end or fail, not just by raising an error; locks and checks held for as long as they're relied on;
+   values written into files another program reads (quoting, newlines); records that could be tampered with; global
+   state its tests change; the whole suite in default and fixed order, compared with the base by test name. Only
+   then does the work go to the lead and the outside reviewers. (Phase 4's first build reached three reviewers
+   with about 14 findings, several of this kind.) The same round checks the maintenance rules below.
+
+## Built to be maintained (the owner, 2026-12-03)
+Every component this plan builds is a part someone else will fix later, so every brief asks for, and the builder's
+review round and the lead check:
+- **One job per module:** for example one module per operating system, not three in one; a module past about 300
+  lines needs a reason.
+- **A small, stated interface:** what the package offers is named in its `__init__`, and each public function's
+  docstring says what it does, what it refuses and what it must never do.
+- **One seam for every outside effect:** processes, service managers, the network, the clock and notifications go
+  through one injectable function, so tests never touch the real thing.
+- **Its own tests,** in files named after it, with the security guards marked.
+- **A short README in the package:** what it's for, how to run its tests, the rules it keeps, its known limits and
+  where it's used.
+- **No reaching into another module's private names;** plain names and plain-English messages.
 3. **The lead verifies:** applies each section as its own commit, checks the tree matches the builder's, runs the
    full local gate (`scripts/local_ci.sh`: macOS, Linux in Docker laid out like GitHub, browser and frontend
    tests), and demos the change for real at a small window size where there is a screen (§1.13, §1.15).

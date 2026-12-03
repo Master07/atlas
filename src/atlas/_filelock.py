@@ -60,6 +60,35 @@ def exclusive_lock(lock_path: str | Path) -> Iterator[None]:
         unlock()
 
 
+@contextmanager
+def try_exclusive_lock(lock_path: str | Path) -> Iterator[None]:
+    """Hold an exclusive lock only if it is free; raise OSError at once when
+    another process holds it (``BlockingIOError`` on POSIX). Used to tell
+    whether the background service is already running (phase 4c)."""
+    path = lock_path if isinstance(lock_path, Path) else Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            _ensure_lock_byte(handle)
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            unlock: Callable[[], None] = lambda: _unlock_windows(handle)  # noqa: E731
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unlock = lambda: fcntl.flock(handle, fcntl.LOCK_UN)  # noqa: E731
+        try:
+            yield
+        finally:
+            try:
+                unlock()
+            except OSError:
+                pass  # closing the handle below releases the lock anyway
+
+
 def _lock_windows(handle: IO[Any]) -> None:
     import msvcrt
 

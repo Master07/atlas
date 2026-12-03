@@ -133,7 +133,7 @@ Last updated 2026-11-29.
   to allow, Esc to deny) still work, and are tested.
 
 ## Background tasks (P5a)
-- **Tasks run only while `atlas web` runs.** Starting Atlas at login (`atlas service install`) is in the backlog.
+- **Tasks run only while the cockpit runs** — `atlas web`, or the background service (`atlas service install`).
   After a restart, working tasks show "Stopped by restart" and wait for you to resume them.
 - **Every shell command in a task asks,** even one that names only files in the task's own folder: the policy can't
   confirm what a command will write, so a task never runs one unasked (and auto-approve doesn't apply in a task).
@@ -153,6 +153,23 @@ Last updated 2026-11-29.
   stops a moment after `/stop` (the next check of the queue), not at once. End messages are sent while
   `atlas telegram` runs; one missed while it was off is sent when it starts again. Resume, clear and changing
   folders or limits stay in the cockpit.
+
+## Starting at login and desktop notifications (phase 4c)
+- **Whether a macOS notification is shown depends on your notification settings** for the program that
+  displays it (Script Editor / osascript), which Atlas can't read. Atlas hands the notification to macOS;
+  it can't tell whether it appeared.
+- **Windows desktop notifications aren't there yet:** the background service runs, but its notifications are
+  skipped with one line in the log. Closes when: Windows toast notifications are built.
+- **Approvals are still per component:** the cockpit, the scheduler and the Telegram bot each keep their own
+  approval store in the one background process; merging them is the employee plan's remaining E2a work.
+- **A notification that fails to show isn't retried:** each event is recorded before it's handed to the
+  system, so a restart never repeats one, and a failed hand-off is skipped with one line in the log.
+- **Notifications come only from the background service** (`atlas service run`), not from a hand-started
+  `atlas web`.
+- **Linux and Windows start-at-login are checked only as generated files with a stand-in service manager;**
+  they haven't run on a real Linux or Windows login yet. Closes when: the testing pause's real-machine checks.
+- **Atlas on an external drive won't start at login while the drive is disconnected:** install warns about
+  this in plain English, because the service entry names the Python on that drive by its full path.
 
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
