@@ -1,0 +1,215 @@
+// The microphone button: the states, the draft rule, Escape, switching conversation, the limit,
+// the microphone only on a tap and released at every ending, and the label for screen readers
+// (rules 9, 11). A stub seam and a stub upload, so no test opens a real microphone or reaches the
+// service.
+import { afterEach, expect, test, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { MicButton } from './MicButton';
+import { MESSAGES, type Recording, type RecorderCallbacks, type Seam } from './recorder';
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+type Stub = Seam & {
+  calls: { type: string }[];
+  held: (RecorderCallbacks & { stopped: boolean; stop: () => void }) | null;
+  heldList: RecorderCallbacks[];
+  allStopped: () => boolean;
+};
+
+// A recorder the test drives by hand: `finish()` ends it as the browser would (onDone), `stop()`
+// marks every track stopped. `start` is only called by a tap.
+function seam(opts: { type?: string | null; fail?: string } = {}): Stub {
+  const heldList: RecorderCallbacks[] = [];
+  let tracksStopped = 0;
+  let started = 0;
+  const stub: Stub = {
+    calls: [],
+    held: null,
+    heldList,
+    pickType: () => (opts.type === undefined ? 'audio/webm;codecs=opus' : opts.type),
+    async start(type, callbacks) {
+      started += 1;
+      stub.calls.push({ type });
+      heldList.push(callbacks);
+      if (opts.fail) {
+        callbacks.onError(opts.fail);
+        return { stopped: true, stop() {} };
+      }
+      let stopped = false;
+      const recording: Recording = {
+        get stopped() {
+          return stopped;
+        },
+        stop() {
+          if (stopped) return;
+          stopped = true;
+          tracksStopped += 1;
+        }
+      };
+      stub.held = Object.assign(callbacks, { get stopped() { return stopped; }, stop: recording.stop });
+      return recording;
+    },
+    allStopped: () => tracksStopped === started
+  };
+  return stub;
+}
+
+const blob = (size = 1000, type = 'audio/webm;codecs=opus') =>
+  Object.assign(new Blob([new Uint8Array(size)], { type }), {});
+
+function renderButton(props: Partial<Parameters<typeof MicButton>[0]> = {}) {
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} {...props} />);
+  return { r, onText };
+}
+
+test('loading and rendering make no microphone call', async () => {
+  const s = seam();
+  const get = vi.fn();
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: get } });
+  const { r } = renderButton({ seam: s });
+  await waitFor(() => expect(r.container.querySelector('button')).toBeTruthy());
+  expect(s.calls).toHaveLength(0);
+  expect(get).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+test('one tap makes exactly one microphone call, and the button turns into a Stop with the time', async () => {
+  const s = seam();
+  const { r } = renderButton({ seam: s });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  expect(s.calls[0].type).toBe('audio/webm;codecs=opus');
+  expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy();
+  expect(r.container.textContent).toContain('0:00 of 1:00');
+});
+
+test('the limit stops the recording by itself, and the text lands in the draft unsent', async () => {
+  vi.useFakeTimers();
+  const s = seam();
+  const upload = vi.fn().mockResolvedValue({ text: 'hello there', seconds: 60 });
+  const { r, onText } = renderButton({ seam: s, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(s.calls).toHaveLength(1);
+  // The limit fires by itself (fake timers drive the button's own clock).
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(s.allStopped()).toBe(true);              // the track was stopped at the limit
+  // The recorder ended on its own (the seam's onDone) once the button stopped it.
+  await act(async () => { s.heldList[0].onDone(blob(), 60); });
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(onText).toHaveBeenCalledWith('a', 'hello there'));
+  expect(r.container.textContent).not.toContain('Transcribing'); // back to idle
+  // Nothing was sent: the only request the button makes is the upload, never a run.
+  expect(upload).toHaveBeenCalledTimes(1);
+});
+
+test('Escape throws the recording away, frees the microphone and uploads nothing', async () => {
+  const s = seam();
+  const upload = vi.fn();
+  const { r, onText } = renderButton({ seam: s, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  await waitFor(() => expect(r.getByLabelText('Record a voice message')).toBeTruthy());
+  expect(s.allStopped()).toBe(true);
+  expect(upload).not.toHaveBeenCalled();
+  expect(onText).not.toHaveBeenCalled();
+});
+
+test('switching conversation mid-recording throws it away and frees the microphone', async () => {
+  const s = seam();
+  const upload = vi.fn();
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  r.rerender(<MicButton sessionId="b" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  await waitFor(() => expect(s.allStopped()).toBe(true));
+  expect(upload).not.toHaveBeenCalled();
+});
+
+test('switching conversation mid-transcription puts the text in the first one’s draft', async () => {
+  const s = seam();
+  let finish!: (value: { text: string; seconds: number }) => void;
+  const upload = vi.fn().mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="first" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  await waitFor(() => expect(upload).toHaveBeenCalled());
+  r.rerender(<MicButton sessionId="second" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  await act(async () => { finish({ text: 'from the first', seconds: 3 }); });
+  await waitFor(() => expect(onText).toHaveBeenCalledWith('first', 'from the first'));
+});
+
+test('unmounting while recording stops every track', async () => {
+  const s = seam();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={() => {}} seam={s} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.held).not.toBeNull());
+  r.unmount();
+  // begin() assigns the held recording after its await, so the stop lands a microtask later.
+  await waitFor(() => expect(s.allStopped()).toBe(true));
+});
+
+test('a refused microphone shows the fixed sentence next to the button', async () => {
+  const s = seam({ fail: MESSAGES.refused });
+  const { r } = renderButton({ seam: s });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByRole('alert').textContent).toBe(MESSAGES.refused));
+  expect(r.getByRole('alert').textContent).toContain('browser');
+});
+
+test('a browser that cannot record says so, and makes no microphone request', async () => {
+  const s = seam({ type: null });
+  const { r } = renderButton({ seam: s });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByRole('alert').textContent).toBe(MESSAGES.unsupported));
+  expect(s.calls).toHaveLength(0);
+});
+
+test('a recording over the size limit is refused without uploading', async () => {
+  const s = seam();
+  const upload = vi.fn();
+  const { r } = renderButton({ seam: s, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(2 * 1024 * 1024 + 1), 60); });
+  await waitFor(() => expect(r.getByRole('alert').textContent).toBe(MESSAGES.tooBig));
+  expect(upload).not.toHaveBeenCalled();
+});
+
+test('the upload’s own plain sentence is shown when it fails', async () => {
+  const s = seam();
+  const upload = vi.fn().mockRejectedValue(new Error("Atlas didn't hear any words. Try again, a little closer to the microphone."));
+  const { r, onText } = renderButton({ seam: s, upload });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  await waitFor(() => expect(r.getByRole('alert').textContent).toContain("didn't hear any words"));
+  expect(onText).not.toHaveBeenCalled();
+});
+
+test('the label says the state for screen readers', async () => {
+  const s = seam();
+  const { r } = renderButton({ seam: s });
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy());
+});
+
+test('a suspended Atlas refuses before asking for the microphone', async () => {
+  const s = seam();
+  const { r } = renderButton({ seam: s, suspended: true });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByRole('alert').textContent).toContain('suspended'));
+  expect(s.calls).toHaveLength(0);
+});

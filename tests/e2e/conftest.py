@@ -116,7 +116,11 @@ def expected_http_errors():
 def page(cockpit, request, monkeypatch, expected_http_errors):
     monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(_BROWSER_CACHE))
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=os.environ.get('ATLAS_E2E_HEADED') != '1')
+        # A fake microphone and a fake permission prompt, so the voice test can record without a
+        # real device (phase 8). A test that never records simply ignores them.
+        browser = pw.chromium.launch(
+            headless=os.environ.get('ATLAS_E2E_HEADED') != '1',
+            args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'])
         context = browser.new_context()
         context.tracing.start(screenshots=True, snapshots=True, sources=True)
         # No outbound traffic, even if a regression inserts a remote asset.

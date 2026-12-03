@@ -12,6 +12,7 @@ import { MessageView, ToolChip, ApprovalCard } from './Chat';
 import { Home } from './Home';
 import { PairPage, atPhoneDoor } from './Phone';
 import { LivePane } from './LiveOutput';
+import { MicButton } from './voice/MicButton';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
@@ -783,15 +784,15 @@ function Cockpit({
                   }
                 }}
               />
-              <button
-                type="button"
-                class="btn icon"
-                disabled
-                title="Voice in the cockpit comes later"
-                aria-label="Voice in the cockpit comes later"
-              >
-                <Icon name="mic" />
-              </button>
+              <MicButton
+                sessionId={sid}
+                suspended={suspended}
+                disabled={Boolean(sending[sid] || running)}
+                onText={(target, value) => {
+                  setDrafts(old => ({ ...old, [target]: (old[target] || '') + (old[target] ? ' ' : '') + value }));
+                  if (target === sid) composerRef.current?.focus();
+                }}
+              />
               {sid && running && <button
                 type="button"
                 class="btn danger"

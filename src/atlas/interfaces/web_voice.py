@@ -51,9 +51,11 @@ def install_voice_routes(app, settings, run=None) -> None:
     is `run_cli`, which runs them in the helper sandbox with the cockpit's settings. Tests pass a
     fake. The lock is per app, so it never leaks between tests or two cockpits."""
     lock = threading.Lock()
+    app.state.voice_programs = run  # the injected runner (read at call time, so a test can stand one in)
 
     def program(argv: list[str], seconds: int) -> str:
-        return (run if run is not None else (lambda a, t: run_cli(a, timeout=t)))(argv, seconds)
+        chosen = app.state.voice_programs
+        return (chosen if chosen is not None else (lambda a, t: run_cli(a, timeout=t)))(argv, seconds)
 
     async def transcribe_route(request: Request):
         caller = request.scope.get("atlas_caller", "computer")

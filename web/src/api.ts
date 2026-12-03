@@ -138,7 +138,21 @@ export const api = {
   fieldtest: () => request<{
     summary: Data;
     no_results: boolean;
-  }>('fieldtest/summary')
+  }>('fieldtest/summary'),
+  // Voice in the cockpit (phase 8): the raw recording is the body; the answer is the text, unsent.
+  transcribe: async (recording: Blob): Promise<{ text: string; seconds: number }> => {
+    const response = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': recording.type || 'audio/webm' },
+      body: recording
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new ApiError(response.status, payload.detail || 'Atlas couldn’t use that recording. Try again.');
+    }
+    return payload as { text: string; seconds: number };
+  }
 };
 export async function consumeFragment() {
   let token = new URLSearchParams(location.hash.slice(1)).get('token');

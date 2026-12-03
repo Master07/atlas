@@ -1339,6 +1339,31 @@ mark {
   font-size: 12px;
 }
 
+/* Voice in the cockpit (phase 8): the microphone button and its one line of help. On a phone the
+   line wraps below the button rather than pushing the message box off the row. */
+.voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-note {
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.2;
+  max-width: 40ch;
+}
+
+.voice .btn.danger {
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .voice-note {
+    display: none;
+  }
+}
+
 /* Home: floating suggestion cards in side columns when wide (container query), list when narrow */
 .welcome {
   container-type: inline-size;
