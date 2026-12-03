@@ -442,8 +442,8 @@ function Cockpit({
       fail(e);
     }
   }
-  async function decide(id: string, decision: string) {
-    await api.decide(id, decision);
+  async function decide(id: string, decision: string, lines?: string[]) {
+    await api.decide(id, decision, lines);
     const liveList = queues.live ?? [];
     const a = liveList.find(item => item.id === id) || (live.approvals ?? []).find(item => item.id === id);
     if (a) {

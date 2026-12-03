@@ -98,9 +98,21 @@ export function Memory({
     proposal_pending: boolean;
   }>();
   const [error, setError] = useState('');
+  const [listError, setListError] = useState('');
+  const [never, setNever] = useState<{ id: string; text: string }[]>([]);
   useEffect(() => {
     api.memory().then(setData).catch(fail(setError));
+    api.memoryNever().then(r => setNever(r.entries || [])).catch(fail(setListError));
   }, []);
+  async function removeLine(id: string) {
+    setListError('');
+    try {
+      await api.memoryNeverRemove(id);
+      setNever(old => old.filter(row => row.id !== id));
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : 'That line could not be removed.');
+    }
+  }
   if (error) {
     return <div role="alert" class="errorline">
       <Icon name="alert" />
@@ -108,7 +120,23 @@ export function Memory({
     </div>;
   }
   return data
-    ? <MemoryBody memory={data} pending={pending} decide={decide} workspace={workspace} />
+    ? <div class="stack">
+      <MemoryBody memory={data} pending={pending} decide={decide} workspace={workspace} />
+      <article class="card pad stack">
+        <h3>Never suggest these</h3>
+        {listError && <p role="alert" class="errorline">{listError}</p>}
+        {never.length === 0
+          ? <p class="muted">None yet. Tick a line on a memory suggestion to keep it off future suggestions.</p>
+          : <ul class="stack">
+            {never.map(row => <li key={row.id} class="row between">
+              <span class="plain-text">{row.text}</span>
+              {!atPhoneDoor() && <button type="button" class="btn small" onClick={() => void removeLine(row.id)}>
+                Remove
+              </button>}
+            </li>)}
+          </ul>}
+      </article>
+    </div>
     : <p class="muted">Loading memory…</p>;
 }
 

@@ -93,9 +93,11 @@ export const api = {
   discardTask: (id: string) => request<Task>('tasks/' + name(id) + '/discard', 'POST'),
   clearTask: (id: string) => request<Task>('tasks/' + name(id) + '/clear', 'POST'),
   approvals: () => request<Queues>('approvals'),
-  decide: (id: string, decision: string) => request('approvals/' + name(id), 'POST', {
-    decision
+  decide: (id: string, decision: string, lines?: string[]) => request('approvals/' + name(id), 'POST', {
+    decision, ...(lines ? { lines } : {})
   }),
+  memoryNever: () => request<{ entries: { id: string; text: string }[] }>('memory/never'),
+  memoryNeverRemove: (id: string) => request('memory/never/' + name(id), 'DELETE'),
   usage: (days: number) => request<UsageSummary>('usage?' + new URLSearchParams({
     days: String(days)
   })),

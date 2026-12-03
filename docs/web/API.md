@@ -67,7 +67,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/run` | POST | Auth | yes | `{instruction}` → `{reply}`, synchronous compatibility |
 | `/api/reset` | POST | Auth | yes | `{ok}`, clears default session history |
 | `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
-| `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"}` → `{ok}` |
+| `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"\|"never", lines?}` → `{ok}`. `never` is only for a memory suggestion: it saves the ticked lines and turns the suggestion down. A phone gets 403 and nothing is saved. |
 | `/api/audit` | GET | Auth | no | `{records}`; optional `kind` (a listed kind of action, else 400) |
 | `/api/audit/export` | GET | Auth | no | CSV download of the log without arguments. Computer only: a phone session gets 403 |
 | `/api/usage` | GET | Auth | no | `?days=1..366` (default 30) → `{days,total,by_day,models,sources,sessions}` token counts and estimated cost |
@@ -78,6 +78,8 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/skills/{name}/disable` | POST | Auth | yes | `{ok}` |
 | `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
+| `/api/memory/never` | GET | Auth | no | `{entries:[{id,text}]}`. Secret-shaped text is masked. A phone may read it. |
+| `/api/memory/never/{id}` | DELETE | Auth | yes | Removes one line. A phone gets 403 and the line stays. |
 | `/api/jobs` | GET | Auth | no | `{jobs}` |
 | `/api/policy` | GET | Auth | no | effective policy, `workspace`, `sandbox` and plain `groups` over the exact lists, plus the config edit path |
 | `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |

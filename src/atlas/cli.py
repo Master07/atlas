@@ -1361,6 +1361,8 @@ def maintain_memory(
     current = (
         memory.read_text(encoding="utf-8", errors="ignore") if memory.exists() else ""
     )
+    from atlas.memory_never import drop_blocked_additions
+    proposal = drop_blocked_additions(settings, current, proposal)
     if current == proposal:
         console.print("no changes")
         return

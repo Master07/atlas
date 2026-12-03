@@ -79,3 +79,27 @@ HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
 PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_audit_export.py
 ```
+
+## Lines never to suggest (`memory_never.py`)
+
+**What it's for.** A person can tick a line on a memory suggestion and say
+never suggest it again. The line is stored in the state folder. The model is
+told to leave those lines out, and the code removes an added line that matches
+one of them before the suggestion is offered.
+
+**Rules it keeps.** A match is exact after trimming a bullet and spaces, and
+it ignores case. "likes tea" does not remove "likes tea and coffee". A line
+already in MEMORY.md is never removed. The file is on the protected-path list,
+so a tool cannot write it. A line longer than 500 characters, or a 201st line,
+is refused and nothing is added. A phone cannot add or remove a line.
+
+**Known limit.** Only a whole line is matched. A sentence that contains the
+line as part of a longer sentence is still suggested.
+
+**How to run its tests.**
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_memory_never.py
+```

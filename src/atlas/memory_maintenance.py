@@ -54,6 +54,10 @@ def build_prompt(settings: Settings, notes: str) -> list[dict]:
         "secrets, credentials, tokens, or transient chatter. "
         f"Return ONLY the new file contents in Markdown, starting with '{HEADER}'."
     )
+    from .memory_never import instruction_lines
+    blocked = instruction_lines(settings)
+    if blocked:
+        system += "\nDo not include these lines:\n" + "\n".join(blocked)
     user = (
         f"Existing memory:\n{current or '(empty)'}\n\n"
         f"Recent daily notes:\n{notes[:MAX_NOTES_CHARS]}"
@@ -161,6 +165,8 @@ def propose_unattended(settings: Settings, proposal: str) -> str:
     from .lifecycle.suspension import ensure_running
     ensure_running(settings)  # nothing is staged while Atlas is suspended (L1)
     current, memory_sha = _read_current(settings)
+    from .memory_never import drop_blocked_additions
+    proposal = drop_blocked_additions(settings, current, proposal)
     path = proposal_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(proposal, encoding="utf-8", newline="")

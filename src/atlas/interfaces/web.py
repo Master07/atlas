@@ -30,7 +30,8 @@ class RunBody(BaseModel):
 
 
 class ApprovalBody(BaseModel):
-    decision: str = "deny"  # allow | session | deny
+    decision: str = "deny"  # allow | session | deny | never
+    lines: list[str] = []
 
 
 WEB_UI = Path(__file__).with_name("web_ui")
@@ -731,7 +732,7 @@ def build_app(
         body: ApprovalBody,
         request: Request,
     ) -> dict:
-        if body.decision not in {"allow", "session", "deny"}:
+        if body.decision not in {"allow", "session", "deny", "never"}:
             raise HTTPException(400, "invalid decision")
         if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
             # Rule 9 (security guard): a phone may deny any card, but
@@ -753,8 +754,19 @@ def build_app(
                 detail = ("Review on your computer" if tool == "tool_propose"
                           or kind == "tool_propose" else "Do this on your computer")
                 raise HTTPException(403, detail)
+        decision = body.decision
+        if decision == "never":
+            from .. import job_approvals, memory_never
+            record = job_approvals.get(settings, approval_id)
+            if record is None or record.get("kind") != "memory_proposal":
+                raise HTTPException(400, "That decision does not apply here.")
+            try:
+                memory_never.add_lines(settings, body.lines)
+            except memory_never.NeverError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            decision = "deny"
         try:
-            resolved = broker.resolve(approval_id, body.decision)
+            resolved = broker.resolve(approval_id, decision)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if not resolved:
@@ -762,17 +774,29 @@ def build_app(
             record = job_approvals.get(settings, approval_id)
             if record is None:
                 raise HTTPException(404, "no such pending approval")
-            if body.decision == "session":
+            if decision == "session":
                 raise HTTPException(400, "job approvals cannot be session granted")
             from ..lifecycle.suspension import is_suspended
-            if body.decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
+            if decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
                 raise HTTPException(423, memory_maintenance.SUSPENDED_REFUSAL)
             if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
-                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, body.decision)
+                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
                 if refusal or not resolved:
                     raise HTTPException(409, refusal or "approval stale")
-            elif not job_approvals.resolve(settings, approval_id, body.decision):
+            elif not job_approvals.resolve(settings, approval_id, decision):
                 raise HTTPException(409, "approval stale")
+        return {"ok": True}
+
+    @app.get("/api/memory/never")
+    def memory_never_list() -> dict:
+        from ..memory_never import entries
+        return redact_payload({"entries": entries(settings)})
+
+    @app.delete("/api/memory/never/{entry_id}")
+    def memory_never_remove(entry_id: str) -> dict:
+        from ..memory_never import remove
+        if not remove(settings, entry_id):
+            raise HTTPException(404, "That line is not on the list.")
         return {"ok": True}
 
     @app.post("/api/run")

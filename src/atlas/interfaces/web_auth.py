@@ -25,6 +25,7 @@ _PHONE_FORBIDDEN_PREFIXES = (
     "/api/phone/pairing",
     "/api/phone/phones",
     "/api/reset",
+    "/api/memory/never",
 )
 # Computer-only reads. Writes are refused by the prefix list above; a GET
 # is open to a phone unless it is named here. The activity export is one.

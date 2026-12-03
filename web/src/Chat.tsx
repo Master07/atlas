@@ -163,6 +163,18 @@ function exactArg(value: unknown): string {
   }
 }
 
+function addedMemoryLines(preview: string | undefined): string[] {
+  if (!preview) return [];
+  const lines: string[] = [];
+  for (const raw of preview.split('\n')) {
+    if (!raw.startsWith('+') || raw.startsWith('+++')) continue;
+    const text = raw.slice(1).replace(/^\s*[-*•]\s*/, '').trim();
+    if (!text || text.startsWith('#')) continue;
+    if (!lines.includes(text)) lines.push(text);
+  }
+  return lines;
+}
+
 function askingBecause(reason: string): string {
   if (reason === 'requires confirmation') return 'Atlas asks before it does this.';
   if (reason === 'folder policy requires confirmation') return 'The folder rules say to ask first.';
@@ -179,7 +191,7 @@ export function ApprovalCard({
   autoFocus = true
 }: {
   approval: Approval;
-  decide: (id: string, d: string) => Promise<unknown>;
+  decide: (id: string, d: string, lines?: string[]) => Promise<unknown>;
   queue?: boolean;
   queueKind?: 'conv' | 'task' | 'jobs' | 'memory';
   sessionTitle?: string;
@@ -212,6 +224,20 @@ export function ApprovalCard({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [a.id, resolved, autoFocus]);
+
+  async function neverSuggest() {
+    if (busy || resolved || remaining === 0 || ticked.length === 0) return;
+    setBusy(true);
+    setError('');
+    try {
+      await decide(a.id, 'never', ticked);
+      setChosen('never');
+    } catch (e) {
+      setError(toolError(e instanceof Error ? e.message : 'Could not record decision. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function choose(d: string) {
     if (busy || resolved || remaining === 0) {
@@ -253,6 +279,8 @@ export function ApprovalCard({
   const siteLevel = a.args?.level === 'act'
     ? 'Read and act: open pages, and click, type and choose (with your OK each time)'
     : 'Read: only look at pages';
+  const memoryLines = isMemory ? addedMemoryLines(a.preview) : [];
+  const [ticked, setTicked] = useState<string[]>(memoryLines);
   const jobFacts = isJob ? buildJobFacts(a) : [];
   const plainFactRows = !browserAction && !browserSite && !toolCard && !isMemory && !isJob
     ? buildPlainFacts(a, urlEntries.length > 0)
@@ -357,6 +385,17 @@ export function ApprovalCard({
       </>
       : isMemory ? <>
         {a.preview && <pre class="diff">{a.preview}</pre>}
+        {!settled && memoryLines.length > 0 && <fieldset class="stack">
+          <legend>Tick the lines Atlas should never suggest</legend>
+          {memoryLines.map(line => <label key={line} class="row">
+            <input
+              type="checkbox"
+              checked={ticked.includes(line)}
+              onChange={() => setTicked(old => old.includes(line) ? old.filter(item => item !== line) : [...old, line])}
+            />
+            <span class="plain-text">{line}</span>
+          </label>)}
+        </fieldset>}
       </>
       : isJob ? <>
         {jobFacts.length > 0 && <div class="facts">
@@ -432,6 +471,12 @@ export function ApprovalCard({
         disabled={busy}
         onClick={() => void choose('deny')}
       >{proposing || isMemory ? "Don't save" : "Don't allow"}</button>
+      {isMemory && !onPhone && memoryLines.length > 0 && <button
+        type="button"
+        class="btn small"
+        disabled={busy || ticked.length === 0}
+        onClick={() => void neverSuggest()}
+      >Never suggest this</button>}
       {canGrant && <button
         type="button"
         class="btn small"
