@@ -443,6 +443,18 @@ Each entry: what happened, the lesson, and how to apply it next time.
   English. Match what you own exactly, never by substring. And never trust a brief's list of what to refuse:
   ask for every route reachable through the new door, with who may call it.
 
+### 2.8 A real device finds what four review rounds and every test missed
+- **What happened:** phase 5 passed its gate and three outside review rounds, then half an hour on a real iPad and
+  a real private network found three problems no test could: the installed phone app had no button to turn
+  notifications on (iOS asks only after a tap), Apple refused every push because the signature's sender address
+  had no real-looking domain, and a refused push left no trace anywhere, so the cause was invisible. A manual
+  probe also showed that a "last sent" time in the future silenced the phone's pushes until the clock caught up.
+  The Tailscale facts coded from the documentation all held.
+- **Apply:** for anything that talks to an outside service or a real device, plan the real check as part of the
+  phase, not after it, and run it before asking to merge. Read the outside service's refusal reason before
+  guessing. Make every refusal from an outside service leave one plain log line (without secrets), so the next
+  failure explains itself. After a manual probe, check what state it left behind.
+
 ---
 
 ## 3. Testing and CI

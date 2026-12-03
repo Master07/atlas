@@ -76,10 +76,12 @@ HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
   tests/test_phone_e2e_path.py
 ```
 
-## Tailscale assumptions (not probed — Tailscale isn't installed here)
+## Tailscale facts (checked on a real setup, 2026-12-04)
 
-Coded against the documentation, to be checked on a real setup before
-this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
+Checked on a Mac with Tailscale 1.104.7 and an iPad; items 1, 3, 4
+and 5 held as written, and the 443 proxy target was written without
+a trailing slash. Item 2's funnel marker is still from the
+documentation only (see `docs/KNOWN_LIMITS.md`):
 
 1. `tailscale status --json` reports `BackendState` (`"Running"` when
    signed in) and `Self.DNSName` like `machine.tailnet.ts.net.`
@@ -103,6 +105,9 @@ this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
    browser sends `Origin: https://<private name>` for writes.
 5. Only devices signed in to the same tailnet can resolve or reach
    the private name. Atlas never runs a funnel command.
+6. Push services check the signature's subject: Apple refuses
+   (`BadJwtToken`) an email address without a real-looking domain,
+   so the subject is `mailto:atlas@example.com`, which names no one.
 
 ## Known limits
 
@@ -111,8 +116,9 @@ this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
   to the home screen.
 - If the computer sleeps or Atlas isn't running in the background,
   the phone can't reach it.
-- Until the list above is checked on a real private network, phone
-  access is "built, not yet tried for real".
+- Tried for real on a Mac and an iPad only: Android phones (Google's
+  and Mozilla's push services), iPhones and the funnel refusal are
+  not yet tried for real.
 
 ## Where it's used
 

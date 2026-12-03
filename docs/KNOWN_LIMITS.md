@@ -177,13 +177,12 @@ Last updated 2026-11-29.
 - **Phone notifications say only "Atlas has something for you";** the details are in the cockpit.
 - **On iPhone, notifications need the cockpit added to the home screen.**
 - **If the computer sleeps or Atlas isn't running in the background, the phone can't reach it.**
-- **Until checked on a real private network, phone access is "built, not yet tried for real":** Tailscale
-  isn't installed on the build machine, so the exact `tailscale serve` arguments, the JSON shapes of
-  `tailscale status --json` and the serve/funnel status, the headers `tailscale serve` passes, home-screen
-  Web Push on iOS, and each push service accepting an empty push with the chosen VAPID subject are
-  assumptions from the documentation, listed in `src/atlas/phone/README.md`. Closes when: the lead runs
-  that list on a machine where the owner has installed Tailscale, or the owner decides to merge with this
-  limit standing.
+- **Tried for real on a Mac and an iPad only (2026-12-04, Tailscale 1.104.7):** turning on, pairing by QR
+  code, the cockpit from the iPad's home screen, an empty push from Apple's service, tapping it to open Waiting
+  for you, and turning off (which removed the serving entry) all worked. Not yet tried for real: an Android
+  phone (Google's and Mozilla's push services), an iPhone, and Atlas refusing to turn on while internet sharing
+  (funnel) is switched on, which is checked only against the documented status shape. Closes when: someone
+  pairs an Android phone and an iPhone, and the refusal is seen with funnel on.
 
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
