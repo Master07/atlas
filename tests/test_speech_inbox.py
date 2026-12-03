@@ -14,15 +14,24 @@ from atlas.speech import inbox
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits; Windows uses ACLs (§3.4)")
 
 
-def test_a_new_folder_is_owner_only_and_named_for_the_sweep(tmp_path):
+def test_a_new_folder_is_named_for_the_sweep_and_deleted(tmp_path):
     folder = inbox.make_folder(tmp_path)
     try:
         assert folder.parent == tmp_path
         assert folder.name.startswith(inbox.PREFIX)
-        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
     finally:
         inbox.discard(folder)
     assert not folder.exists()
+
+
+@posix
+def test_a_new_folder_is_owner_only(tmp_path):
+    # §3.4: permission bits are a POSIX check; Windows uses ACLs, so this part is skipped there.
+    folder = inbox.make_folder(tmp_path)
+    try:
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    finally:
+        inbox.discard(folder)
 
 
 @posix
@@ -57,21 +66,43 @@ def test_discard_is_safe_twice_and_when_gone(tmp_path):
     inbox.discard(None)    # and nothing
 
 
+def _older(path: Path, seconds: float, now: float | None = None) -> None:
+    stamp = (time.time() if now is None else now) - seconds
+    os.utime(path, (stamp, stamp))
+
+
 def test_the_start_up_sweep_removes_only_stale_recordings(tmp_path):
+    # The parts that work on every system: old folders gone, young ones and foreign names kept.
     now = time.time()
-
-    def older(path: Path, seconds: float) -> None:
-        stamp = now - seconds
-        os.utime(path, (stamp, stamp))
-
     old = inbox.make_folder(tmp_path)
     inbox.write_recording(old, b"stale")
-    older(old, 2 * 3600)
+    _older(old, 2 * 3600, now)
 
     young = inbox.make_folder(tmp_path)
     inbox.write_recording(young, b"fresh")
 
-    # A link with the prefix: removed as the link itself, and its target is untouched.
+    foreign = tmp_path / "not-atlas-voice"
+    foreign.mkdir()
+    _older(foreign, 4 * 3600, now)
+    stray = tmp_path / (inbox.PREFIX + "file")
+    stray.write_text("x", encoding="utf-8")
+    _older(stray, 4 * 3600, now)
+
+    removed = inbox.sweep(tmp_path, now=now)
+
+    assert not old.exists()          # an old folder of this user's is removed
+    assert young.exists()            # a young one is kept
+    assert foreign.exists()          # a foreign name is kept
+    assert not stray.exists()        # an old plain file with the prefix is removed
+    assert set(removed) == {str(old), str(stray)}
+    # A missing root is not an error.
+    assert inbox.sweep(tmp_path / "missing", now=now) == []
+
+
+@posix
+def test_the_sweep_removes_an_old_link_and_never_follows_it(tmp_path):
+    # §3.4: os.symlink and utime(follow_symlinks=False) are POSIX-only; skipped on Windows.
+    now = time.time()
     target = tmp_path / "outside.txt"
     target.write_text("keep", encoding="utf-8")
     link = tmp_path / (inbox.PREFIX + "link")
@@ -79,38 +110,26 @@ def test_the_start_up_sweep_removes_only_stale_recordings(tmp_path):
     stamp = now - 4 * 3600
     os.utime(link, (stamp, stamp), follow_symlinks=False)  # the link's own time, never the target's
 
-    # A folder named differently, an ordinary file with the prefix, and a folder of this user's below it.
-    foreign = tmp_path / "not-atlas-voice"
-    foreign.mkdir()
-    older(foreign, 4 * 3600)
-    stray = tmp_path / (inbox.PREFIX + "file")
-    stray.write_text("x", encoding="utf-8")
-    older(stray, 4 * 3600)
-
     removed = inbox.sweep(tmp_path, now=now)
 
-    assert not old.exists()          # an old folder of this user's is removed
-    assert young.exists()            # a young one is kept
     assert not link.exists()         # an old link is removed…
     assert target.read_text(encoding="utf-8") == "keep"  # …and its target is never followed
-    assert foreign.exists()          # a foreign name is kept
-    assert not stray.exists()        # an old plain file with the prefix is removed
-    assert set(removed) == {str(old), str(link), str(stray)}
+    assert str(link) in removed
 
 
-def test_the_sweep_follows_no_link_and_never_raises(tmp_path):
+@posix
+def test_the_sweep_never_enters_a_linked_folder(tmp_path):
+    now = time.time()
     victim = tmp_path / "precious"
     victim.mkdir()
     (victim / "file.txt").write_text("keep", encoding="utf-8")
     link = tmp_path / (inbox.PREFIX + "dir-link")
     os.symlink(victim, link)
-    stamp = time.time() - 4 * 3600
+    stamp = now - 4 * 3600
     os.utime(link, (stamp, stamp), follow_symlinks=False)
-    inbox.sweep(tmp_path, now=time.time())
+    inbox.sweep(tmp_path, now=now)
     assert not link.exists()
     assert (victim / "file.txt").read_text(encoding="utf-8") == "keep"  # a linked folder is never entered
-    # A missing root is not an error.
-    assert inbox.sweep(tmp_path / "missing", now=time.time()) == []
 
 
 @posix
@@ -161,12 +180,16 @@ def test_the_sweep_leaves_an_old_atlas_voice_folder_alone(tmp_path):
     assert str(old) not in removed
 
 
+no_getuid = pytest.mark.skipif(not hasattr(os, "getuid"),
+                               reason="ownership is a POSIX check; Windows has no os.getuid (§3.4)")
+
+
+@no_getuid
 def test_the_sweep_never_removes_a_folder_owned_by_someone_else(tmp_path, monkeypatch):
     folder = inbox.make_folder(tmp_path)
     stamp = time.time() - 4 * 3600
     os.utime(folder, (stamp, stamp))
-    if hasattr(os, "getuid"):
-        real = os.getuid
-        monkeypatch.setattr("atlas.speech.inbox.os.getuid", lambda: real() + 1)
+    real = os.getuid
+    monkeypatch.setattr("atlas.speech.inbox.os.getuid", lambda: real() + 1)
     assert inbox.sweep(tmp_path, now=time.time()) == []
     assert folder.exists()
