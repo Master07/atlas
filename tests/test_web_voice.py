@@ -313,6 +313,9 @@ def test_a_body_that_stops_mid_way_is_refused_and_nothing_runs(tmp_path, monkeyp
     ("audio/mp4", WEBM),                                               # a WebM called MP4
     ("video/webm", WEBM),                                              # video, not audio
     (None, WEBM),
+    # Neither the label nor the first bytes name a container: the answer still carries the sentence.
+    (None, b"#EXTM3U\n#EXT-X-VERSION:3\nsegment1.ts\n"),
+    ("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),
 ])
 def test_a_wrong_type_is_415_and_nothing_runs(tmp_path, monkeypatch, content_type, body):
     app, _ = make_app(tmp_path, monkeypatch)

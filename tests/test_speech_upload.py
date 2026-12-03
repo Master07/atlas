@@ -39,6 +39,9 @@ def test_the_three_browser_types_are_accepted_with_their_first_bytes(content_typ
     (None, WEBM),                                                          # no Content-Type
     ("", WEBM),                                                            # empty Content-Type
     ("text/plain", WEBM),
+    # Both the label and the first bytes are unknown: still one plain sentence, never a null reason.
+    (None, b"#EXTM3U\n#EXT-X-VERSION:3\nsegment1.ts\n"),                   # no label, a playlist
+    ("audio/wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),                        # a WAV label, a WAV body
 ])
 def test_anything_but_the_expected_types_is_refused(content_type, first):
     container, reason = upload.classify(content_type, first)

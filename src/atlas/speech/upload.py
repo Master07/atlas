@@ -64,7 +64,9 @@ def classify(content_type: str | None, first: bytes) -> tuple[str | None, str | 
     container (a WAV, an HTML page, a playlist). Never raises."""
     declared = media_type(content_type)
     container = sniff(first)
-    if CONTENT_TYPES.get(declared) != container:
+    # An unknown label and unknown bytes both come out as None; that must still be a plain refusal,
+    # not (None, None), so the route's 415 always carries a sentence.
+    if container is None or CONTENT_TYPES.get(declared) != container:
         return None, WRONG_TYPE
     return container, None
 
