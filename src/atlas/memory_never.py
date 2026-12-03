@@ -18,9 +18,11 @@ from .config import Settings
 FILENAME = "memory-never.json"
 MAX_ENTRIES = 200
 MAX_CHARS = 500
-#: A full list of 200 lines, plus the JSON around them, fits well under this.
-#: Anything larger is not this list and is not read into memory.
-MAX_FILE_BYTES = 256 * 1024
+#: What the reader will load. A full list is 200 lines of 500 characters.
+#: JSON can turn one character into six bytes, so the cap is larger than
+#: 200 × 500 characters and the writer checks the same number before it
+#: replaces the file. Anything larger is not this list and is not read.
+MAX_FILE_BYTES = 1024 * 1024
 
 
 class NeverError(ValueError):
@@ -45,22 +47,33 @@ def entries(settings: Settings) -> list[dict]:
 
 
 def add(settings: Settings, text: str) -> dict:
-    """Save one line. Refuses a line over 500 characters or a 201st line.
+    """Save one line. Refuses a blank line, a line over 500 characters, or a 201st line.
 
-    Must never write part of a batch, and must never store a line the person
-    did not send.
+    A line already on the list is returned as it was saved. Must never write
+    part of a batch, and must never store a line the person did not send.
     """
     saved = add_lines(settings, [text])
-    return saved[0]
+    if saved:
+        return saved[0]
+    key = _key(str(text))
+    if not key:
+        raise NeverError("That line is empty.")
+    for row in entries(settings):
+        if _key(row["text"]) == key:
+            return row
+    raise NeverError("That line is empty.")
 
 
 def add_lines(settings: Settings, lines: list[str]) -> list[dict]:
     """Save every line, or none of them.
 
     Refuses the whole batch when any line is longer than 500 characters, the
-    list would go past 200, or the file on disk is damaged or too big to be
-    this list. A line already on the list is skipped. The read and the write
-    happen under one lock, so a second add cannot replace the first.
+    list would go past 200, the saved file would be larger than the reader
+    accepts, or the file on disk is damaged or too big to be this list. A line
+    already on the list, including another spelling of the same line in this
+    batch, is skipped. A blank line or a bullet with no words is skipped.
+    The read and the write happen under one lock, so a second add cannot
+    replace the first.
 
     Must never drop a different line to make room, and must never replace a
     file it could not read.
@@ -81,7 +94,13 @@ def add_lines(settings: Settings, lines: list[str]) -> list[dict]:
         # it and the write is what keeps a second add from replacing this one.
         current = entries(settings)
         known = {_key(row["text"]) for row in current}
-        fresh = [line for line in cleaned if _key(line) not in known]
+        fresh: list[str] = []
+        for line in cleaned:
+            key = _key(line)
+            if not key or key in known:
+                continue
+            known.add(key)
+            fresh.append(line)
         if len(current) + len(fresh) > MAX_ENTRIES:
             raise NeverError("The list already has as many lines as it can hold.")
         added = [{"id": uuid.uuid4().hex[:12], "text": line} for line in fresh]
@@ -194,11 +213,18 @@ def _read_rows(settings: Settings) -> tuple[str, list[dict]]:
 
 
 def _write(settings: Settings, rows: list[dict]) -> None:
+    """Replace the list. Refuses a file the reader would not load.
+
+    The check is the encoded size, the same limit :func:`_read_rows` uses,
+    so a list that was just written can still be read. Must never replace
+    the file with something larger than that limit.
+    """
     file = list_path(settings)
     file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"entries": rows}, ensure_ascii=False, indent=2) + "\n"
+    raw = payload.encode("utf-8")
+    if len(raw) > MAX_FILE_BYTES:
+        raise NeverError("The list can't hold that much.")
     tmp = file.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"entries": rows}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    tmp.write_bytes(raw)
     os.replace(tmp, file)

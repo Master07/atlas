@@ -6,6 +6,8 @@ import threading
 import time
 from datetime import date
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from atlas.config import Settings
@@ -221,7 +223,7 @@ def test_two_adds_at_once_keep_both_lines(tmp_path, monkeypatch):
 
 
 def test_a_damaged_or_huge_list_is_left_unchanged(tmp_path):
-    from atlas.memory_never import NeverError, add, entries, instruction_lines, list_path
+    from atlas.memory_never import MAX_FILE_BYTES, NeverError, add, entries, instruction_lines, list_path
 
     settings = _settings(tmp_path)
     file = list_path(settings)
@@ -238,7 +240,7 @@ def test_a_damaged_or_huge_list_is_left_unchanged(tmp_path):
     assert file.read_text(encoding="utf-8") == "{"
 
     token = "planted-never-line"
-    huge = json.dumps({"entries": [{"id": "a", "text": token + ("x" * (300 * 1024))}]})
+    huge = json.dumps({"entries": [{"id": "a", "text": token + ("x" * MAX_FILE_BYTES)}]})
     file.write_text(huge, encoding="utf-8")
     assert token not in "\n".join(instruction_lines(settings))
     try:
@@ -259,6 +261,59 @@ def test_a_damaged_or_huge_list_is_left_unchanged(tmp_path):
     assert list(parsed) == ["entries"]
     assert parsed["entries"] == [{"id": saved["id"], "text": saved["text"]}]
     assert file.read_text(encoding="utf-8").endswith("\n")
+
+
+def test_one_batch_keeps_a_single_case_variant(tmp_path):
+    from atlas.memory_never import add_lines, entries
+
+    settings = _settings(tmp_path)
+    add_lines(settings, ["likes tea", "Likes tea", "- LIKES TEA", "a different line"])
+    assert [row["text"] for row in entries(settings)] == ["likes tea", "a different line"]
+
+
+def test_adding_the_same_line_again_returns_it_and_a_blank_is_refused(tmp_path):
+    from atlas.memory_never import NeverError, add, entries
+
+    settings = _settings(tmp_path)
+    first = add(settings, "likes tea")
+    again = add(settings, "  Likes tea ")
+    assert again["id"] == first["id"]
+    assert [row["text"] for row in entries(settings)] == ["likes tea"]
+    with pytest.raises(NeverError) as blank:
+        add(settings, "   ")
+    assert "empty" in str(blank.value).lower()
+    assert "_" not in str(blank.value)
+    with pytest.raises(NeverError):
+        add(settings, "-")
+    assert [row["text"] for row in entries(settings)] == ["likes tea"]
+
+
+def test_long_non_english_lines_stay_readable(tmp_path):
+    from atlas.memory_never import add_lines, entries
+
+    settings = _settings(tmp_path)
+    lines = []
+    for i in range(200):
+        prefix = f"{i:04d} "
+        lines.append(prefix + ("字" * (500 - len(prefix))))
+    add_lines(settings, lines)
+    saved = entries(settings)
+    assert len(saved) == 200
+    assert saved[0]["text"].startswith("0000")
+    assert saved[-1]["text"].endswith("字")
+
+
+def test_a_write_bigger_than_the_reader_allows_is_refused(tmp_path, monkeypatch):
+    import atlas.memory_never as never
+
+    settings = _settings(tmp_path)
+    never.add(settings, "likes tea")
+    monkeypatch.setattr(never, "MAX_FILE_BYTES", 180)
+    with pytest.raises(never.NeverError) as exc:
+        never.add(settings, "字" * 80)
+    assert "hold" in str(exc.value).lower()
+    assert "_" not in str(exc.value)
+    assert [row["text"] for row in never.entries(settings)] == ["likes tea"]
 
 
 def test_an_expired_approval_does_not_save_a_line(tmp_path, monkeypatch):
