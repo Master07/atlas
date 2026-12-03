@@ -91,6 +91,45 @@ def test_five_failures_withdraw_code(tmp_path):
         redeem_code(s, code, "My phone", now=2000.0 + 5 * 61 + 901)
 
 
+def test_failure_count_survives_two_processes(tmp_path):
+    # §4.8 (security guard): two processes have separate in-process
+    # locks, so the count itself must be one conditional write in the
+    # store. Two copies of the module stand in for two processes.
+    import importlib.util
+    import sqlite3
+    import sys
+    import threading
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(
+            f"atlas.phone.{name}", "src/atlas/phone/pairing.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[f"atlas.phone.{name}"] = module
+        spec.loader.exec_module(module)
+        return module
+
+    s = env(tmp_path)
+    first = load("pairing_first")
+    second = load("pairing_second")
+    first.create_code(s, now=1000.0)
+    barrier = threading.Barrier(40)
+
+    def fail(module):
+        barrier.wait()
+        module._record_failure(s, 1001.0)
+
+    threads = [threading.Thread(target=fail, args=(m,))
+               for m in ([first, second] * 20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    conn = sqlite3.connect(tmp_path / "state" / "phone.db")
+    failures = conn.execute(
+        "SELECT failures FROM pairing_guard WHERE id = 1").fetchone()[0]
+    assert failures == 40
+
+
 def test_two_objects_same_code_only_one_wins(tmp_path):
     from atlas.phone.pairing import create_code, redeem_code
 

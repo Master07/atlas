@@ -41,11 +41,16 @@ def _db_path(settings) -> Path:
 
 
 @contextmanager
-def _connect(settings):
+def _connect(settings, *, immediate: bool = False):
     path = _db_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=30)
     try:
+        if immediate:
+            # One conditional write across processes (§4.8): hold the
+            # store's write lock for the whole read-and-change, so a
+            # second process cannot count from the same starting point.
+            conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS pairing_code "
             "(id INTEGER PRIMARY KEY CHECK (id = 1), code_hash TEXT, "
@@ -104,7 +109,7 @@ def _record_failure(settings, now: float) -> bool:
     if not GUARD_ENABLED:
         return False
     locked = False
-    with _lock, _connect(settings) as conn:
+    with _lock, _connect(settings, immediate=True) as conn:
         row = conn.execute(
             "SELECT window_start, failures, locked_until FROM pairing_guard WHERE id = 1").fetchone()
         window_start, failures, locked_until = row if row else (now, 0, 0.0)
