@@ -1,0 +1,72 @@
+"""Section 3: atlas.phone.devices (rule 8)."""
+from __future__ import annotations
+
+import pytest
+
+
+def store(tmp_path):
+    from atlas.phone.devices import PhoneStore
+
+    return PhoneStore(tmp_path / "phone.db")
+
+
+def test_session_stored_hashed_only(tmp_path):
+    s = store(tmp_path)
+    sid = s.create_session("Navneet's iPhone", now=1000.0)
+    raw = (tmp_path / "phone.db").read_bytes()
+    assert sid.encode() not in raw
+    assert s.validate_session(sid, now=1001.0) is not None
+
+
+def test_name_cut_to_40_and_long_name_refused(tmp_path):
+    s = store(tmp_path)
+    sid = s.create_session("x" * 100, now=1000.0)
+    assert len(s.validate_session(sid, now=1000.0)["name"]) == 40
+    with pytest.raises(ValueError):
+        s.create_session("x" * 10_000, now=1000.0)
+
+
+def test_sign_out_one_leaves_others(tmp_path):
+    s = store(tmp_path)
+    a = s.create_session("Phone A", now=1000.0)
+    b = s.create_session("Phone B", now=1000.0)
+    assert s.revoke_by_name("Phone A") == 1
+    assert s.validate_session(a, now=1001.0) is None
+    assert s.validate_session(b, now=1001.0) is not None
+
+
+def test_expired_session_refused(tmp_path):
+    s = store(tmp_path)
+    sid = s.create_session("Old phone", now=1000.0)
+    assert s.validate_session(sid, now=1000.0 + 31 * 24 * 3600) is None
+
+
+def test_sixth_phone_refused(tmp_path):
+    s = store(tmp_path)
+    for i in range(5):
+        s.create_session(f"Phone {i}", now=1000.0)
+    with pytest.raises(ValueError):
+        s.create_session("Phone 6", now=1000.0)
+    s.revoke_by_name("Phone 0")
+    s.create_session("Phone 6", now=1000.0)
+
+
+def test_second_store_object_sees_sign_out(tmp_path):
+    # §4.8: two store objects on one file, interleaved.
+    from atlas.phone.devices import PhoneStore
+
+    a = PhoneStore(tmp_path / "phone.db")
+    b = PhoneStore(tmp_path / "phone.db")
+    sid = a.create_session("Shared phone", now=1000.0)
+    assert b.validate_session(sid, now=1001.0) is not None
+    b.revoke_by_name("Shared phone")
+    assert a.validate_session(sid, now=1002.0) is None
+
+
+def test_list_has_no_secret(tmp_path):
+    s = store(tmp_path)
+    sid = s.create_session("Listed phone", now=1000.0)
+    rows = s.list_phones()
+    assert rows[0]["name"] == "Listed phone"
+    assert sid not in str(rows)
+    assert "id_hash" not in str(rows)

@@ -1057,6 +1057,37 @@ def phone_off() -> None:
         console.print(line)
 
 
+@phone_app.command("add")
+def phone_add() -> None:
+    """Make a one-time pairing code (shown once, here) for a new phone."""
+    import time
+
+    from atlas.phone.access import PhoneError, is_phone_on, phone_address
+    from atlas.phone.pairing import create_code
+
+    settings = load_settings()
+    if not is_phone_on(settings):
+        console.print("[red]Phone access is off. Turn it on with `atlas phone on` first.[/red]")
+        raise typer.Exit(1)
+    code = create_code(settings, now=time.time())
+    console.print(f"Open {phone_address(settings)} on the phone, then enter this code within five minutes:")
+    console.print(f"[bold]{code}[/bold]")
+    console.print("The code works once. It is not written down anywhere else.")
+
+
+@phone_app.command("remove")
+def phone_remove(name: str = typer.Argument(..., help="The phone's name, as listed by `atlas phone status`.")) -> None:
+    """Sign one phone out (its push subscription goes with it)."""
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    settings = load_settings()
+    removed = PhoneStore(phone_db_path(settings)).revoke_by_name(name)
+    if not removed:
+        console.print(f"[red]No signed-in phone named {name}. See `atlas phone status`.[/red]")
+        raise typer.Exit(1)
+    console.print(f"Signed out {name}. It will need a new pairing code to come back.")
+
+
 @phone_app.command("status")
 def phone_status_command() -> None:
     """Whether phone access is on, its address, and the signed-in phones."""
