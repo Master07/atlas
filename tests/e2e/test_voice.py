@@ -7,10 +7,13 @@ transcriber, and the text appears in the message box unsent: the person edits an
 Not run by the builder (no browser in its sandbox). The lead runs it in the gate.
 """
 import io
+import re
 import wave
 
 import pytest
 from playwright.sync_api import expect
+
+from atlas.interfaces import web_voice
 
 from .conftest import new_session
 
@@ -27,7 +30,7 @@ def wav_seconds() -> bytes:
     return buf.getvalue()
 
 
-def test_record_upload_and_read_the_text_unsent(page, cockpit, login):
+def test_record_upload_and_read_the_text_unsent(page, cockpit, login, monkeypatch):
     # A stand-in transcriber and decoder: a generated WAV, and a fixed phrase as the transcript.
     def transcribe(argv, timeout):
         if argv[0] == "ffmpeg":
@@ -39,7 +42,9 @@ def test_record_upload_and_read_the_text_unsent(page, cockpit, login):
         Path(out_dir, Path(argv[1]).stem + ".txt").write_text("this came from my voice", encoding="utf-8")
         return "done"
 
-    cockpit.app.state.voice_programs = transcribe
+    # The route runs both programs through run_cli (the helper sandbox); the stand-in replaces it, so no
+    # real ffmpeg or Whisper runs.
+    monkeypatch.setattr(web_voice, "run_cli", lambda argv, timeout=30, **_: transcribe(argv, timeout))
 
     login(page)
     new_session(page)
@@ -48,8 +53,10 @@ def test_record_upload_and_read_the_text_unsent(page, cockpit, login):
 
     # Tap the microphone: the fake device allows it, and the button turns into a Stop with the time.
     page.get_by_label("Record a voice message").click()
-    expect(page.get_by_label_prefix("Stop recording")).to_be_visible(timeout=10_000)
-    page.get_by_label_prefix("Stop recording").click()
+    stop = page.get_by_role("button", name=re.compile(r"^Stop recording"))
+    expect(stop).to_be_visible(timeout=10_000)
+    page.wait_for_timeout(1_500)  # record a little over a second of the fake microphone's tone
+    stop.click()
 
     # The text lands in the box after what was typed, and nothing is sent.
     expect(box).to_have_value("a note first this came from my voice", timeout=10_000)
