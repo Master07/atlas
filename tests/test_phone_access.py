@@ -655,6 +655,47 @@ def test_off_with_malformed_serve_status_keeps_the_record(tmp_path, serve):
     assert not (tmp_path / "state" / "phone-manifest.json").exists()
 
 
+# fix round 3, finding 4: an `off` interrupted after the door
+# wipe but before the record is removed — status and `is_phone_on`
+# agree with the closed door, and the next `off` finishes the job
+def test_interrupted_off_reports_off_and_the_next_off_finishes(
+        tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from atlas.phone.access import is_phone_on, phone_status, turn_off, turn_on
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    code = create_code(s, now=1000.0)
+    real_unlink = Path.unlink
+    state = {"failed": False}
+
+    def flaky_unlink(self, missing_ok=False):
+        if self.name == "phone-manifest.json" and not state["failed"]:
+            state["failed"] = True
+            raise OSError("interrupted before the record was removed")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    turn_off(s, runner=runner)
+    assert state["failed"] is True
+    # the door is closed and the record is still there
+    assert (tmp_path / "state" / "phone-manifest.json").exists()
+    assert is_phone_on(s) is False
+    status = phone_status(s)
+    assert "off" in status.lower()
+    assert "atlas phone off" in status
+    with pytest.raises(ValueError):
+        redeem_code(s, code, "Late phone", now=1001.0)
+    monkeypatch.undo()
+    turn_off(s, runner=runner)
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+    assert is_phone_on(s) is False
+    assert "off" in phone_status(s).lower()
+
+
 def test_off_off_is_harmless(tmp_path):
     from atlas.phone.access import is_phone_on, turn_off, turn_on
     from atlas.phone.pairing import create_code, redeem_code

@@ -11,6 +11,9 @@ it at once. Pairing uses one shared door record in the phone store
 (open or closed, with a generation number): `off` closes it and wipes
 all pairing state in one store transaction before the manifest, key
 or serve entry move, and `on` opens it only after those are in place.
+Whether access is on is read from the record and the door together:
+a closed door reports off even when an interrupted `off` left the
+record behind, and that `off` finishes on its next run.
 `on`, `off` and the safety shut-off are serialised by a lock file in
 the state folder (`phone.lock`), not the service instance lock.
 """
@@ -78,16 +81,35 @@ def _read_manifest(settings) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _door_is_closed(settings) -> bool:
+    """True when the shared door record exists and is closed.
+
+    Read read-only from the phone store; when there is no door
+    record yet (a store made before it existed), the access record
+    alone decides, as it did then.
+    """
+    try:
+        from .devices import phone_db_path, stored_door_state
+
+        state = stored_door_state(phone_db_path(settings))
+    except Exception:  # noqa: BLE001 - the record alone decides then
+        return False
+    return state is not None and not state[0]
+
+
 def is_phone_on(settings) -> bool:
     """Whether phone access is on, read fresh from its record.
 
-    A record whose private name isn't a name at all counts as off. It
-    must never: cache the answer — turning off, from any process,
-    takes effect on the next request.
+    A record whose private name isn't a name at all counts as off,
+    and so does a closed shared door: an `off` interrupted after
+    its door wipe but before the record was removed still reports
+    off, agreeing with the door. It must never: cache the answer —
+    turning off, from any process, takes effect on the next request.
     """
     data = _read_manifest(settings)
     return bool(data and data.get("enabled") is True
-                and tailnet.valid_private_name(data.get("private_name")))
+                and tailnet.valid_private_name(data.get("private_name"))
+                and not _door_is_closed(settings))
 
 
 def private_name(settings) -> str | None:
@@ -431,6 +453,10 @@ def phone_status(settings, *, runner=None) -> str:
     network output.
     """
     if not is_phone_on(settings):
+        if _read_manifest(settings) is not None and _door_is_closed(settings):
+            return redact_secrets(
+                "Phone access is off, but turning it off didn't finish. "
+                "Run `atlas phone off` again to finish it.")
         return redact_secrets("Phone access is off. Turn it on with `atlas phone on`.")
     name = private_name(settings)
     lines = [f"Phone access is on. Phones reach Atlas at https://{name}."]

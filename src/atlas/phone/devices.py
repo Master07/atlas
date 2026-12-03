@@ -125,6 +125,33 @@ def door_state_on(conn) -> tuple[bool, int]:
     return (bool(row[0]), int(row[1]))
 
 
+def stored_door_state(path) -> tuple[bool, int] | None:
+    """The stored door (open?, generation), read without changing anything.
+
+    Returns None when there is no store file, no door table or no
+    door row yet — the store predates the door record, so callers
+    fall back to their other records. It must never: create the
+    file, a table or a row.
+    """
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro",
+                               uri=True, timeout=1)
+        try:
+            row = conn.execute(
+                "SELECT is_open, generation FROM phone_door "
+                "WHERE id = 1").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return (bool(row[0]), int(row[1]))
+
+
 def open_door_on(conn) -> int:
     """Open the door on an open transaction; returns its generation.
 
