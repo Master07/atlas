@@ -231,6 +231,8 @@ Every employee is assembled from **Hire record + Role pack + Components**. Count
 | 7 | **Hazel** | 18 | 4 | L | high | Reuses personal-data remover, private document library, cited answers, and hand-off. Builds production Workday live HR polling connector (`L`), Workday new-hire inbox, Jira service desk queue, and rate-limited `#ask-hr` thread reply. Requires the HR legal/privacy gate before hiring. |
 | 8 | **Finch** | 20 | 3 | M | high | Reuses 20 components; adds Greenhouse read, Greenhouse template email, and local blind-screening redactor. Always last because of the legal, privacy, Works Council, and bias-audit gate. |
 
+*A ninth role, **Osprey — Bug Bounty Hunter**, is in draft in [EMPLOYEE_ROLE_BUG_BOUNTY.md](EMPLOYEE_ROLE_BUG_BOUNTY.md) (6 new components, proposed after Finch, earliest after Kestrel). Its components and counts join this catalogue once the owner accepts it.*
+
 *This order is a proposal for the owner under Decision 8 of `EMPLOYEE_IMPLEMENTATION_PLAN.md`. Because components are independent, the owner can reorder any non-pilot roles as priorities shift.*
 
 ---
