@@ -80,7 +80,7 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
 | `/api/memory/never` | GET | Auth | no | `{entries:[{id,text}]}`. Secret-shaped text is masked. A phone may read it. |
 | `/api/memory/never/{id}` | DELETE | Auth | yes | Removes one line. A phone gets 403 and the line stays. |
-| `/api/jobs` | GET | Auth | no | `{jobs}` |
+| `/api/jobs` | GET | Auth | no | `{jobs}`; each job gains `waiting`, the ids of its pending approvals |
 | `/api/policy` | GET | Auth | no | effective policy, `workspace`, `sandbox` and plain `groups` over the exact lists, plus the config edit path |
 | `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |
 | `/api/browser/state` | GET | Auth | no | `{open,taken_over,url,closed_by_you}`; never starts the browser |

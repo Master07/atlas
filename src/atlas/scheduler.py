@@ -24,6 +24,7 @@ from .skills.runtime import coerce_inputs
 from .skills.store import SkillStore
 
 HEARTBEAT_OK = "HEARTBEAT_OK"
+HEARTBEAT_CARD_NAME = "Atlas's regular check-in"
 DEFAULT_HEARTBEAT_PROMPT = (
     "Read workspace/HEARTBEAT.md if it exists and follow it. Do not infer or repeat "
     "tasks from earlier chats. If nothing needs attention, reply exactly HEARTBEAT_OK."
@@ -73,15 +74,20 @@ def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> 
     )
 
 
-def _job_agent(settings: Settings) -> Agent:
-    """The scheduler's agent. With job_approvals on, a confirm-level tool queues a
-    job approval and waits for it; otherwise it is declined (C5).
+def _job_agent(settings: Settings, job_name: str | None = None) -> Agent:
+    """The scheduler's agent for one job. The name is closed over here.
 
-    job_confirm needs the whole Confirmation (tool, args, reason), so it must be
-    the agent's confirm_detail_fn: confirm_fn only gets the question string.
+    With job_approvals on, a confirm-level tool queues a job approval and waits
+    for it; otherwise it is declined. The name is the one the scheduler passed
+    when it made this agent. This refuses to read a name out of a tool call.
+    It must never take the name from the model's arguments or from its text.
     """
     if settings.job_approvals:
-        return _make_agent(settings, confirm_detail_fn=lambda conf: job_confirm(settings, conf))
+        bound = job_name
+        return _make_agent(
+            settings,
+            confirm_detail_fn=lambda conf, name=bound: job_confirm(settings, conf, name),
+        )
     return _make_agent(settings)
 
 
@@ -232,8 +238,13 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     return reply
 
 
-def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
-    """Queue an approval, notify, and block the job until resolved or timed out."""
+def job_confirm(settings: Settings, confirmation: Confirmation, job_name: str | None = None) -> bool:
+    """Queue an approval for the job named when its agent was made, then wait.
+
+    ``job_name`` is that closed-over name. A missing name is left off the
+    record. This refuses a name that arrived on the tool call. It must never
+    read ``confirmation.args`` (or the model's text) to decide which job asked.
+    """
     from .lifecycle.suspension import is_suspended, status
     # Before anything is queued or sent: while suspended no request goes out at all (L1), and a suspend and resume
     # between here and the answer still withdraws it.
@@ -247,7 +258,7 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
         confirmation.reason,
         settings.approval_timeout,
         confirmation.preview,
-        extra={"kind": confirmation.kind, "manifest": confirmation.manifest,
+        extra={"job_name": job_name, "kind": confirmation.kind, "manifest": confirmation.manifest,
                "os_sandbox": confirmation.os_sandbox, "description": confirmation.description,
                "code": confirmation.code, "question": confirmation.question,
                "input_descriptions": confirmation.input_descriptions,
@@ -274,14 +285,20 @@ def job_confirm(settings: Settings, confirmation: Confirmation) -> bool:
                       cancelled=lambda: is_suspended(settings) or status(settings).count > started_count) == "allow"
 
 
+def _runner_for(settings: Settings, agent: Agent | None, spec: ScheduledJob) -> AgentRunner:
+    """One runner whose approvals carry this job's name, closed over at creation."""
+    if agent is not None:
+        return AgentRunner(agent)
+    label = HEARTBEAT_CARD_NAME if spec.id == "heartbeat" else spec.name
+    job_agent = _job_agent(settings, label)
+    job_agent.new_session()
+    return AgentRunner(job_agent)
+
+
 def build_scheduler(settings: Settings, agent: Agent | None = None, *, background: bool = False):
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
 
-    if agent is None:
-        agent = _job_agent(settings)
-        agent.new_session()
-    runner = AgentRunner(agent)
     if background:  # inside `atlas service run`: its own threads, same jobs
         from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -302,7 +319,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None, *, backgroun
             scheduler.add_job(
                 run_job,
                 trigger,
-                args=[runner, settings, spec.name, spec.instruction, spec.skill, spec.inputs],
+                args=[_runner_for(settings, agent, spec), settings, spec.name, spec.instruction, spec.skill, spec.inputs],
                 id=spec.id,
                 max_instances=1,
                 replace_existing=True,
@@ -312,7 +329,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None, *, backgroun
             scheduler.add_job(
                 run_heartbeat,
                 trigger,
-                args=[runner, settings],
+                args=[_runner_for(settings, agent, spec), settings],
                 id=spec.id,
                 max_instances=1,
                 replace_existing=True,

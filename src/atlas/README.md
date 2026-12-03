@@ -103,3 +103,21 @@ HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
 PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_memory_never.py
 ```
+
+## A job's name (`scheduler.py`)
+
+**What it's for.** When a scheduled job asks for permission, the card and the
+jobs page use the name the scheduler closed over while making that job's
+agent. The regular check-in is named "Atlas's regular check-in".
+
+**Rules it keeps.** The name is never read from a tool argument or from text
+the model wrote. Two jobs keep two names. The jobs page lists `waiting` only
+while that job's approval is still pending.
+
+**How to run its tests.**
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_job_name.py
+```

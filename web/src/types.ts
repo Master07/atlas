@@ -39,6 +39,7 @@ export interface Approval {
   code?: string;
   id: string;
   tool?: string;
+  job_name?: string;
   args?: Data;
   risk?: string;
   reason?: string;

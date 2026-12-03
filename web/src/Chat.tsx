@@ -404,7 +404,7 @@ export function ApprovalCard({
             <strong class="plain-text">{val}</strong>
           </div>)}
         </div>}
-        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{a.reason}</span></p>}
+        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{askingBecause(String(a.reason))}</span></p>}
         {a.preview && <section class="approval-preview stack">
           <h4>Details</h4>
           <pre class="code wrapped">{a.preview}</pre>
@@ -686,9 +686,8 @@ function cardTitle(a: Approval, isMemory: boolean, isJob: boolean): string {
   if (a.kind === 'learned_call') return 'Use your ' + words((a.tool || '').replace(/^learned_/, '')) + ' tool';
   if (isMemory) return 'Update what Atlas remembers?';
   if (isJob) {
-    return a.tool
-      ? `Let a scheduled job ${friendlyTool(a.tool).toLowerCase()}?`
-      : 'Allow this scheduled job action?';
+    const who = typeof a.job_name === 'string' && a.job_name ? a.job_name : 'A scheduled job';
+    return a.tool ? `${who} is asking: ${friendlyTool(a.tool)}` : `${who} needs your OK.`;
   }
   return approvalTitle(a);
 }

@@ -133,9 +133,16 @@ def install_read_routes(app, settings):
             lines = (settings.state_dir/'jobs.log').read_text(encoding='utf-8').splitlines()
         except FileNotFoundError:
             lines = []
+        from .. import job_approvals
+        waiting: dict[str, list[str]] = {}
+        for record in job_approvals.list_pending(settings):
+            name = record.get("job_name")
+            if isinstance(name, str) and name and record.get("kind") != "memory_proposal":
+                waiting.setdefault(name, []).append(str(record.get("id")))
         result = []
         for job in settings.jobs:
             item = describe_job(job)
+            item["waiting"] = waiting.get(job.name, [])
             trigger = CronTrigger.from_crontab(job.cron)
             next_fire = trigger.get_next_fire_time(None, datetime.now().astimezone())
             item['next_fire_time'] = next_fire.isoformat() if next_fire else None

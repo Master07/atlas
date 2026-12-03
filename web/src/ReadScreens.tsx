@@ -320,6 +320,10 @@ export function Schedules({ configFile }: { configFile?: string }) {
                 <dd>{enabled ? formatDateTime(j.next_fire_time) : "Won't run while it's off"}</dd>
                 <dt>Last run</dt>
                 <dd class="plain-text">{j.last_result ? text(j.last_result) : 'Never'}</dd>
+                {Array.isArray(j.waiting) && j.waiting.length > 0 && <>
+                  <dt>Now</dt>
+                  <dd><a href="#approvals/jobs">Waiting for you</a></dd>
+                </>}
               </dl>
 
               {typeof j.cron === 'string' && scheduleText !== j.cron && <details>
