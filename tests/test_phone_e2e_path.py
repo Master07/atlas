@@ -120,6 +120,26 @@ def test_pairing_body_of_1mb_refused_quickly(tmp_path, monkeypatch):
     assert r.status_code == 413
 
 
+def test_pairing_body_size_is_measured_not_promised(tmp_path, monkeypatch):
+    # review: the size cap must measure the body it was sent, not trust
+    # the length header that came with it (security guard)
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
+        {"version": 1, "enabled": True, "private_name": NAME, "cockpit_port": 8765}),
+        encoding="utf-8")
+    from atlas.interfaces.web import build_app
+
+    client = TestClient(build_app(s, runner=Runner()), base_url="http://127.0.0.1:8765")
+    big = b'{"code":"' + b"A" * 100_000 + b'","name":"x"}'
+    r = client.post("/api/phone/pair", content=big,
+                    headers={"Host": NAME, "Origin": f"https://{NAME}",
+                             "Content-Type": "application/json",
+                             "Content-Length": "10"})
+    assert r.status_code == 413
+
+
 def test_non_json_network_output_refused(tmp_path):
     from atlas.phone.access import PhoneError, turn_on
 

@@ -487,11 +487,11 @@ def build_app(
         if not request.scope.get("atlas_private"):
             raise HTTPException(403, "Pairing only works at the phone address. "
                                      "Open it on the phone and try again.")
-        length = request.headers.get("content-length")
-        if length is not None and length.isdigit() and int(length) > 65536:
+        raw = await request.body()
+        if len(raw) > 65536:  # measured, never the promised length
             raise HTTPException(413, "That request is too big.")
         try:
-            data = await request.json()
+            data = json.loads(raw) if raw else None
         except Exception:
             raise HTTPException(400, "That code isn't right. Check it and try again.")
         if not isinstance(data, dict):
@@ -529,11 +529,11 @@ def build_app(
     async def phone_push_subscribe(request: Request):
         import time as _time
 
-        length = request.headers.get("content-length")
-        if length is not None and length.isdigit() and int(length) > 65536:
+        raw = await request.body()
+        if len(raw) > 65536:  # measured, never the promised length
             raise HTTPException(413, "That request is too big.")
         try:
-            data = await request.json()
+            data = json.loads(raw) if raw else None
         except Exception:
             raise HTTPException(400, "That notification sign-up isn't usable.")
         if not isinstance(data, dict):
@@ -602,8 +602,18 @@ def build_app(
         path = WEB_UI / "sw.js"
         if not path.is_file():
             raise HTTPException(404, "not found")
-        return FileResponse(path, media_type="text/javascript",
-                            headers={"Cache-Control": "no-store", "Service-Worker-Allowed": "/"})
+        # The worker's cache name carries this build's mark, so a new
+        # build replaces the old shell instead of serving it for ever.
+        import hashlib
+
+        index = WEB_UI / "index.html"
+        source = index.read_bytes() if index.is_file() else b""
+        assets = WEB_UI / "assets"
+        names = ",".join(sorted(p.name for p in assets.iterdir())) if assets.is_dir() else ""
+        mark = hashlib.sha256(source + names.encode("utf-8")).hexdigest()[:12]
+        body = path.read_text(encoding="utf-8").replace("__ATLAS_BUILD__", mark)
+        return Response(content=body, media_type="text/javascript",
+                        headers={"Cache-Control": "no-store", "Service-Worker-Allowed": "/"})
 
     @app.get("/icon.svg")
     def app_icon():

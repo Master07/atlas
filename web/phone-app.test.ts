@@ -20,6 +20,12 @@ describe('service worker (rule 10)', () => {
     expect(fetchHandler).not.toContain('atlas_phone');
   });
 
+  test('its cache name carries the build and pages load network-first', () => {
+    expect(worker).toContain('__ATLAS_BUILD__');
+    expect(worker).toContain("event.request.mode === 'navigate'");
+    expect(worker).toContain("caches.match('/')");
+  });
+
   test('its push handler ignores any payload and shows the fixed line', () => {
     expect(worker).toContain('Atlas has something for you');
     expect(worker).not.toContain('event.data');

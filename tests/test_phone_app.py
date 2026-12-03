@@ -45,6 +45,19 @@ def test_service_worker_caches_only_shell(tmp_path, monkeypatch):
     assert "Atlas has something for you" in r.text
 
 
+def test_service_worker_cache_name_carries_the_build(tmp_path, monkeypatch):
+    r = client(tmp_path, monkeypatch).get("/sw.js")
+    assert r.status_code == 200
+    assert "__ATLAS_BUILD__" not in r.text  # the server fills the build in
+    import re
+
+    cache = re.search(r"const CACHE = '([^']+)'", r.text)
+    assert cache and cache.group(1).startswith("atlas-shell-")
+    assert cache.group(1) != "atlas-shell-v1"
+    # a page load asks the network first, so an old shell cannot stick
+    assert "navigate" in r.text
+
+
 def test_icon_served(tmp_path, monkeypatch):
     r = client(tmp_path, monkeypatch).get("/icon.svg")
     assert r.status_code == 200
