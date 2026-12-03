@@ -507,6 +507,41 @@ def build_app(
                 "phones": [{"name": p["name"], "added": p["created_at"],
                             "last_used": p["last_used"]} for p in phones]}
 
+    @app.get("/api/phone/push/key")
+    def phone_push_key():
+        from ..phone.push import public_key_b64
+
+        return {"public_key": public_key_b64(settings)}
+
+    @app.post("/api/phone/push/subscribe")
+    async def phone_push_subscribe(request: Request):
+        import time as _time
+
+        length = request.headers.get("content-length")
+        if length is not None and length.isdigit() and int(length) > 65536:
+            raise HTTPException(413, "That request is too big.")
+        try:
+            data = await request.json()
+        except Exception:
+            raise HTTPException(400, "That notification sign-up isn't usable.")
+        if not isinstance(data, dict):
+            raise HTTPException(400, "That notification sign-up isn't usable.")
+        keys = data.get("keys") if isinstance(data.get("keys"), dict) else {}
+        from ..phone.devices import PhoneStore, phone_db_path
+        from ..phone.push import PushError, validate_endpoint
+
+        try:
+            endpoint = validate_endpoint(data.get("endpoint"))
+        except PushError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        cookie = request.cookies.get("atlas_phone")
+        if not cookie:
+            raise HTTPException(401, "Pair this phone first.")
+        PhoneStore(phone_db_path(settings)).add_subscription(
+            cookie, endpoint, str(keys.get("p256dh", "")), str(keys.get("auth", "")),
+            now=_time.time())
+        return {"ok": True}
+
     @app.delete("/api/phone/phones/{name}")
     def phone_remove_route(name: str):
         from ..phone.devices import PhoneStore, phone_db_path
