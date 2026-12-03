@@ -11,4 +11,4 @@ def test_never_suggest_fits_at_phone_width(page, cockpit, login):
     heading = page.get_by_role("heading", name="Never suggest these")
     heading.wait_for()
     box = heading.bounding_box()
-    assert box is not None and box.x >= 0 and box.x + box.width <= 375
+    assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 375

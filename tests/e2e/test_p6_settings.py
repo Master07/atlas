@@ -7,9 +7,14 @@ pytestmark = pytest.mark.browser
 
 @pytest.mark.parametrize("width", [375, 768, 1024])
 def test_settings_one_column_no_overlap_no_horizontal_scroll(page, cockpit, login, width):
+    # Sign in at the default width (sign-in waits for the sidebar), then narrow the window.
+    # Below 900px the sidebar becomes a drawer that slides away over 0.2s: wait for it to
+    # finish hiding (this still fails if it never hides) before measuring.
     login(page)
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(cockpit.base + "/#settings")
+    if width < 900:
+        expect(page.locator(".rail")).to_be_hidden()
     content = page.locator(".content")
     expect(content).to_contain_text("Atlas works in")
     expect(content).to_contain_text("Never touches")
