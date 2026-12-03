@@ -31,8 +31,8 @@ def make_folder(root: str | os.PathLike | None = None) -> Path:
 
     With `root`, the folder is made inside it (a test folder); without, in the system's per-user
     temp folder. The folder's name starts with 'atlas-voice-' so the sweep recognises it. It is
-    the caller's to delete (see :func:`discard`), and is never reused. Never raises for an
-    ordinary temp-folder problem: a failure to create it propagates, and the route reports it."""
+    the caller's to delete (see :func:`discard`), and is never reused. A failure to create it
+    propagates to the caller; it is never swallowed or silently retried."""
     parent = str(root) if root is not None else None
     return Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
 
@@ -43,7 +43,8 @@ def write_recording(folder: Path, data: bytes, name: str = "recording") -> Path:
     The file is created exclusively (`O_EXCL`, `0600`), so a file or link already there is never
     followed or overwritten; a name clash is a failure, not a silent reuse. The name is a fixed,
     short one Atlas chooses, never anything from the request. The file is deleted by
-    :func:`discard`, with its folder. Never raises: an I/O failure propagates to the caller."""
+    :func:`discard`, with its folder. An I/O failure, including a name clash, propagates to the
+    caller; it is never swallowed."""
     path = Path(folder) / name
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
