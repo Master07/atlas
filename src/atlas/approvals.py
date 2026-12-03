@@ -12,7 +12,7 @@ from pathlib import Path
 from .taint import url_parts
 from .logs import DEFAULT_MAX_BYTES, append_log
 
-DECISIONS = {"allow", "session", "deny"}
+DECISIONS = {"allow", "session", "deny", "allow_read"}
 
 #: Tools that always need a human decision. Teaching or forgetting a skill can
 #: never be auto-approved (not even in full-auto mode or via auto_approve) and
@@ -197,7 +197,7 @@ class ApprovalBroker:
         result = self._decide(surface, confirmation, notify, requester, stop, timeout, on_wait)
         confirmation.approval_decision = result
         self._log(surface, confirmation, result)
-        return result in {"allow", "session"}
+        return result in {"allow", "session", "allow_read"}
 
     def _decide(
         self, surface: str, confirmation: Confirmation, notify, requester: str | None,

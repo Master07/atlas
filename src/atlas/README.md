@@ -121,3 +121,22 @@ HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
 PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_job_name.py
 ```
+
+## Reading only (`browser_allow_site`)
+
+**What it's for.** On a card that asks to let Atlas act on a website, the
+person can allow reading only. The grant saved is reading, and an action on
+that site still asks.
+
+**Rules it keeps.** The decision is refused on a card that already asks only
+to read, on any other card, and from a phone. Nothing is granted in those
+cases. It must never raise a level and must never pass an act request through
+unchanged.
+
+**How to run its tests.**
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_allow_read.py
+```

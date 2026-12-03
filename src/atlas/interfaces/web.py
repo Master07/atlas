@@ -732,8 +732,10 @@ def build_app(
         body: ApprovalBody,
         request: Request,
     ) -> dict:
-        if body.decision not in {"allow", "session", "deny", "never"}:
+        if body.decision not in {"allow", "session", "deny", "never", "allow_read"}:
             raise HTTPException(400, "invalid decision")
+        if request.scope.get("atlas_caller") == "phone" and body.decision == "allow_read":
+            raise HTTPException(403, "Do this on your computer")
         if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
             # Rule 9 (security guard): a phone may deny any card, but
             # allowing one that would save a skill or tool, change what
@@ -765,6 +767,13 @@ def build_app(
             except memory_never.NeverError as exc:
                 raise HTTPException(400, str(exc)) from exc
             decision = "deny"
+        if decision == "allow_read":
+            pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
+            asked = ((pending or {}).get("args") or {}).get("level")
+            if (pending or {}).get("tool") != "browser_allow_site" or (pending or {}).get("kind") != "browser_site":
+                raise HTTPException(400, "That decision does not apply here.")
+            if asked != "act":
+                raise HTTPException(400, "This already asks only to read.")
         try:
             resolved = broker.resolve(approval_id, decision)
         except ValueError as exc:

@@ -623,6 +623,12 @@ class Agent:
                 if self._stopped():
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
+            if confirmation.approval_decision == "allow_read":
+                # Only ever lowers an act-level site grant to reading. Must never
+                # pass the asked level through, and must never raise a level.
+                if name != "browser_allow_site" or str(args.get("level")) != "act":
+                    return "Tool not approved (declined or blocked by policy)."
+                args = {**args, "level": "read"}
 
         # Whatever happened while this waited for an answer, an approval given meanwhile doesn't let it run: Stop,
         # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.

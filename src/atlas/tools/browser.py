@@ -163,4 +163,6 @@ def browser_allow_site(site: str, level: str) -> str:
     except ValueError as exc:
         return f"ERROR {exc}"
     what = "read and act on" if level == "act" else "read"
-    return f"The user allowed Atlas to {what} {name} in its browser."
+    if level == "act":
+        return f"The user allowed Atlas to {what} {name} in its browser."
+    return f"The user allowed reading only on {name}."

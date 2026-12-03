@@ -471,6 +471,12 @@ export function ApprovalCard({
         disabled={busy}
         onClick={() => void choose('deny')}
       >{proposing || isMemory ? "Don't save" : "Don't allow"}</button>
+      {browserSite && a.args?.level === 'act' && !onPhone && <button
+        type="button"
+        class="btn small"
+        disabled={busy}
+        onClick={() => void choose('allow_read')}
+      >Allow reading only</button>}
       {isMemory && !onPhone && memoryLines.length > 0 && <button
         type="button"
         class="btn small"
