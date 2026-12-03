@@ -54,3 +54,28 @@ PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
 ```
 
 The card check is `web/src/approval-questions.test.tsx`.
+
+## Activity export (`audit_export.py`)
+
+**What it's for.** A spreadsheet of the activity log with no content: when, the
+kind of action, the tool, the decision, how it was decided, where from, and how
+long. `GET /api/audit/export` is the only route. The kind filter on
+`GET /api/audit` uses the same kinds.
+
+**Rules it keeps.** The file is built from those columns only. It never writes
+an argument name or shape, a session or approval id, or a reason that is not a
+fixed category. An unknown tool name is written as "an unknown tool". Cells
+that would start with `=`, `+`, `-` or `@` are prefixed so a spreadsheet will
+not run them. A phone cannot download it: the path is on the computer-only
+read list next to the other phone refusals.
+
+**Known limit.** The file cannot be used to see what a command or a file change
+was, because that content is never in it.
+
+**How to run its tests.**
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_audit_export.py
+```

@@ -68,7 +68,8 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/reset` | POST | Auth | yes | `{ok}`, clears default session history |
 | `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
 | `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"}` → `{ok}` |
-| `/api/audit` | GET | Auth | no | `{records}` |
+| `/api/audit` | GET | Auth | no | `{records}`; optional `kind` (a listed kind of action, else 400) |
+| `/api/audit/export` | GET | Auth | no | CSV download of the log without arguments. Computer only: a phone session gets 403 |
 | `/api/usage` | GET | Auth | no | `?days=1..366` (default 30) → `{days,total,by_day,models,sources,sessions}` token counts and estimated cost |
 | `/api/skills` | GET | Auth | no | `{skills}` |
 | `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
@@ -224,8 +225,15 @@ grants. Live grants are scoped to session plus exact tool arguments.
 `ok`, `error` (nullable category), `duration_ms`, and `args` shapes (`<type:length>`).
 Raw policy reasons can contain arguments, so only fixed reason categories are persisted.
 Arguments, tool outputs and exception text never enter audit records. Both files are protected.
-`/api/audit` accepts `limit` (≤500), epoch `before`, exact `tool` and `verdict`; it returns newest
-first and skips malformed lines across both files.
+`/api/audit` accepts `limit` (≤500), epoch `before`, exact `tool`, `verdict` and `kind`
+(`files`, `programs`, `websites`, `memory`, `skills`, `screen`, `messages`, `voice`,
+`security`, `apps`, `other`). Anything else for `kind` is 400 with a plain message. It
+returns newest first and skips malformed lines across both files. `before` still means
+"older than this time" when `kind` is set. `GET /api/audit/export` downloads a CSV whose
+columns are when, kind of action, tool, decision, how it was decided, where from and how
+long. It never includes argument names or shapes, ids, or a reason that is not a fixed
+category. A tool name that is not one of Atlas's tools is "an unknown tool". A phone
+session is refused by the computer-only read list on the door.
 
 ## Screen data
 

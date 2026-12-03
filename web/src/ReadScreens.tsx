@@ -558,6 +558,20 @@ export function UsagePanel({
   </article>;
 }
 
+const ACTIVITY_KINDS: [string, string][] = [
+  ['files', 'Files'],
+  ['programs', 'Programs'],
+  ['websites', 'Websites and browser'],
+  ['memory', 'Memory'],
+  ['skills', 'Skills and tools'],
+  ['screen', 'Screen'],
+  ['messages', 'Messages'],
+  ['voice', 'Voice'],
+  ['security', 'Security checks'],
+  ['apps', 'Other apps'],
+  ['other', 'Other']
+];
+
 export function Audit({
   budget
 }: {
@@ -566,6 +580,7 @@ export function Audit({
   const [records, setRecords] = useState<Data[]>([]);
   const [tool, setTool] = useState('');
   const [verdict, setVerdict] = useState('');
+  const [kind, setKind] = useState('');
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [before, setBefore] = useState('');
   const [error, setError] = useState('');
@@ -598,23 +613,53 @@ export function Audit({
       .filter(t => t && !knownActionSet.has(t))
   ));
 
-  const applyFilter = (nextTool: string, nextVerdict: string) => {
+  const applyFilter = (nextTool: string, nextVerdict: string, nextKind = kind) => {
     setTool(nextTool);
     setVerdict(nextVerdict);
+    setKind(nextKind);
     setRecords([]);
     setBefore('');
     setError('');
     setFilters({
       ...(nextTool ? { tool: nextTool } : {}),
-      ...(nextVerdict ? { verdict: nextVerdict } : {})
+      ...(nextVerdict ? { verdict: nextVerdict } : {}),
+      ...(nextKind ? { kind: nextKind } : {})
     });
   };
+
+  async function download() {
+    setError('');
+    try {
+      const file = await api.auditExport();
+      const url = URL.createObjectURL(new Blob([file.text], { type: 'text/csv' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The activity export could not be downloaded.');
+    }
+  }
 
   return <div class="split">
     <article class="card pad stack">
       <div class="row between">
         <h3>What Atlas did</h3>
         <div class="row">
+          <label class="sr" for="f-kind">Kind of action</label>
+          <select
+            id="f-kind"
+            class="compact-select"
+            value={kind}
+            onChange={e => applyFilter(tool, verdict, e.currentTarget.value)}
+          >
+            <option value="">Every kind</option>
+            {ACTIVITY_KINDS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+          {!atPhoneDoor() && <button type="button" class="btn small" onClick={() => void download()}>
+            Export
+          </button>}
           <label class="sr" for="f-action">Action</label>
           <select
             id="f-action"

@@ -27,7 +27,20 @@ def write(settings, record, args):
         append_log(settings.state_dir/'audit.jsonl', json.dumps(redact_values(record)), settings.log_max_bytes)
 
 
-def read(settings, limit=100, before=None, tool=None, verdict=None):
+def read(settings, limit=100, before=None, tool=None, verdict=None, kind=None, cap=500):
+    """Recent activity records, newest first.
+
+    ``kind`` is one of the listed kinds of action; anything else is refused.
+    ``cap`` bounds how many records a caller may take (the page uses 500;
+    the export asks for more). Never returns argument values: those were
+    reduced to shapes when the line was written.
+    """
+    if kind is not None:
+        from .audit_export import KINDS, kind_of
+        if kind not in KINDS:
+            raise ValueError("That is not a kind of action.")
+    else:
+        kind_of = None
     records = []
     with _lock:
         for filename in ('audit.jsonl', 'audit.jsonl.1'):
@@ -43,7 +56,8 @@ def read(settings, limit=100, before=None, tool=None, verdict=None):
                     if before is not None and row['ts'] >= before: continue
                     if tool is not None and row.get('tool') != tool: continue
                     if verdict is not None and row.get('verdict') != verdict: continue
+                    if kind_of is not None and kind_of(row.get('tool')) != kind: continue
                     records.append(row)
                 except (ValueError, TypeError):
                     continue
-    return sorted(records, key=lambda r:r['ts'], reverse=True)[:max(0, min(limit, 500))]
+    return sorted(records, key=lambda r:r['ts'], reverse=True)[:max(0, min(limit, cap))]

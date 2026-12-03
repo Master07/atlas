@@ -26,6 +26,11 @@ _PHONE_FORBIDDEN_PREFIXES = (
     "/api/phone/phones",
     "/api/reset",
 )
+# Computer-only reads. Writes are refused by the prefix list above; a GET
+# is open to a phone unless it is named here. The activity export is one.
+_PHONE_COMPUTER_ONLY_READS = (
+    "/api/audit/export",
+)
 _PHONE_FORBIDDEN_SKILL_SUFFIXES = ("/enable", "/disable", "/test")
 
 
@@ -188,6 +193,8 @@ class WebGuard:
         if record is None:
             return 401, None
         scope['atlas_phone_name'] = record['name']
+        if path in _PHONE_COMPUTER_ONLY_READS:
+            return 403, 'Do this on your computer'
         if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
             if (path.startswith(_PHONE_FORBIDDEN_PREFIXES)
                     or (path.startswith('/api/skills/')

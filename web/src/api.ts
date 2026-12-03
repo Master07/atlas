@@ -102,6 +102,17 @@ export const api = {
   audit: (filters: Record<string, string>) => request<{
     records: Data[];
   }>('audit?' + new URLSearchParams(filters)),
+  auditExport: async () => {
+    const response = await fetch('/api/audit/export', { credentials: 'same-origin' });
+    if (!response.ok) {
+      throw new ApiError(response.status, response.status === 403
+        ? 'Do this on your computer.'
+        : 'The activity export could not be downloaded.');
+    }
+    const text = await response.text();
+    const match = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') || '');
+    return { name: match?.[1] || 'activity.csv', text };
+  },
   skills: () => request<{
     skills: Skill[];
   }>('skills'),

@@ -680,9 +680,20 @@ def build_app(
         }
 
     @app.get("/api/audit")
-    def audit(limit: int = 100, before: float | None = None, tool: str | None = None, verdict: str | None = None):
+    def audit(limit: int = 100, before: float | None = None, tool: str | None = None,
+              verdict: str | None = None, kind: str | None = None):
         from ..audit import read
-        return {"records": read(settings, limit, before, tool, verdict)}
+        try:
+            return {"records": read(settings, limit, before, tool, verdict, kind=kind)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/audit/export")
+    def audit_export():
+        from ..audit_export import build_export
+        filename, body = build_export(settings)
+        return Response(content=body, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @app.get("/api/usage")
     def usage_summary(days: int = Query(30, ge=1, le=366)):
