@@ -404,7 +404,9 @@ export function ApprovalCard({
             <strong class="plain-text">{val}</strong>
           </div>)}
         </div>}
-        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{askingBecause(String(a.reason))}</span></p>}
+        {a.reason && <p class="hint">
+          Why Atlas is asking: <span class="plain-text">{askingBecause(String(a.reason))}</span>
+        </p>}
         {a.preview && <section class="approval-preview stack">
           <h4>Details</h4>
           <pre class="code wrapped">{a.preview}</pre>

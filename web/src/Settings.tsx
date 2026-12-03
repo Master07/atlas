@@ -181,7 +181,9 @@ export function SettingsBody({ policy, summary, budget, browserCard }: {
       <p>Atlas works in <PathText value={workspace} />.</p>
       <p>{describeMode(safePolicy.mode)}</p>
       <p>{sandboxSentence}</p>
-      <p class="muted">These rules are read from your settings file. Change them there; only browser sites can be removed here.</p>
+      <p class="muted">
+        These rules are read from your settings file. Change them there; only browser sites can be removed here.
+      </p>
     </div>
     <div class="settings-cards">
       <article class="card pad stack">
@@ -234,12 +236,20 @@ export function SettingsBody({ policy, summary, budget, browserCard }: {
           <summary>Technical details</summary>
           <dl class="kv">
             {safePolicy.mode !== undefined && <><dt>Policy mode</dt><dd><code>{text(safePolicy.mode)}</code></dd></>}
-            {safePolicy.provider !== undefined && <><dt>Provider</dt><dd><code>{text(safePolicy.provider)}</code></dd></>}
-            {safePolicy.platform !== undefined && <><dt>Platform</dt><dd><code>{text(safePolicy.platform)}</code></dd></>}
-            {safePolicy.version !== undefined && <><dt>Atlas version</dt><dd><code>{text(safePolicy.version)}</code></dd></>}
+            {safePolicy.provider !== undefined && <>
+              <dt>Provider</dt><dd><code>{text(safePolicy.provider)}</code></dd>
+            </>}
+            {safePolicy.platform !== undefined && <>
+              <dt>Platform</dt><dd><code>{text(safePolicy.platform)}</code></dd>
+            </>}
+            {safePolicy.version !== undefined && <>
+              <dt>Atlas version</dt><dd><code>{text(safePolicy.version)}</code></dd>
+            </>}
             <dt>Settings file</dt><dd><PathText value={configFile} /></dd>
           </dl>
-          <p class="hint">A sandbox that fails to start shows only when a program runs; Atlas cannot know in advance.</p>
+          <p class="hint">
+            A sandbox that fails to start shows only when a program runs; Atlas cannot know in advance.
+          </p>
         </details>
       </article>
       <article class="card pad stack">
