@@ -32,20 +32,31 @@ def phone_page(page, cockpit):
     from atlas.phone.devices import PhoneStore
 
     sid = PhoneStore(state / "phone.db").create_session("Browser phone", now=time.time())
-    context = page.context.browser.new_context(viewport={"width": 375, "height": 700})
+    # bypass_csp only lets the test's own wait_for_function predicates run;
+    # the page's policy is checked by the server tests.
+    context = page.context.browser.new_context(viewport={"width": 375, "height": 700},
+                                               bypass_csp=True)
 
     def rewrite(route):
+        # The browser won't let a route change the Host header, so the test
+        # fetches each request itself with the private name as Host (what
+        # the private network does) and hands the answer back to the page.
+        # The event stream never ends, so it isn't fetched here.
+        if route.request.url.endswith("/api/events"):
+            route.abort()
+            return
         headers = dict(route.request.headers)
         headers["host"] = NAME
         if route.request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             headers["origin"] = f"https://{NAME}"
-        route.continue_(headers=headers)
+        route.fulfill(response=route.fetch(headers=headers))
 
     context.route("**/*", rewrite)
     context.add_cookies([{"name": "atlas_phone", "value": sid,
                           "url": cockpit.base, "httpOnly": True}])
     phone = context.new_page()
     yield phone
+    context.unroute_all(behavior="ignoreErrors")
     context.close()
 
 
@@ -58,7 +69,9 @@ def test_pairing_page_at_phone_size(phone_page, cockpit):
 
 def test_waiting_and_tasks_at_phone_size(phone_page, cockpit):
     phone_page.goto(cockpit.base + "/#approvals")
-    expect(phone_page.get_by_role("navigation", name="Main")).to_be_visible()
+    # At phone width the main menu folds behind its button.
+    expect(phone_page.get_by_role("button", name="Open the menu")).to_be_visible()
+    expect(phone_page.get_by_role("heading", name="Waiting for you")).to_be_visible()
     phone_page.goto(cockpit.base + "/#tasks")
     expect(phone_page.locator("body")).to_contain_text("Background tasks")
 
