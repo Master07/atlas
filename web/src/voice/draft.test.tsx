@@ -80,6 +80,60 @@ test('the text is added after what was typed, unsent, and /run is never called',
   expect(upload).toHaveBeenCalledTimes(1);     // the only request the recording makes
 });
 
+test('switching conversation mid-transcription does not focus the other conversation’s box', async () => {
+  // Finding I: the button captured the session id from the render that started the recording, so
+  // it focused whatever box was on screen after a switch. Only the conversation on screen now may
+  // take focus.
+  setupApp();
+  vi.spyOn(api, 'session').mockImplementation(async id => ({ id, messages: [] }));
+  const { seam, held } = stubSeam();
+  activeSeam.current = seam;
+  let finish!: (value: { text: string; seconds: number }) => void;
+  vi.spyOn(api, 'transcribe').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const r = render(<App />);
+  await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(held).toHaveLength(1));
+  await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 3); });
+  await act(async () => {
+    history.replaceState(null, '', '#chat/chat-b');
+    window.dispatchEvent(new Event('hashchange'));
+  });
+  await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
+  await act(async () => { finish({ text: 'spoken words', seconds: 3 }); });
+  expect(document.activeElement).not.toBe(r.getByLabelText('Message Atlas'));
+});
+
+test('leaving the chat view mid-transcription still delivers the text to the starting draft', async () => {
+  // Finding I: unmounting the button mid-transcription dropped the transcript. It must still reach
+  // the starting conversation's draft, without touching the unmounted component's state.
+  setupApp();
+  vi.spyOn(api, 'session').mockImplementation(async id => ({ id, messages: [] }));
+  const { seam, held } = stubSeam();
+  activeSeam.current = seam;
+  let finish!: (value: { text: string; seconds: number }) => void;
+  vi.spyOn(api, 'transcribe').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const r = render(<App />);
+  await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
+  fireEvent.input(r.getByLabelText('Message Atlas'), { target: { value: 'first note' } });
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(held).toHaveLength(1));
+  await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 3); });
+  // Leave the chat view entirely, which unmounts the microphone button.
+  await act(async () => {
+    history.replaceState(null, '', '#tasks');
+    window.dispatchEvent(new Event('hashchange'));
+  });
+  await act(async () => { finish({ text: 'spoken words', seconds: 3 }); });
+  // Back to the conversation: its draft holds the text.
+  await act(async () => {
+    history.replaceState(null, '', '#chat/chat-a');
+    window.dispatchEvent(new Event('hashchange'));
+  });
+  await waitFor(() => expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).value)
+    .toBe('first note spoken words'));
+});
+
 test('switching conversation during transcription puts the text in the first one’s draft', async () => {
   setupApp();
   const { seam, held } = stubSeam();

@@ -790,7 +790,9 @@ function Cockpit({
                 disabled={Boolean(sending[sid] || running)}
                 onText={(target, value) => {
                   setDrafts(old => ({ ...old, [target]: (old[target] || '') + (old[target] ? ' ' : '') + value }));
-                  if (target === sid) composerRef.current?.focus();
+                  // Focus only the conversation on screen now, not the one from the render that
+                  // started the recording.
+                  if (currentSession.current === target) composerRef.current?.focus();
                 }}
               />
               {sid && running && <button

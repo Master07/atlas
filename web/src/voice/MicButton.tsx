@@ -85,15 +85,19 @@ export function MicButton(props: MicButtonProps) {
     setState('transcribing');
     try {
       const answer = await upload(blob);
+      if (!answer.text) {
+        if (!gone.current) {
+          fail('');
+          setMessage(MESSAGES.unknown);
+        }
+        return;
+      }
+      // Deliver to the starting conversation's draft even if the button has unmounted (the person
+      // left the chat view); only this component's own state is left alone when it is gone.
+      props.onText(origin.current, answer.text);
       if (gone.current) {
         return;
       }
-      if (!answer.text) {
-        fail('');
-        setMessage(MESSAGES.unknown);
-        return;
-      }
-      props.onText(origin.current, answer.text);
       setState('idle');
     } catch (error) {
       if (gone.current) return;
