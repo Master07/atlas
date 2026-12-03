@@ -77,24 +77,19 @@ def _funnel_ports(serve: dict, cockpit_port: int) -> tuple[int, ...]:
     """
     found: set[int] = set()
 
-    def walk(node, key_hint=""):
+    def walk(node, path=""):
         if isinstance(node, dict):
             for key, value in node.items():
+                here = f"{path}/{key}"
                 low = str(key).lower()
                 if "funnel" in low and value:
                     for port in (443, cockpit_port):
-                        if str(port) in str(key) or str(port) in str(value):
+                        if f":{port}" in here or f":{port}" in str(value):
                             found.add(port)
-                    if value is True:
-                        # `{"AllowFunnel": {"<name>:443": true}}` style.
-                        text = str(key)
-                        for port in (443, cockpit_port):
-                            if f":{port}" in text:
-                                found.add(port)
-                walk(value, str(key))
+                walk(value, here)
         elif isinstance(node, list):
             for item in node:
-                walk(item, key_hint)
+                walk(item, path)
 
     walk(serve)
     # `AllowFunnel: {"host:443": true}` — the port lives in the key.
