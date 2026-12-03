@@ -134,7 +134,33 @@ def test_policy_feed_has_sandbox_and_groups(tmp_path):
     assert body["groups"]["denied"] and body["groups"]["protected"]
 
 
-# Rule 5 (feed half): the lifecycle payload carries warn_at.
+# Rule 3, through the feed: each platform's real deny pack, and a name with _ and .
+@pytest.mark.parametrize("platform_name", ["darwin", "linux", "win32"])
+def test_feed_covers_each_platforms_deny_pack(tmp_path, monkeypatch, platform_name):
+    monkeypatch.setenv("ATLAS_PLATFORM", platform_name)
+    settings = _settings(tmp_path)
+    odd = tmp_path / "my_file.v2.txt"
+    looked_builtin = Path("~/.ssh2")
+    settings.policy.deny_paths = [odd, looked_builtin]
+    _app, client = _client(settings)
+    body = client.get("/api/policy").json()
+    seen = [e["path"] for g in body["groups"]["denied"] for e in g["entries"]]
+    raw = [str(p) for p in settings.deny_roots()]
+    assert sorted(seen) == sorted(raw)
+    assert len(seen) == len(set(seen))
+    for group in body["groups"]["denied"]:
+        assert group["count"] == len(group["entries"])
+    added = [e for g in body["groups"]["denied"] if g["title"] == "Places you added" for e in g["entries"]]
+    added_paths = {e["path"] for e in added}
+    assert str(odd) in added_paths
+    assert str(looked_builtin) in added_paths
+    odd_entry = next(e for e in added if e["path"] == str(odd))
+    assert odd_entry["path"].endswith("my_file.v2.txt")
+    assert "my file" not in odd_entry["path"]
+    assert "my file" not in odd_entry["display"]
+
+
+# Rule 5: the lifecycle payload carries warn_at, with a budget and with none.
 def test_lifecycle_carries_warn_at(tmp_path):
     settings = _settings(tmp_path)
     settings.lifecycle.monthly_budget_usd = 50.0
@@ -143,3 +169,15 @@ def test_lifecycle_carries_warn_at(tmp_path):
     budget = client.get("/api/lifecycle").json()["budget"]
     assert budget["warn_at"] == pytest.approx(0.8)
     assert budget["budget_usd"] == 50.0
+    assert budget["warn_usd"] == pytest.approx(40.0)
+
+
+def test_lifecycle_warn_at_when_there_is_no_budget(tmp_path):
+    settings = _settings(tmp_path)
+    settings.lifecycle.monthly_budget_usd = 0
+    settings.lifecycle.budget_warn_at = 0.8
+    _app, client = _client(settings)
+    budget = client.get("/api/lifecycle").json()["budget"]
+    assert budget["budget_usd"] == 0
+    assert budget["warn_at"] == pytest.approx(0.8)
+    assert budget["warn_usd"] == 0

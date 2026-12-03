@@ -1,6 +1,7 @@
 import { render, fireEvent, cleanup } from '@testing-library/preact';
 import { test, expect, afterEach } from 'vitest';
-import { SettingsBody } from './ReadScreens';
+import { Home } from './Home';
+import { PathText, SettingsBody } from './Settings';
 
 afterEach(cleanup);
 
@@ -65,5 +66,55 @@ test('raw names stay under Technical details', () => {
   const details = [...r.container.querySelectorAll('details')].map(d => d.textContent || '');
   expect(details.join(' ')).toContain('Policy mode');
   const intro = r.container.querySelector('.settings-intro')?.textContent || '';
+  expect(intro).toContain('Atlas works in');
   expect(intro).not.toContain('shell_sandbox');
+  expect(intro).not.toContain('config.toml');
+});
+
+test('Home renders the workspace path from the feed and does not rewrite it', () => {
+  const r = render(<Home
+    policy={{ workspace: '/Users/sam/Atlas/my_workspace.v2',
+      workspace_display: '~/Atlas/my_workspace.v2' }}
+    sessions={[]} runningSessions={{}} suspended={false} onFill={() => {}} onTeach={() => {}} />);
+  expect(r.container.textContent).toContain('Atlas works in ~/Atlas/my_workspace.v2');
+  expect(r.container.textContent).not.toContain('my workspace');
+});
+
+test('a missing sandbox sentence never claims programs are sandboxed', () => {
+  const bare = { ...policy, sandbox: { mode: 'standard', wrapped: false } };
+  const r = render(<SettingsBody policy={bare} summary={undefined} />);
+  expect(r.container.textContent).toContain('programs run without a sandbox');
+  expect(r.container.textContent).not.toContain('Programs run in a sandbox');
+});
+
+test('no monthly cap does not invent a warning amount', () => {
+  const r = render(<SettingsBody policy={policy} summary={undefined}
+    budget={{ budget_usd: 0, spend_usd: 0, complete: true, warn: false, reached: false,
+      warn_at: 0.8, warn_usd: 0 }} />);
+  expect(r.container.textContent).toContain('No monthly cap set');
+  expect(r.container.textContent).not.toContain('warns you at');
+});
+
+test('paths break only at a slash and a name with _ and . stays exact', () => {
+  const value = '~/Atlas/my_file.v2.txt';
+  const r = render(<PathText value={value} />);
+  expect(r.container.textContent).toBe(value);
+  expect(r.container.querySelectorAll('wbr')).toHaveLength(value.split('/').length - 1);
+  expect(r.container.querySelector('code.path')?.textContent).toContain('my_file.v2.txt');
+});
+
+test('Settings own words have no internal names and values stay exact', () => {
+  const value = '/Users/sam/my_file.v2.txt';
+  const r = render(<SettingsBody policy={{ ...policy, groups: { ...policy.groups, denied: [
+    { title: 'Places you added', count: 1, entries: [{ path: value, display: value, label: '' }] }
+  ] } }} summary={undefined} />);
+  const own = [...r.container.querySelectorAll(
+    '.settings-intro p, .settings-cards h3, .settings-cards dt, .settings-cards summary, .settings-cards button'
+  )].map(el => (el.textContent || '').trim()).filter(Boolean);
+  expect(own.length).toBeGreaterThan(3);
+  for (const line of own) expect(line, line).not.toMatch(/\b[a-z]+_[a-z0-9]+\b/);
+  expect(r.container.textContent).toContain('my_file.v2.txt');
+  const intro = r.container.querySelector('.settings-intro')?.textContent || '';
+  expect(intro).not.toContain('config.toml');
+  expect(intro).not.toContain(value);
 });

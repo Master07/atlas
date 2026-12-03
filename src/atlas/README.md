@@ -1,0 +1,35 @@
+# Atlas library notes
+
+Older modules document themselves at the top of their files. This page is for
+modules added as their own job.
+
+## Policy described for people (`policy_view.py`)
+
+**What it's for.** Turns the settings Atlas enforces into the plain groups the
+cockpit shows: the workspace folder, the sandbox sentence, and every allowed,
+denied and protected path in exactly one group. `GET /api/policy` in
+`interfaces/web_reads.py` is the only caller. The sandbox sentence comes from
+`tools/shell_sandbox.status`, the same decision that wraps programs.
+
+**Rules it keeps.**
+
+- The feed names the resolved workspace folder.
+- Every path appears in one group, and a group's count equals its entries.
+- A path you added is never filed under a built-in group, even when the name
+  looks like one (`~/.ssh2`).
+- A path is never rewritten. Under your home folder it is also offered as
+  `~/…`; everywhere else it is the exact text. A `_` or a `.` in a name stays.
+
+**Known limits.** A sandbox that fails to start (Atlas already inside another
+sandbox) shows only when a program runs. Settings cannot know that in advance.
+
+**How to run its tests.** From the clone, with a temp home and the null keyring:
+
+```
+HOME=$PWD/.build/home TMPDIR=$PWD/.build/tmp \
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_policy_view.py
+```
+
+The screen that shows this feed is `web/src/Settings.tsx`
+(`npm test -- --run src/settings.test.tsx` from `web/`).

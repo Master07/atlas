@@ -155,7 +155,9 @@ export function SettingsBody({ policy, summary, budget, browserCard }: {
     ? safePolicy.sandbox as Data : {};
   const sandboxSentence = typeof sandbox.sentence === 'string' && sandbox.sentence
     ? sandbox.sentence
-    : 'Programs run in a sandbox on this computer.';
+    : sandbox.wrapped === true
+      ? 'Programs run in a sandbox on this computer.'
+      : 'No sandbox was reported, so programs run without a sandbox';
   const secrets = safePolicy.secrets && typeof safePolicy.secrets === 'object'
     ? Object.entries(safePolicy.secrets as Data) : [];
   const surfacesObj = safePolicy.surfaces && typeof safePolicy.surfaces === 'object'

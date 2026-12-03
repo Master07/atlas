@@ -10,6 +10,18 @@ Offers:
 
 This module never changes a path, never drops an entry, and never puts a
 place you added yourself into a built-in group.
+
+Used by ``GET /api/policy`` (``interfaces/web_reads.py``). The sandbox sentence
+comes from ``tools.shell_sandbox.status``, the same decision that wraps programs.
+
+Rules: the feed names the workspace; grouping never hides an entry; a path
+with ``_`` or ``.`` is shown exactly; paths under the home folder shorten to
+``~/…`` and nowhere else.
+
+Known limit: a sandbox that fails to start is only known when a program runs,
+so this module cannot say so in advance.
+
+Tests: ``tests/test_policy_view.py``.
 """
 from __future__ import annotations
 
@@ -52,7 +64,11 @@ _MAIL_HINTS = ("messages", "/mail", "\\mail", "calendars", "calendar", "addressb
 
 
 def short_path(path: str | Path, home: Path | None = None) -> str:
-    """``path`` with the home folder written as ``~``; anything else exactly as given."""
+    """``path`` with the home folder written as ``~``.
+
+    Anything outside that folder is returned exactly as given. Never rewrites
+    a file name, a ``_``, a ``.`` or any other character of the path itself.
+    """
     text = str(path)
     base = str(home if home is not None else Path.home())
     if text == base:
@@ -102,6 +118,8 @@ def policy_groups(settings, home: Path | None = None) -> dict:
     Counts equal their entries. A path from ``policy.deny_paths`` (added by
     you) is always under "Places you added", even when it looks like a
     built-in one. Protected entries carry a short plain label each.
+    Refuses to drop a path or to put one path in two groups. Never rewrites
+    the path text, and never treats a place you added as a built-in group.
     """
     from .platform import current
     from .safety.policy import protected_paths
@@ -140,7 +158,12 @@ def policy_groups(settings, home: Path | None = None) -> dict:
 
 
 def describe_policy(settings, home: Path | None = None) -> dict:
-    """The settings feed additions: workspace, sandbox and the plain groups."""
+    """The settings feed additions: workspace, sandbox and the plain groups.
+
+    The workspace is the resolved folder, not a label. The sandbox sentence
+    is ``status()``'s sentence, so it cannot claim a sandbox the wrapper does
+    not apply. Never omits a path that ``policy_groups`` would list.
+    """
     from .tools.shell_sandbox import status
 
     return {
