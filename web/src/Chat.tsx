@@ -638,6 +638,10 @@ function cardEyebrow(a: Approval, isMemory: boolean, isJob: boolean): string {
   return friendlyTool(a.tool);
 }
 
+function scheduledJobName(a: Approval): string {
+  return typeof a.job_name === 'string' ? a.job_name.trim() : '';
+}
+
 function cardOrigin(
   a: Approval,
   isMemory: boolean,
@@ -646,9 +650,11 @@ function cardOrigin(
 ): string {
   if (a.task_title) return `From background task: ${a.task_title}`;
   if (a.task_id) return 'From background task';
-  if (isJob) {
+  const job = scheduledJobName(a);
+  if (isJob || job) {
+    const who = job || 'A scheduled job';
     const created = typeof a.created === 'string' ? formatIsoShort(a.created) : '';
-    return created ? `A scheduled job, ${created}` : 'A scheduled job';
+    return created ? `${who}, ${created}` : who;
   }
   if (isMemory) return 'Memory update suggestion';
   if (sessionTitle) return `Conversation: ${sessionTitle}`;

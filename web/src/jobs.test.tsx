@@ -114,6 +114,35 @@ test('a scheduled file write and a message show every value on the card', () => 
   expect(masked.container.querySelector('[data-arg="path"]')?.textContent).toBe('/work/report.txt');
 });
 
+test('every scheduled card kind names the job in one place', () => {
+  const kinds = [
+    { kind: undefined, tool: 'shell_run' },
+    { kind: 'learned_call', tool: 'learned_notes', display_name: 'notes' },
+    { kind: 'tool_operation', tool: 'learned_notes', display_name: 'notes', operation: 'write a file', target: 'notes.txt' },
+    { kind: 'tool_propose', tool: 'tool_propose', args: { name: 'notes' } },
+    { kind: 'browser_action', tool: 'browser_click', operation: 'click', target: 'Save' },
+    { kind: 'browser_site', tool: 'browser_allow_site', args: { site: 'example.test', level: 'read' } },
+    { kind: 'memory_proposal', tool: 'memory_apply', preview: '+\n+a new fact\n' }
+  ] as const;
+  for (const extra of kinds) {
+    const r = render(<ApprovalCard
+      approval={{
+        id: 'job-' + (extra.kind || 'plain'),
+        surface: 'schedule',
+        job_name: 'Morning notes',
+        args: {},
+        ...extra
+      } as never}
+      queue
+      queueKind={extra.kind === 'memory_proposal' ? 'memory' : 'jobs'}
+      decide={async () => undefined}
+    />);
+    const origin = r.container.querySelector('header .faint');
+    expect(origin?.textContent, String(extra.kind)).toContain('Morning notes');
+    r.unmount();
+  }
+});
+
 test('a job line says Waiting for you only while an approval is pending', async () => {
   vi.spyOn(api, 'jobs').mockResolvedValue({
     jobs: [
