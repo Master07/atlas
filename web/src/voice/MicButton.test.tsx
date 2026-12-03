@@ -463,6 +463,53 @@ test('unmounting while the microphone prompt is open cancels when it starts', as
   expect(upload).not.toHaveBeenCalled();
 });
 
+test('an abandoned attempt’s error cannot cancel a newer recording', async () => {
+  // Finding C: attempt A is pending, Escape abandons it, then B is recording. When A's microphone
+  // request fails late, its error must not touch B or show itself.
+  vi.useFakeTimers();
+  const pending: { callbacks: RecorderCallbacks; resolve: (r: Recording) => void; state: { stopped: boolean } }[] = [];
+  const seam = {
+    calls: 0,
+    pickType: () => 'audio/webm;codecs=opus',
+    start(_type: string, callbacks: RecorderCallbacks) {
+      seam.calls += 1;
+      let resolve!: (r: Recording) => void;
+      const promise = new Promise<Recording>(r => { resolve = r; });
+      pending.push({ callbacks, resolve, state: { stopped: false } });
+      return promise;
+    }
+  };
+  const answer = (index: number) => {
+    const held = pending[index];
+    held.resolve({
+      get stopped() { return held.state.stopped; },
+      stop() {
+        held.state.stopped = true;
+        held.callbacks.onDone(new Blob(['x'], { type: 'audio/webm' }), 1);
+      },
+      cancel() { held.state.stopped = true; }
+    });
+  };
+  const upload = vi.fn();
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={seam} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));   // A: microphone request pending
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  fireEvent.click(r.getByLabelText('Record a voice message'));    // B: a fresh attempt
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  await act(async () => { answer(1); await Promise.resolve(); });  // B is recording
+  expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy();
+  // A's microphone request fails only now.
+  await act(async () => { pending[0].callbacks.onError('the old attempt failed'); await Promise.resolve(); });
+  // B is untouched, and no old error is shown.
+  expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy();
+  expect(r.queryByRole('alert')).toBeNull();
+  expect(r.container.textContent).not.toContain('the old attempt failed');
+});
+
 test('a second tap while the first microphone request is open starts no second recording', async () => {
   const { seam, release, tracks } = pendingSeam();
   const upload = vi.fn().mockResolvedValue({ text: 'spoken words', seconds: 3 });

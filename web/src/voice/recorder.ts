@@ -142,8 +142,9 @@ export const mediaSeam: Seam = {
     recorder.onstop = finish;
     recorder.onerror = () => {
       // The browser may also fire onstop after an error; settle first so exactly one of
-      // onDone/onError reaches the button, and a broken recording is never uploaded.
-      if (settled) {
+      // onDone/onError reaches the button, and a broken recording is never uploaded. A cancelled
+      // recording never reports: its error belongs to an attempt nobody wants any more.
+      if (settled || discarded) {
         return;
       }
       settled = true;

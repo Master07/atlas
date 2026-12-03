@@ -109,6 +109,23 @@ test('a recorder error frees the microphone and settles once, without also deliv
   expect(recording.stopped).toBe(true);
 });
 
+test('an error from a cancelled recorder is ignored', async () => {
+  // Finding C: a recorder that was cancelled must never report afterwards; its error belongs to a
+  // recording nobody wants and must not reach the button.
+  const { tracks, recorders } = stubBrowser();
+  const onError = vi.fn();
+  const onDone = vi.fn();
+  const recording = await mediaSeam.start('audio/webm', { onDone, onError });
+  // A real browser can report an error without firing onstop first; that is the seam this guards.
+  recorders[0].onstop = null;
+  recording.cancel();
+  expect(onError).not.toHaveBeenCalled();
+  recorders[0].onerror?.();
+  expect(onError).not.toHaveBeenCalled();
+  expect(onDone).not.toHaveBeenCalled();
+  expect(tracks.every(track => track.stopped)).toBe(true);
+});
+
 test('a refused microphone gives the fixed sentence and asks for no recording', async () => {
   stubBrowser({ getUserMedia: async () => { throw Object.assign(new Error('x'), { name: 'NotAllowedError' }); } });
   const onError = vi.fn();
