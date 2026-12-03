@@ -151,6 +151,29 @@ def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
     )]
 
 
+def _recorded_serve_port(manifest: dict | None) -> int | None:
+    """The cockpit port of a complete, valid ownership record, else None.
+
+    Turning off may remove a serve entry only when the record is the
+    whole record turning on wrote: access on, a real private name, a
+    port, and the HTTPS 443 entry serving exactly that port. A
+    malformed or partial record proves nothing, so it removes nothing.
+    """
+    if not isinstance(manifest, dict) or manifest.get("enabled") is not True:
+        return None
+    if tailnet.valid_private_name(manifest.get("private_name")) is None:
+        return None
+    port = manifest.get("cockpit_port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return None
+    serve = manifest.get("serve")
+    if not isinstance(serve, dict) or serve.get("https_port") != 443:
+        return None
+    if serve.get("target") != f"http://127.0.0.1:{port}":
+        return None
+    return port
+
+
 def _recorded_extra_files(manifest: dict | None) -> list[Path]:
     """Files outside Atlas's own records that turning off may remove: none.
 
@@ -175,9 +198,7 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
     """
     lines: list[str] = []
     manifest = _read_manifest(settings)
-    recorded_port = settings.web.port
-    if isinstance(manifest, dict) and isinstance(manifest.get("cockpit_port"), int):
-        recorded_port = manifest["cockpit_port"]
+    recorded_port = _recorded_serve_port(manifest)
     # Only Atlas's own records are ever removed (rule 13 guard above).
     for _path in _recorded_extra_files(manifest):
         pass  # never reached: the guard returns no paths, on purpose
@@ -220,7 +241,10 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
         lines.append("Removed the phone-notification key.")
     except Exception:  # noqa: BLE001 - no push module/key yet is fine
         pass
-    if manifest is not None:
+    if manifest is not None and recorded_port is None:
+        lines.append("The phone-access record wasn't complete, so Atlas left the "
+                     "private network's serving entry as it was.")
+    elif recorded_port is not None:
         removed = tailnet.remove_serve_entry(runner=runner, cockpit_port=recorded_port)
         lines.append("Removed the private network's serving entry for this computer."
                      if removed else

@@ -28,7 +28,10 @@ def runner_for(status=GOOD, serve=None, calls=None, missing=False):
         if argv[0] == "status":
             return (0, json.dumps(status))
         if argv[:2] == ["serve", "status"]:
-            return (0, json.dumps(serve if serve is not None else {"TCP": {"443": {"HTTPS": True}}}))
+            return (0, json.dumps(serve if serve is not None else {
+                "TCP": {"443": {"HTTPS": True}},
+                "Web": {"my-mac.tailscale123.ts.net:443": {"Handlers": {
+                    "/": {"Proxy": "http://127.0.0.1:8765"}}}}}))
         return (0, "")
 
     return runner, calls
@@ -136,6 +139,31 @@ def test_phone_off_ignores_manifest_path_outside_state(tmp_path):
     manifest.write_text(json.dumps(data), encoding="utf-8")
     turn_off(s, runner=runner)
     assert outside.read_text(encoding="utf-8") == "keep me"
+
+
+# finding 2: off removes a serve entry only for a complete, valid
+# ownership record whose port matches; anything less removes nothing
+@pytest.mark.parametrize("record", [
+    {"enabled": False},
+    {"enabled": True, "private_name": "my-mac.tailscale123.ts.net"},
+    {"version": 1, "enabled": True, "private_name": "my-mac.tailscale123.ts.net",
+     "cockpit_port": 8765, "serve": {"https_port": 443,
+                                     "target": "http://127.0.0.1:9999"}},
+    {"version": 1, "enabled": True, "private_name": "evil name/with/slashes",
+     "cockpit_port": 8765, "serve": {"https_port": 443,
+                                     "target": "http://127.0.0.1:8765"}},
+])
+def test_off_with_an_incomplete_record_removes_no_serve_entry(tmp_path, record):
+    from atlas.phone.access import turn_off
+
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "phone-manifest.json").write_text(
+        json.dumps(record), encoding="utf-8")
+    runner, calls = runner_for()
+    lines = turn_off(settings(tmp_path), runner=runner)
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert any("left the private network's serving entry as it was" in line
+               for line in lines), lines
 
 
 # rule 14: no secret in what a user sees  (security guard)

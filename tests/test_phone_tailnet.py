@@ -107,6 +107,9 @@ def test_add_and_remove_serve_use_https_only_and_never_funnel():
 
     def runner(argv):
         calls.append(list(argv))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps({"Web": {"h:443": {"Handlers": {
+                "/": {"Proxy": "http://127.0.0.1:8765"}}}}}))
         return (0, "")
 
     add_serve_entry(runner=runner, cockpit_port=8765)
@@ -116,6 +119,37 @@ def test_add_and_remove_serve_use_https_only_and_never_funnel():
     assert all("funnel" not in c for c in flat)
     # security guard: no plain-http serve, no 0.0.0.0 target
     assert all("0.0.0.0" not in c for c in flat)
+
+
+# finding 2: removal uses its port - only an entry serving the cockpit
+# port Atlas recorded may be removed
+def test_remove_serve_only_when_the_entry_targets_that_port():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+
+    def runner(argv):
+        calls.append(list(argv))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps({"Web": {"h:443": {"Handlers": {
+                "/": {"Proxy": "http://127.0.0.1:8765"}}}}}))
+        return (0, "")
+
+    assert remove_serve_entry(runner=runner, cockpit_port=9999) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert remove_serve_entry(runner=runner, cockpit_port=8765) is True
+    assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_with_unreadable_status_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    def runner(argv):
+        if argv[:2] == ["serve", "status"]:
+            return (1, "")
+        return (0, "")
+
+    assert remove_serve_entry(runner=runner, cockpit_port=8765) is False
 
 
 @pytest.mark.parametrize("dns", [

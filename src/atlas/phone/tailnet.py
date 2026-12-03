@@ -193,14 +193,41 @@ def add_serve_entry(*, runner: Runner | None = None,
     return code == 0
 
 
+def _serves_cockpit_port(serve: dict, cockpit_port: int) -> bool:
+    """True when a serve-status document sends HTTPS to the cockpit port."""
+    needle = f"127.0.0.1:{cockpit_port}"
+    stack = [serve]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, str) and needle in node:
+            return True
+    return False
+
+
 def remove_serve_entry(*, runner: Runner | None = None,
                        cockpit_port: int) -> bool:
-    """Remove the HTTPS 443 serve entry Atlas added. Never a funnel command.
+    """Remove the HTTPS 443 serve entry, only if it serves this cockpit.
 
-    True when the removal command worked; a missing program or an
-    already-gone entry is False, and callers carry on regardless.
+    It does: read the serve status first, and run the removal only
+    when the entry there sends requests to `http://127.0.0.1:<port>`
+    for the given cockpit port — an entry serving anything else is
+    not Atlas's to remove. It must never: run a funnel command, or
+    remove an entry it could not check. True when it removed Atlas's
+    entry; a missing program, an unreadable status or an entry that
+    is not Atlas's is False, and callers carry on regardless.
     """
     run = runner or default_runner
+    try:
+        code, out = run(["serve", "status", "--json"])
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    serve = _parse_json(out) if code == 0 else None
+    if serve is None or not _serves_cockpit_port(serve, cockpit_port):
+        return False
     try:
         code, _ = run(["serve", "--https=443", "off"])
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
