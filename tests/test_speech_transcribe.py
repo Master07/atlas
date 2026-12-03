@@ -158,7 +158,7 @@ def test_the_new_code_opens_no_connection_by_itself():
 
 @pytest.mark.parametrize("break_step,reason", [
     ("ffmpeg:ERROR exit=1: Conversion failed", transcribe.COULDNT),
-    ("ffmpeg:ERROR 'ffmpeg' is not installed", transcribe.COULDNT),
+    ("ffmpeg:ERROR 'ffmpeg' is not installed", transcribe.NOT_SET_UP),
     ("ffmpeg:ERROR 'ffmpeg' timed out after 30s", transcribe.TOOK_TOO_LONG),
     ("whisper:ERROR 'whisper' is not installed", transcribe.NOT_SET_UP),
     ("whisper:ERROR 'whisper' timed out after 120s", transcribe.TOOK_TOO_LONG),

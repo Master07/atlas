@@ -113,10 +113,17 @@ def _sandbox_sentence(output: str) -> str | None:
     return None
 
 
-def _with_timeout(output: str, fallback: str) -> str:
+def _failure_sentence(output: str, fallback: str) -> str:
+    """The one plain sentence for a failed program, from what it reported.
+
+    The helper sandbox's own sentence when it refused to start the program, the "isn't set up"
+    sentence when the program (Whisper or ffmpeg) isn't installed, the timeout sentence, else
+    `fallback`. Never the program's own output."""
     sandbox = _sandbox_sentence(output)
     if sandbox is not None:
         return sandbox
+    if "is not installed" in output:
+        return NOT_SET_UP
     return TOOK_TOO_LONG if _is_timeout(output) else fallback
 
 
@@ -142,7 +149,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
         wav = folder / "heard.wav"
         output = run(wanted_argv(source, wav, container, limit), FFMPEG_TIMEOUT)
         if output.startswith("ERROR"):
-            return Heard(reason=_with_timeout(output, COULDNT))
+            return Heard(reason=_failure_sentence(output, COULDNT))
         seconds = wav_seconds(wav)
         if seconds is None:
             return Heard(reason=COULDNT)
@@ -150,9 +157,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
             return Heard(reason=TOO_LONG, seconds=seconds)
         text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run)
         if isinstance(text, str) and text.startswith("ERROR"):
-            if "is not installed" in text:
-                return Heard(reason=NOT_SET_UP, seconds=seconds)
-            return Heard(reason=_with_timeout(text, COULDNT), seconds=seconds)
+            return Heard(reason=_failure_sentence(text, COULDNT), seconds=seconds)
         cleaned = " ".join((text or "").split())
         if not any(ch.isalnum() for ch in cleaned):
             return Heard(reason=NOT_HEARD, seconds=seconds)
