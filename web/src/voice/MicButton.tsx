@@ -227,6 +227,10 @@ export function MicButton(props: MicButtonProps) {
     const leave = () => {
       discard();
       clearTimer();
+      // Back to idle at once: a page restored from the back-forward cache must not show a dead Stop.
+      setState('idle');
+      setSeconds(0);
+      setMessage('');
     };
     window.addEventListener('pagehide', leave);
     window.addEventListener('beforeunload', leave);

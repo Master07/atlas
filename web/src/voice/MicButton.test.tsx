@@ -364,6 +364,18 @@ test('leaving the page throws the recording away: nothing uploaded, no text', as
   expect(onText).not.toHaveBeenCalled();
 });
 
+test('leaving the page resets the button to idle, not a dead Stop', async () => {
+  // Finding L: pagehide cancelled the recording but left the button showing Stop, so a page
+  // restored from the back-forward cache offered a dead Stop.
+  const { tracks } = stubBrowser();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={() => {}} upload={vi.fn()} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy());
+  await act(async () => { window.dispatchEvent(new Event('pagehide')); await Promise.resolve(); });
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+  expect(tracks.every(t => t.stopped)).toBe(true);
+});
+
 // Rule 11: no recording without a visible Stop. If the person throws the attempt away while the
 // microphone prompt is still open, the recording must be cancelled the moment it starts, not run
 // unseen on the idle button and upload at the limit.
