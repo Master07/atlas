@@ -15,7 +15,7 @@ Each item says what it is, why it isn't there, and what adding it would take.
 | Item | Where in the prototype | What adding it would take |
 |---|---|---|
 | **Employees** (Juno first, then seven more roles) | Employees screen, marked "Not built yet" | The whole employee plan: `docs/handoff/EMPLOYEE_IMPLEMENTATION_PLAN.md` and `EMPLOYEE_KIT.md`, from phase E0 onwards. |
-| **Voice inside the cockpit** | Microphone button (greyed out); Settings → Voice | Speaking with Atlas works today in the terminal (`atlas voice`). The cockpit would need microphone capture in the browser, sent to the existing speech-to-text step. |
+| **Voice inside the cockpit** (built) | Microphone button (now live); Settings → Voice | Built in leftovers phase 8: the button records in the browser and the computer turns the recording into text in the message box, unsent. Setup and limits: `docs/web/VOICE.md`. Not yet tried on a real phone. |
 | **Speaking in your own voice** | Not shown | Works today through the online voice-cloning option (`tts_backend = "sag"` with your voice ID). Using macOS Personal Voice, or a cloning model that runs on this Mac, needs a new speech option. |
 | **Editing scheduled jobs in the cockpit** | Scheduled jobs: "editing them here comes later" | Jobs are read from the settings file today. Needs a safe way to write `[[jobs]]` from the cockpit, with your approval. |
 | **Editing settings in the cockpit** | Settings: "Change them there" | Settings are read-only in the cockpit today (only browser sites can be removed). Each change would need to be approved, and to go into the audit log. |

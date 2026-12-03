@@ -184,6 +184,18 @@ Last updated 2026-11-29.
   (funnel) is switched on, which is checked only against the documented status shape. Closes when: someone
   pairs an Android phone and an iPhone, and the refusal is seen with funnel on.
 
+## Voice in the cockpit (phase 8)
+- **Voice needs Whisper and ffmpeg installed on the computer,** and the first transcription downloads the speech
+  model (`voice.stt_model`, `base` by default, about 140 MB) into Whisper's own cache. Atlas doesn't install either
+  program, and doesn't manage the model. Closes when: installers ship both, or `atlas doctor` checks them.
+- **Transcription runs on the computer's processor:** a long recording can take a while with a larger model.
+- **A recording is at most 60 seconds and 2 MB, and one is transcribed at a time.** A second tap while one runs is
+  refused in a sentence.
+- **Built, not yet tried on a real phone (2026-12-04):** the cockpit's voice button works from a paired phone over
+  the private name, but it hasn't been recorded from a real iOS or Android browser yet. The real check (Safari's
+  recording type on iOS and macOS, the microphone prompt in an installed app, how long `base` takes for 60 seconds
+  on this Mac) is still to be run. Closes when: the real check records from a Mac and a phone.
+
 ## Suspend (lifecycle L1)
 - **A model reply already being written isn't cut off at the provider.** The run ends at once and the reply is
   dropped when it arrives, but the provider still finishes (and charges for) that one reply.

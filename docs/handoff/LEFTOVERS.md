@@ -28,7 +28,7 @@ Only two leftovers stand in the way, and both already have a place in the employ
 
 | Part | What it is | Status | Waits on |
 |---|---|---|---|
-| **P4c** voice, audio and notifications | Atlas speaking and listening on each system, local speech-to-text, push-to-talk in the cockpit. Desktop notifications and start-at-login are built (leftovers phase 4) | Planned | Nothing |
+| **P4c** voice, audio and notifications | Atlas speaking and listening on each system, local speech-to-text, push-to-talk in the cockpit. Desktop notifications and start-at-login are built (leftovers phase 4); push-to-talk in the cockpit is built (leftovers phase 8, [P8_VOICE_PROMPT.md](P8_VOICE_PROMPT.md)), not yet tried on a real phone; speaking in your own voice is still planned | Partly built | Real-phone check (voice) |
 | **P4d** Windows reach | Microsoft To Do, and a WSL shell under the same rules | Backlog | Windows validation |
 | **P4f** your installed apps | Atlas finds the real button in an app, shows it, presses it after you allow | Parked until after P6 (owner, 29 Nov) | Overlaps the employee plan's desktop control (phase D); decide then whether they merge |
 | **P5b** Atlas on your phone | A private link to your computer, an installable app, notifications | Built (leftovers phase 5, not yet tried on a real private network) | Start-at-login (E2a) |
@@ -50,7 +50,8 @@ Detail: [P4_PLAN.md](P4_PLAN.md), [P5_PLAN.md](P5_PLAN.md), [P6_PLAN.md](P6_PLAN
 
 Everything the redesign showed as planned, took out, or left for later is in
 [atlas-cockpit-redesign-backlog.md](../ui-flow/atlas-cockpit-redesign-backlog.md). The larger items:
-- voice inside the cockpit, and speaking in your own voice on this Mac;
+- voice inside the cockpit (built, leftovers phase 8: the microphone button turns a recording into text in the
+  message box, unsent), and speaking in your own voice on this Mac;
 - editing scheduled jobs and settings from the cockpit, each change approved and logged;
 - two small server additions the redesign needs: which folder is the workspace, and which sandbox mode programs
   run in;
