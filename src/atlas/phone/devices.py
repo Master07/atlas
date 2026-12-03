@@ -46,6 +46,115 @@ def restrict_phone_file(path) -> None:
         pass
 
 
+# -- the shared door record (fix round 2, finding 2) ----------------------
+# One row in the same database file: whether the phone door is open,
+# and a generation number `off` bumps every time it closes. Pairing
+# codes are stamped with the generation they were made under; turning
+# off deletes every code in the same transaction that bumps the
+# generation, so no code from before an `off` can trade afterwards.
+
+DOOR_SQL = (
+    "CREATE TABLE IF NOT EXISTS phone_door "
+    "(id INTEGER PRIMARY KEY CHECK (id = 1), is_open INTEGER NOT NULL, "
+    "generation INTEGER NOT NULL)")
+
+_PAIRING_CODE_SQL = (
+    "CREATE TABLE IF NOT EXISTS pairing_code "
+    "(id INTEGER PRIMARY KEY CHECK (id = 1), code_hash TEXT, "
+    "created_at REAL, expires_at REAL, failures INTEGER, "
+    "generation INTEGER NOT NULL DEFAULT 0)")
+_PAIRING_GUARD_SQL = (
+    "CREATE TABLE IF NOT EXISTS pairing_guard "
+    "(id INTEGER PRIMARY KEY CHECK (id = 1), window_start REAL, "
+    "failures INTEGER, locked_until REAL)")
+_SESSION_SQL = (
+    "CREATE TABLE IF NOT EXISTS phone_sessions "
+    "(id_hash TEXT PRIMARY KEY, name TEXT NOT NULL, created_at REAL, "
+    "last_used REAL, expires_at REAL)")
+_SUBSCRIPTION_SQL = (
+    "CREATE TABLE IF NOT EXISTS push_subscriptions "
+    "(session_hash TEXT NOT NULL, endpoint TEXT NOT NULL, "
+    "p256dh TEXT, auth TEXT, created_at REAL, "
+    "PRIMARY KEY (session_hash, endpoint))")
+_PUSH_STATE_SQL = (
+    "CREATE TABLE IF NOT EXISTS push_state "
+    "(session_hash TEXT PRIMARY KEY, last_sent REAL)")
+
+
+def ensure_door_table_on(conn) -> None:
+    """Make the door table (and the tables `off` wipes) if missing."""
+    conn.execute(DOOR_SQL)
+    conn.execute(_SESSION_SQL)
+    conn.execute(_SUBSCRIPTION_SQL)
+    conn.execute(_PUSH_STATE_SQL)
+    conn.execute(_PAIRING_CODE_SQL)
+    conn.execute(_PAIRING_GUARD_SQL)
+    columns = {row[1] for row in
+               conn.execute("PRAGMA table_info(pairing_code)").fetchall()}
+    if "generation" not in columns:
+        conn.execute(
+            "ALTER TABLE pairing_code "
+            "ADD COLUMN generation INTEGER NOT NULL DEFAULT 0")
+
+
+def ensure_door_on(conn, *, default_open: bool = False) -> tuple[bool, int]:
+    """The door (open?, generation), making its row if there is none.
+
+    `default_open` is only the first row's value, for stores made
+    before the door record existed (a manifest already on disk):
+    callers that know pass whether access was on then.
+    """
+    ensure_door_table_on(conn)
+    row = conn.execute(
+        "SELECT is_open, generation FROM phone_door WHERE id = 1").fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO phone_door (id, is_open, generation) "
+            "VALUES (1, ?, 0)", (1 if default_open else 0,))
+        return (default_open, 0)
+    return (bool(row[0]), int(row[1]))
+
+
+def door_state_on(conn) -> tuple[bool, int]:
+    """The door (open?, generation); a missing row is closed, gen 0."""
+    ensure_door_table_on(conn)
+    row = conn.execute(
+        "SELECT is_open, generation FROM phone_door WHERE id = 1").fetchone()
+    if row is None:
+        return (False, 0)
+    return (bool(row[0]), int(row[1]))
+
+
+def open_door_on(conn) -> int:
+    """Open the door on an open transaction; returns its generation."""
+    _is_open, generation = ensure_door_on(conn)
+    conn.execute("UPDATE phone_door SET is_open = 1 WHERE id = 1")
+    return generation
+
+
+def close_door_and_wipe_on(conn) -> int:
+    """Close the door, bump its generation, and wipe all pairing state.
+
+    Runs on the caller's immediate transaction: the door flag, the
+    generation bump and every deletion (pending code, guessing
+    record, phone sessions, subscriptions, push records) commit or
+    fail together. Returns how many phone sessions were ended.
+    """
+    ensure_door_table_on(conn)
+    _is_open, generation = ensure_door_on(conn)
+    count = conn.execute(
+        "SELECT COUNT(*) FROM phone_sessions").fetchone()[0]
+    conn.execute(
+        "UPDATE phone_door SET is_open = 0, generation = ? WHERE id = 1",
+        (generation + 1,))
+    conn.execute("DELETE FROM pairing_code")
+    conn.execute("DELETE FROM pairing_guard")
+    conn.execute("DELETE FROM phone_sessions")
+    conn.execute("DELETE FROM push_subscriptions")
+    conn.execute("DELETE FROM push_state")
+    return int(count)
+
+
 def format_when(ts: float | None) -> str:
     """A moment for a status line, in plain words."""
     return time.strftime("%d %b %Y, %H:%M", time.localtime(ts)) if ts else "unknown"
@@ -142,6 +251,7 @@ class PhoneStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS push_state "
                 "(session_hash TEXT PRIMARY KEY, last_sent REAL)")
+            conn.execute(DOOR_SQL)
         restrict_phone_file(self.path)
 
     @contextmanager
@@ -152,6 +262,30 @@ class PhoneStore:
             conn.commit()
         finally:
             conn.close()
+
+    # -- the shared door record ------------------------------------------
+
+    def door_state(self) -> tuple[bool, int]:
+        """(door open?, generation), read fresh from the file."""
+        with self._lock, self._connect() as conn:
+            return door_state_on(conn)
+
+    def open_door(self) -> int:
+        """Open the door in one immediate transaction; returns generation."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return open_door_on(conn)
+
+    def close_door_and_wipe(self) -> int:
+        """Close the door, bump generation, wipe all pairing state.
+
+        One immediate transaction, so nothing it ends can be remade
+        behind the closed door by a caller that checked earlier.
+        Returns how many phone sessions were ended.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return close_door_and_wipe_on(conn)
 
     # -- sessions ---------------------------------------------------------
 

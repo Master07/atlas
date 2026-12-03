@@ -156,6 +156,17 @@ def test_redeem_refuses_while_phone_access_is_off(tmp_path):
         redeem_code(s, code, "My phone", now=1001.0)
 
 
+# fix round 2, finding 2: making a code checks the shared door
+# record inside its transaction, not the manifest before it
+def test_create_code_refuses_while_phone_access_is_off(tmp_path):
+    from atlas.phone.pairing import create_code
+
+    s = env(tmp_path)
+    (tmp_path / "state" / "phone-manifest.json").unlink()
+    with pytest.raises(ValueError):
+        create_code(s, now=1000.0)
+
+
 def test_two_objects_same_code_only_one_wins(tmp_path):
     from atlas.phone.pairing import create_code, redeem_code
 

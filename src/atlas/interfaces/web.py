@@ -475,7 +475,10 @@ def build_app(
 
         from ..phone import pairing
 
-        code = pairing.create_code(settings, now=_time.time())
+        try:
+            code = pairing.create_code(settings, now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         from ..phone.access import phone_address
 
         return {"code": code, "address": phone_address(settings), "expires_in": 300}

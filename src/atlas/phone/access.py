@@ -7,7 +7,12 @@ sharing anything to the internet), turning it off again (undoing only
 what turning on did), and saying which state it is in. The record is a
 small manifest in the state folder, read fresh on every check, so
 turning off takes effect on the next request and a second process sees
-it at once.
+it at once. Pairing uses one shared door record in the phone store
+(open or closed, with a generation number): `off` closes it and wipes
+all pairing state in one store transaction before the manifest, key
+or serve entry move, and `on` opens it only after those are in place.
+`on`, `off` and the safety shut-off are serialised by a lock file in
+the state folder (`phone.lock`), not the service instance lock.
 """
 from __future__ import annotations
 
@@ -17,11 +22,39 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from contextlib import contextmanager
+
 from ..providers.errors import redact_secrets
 from . import tailnet
 
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 MANIFEST_NAME = "phone-manifest.json"
+LOCK_NAME = "phone.lock"
+
+
+def _phone_lock_path(settings) -> Path:
+    """The lock file that serialises `on` and `off`, in the state folder."""
+    return Path(settings.state_dir) / LOCK_NAME
+
+
+@contextmanager
+def _hold_phone_lock(settings):
+    """Serialise phone `on`/`off` across processes (a lock file).
+
+    It does: hold the state folder's `phone.lock` file lock (via
+    `atlas._filelock.exclusive_lock`) for the whole call, so two
+    `on`/`off` calls running at once cannot interleave — the later
+    one runs only after the earlier one has finished, and cannot
+    leave the door open with no manifest or remove an entry a
+    later `on` added. This is a dedicated lock file in the state
+    folder, not the background service's instance lock, so a phone
+    command can run while the service holds its own lock.
+    """
+    from .._filelock import exclusive_lock
+
+    Path(settings.state_dir).mkdir(parents=True, exist_ok=True)
+    with exclusive_lock(_phone_lock_path(settings)):
+        yield
 
 
 class PhoneError(ValueError):
@@ -108,15 +141,22 @@ def _unsafe_reason(status: tailnet.TailnetStatus, cockpit_port: int) -> str | No
 def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
     """Turn phone access on. Returns plain-English lines to show.
 
-    It does: check the cockpit is on this computer, check the private
-    network, ask it to serve HTTPS for the private name to the cockpit,
-    and record what it did. It refuses: when `web.host` isn't on this
-    computer (naming the setting), and when the network is missing, not
-    signed in, unreadable or sharing to the internet — writing nothing
-    and asking for no serve entry then. It must never: run an
-    internet-sharing command, bind a listener, or show raw program
-    output or any secret.
+    It does: under the state folder's phone lock file, check the
+    cockpit is on this computer, check the private network, ask it
+    to serve HTTPS for the private name to the cockpit, record what
+    it did, and only then open the shared door record — after the
+    manifest and the serve entry are in place. It refuses: when
+    `web.host` isn't on this computer (naming the setting), and when
+    the network is missing, not signed in, unreadable or sharing to
+    the internet — writing nothing and asking for no serve entry
+    then. It must never: run an internet-sharing command, bind a
+    listener, or show raw program output or any secret.
     """
+    with _hold_phone_lock(settings):
+        return _turn_on_locked(settings, runner=runner, now_fn=now_fn)
+
+
+def _turn_on_locked(settings, *, runner=None, now_fn=None) -> list[str]:
     host = settings.web.host
     if not _is_loopback(host):
         raise PhoneError(
@@ -141,6 +181,20 @@ def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
         "created_at": (now_fn or time.time)(),
     }
     _write_manifest(settings, record)
+    # Open the shared door last: pairing may proceed only once the
+    # manifest and the serve entry are both in place.
+    try:
+        from .devices import PhoneStore, phone_db_path
+
+        PhoneStore(phone_db_path(settings)).open_door()
+    except Exception as exc:  # noqa: BLE001 - leave no half-open door
+        try:
+            manifest_path(settings).unlink()
+        except OSError:
+            pass
+        raise PhoneError(
+            "Phone access isn't on: Atlas couldn't open the phone door. "
+            "Try `atlas phone on` again.") from exc
     return [redact_secrets(line) for line in (
         "Phone access is on.",
         f"Your phones reach Atlas at https://{status.dns_name} (only devices "
@@ -197,51 +251,61 @@ def _recorded_extra_files(manifest: dict | None) -> list[Path]:
 def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
     """Turn phone access off and undo everything turning on set up.
 
-    It does: close the private door at once, sign out every phone,
-    delete every push subscription and the push key, remove only the
-    serve entry Atlas recorded, delete its record, and list each step.
-    It works when the private network is gone, when the entry is already
-    gone, and when run twice. It must never: remove a file the record
-    names outside Atlas's own records, or show a secret.
+    It does: under the state folder's phone lock file, first in one
+    immediate store transaction close the shared door, bump its
+    generation, and delete every pending code, guessing record,
+    phone session, subscription and push record; only then remove
+    the manifest, the push key and only the serve entry Atlas
+    recorded, and list each step. It works when the private network
+    is gone, when the entry is already gone, and when run twice.
+    It must never: remove a file the record names outside Atlas's
+    own records, or show a secret.
     """
+    with _hold_phone_lock(settings):
+        return _turn_off_locked(settings, runner=runner, now_fn=now_fn)
+
+
+def _turn_off_locked(settings, *, runner=None, now_fn=None) -> list[str]:
     lines: list[str] = []
     manifest = _read_manifest(settings)
     recorded_port = _recorded_serve_port(manifest)
     # Only Atlas's own records are ever removed (rule 13 guard above).
     for _path in _recorded_extra_files(manifest):
         pass  # never reached: the guard returns no paths, on purpose
-    # First, close the door: delete the record the front door reads, so
-    # the private name stops reaching Atlas on the very next request.
-    # Everything else ends after that, so nothing ended here can be
-    # remade behind the closed door — redemption refuses while off,
-    # in the same store transaction that would have made the session.
+    # First, in ONE immediate transaction: close the shared door,
+    # bump its generation, and delete every pending code, guessing
+    # record, phone session, subscription and push record. Nothing
+    # ended here can be remade behind the closed door: making a
+    # code and redeeming one both check the door inside their own
+    # immediate transaction. Only then do the manifest, the key and
+    # the serve entry go.
+    count = 0
+    wiped = False
+    try:
+        from .devices import PhoneStore, phone_db_path
+
+        count = PhoneStore(phone_db_path(settings)).close_door_and_wipe()
+        wiped = True
+    except Exception:  # noqa: BLE001 - off must finish even without the store
+        wiped = False
+    if wiped:
+        lines.append("Closed the private door: the private name no longer reaches Atlas.")
+        lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
+        lines.append("Deleted any pending pairing code.")
+    else:
+        lines.append("No phones were signed in.")
     closed = False
     try:
         manifest_path(settings).unlink()
         closed = True
-        lines.append("Closed the private door: the private name no longer reaches Atlas.")
     except FileNotFoundError:
-        if manifest is None:
+        if manifest is None and not wiped:
+            lines.append("Phone access was already off; nothing to undo.")
+        elif manifest is None:
             lines.append("Phone access was already off; nothing to undo.")
     except OSError:
         lines.append("Couldn't remove the phone-access record; phone access is off in effect "
                      "once Atlas restarts.")
-    try:
-        from .devices import PhoneStore, phone_db_path
-
-        store = PhoneStore(phone_db_path(settings))
-        count = store.count()
-        store.revoke_all()
-        lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
-    except Exception:  # noqa: BLE001 - off must finish even without the store
-        lines.append("No phones were signed in.")
-    try:
-        from .pairing import delete_pending
-
-        delete_pending(settings)
-        lines.append("Deleted any pending pairing code.")
-    except Exception:  # noqa: BLE001 - off must finish even without the store
-        pass
     try:
         from .push import delete_vapid_key
 
@@ -269,11 +333,20 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
 def disable_if_unsafe(settings, *, runner=None) -> bool:
     """At service start: turn phone access off if the network turned unsafe.
 
-    It does: when phone access is on and the private network is missing,
-    signed out, unreadable or sharing to the internet, remove the record
-    (closing the door on the next request) and say so in the log. It
-    must never: run an internet-sharing command. True when it turned off.
+    It does: under the phone lock file, when phone access is on and
+    the private network is missing, signed out, unreadable or
+    sharing to the internet, first in one immediate transaction
+    close the door, bump its generation and wipe every code, guess
+    record, session, subscription and push record; only then
+    remove the manifest and the key, and say so in the log. It
+    must never: run an internet-sharing command. True when it
+    turned off.
     """
+    with _hold_phone_lock(settings):
+        return _disable_if_unsafe_locked(settings, runner=runner)
+
+
+def _disable_if_unsafe_locked(settings, *, runner=None) -> bool:
     if not is_phone_on(settings):
         return False
     status = tailnet.get_status(runner=runner, cockpit_port=settings.web.port)
@@ -281,24 +354,16 @@ def disable_if_unsafe(settings, *, runner=None) -> bool:
                     and status.dns_name != private_name(settings))
     if _unsafe_reason(status, settings.web.port) is None and not name_changed:
         return False
-    try:
-        manifest_path(settings).unlink()
-    except OSError:
-        pass
-    # Turning off here ends the phones too, as `atlas phone off` does:
-    # no session, subscription or pairing code may live on behind a
-    # closed door.
+    # First, the same one-transaction door wipe `off` does.
     try:
         from .devices import PhoneStore, phone_db_path
 
-        PhoneStore(phone_db_path(settings)).revoke_all()
+        PhoneStore(phone_db_path(settings)).close_door_and_wipe()
     except Exception:  # noqa: BLE001 - closing the door comes first
         pass
     try:
-        from .pairing import delete_pending
-
-        delete_pending(settings)
-    except Exception:  # noqa: BLE001 - closing the door comes first
+        manifest_path(settings).unlink()
+    except OSError:
         pass
     try:
         from .push import delete_vapid_key

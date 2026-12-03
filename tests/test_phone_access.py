@@ -310,3 +310,161 @@ def test_off_closes_door_first_so_a_code_redeemed_during_off_gets_no_session(
     store = PhoneStore(phone_db_path(s))
     assert store.list_phones() == []
     assert store.subscriptions() == []
+
+
+# fix round 2, finding 2a: an `add` paused while making its code,
+# with `off` run to completion in the pause, inserts nothing
+def test_paused_add_inserts_no_code_after_off_finishes(tmp_path):
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    assert is_phone_on(s) is True  # the `add` access check, before the pause
+    ran = {"off": False}
+
+    def pausing_choice(alphabet):
+        if not ran["off"]:
+            ran["off"] = True
+            turn_off(s, runner=runner)  # off finishes while add is paused
+        return alphabet[0]
+
+    with pytest.raises(ValueError):
+        create_code(s, now=1000.0, choice_fn=pausing_choice)
+    # no code was left behind: back on, the would-be code cannot pair
+    turn_on(s, runner=runner)
+    with pytest.raises(ValueError):
+        redeem_code(s, "AAAAAAAAAA", "Paused phone", now=1001.0)
+    store_a = PhoneStore(phone_db_path(s))
+    store_b = PhoneStore(phone_db_path(s))  # two objects, one file (§4.8)
+    assert store_a.list_phones() == []
+    assert store_b.list_phones() == []
+
+
+# fix round 2, finding 2b: `on` between `off`'s steps cannot revive
+# an old code, and `off` cannot remove the entry the later `on` added
+def test_on_between_off_steps_cannot_revive_code_or_lose_new_entry(
+        tmp_path, monkeypatch):
+    import threading
+
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+    import atlas.phone.push as push_module
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    code = create_code(s, now=1000.0)
+    calls.clear()
+    off_paused = threading.Event()
+    release_off = threading.Event()
+
+    def pause_off_while_deleting_key(settings=None):
+        # The key step sits between off's database wipe and its
+        # serve-entry removal: pause off there, deterministically.
+        off_paused.set()
+        release_off.wait(timeout=10)
+
+    monkeypatch.setattr(push_module, "delete_vapid_key",
+                        pause_off_while_deleting_key)
+    off_result: dict = {}
+
+    def run_off():
+        try:
+            off_result["lines"] = turn_off(s, runner=runner)
+        except Exception as exc:  # noqa: BLE001 - reported by assertions below
+            off_result["error"] = exc
+
+    off_thread = threading.Thread(target=run_off)
+    off_thread.start()
+    assert off_paused.wait(timeout=10), "off never reached its key step"
+    # While off is paused, a second process turns access back on and
+    # tries the old code (two store objects stand in for two processes).
+    on_result: dict = {}
+
+    def run_on_and_redeem():
+        try:
+            on_result["lines"] = turn_on(s, runner=runner)
+        except Exception as exc:  # noqa: BLE001
+            on_result["error"] = exc
+        try:
+            on_result["sid"] = redeem_code(s, code, "Race phone", now=1001.0)
+        except ValueError:
+            on_result["sid"] = None
+
+    on_thread = threading.Thread(target=run_on_and_redeem)
+    on_thread.start()
+    on_thread.join(timeout=2)
+    on_was_blocked = on_thread.is_alive()
+    release_off.set()
+    off_thread.join(timeout=10)
+    on_thread.join(timeout=10)
+    assert not off_thread.is_alive() and not on_thread.is_alive()
+    assert "error" not in off_result, off_result
+    assert "error" not in on_result, on_result
+    # The later `on` must have been serialised after `off`, not
+    # interleaved: the serve removal precedes the new serve entry.
+    assert on_was_blocked, calls
+    # Final state is the later on: door working, manifest present,
+    # and its serve entry was not removed by the earlier off.
+    assert is_phone_on(s) is True
+    add_at = max(i for i, c in enumerate(calls) if c[:2] == ["serve", "--bg"])
+    removals = [i for i, c in enumerate(calls)
+                if c[:2] == ["serve", "--https=443"]]
+    assert all(i < add_at for i in removals), calls
+    # The old code minted no session, before or after the new on.
+    assert on_result["sid"] is None
+    with pytest.raises(ValueError):
+        redeem_code(s, code, "Race phone", now=1002.0)
+    store_a = PhoneStore(phone_db_path(s))
+    store_b = PhoneStore(phone_db_path(s))
+    assert store_a.list_phones() == []
+    assert store_b.list_phones() == []
+    assert store_a.subscriptions() == [] and store_b.subscriptions() == []
+    # The working door pairs a fresh phone.
+    fresh = create_code(s, now=2000.0)
+    sid = redeem_code(s, fresh, "Fresh phone", now=2001.0)
+    assert store_b.validate_session(sid, now=2002.0)
+
+
+def test_on_off_on_leaves_a_working_door(tmp_path):
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    first = create_code(s, now=1000.0)
+    redeem_code(s, first, "First phone", now=1001.0)
+    turn_off(s, runner=runner)
+    assert is_phone_on(s) is False
+    turn_on(s, runner=runner)
+    assert is_phone_on(s) is True
+    with pytest.raises(ValueError):
+        redeem_code(s, first, "First phone", now=1002.0)
+    second = create_code(s, now=2000.0)
+    sid = redeem_code(s, second, "Second phone", now=2001.0)
+    store_a = PhoneStore(phone_db_path(s))
+    store_b = PhoneStore(phone_db_path(s))
+    assert store_a.validate_session(sid, now=2002.0)
+    assert store_b.validate_session(sid, now=2002.0)
+
+
+def test_off_off_is_harmless(tmp_path):
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    lines1 = turn_off(s, runner=runner)
+    lines2 = turn_off(s, runner=runner)
+    assert lines1 and lines2
+    assert is_phone_on(s) is False
+    turn_on(s, runner=runner)
+    code = create_code(s, now=3000.0)
+    assert redeem_code(s, code, "Back phone", now=3001.0)

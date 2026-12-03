@@ -1069,7 +1069,13 @@ def phone_add() -> None:
     if not is_phone_on(settings):
         console.print("[red]Phone access is off. Turn it on with `atlas phone on` first.[/red]")
         raise typer.Exit(1)
-    code = create_code(settings, now=time.time())
+    try:
+        code = create_code(settings, now=time.time())
+    except ValueError as exc:
+        # The door closed between the check above and making the
+        # code (an `off` finished in between): say so, plainly.
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
     console.print(f"Open {phone_address(settings)} on the phone, then enter this code within five minutes:")
     console.print(f"[bold]{code}[/bold]")
     console.print("The code works once. It is not written down anywhere else.")

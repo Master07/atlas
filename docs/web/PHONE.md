@@ -75,20 +75,31 @@ counts towards the five phones, so its name can be used again.
 
 ## Turn it off
 
-`atlas phone off` closes the private door first, then signs out
-every phone, deletes any pairing code still waiting (a code made
-before `off` can never be used afterwards, even if access comes back
-on within its five minutes), deletes every notification
-subscription and the notification key, removes only the
-private-network entry Atlas added, and lists each thing it removed.
-Pairing itself also refuses while access is off. The entry is
-removed only when the record Atlas kept is complete and the entry
-still serves the cockpit port in that record; a damaged record
-removes nothing there and says so. It works even if Tailscale is
-gone, and running it twice is fine. Phone access also turns itself
-off if the private network starts sharing this computer to the
-internet (Atlas checks at every start, and never shares anything
-itself).
+`atlas phone off` first, in one step in the phone store, closes
+the shared door, moves it to a new generation, and deletes every
+pairing code still waiting, every guessing record, every phone
+sign-in, and every notification subscription and push record.
+Only then does it remove its access record, the notification key,
+and the private-network entry Atlas added, and it lists each
+thing it removed. A code made before `off` can never be used
+afterwards, even if access comes back on within its five minutes:
+making a code and using one both check the door in the same step
+that would store the code or the sign-in, and using one also
+checks it was made under the current generation. Pairing itself
+also refuses while access is off. Running `off` and `on` at the
+same time is kept in order by a lock file in Atlas's state
+folder, so the later one finishes last and the earlier one
+cannot remove what it added. The entry is removed only when the
+record Atlas kept is complete and the entry for this computer's
+private name on HTTPS 443 still sends requests to exactly the
+cockpit address in that record (the same address with a trailing
+slash counts); an entry for another port, a longer port, an
+extra path, or the cockpit port only somewhere else is left as
+it was and `off` says so. A damaged record removes nothing there
+and says so. It works even if Tailscale is gone, and running it
+twice is fine. Phone access also turns itself off if the private
+network starts sharing this computer to the internet (Atlas
+checks at every start, and never shares anything itself).
 
 Turning notifications off without closing the door: set
 `notifications.phone = false` in config.toml. Desktop notifications

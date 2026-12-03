@@ -12,10 +12,26 @@ imports nothing from `atlas.interfaces`: the cockpit calls into it.
 | Module | Job | Rules it keeps |
 |---|---|---|
 | `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry (removal only when the recorded name's HTTPS 443 root handler proxies exactly the recorded target) | 2, 5 |
-| `access.py` | Phone access on/off, its manifest record, status, the undo (door closes first; a serve entry is removed only for a complete, valid record) | 1, 2, 13, 14 |
-| `devices.py` | Stored phone sessions (hashed, 30 days, at most 5) and their push subscriptions; expired phones are pruned, with their subscriptions and push records, before the cap, the list and any push | 8 |
-| `pairing.py` | One-time pairing codes (10 chars, 5 minutes) and the guessing limit (5 tries → 15-minute lock); redemption refuses while access is off, in the same store transaction that makes the session | 6, 7 |
+| `access.py` | Phone access on/off, its manifest record, status, the undo (one-transaction door wipe first, then manifest, key and serve entry; a serve entry is removed only for a complete, valid record and only when its 443 target matches exactly; `on`/`off` serialised by the state folder's `phone.lock` file) | 1, 2, 13, 14 |
+| `devices.py` | Stored phone sessions (hashed, 30 days, at most 5), their push subscriptions, and the shared door record (open/closed plus a generation number, in the same database file); expired phones are pruned, with their subscriptions and push records, before the cap, the list and any push | 8 |
+| `pairing.py` | One-time pairing codes (10 chars, 5 minutes, stamped with the door generation) and the guessing limit (5 tries → 15-minute lock); making a code and redeeming one both check the door inside their own immediate transaction, and redemption also checks the generation | 6, 7 |
 | `push.py` | VAPID keys in the keyring, the endpoint allowlist, the empty push, the quiet minute | 11, 12 |
+
+Turning off and pairing share one door record in the phone store's
+database file (one row: open or closed, and a generation number).
+`off` (and the safety shut-off) first, in one immediate transaction,
+closes the door, bumps the generation and deletes every pending
+code, guessing record, phone session, subscription and push record;
+only then does it remove the manifest, the key and the serve entry.
+`on` opens the door only after the manifest and serve entry are in
+place. Making a code checks the door is open inside its insertion
+transaction, and redeeming one checks the door is open and that
+the code was made under the current generation, inside the
+transaction that would make the session. `on` and `off` are
+serialised by a lock file in the state folder (`phone.lock`, via
+`atlas._filelock`), not by the background service's instance lock,
+so two such calls at once cannot leave the door open with no
+manifest or remove an entry a later `on` added.
 
 The front door itself (`WebGuard`/`WebAuth`, rules 3, 4, 5, 9) stays in
 `interfaces/web_auth.py` and uses only the functions named in
