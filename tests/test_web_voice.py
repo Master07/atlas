@@ -231,6 +231,45 @@ def test_an_empty_body_is_400_nothing_was_recorded(tmp_path, monkeypatch):
     assert app.state.voice_programs.calls == []
 
 
+def test_a_body_that_stops_mid_way_is_refused_and_nothing_runs(tmp_path, monkeypatch):
+    # rule 2, §2.4: the client goes away mid-upload. The partial body can't be a whole recording,
+    # so it is refused as the wrong type, and no program runs and nothing is written.
+    import tempfile
+
+    inbox = tmp_path / "temp"
+    inbox.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(inbox))
+    monkeypatch.setenv("TMPDIR", str(inbox))
+    app, _ = make_app(tmp_path, monkeypatch)
+
+    import asyncio
+
+    state = {"started": False}
+
+    async def receive():
+        if not state["started"]:
+            state["started"] = True
+            return {"type": "http.request", "body": WEBM[:6], "more_body": True}
+        return {"type": "http.disconnect"}  # the client leaves mid-body
+
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/api/voice/transcribe", "raw_path": b"/api/voice/transcribe",
+             "query_string": b"", "root_path": "",
+             "headers": [(k.lower().encode(), v.encode()) for k, v in auth_headers(
+                 app, content_type="audio/webm").items()],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8765)}
+    asyncio.run(app(scope, receive, send))
+    status = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+    assert status in (400, 415)          # refused quickly, no run
+    assert app.state.voice_programs.calls == []
+    assert list(inbox.iterdir()) == []
+
+
 # --- rule 3: only the expected audio types; nothing written, nothing run ------------------------
 
 
