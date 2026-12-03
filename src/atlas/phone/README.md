@@ -11,10 +11,10 @@ imports nothing from `atlas.interfaces`: the cockpit calls into it.
 
 | Module | Job | Rules it keeps |
 |---|---|---|
-| `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry | 2, 5 |
-| `access.py` | Phone access on/off, its manifest record, status, the undo | 1, 2, 13, 14 |
-| `devices.py` | Stored phone sessions (hashed, 30 days, at most 5) and their push subscriptions | 8 |
-| `pairing.py` | One-time pairing codes (10 chars, 5 minutes) and the guessing limit (5 tries → 15-minute lock) | 6, 7 |
+| `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry (removal checks the entry still serves the recorded cockpit port) | 2, 5 |
+| `access.py` | Phone access on/off, its manifest record, status, the undo (door closes first; a serve entry is removed only for a complete, valid record) | 1, 2, 13, 14 |
+| `devices.py` | Stored phone sessions (hashed, 30 days, at most 5) and their push subscriptions; expired phones are pruned, with their subscriptions and push records, before the cap, the list and any push | 8 |
+| `pairing.py` | One-time pairing codes (10 chars, 5 minutes) and the guessing limit (5 tries → 15-minute lock); redemption refuses while access is off, in the same store transaction that makes the session | 6, 7 |
 | `push.py` | VAPID keys in the keyring, the endpoint allowlist, the empty push, the quiet minute | 11, 12 |
 
 The front door itself (`WebGuard`/`WebAuth`, rules 3, 4, 5, 9) stays in
@@ -59,6 +59,10 @@ this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
 3. `tailscale serve --bg --https=443 http://127.0.0.1:<port>` serves
    HTTPS on 443 at the private name to the loopback cockpit, and
    `tailscale serve --https=443 off` removes exactly that entry.
+   Removal first reads `tailscale serve status --json` and runs only
+   when an entry there sends requests to `http://127.0.0.1:<port>`
+   for the recorded cockpit port (the `Web … Handlers … Proxy` shape
+   above is the assumed spelling of that target).
 4. Requests passed through arrive at the cockpit from loopback with
    the private name as Host (with or without `:443`); the phone's
    browser sends `Origin: https://<private name>` for writes.

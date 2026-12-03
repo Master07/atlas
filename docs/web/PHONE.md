@@ -47,10 +47,19 @@ hidden): reviewing a tool Atlas wrote (its card says **"Review on
 your computer"** — you can still deny it), saving a skill, changing
 what Atlas remembers, letting its browser use a new site, allowing a
 tool for the whole conversation, resuming after a suspension,
-controlling Atlas's browser window, deleting a conversation,
-changing settings, and adding or signing out other phones. Signing
-out on the phone itself ends that phone's own sign-in. Each phone
-needs its own name, so signing one out by name signs out one phone.
+controlling Atlas's browser window, deleting a conversation, wiping
+the default conversation, changing settings, and adding or signing
+out other phones. While Atlas is suspended, nothing runs from a
+phone either — the run is refused until Atlas is resumed on the
+computer. Signing out on the phone itself ends that phone's own
+sign-in. Each phone needs its own name, so signing one out by name
+signs out one phone.
+
+If a phone's sign-in ends — signed out, expired after 30 days, or
+access turned off — the cockpit at the private name shows the
+pairing page again ("This phone is signed out. Add it again from
+your computer."), never the computer's token box: that token is
+refused at the private name, so the box could never work there.
 
 ## The phones list, and a lost phone
 
@@ -60,17 +69,26 @@ out**. `atlas phone status` says the same in a terminal, and
 `atlas phone remove <name>` signs one out there. Signing out ends
 that phone's sign-in and its notifications at once; the other phones
 stay signed in. Lost a phone? Sign it out this way — it will need a
-new pairing code to come back.
+new pairing code to come back. A phone whose 30 days ran out is
+dropped from the list (with its notification sign-up) and no longer
+counts towards the five phones, so its name can be used again.
 
 ## Turn it off
 
-`atlas phone off` closes the private door at once, signs out every
-phone, deletes every notification subscription and the notification
-key, removes only the private-network entry Atlas added, and lists
-each thing it removed. It works even if Tailscale is gone, and running
-it twice is fine. Phone access also turns itself off if the private
-network starts sharing this computer to the internet (Atlas checks at
-every start, and never shares anything itself).
+`atlas phone off` closes the private door first, then signs out
+every phone, deletes any pairing code still waiting (a code made
+before `off` can never be used afterwards, even if access comes back
+on within its five minutes), deletes every notification
+subscription and the notification key, removes only the
+private-network entry Atlas added, and lists each thing it removed.
+Pairing itself also refuses while access is off. The entry is
+removed only when the record Atlas kept is complete and the entry
+still serves the cockpit port in that record; a damaged record
+removes nothing there and says so. It works even if Tailscale is
+gone, and running it twice is fine. Phone access also turns itself
+off if the private network starts sharing this computer to the
+internet (Atlas checks at every start, and never shares anything
+itself).
 
 Turning notifications off without closing the door: set
 `notifications.phone = false` in config.toml. Desktop notifications
