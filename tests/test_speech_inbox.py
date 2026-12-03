@@ -113,6 +113,19 @@ def test_the_sweep_follows_no_link_and_never_raises(tmp_path):
     assert inbox.sweep(tmp_path / "missing", now=time.time()) == []
 
 
+def test_the_sweep_leaves_an_old_atlas_voice_folder_alone(tmp_path):
+    # `atlas voice` records in its own long-lived `atlas-voice-` folder; the cockpit's sweep must
+    # never treat that as a leftover recording, even when it has been idle for hours.
+    now = time.time()
+    old = tmp_path / "atlas-voice-live-session"
+    old.mkdir()
+    stamp = now - 4 * 3600
+    os.utime(old, (stamp, stamp))
+    removed = inbox.sweep(tmp_path, now=now)
+    assert old.exists()
+    assert str(old) not in removed
+
+
 def test_the_sweep_never_removes_a_folder_owned_by_someone_else(tmp_path, monkeypatch):
     folder = inbox.make_folder(tmp_path)
     stamp = time.time() - 4 * 3600

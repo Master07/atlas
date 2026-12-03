@@ -12,8 +12,10 @@ note could use it too.
 
 1. The route reads the upload within a byte limit (`upload.read_limited`), and checks its
    `Content-Type` *and* its first bytes name the same container (`upload.classify`).
-2. `inbox.make_folder` makes a fresh owner-only folder in the per-user temp folder and
-   `inbox.write_recording` writes the recording into it, owner-only and exclusively.
+2. `inbox.make_folder` makes a fresh owner-only `atlas-speech-` folder in the per-user temp folder
+   and `inbox.write_recording` writes the recording into it, owner-only and exclusively. The prefix
+   is its own: the start-up `inbox.sweep` never touches `atlas voice`'s long-lived `atlas-voice-`
+   folder.
 3. `transcribe.transcribe` runs **ffmpeg** to a 16 kHz mono WAV (a format Atlas names, only the
    `file` protocol, decoding stopped at the limit plus two seconds), checks the WAV's length, then
    runs **Whisper** through `atlas.tools.voice.transcribe_file`.

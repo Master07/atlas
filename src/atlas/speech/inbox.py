@@ -20,7 +20,9 @@ import time
 from pathlib import Path
 
 #: The prefix every folder Atlas makes here carries; the sweep removes only folders with it.
-PREFIX = "atlas-voice-"
+#: It is deliberately not `atlas-voice-`: that is `atlas voice`'s own long-lived recording folder,
+#: which the sweep must never touch.
+PREFIX = "atlas-speech-"
 
 #: A folder older than this was left by a crash, and the sweep at cockpit start removes it.
 STALE_SECONDS = 3600.0
@@ -30,8 +32,9 @@ def make_folder(root: str | os.PathLike | None = None) -> Path:
     """Create and return a new owner-only folder for one recording.
 
     With `root`, the folder is made inside it (a test folder); without, in the system's per-user
-    temp folder. The folder's name starts with 'atlas-voice-' so the sweep recognises it. It is
-    the caller's to delete (see :func:`discard`), and is never reused. A failure to create it
+    temp folder. The folder's name starts with `PREFIX` ('atlas-speech-') so the sweep recognises
+    it without touching `atlas voice`'s 'atlas-voice-' folder. It is the caller's to delete (see
+    :func:`discard`), and is never reused. A failure to create it
     propagates to the caller; it is never swallowed or silently retried."""
     parent = str(root) if root is not None else None
     return Path(tempfile.mkdtemp(prefix=PREFIX, dir=parent))
@@ -80,7 +83,8 @@ def sweep(root: str | os.PathLike | None = None, now: float | None = None,
     """Remove leftover recording folders of this user older than `stale_seconds`, at cockpit start.
 
     Only entries directly inside `root` (the per-user temp folder by default) whose name starts
-    with 'atlas-voice-' are considered; anything else is left alone. A symlink is removed as the
+    with `PREFIX` ('atlas-speech-') are considered; anything else, including `atlas voice`'s
+    'atlas-voice-' folder, is left alone. A symlink is removed as the
     link itself and never followed (its target is untouched), as is a plain file of that name. A
     folder is removed only when its own change time is older than the limit; a young folder, a
     folder owned by someone else, or one whose name doesn't match is kept. `now` is a seam for

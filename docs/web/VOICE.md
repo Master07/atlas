@@ -26,9 +26,10 @@ If either program is missing, the button says so in one sentence:
    because of your tap; allow it for this page.
 2. The button turns into a red **Stop** with a running time ("0:07 of 1:00").
 3. Tap **Stop**, or reach the limit, and the button shows **Transcribing…**.
-4. Atlas uploads the recording to the cockpit, writes it to a private, owner-only folder in this
-   computer's temp folder, and turns it into text with ffmpeg and Whisper, both in the helper
-   sandbox (`policy.shell_sandbox`) with a time limit.
+4. Atlas uploads the recording to the cockpit, writes it to a private, owner-only
+   `atlas-speech-` folder in this computer's temp folder, and turns it into text with ffmpeg and
+   Whisper, both in the helper sandbox (`policy.shell_sandbox`) with a time limit. The folder's
+   prefix is its own, so the cockpit's start-up sweep never touches the folder `atlas voice` uses.
 5. The text appears in the message box of the conversation where the recording started, after
    anything you had already typed, with the cursor at the end. **Nothing is sent.**
 6. The recording is deleted, whatever happened.
