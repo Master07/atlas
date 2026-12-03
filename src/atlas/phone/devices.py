@@ -70,6 +70,51 @@ def clean_name(name) -> str:
     return (cleaned or "Phone")[:NAME_MAX]
 
 
+def _prune_expired_on(conn, now: float) -> None:
+    """Drop expired sessions with their subscriptions and push records.
+
+    Runs on the caller's connection, inside its transaction, so the
+    five-phone cap, the name check, pairing and pushing only ever see
+    live phones.
+    """
+    conn.execute(
+        "DELETE FROM push_subscriptions WHERE session_hash IN "
+        "(SELECT id_hash FROM phone_sessions WHERE expires_at <= ?)", (now,))
+    conn.execute(
+        "DELETE FROM push_state WHERE session_hash IN "
+        "(SELECT id_hash FROM phone_sessions WHERE expires_at <= ?)", (now,))
+    conn.execute("DELETE FROM phone_sessions WHERE expires_at <= ?", (now,))
+
+
+def _insert_session_on(conn, name, *, now: float,
+                       session_id: str | None = None) -> str:
+    """Insert one phone session on an open immediate transaction.
+
+    Expired phones are pruned first, so they never block the name
+    check or the five-phone cap. Returns the session id (shown once);
+    only its SHA-256 is stored.
+    """
+    cleaned = clean_name(name)
+    sid = session_id or secrets.token_urlsafe(32)
+    _prune_expired_on(conn, now)
+    if conn.execute("SELECT 1 FROM phone_sessions WHERE name = ?",
+                    (cleaned,)).fetchone():
+        raise ValueError(
+            "A phone with that name is already signed in. Give this "
+            "phone a different name, so signing one out by name only "
+            "signs out one phone.")
+    count = conn.execute("SELECT COUNT(*) FROM phone_sessions").fetchone()[0]
+    if count >= MAX_PHONES:
+        raise ValueError(
+            "Five phones are already signed in. Sign one out first, "
+            "in Settings → Phone access or with `atlas phone remove`.")
+    conn.execute(
+        "INSERT INTO phone_sessions (id_hash, name, created_at, last_used, expires_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (_hash(sid), cleaned, now, now, now + SESSION_DAYS * 24 * 3600))
+    return sid
+
+
 class PhoneStore:
     """Phone sessions and subscriptions in one SQLite file.
 
@@ -123,26 +168,9 @@ class PhoneStore:
         `clean_name`). The count check and the insert are one immediate
         transaction, so two processes can't both become the fifth phone.
         """
-        cleaned = clean_name(name)
-        sid = session_id or secrets.token_urlsafe(32)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("SELECT 1 FROM phone_sessions WHERE name = ?",
-                            (cleaned,)).fetchone():
-                raise ValueError(
-                    "A phone with that name is already signed in. Give this "
-                    "phone a different name, so signing one out by name only "
-                    "signs out one phone.")
-            count = conn.execute("SELECT COUNT(*) FROM phone_sessions").fetchone()[0]
-            if count >= MAX_PHONES:
-                raise ValueError(
-                    "Five phones are already signed in. Sign one out first, "
-                    "in Settings → Phone access or with `atlas phone remove`.")
-            conn.execute(
-                "INSERT INTO phone_sessions (id_hash, name, created_at, last_used, expires_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (_hash(sid), cleaned, now, now, now + SESSION_DAYS * 24 * 3600))
-        return sid
+            return _insert_session_on(conn, name, now=now, session_id=session_id)
 
     def validate_session(self, session_id, *, now: float) -> dict | None:
         """The phone record for a live session id, else None.

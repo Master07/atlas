@@ -201,3 +201,52 @@ def test_phone_status_off(tmp_path):
     from atlas.phone.access import phone_status
 
     assert "off" in phone_status(settings(tmp_path)).lower()
+
+
+# finding 1: off closes the door first and ends everything, codes included
+def test_off_deletes_pending_code_even_when_on_again_within_five_minutes(tmp_path):
+    from atlas.phone.access import turn_off, turn_on
+    from atlas.phone.pairing import create_code, redeem_code
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    code = create_code(s, now=1000.0)
+    turn_off(s, runner=runner)
+    with pytest.raises(ValueError):
+        redeem_code(s, code, "Late phone", now=1001.0)
+    # back on within the code's five minutes: the old code is still dead
+    turn_on(s, runner=runner)
+    with pytest.raises(ValueError):
+        redeem_code(s, code, "Late phone", now=1002.0)
+
+
+def test_off_closes_door_first_so_a_code_redeemed_during_off_gets_no_session(
+        tmp_path, monkeypatch):
+    from atlas.phone.access import is_phone_on, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore, phone_db_path
+    from atlas.phone.pairing import create_code, redeem_code
+    import atlas.phone.push as push_module
+
+    runner, _ = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    code = create_code(s, now=1000.0)
+    seen = {}
+
+    def delete_key_while_redeeming(settings=None):
+        # The key goes in the middle of `off`: by then the door must
+        # already be closed and the code already gone.
+        seen["on_during_off"] = is_phone_on(s)
+        try:
+            seen["sid"] = redeem_code(s, code, "Sneak phone", now=1001.0)
+        except ValueError:
+            seen["sid"] = None
+
+    monkeypatch.setattr(push_module, "delete_vapid_key", delete_key_while_redeeming)
+    turn_off(s, runner=runner)
+    assert seen["on_during_off"] is False
+    assert seen["sid"] is None
+    store = PhoneStore(phone_db_path(s))
+    assert store.list_phones() == []
+    assert store.subscriptions() == []

@@ -7,7 +7,14 @@ from atlas.config import Settings
 
 
 def env(tmp_path):
+    import json
+
     s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    # Pairing only happens while phone access is on (finding 1).
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
+        {"version": 1, "enabled": True, "private_name": "my-mac.tailscale123.ts.net",
+         "cockpit_port": 8765}), encoding="utf-8")
     return s
 
 
@@ -128,6 +135,25 @@ def test_failure_count_survives_two_processes(tmp_path):
     failures = conn.execute(
         "SELECT failures FROM pairing_guard WHERE id = 1").fetchone()[0]
     assert failures == 40
+
+
+# finding 1: redemption refuses while phone access is off, so a code
+# can never trade for a session behind a closed door
+def test_redeem_refuses_while_phone_access_is_off(tmp_path):
+    import json
+
+    from atlas.phone.pairing import create_code, redeem_code
+
+    s = env(tmp_path)
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "state" / "phone-manifest.json"
+    manifest.write_text(json.dumps(
+        {"version": 1, "enabled": True, "private_name": "my-mac.tailscale123.ts.net",
+         "cockpit_port": 8765}), encoding="utf-8")
+    code = create_code(s, now=1000.0)
+    manifest.unlink()  # the door closes; the code itself is still in the store
+    with pytest.raises(ValueError):
+        redeem_code(s, code, "My phone", now=1001.0)
 
 
 def test_two_objects_same_code_only_one_wins(tmp_path):

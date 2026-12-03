@@ -20,7 +20,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from .devices import PhoneStore, phone_db_path, restrict_phone_file
+from .devices import _insert_session_on, phone_db_path, restrict_phone_file
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 32 chars, no I/O/0/1 look-alikes
 CODE_LENGTH = 10
@@ -100,6 +100,32 @@ def create_code(settings, *, now: float, choice_fn=None) -> str:
     return code
 
 
+def _record_failure_on(conn, now: float) -> bool:
+    """Count one failed try on an open transaction; True when now locked."""
+    row = conn.execute(
+        "SELECT window_start, failures, locked_until FROM pairing_guard WHERE id = 1").fetchone()
+    window_start, failures, locked_until = row if row else (now, 0, 0.0)
+    if now - (window_start or now) >= 60:
+        window_start, failures = now, 0
+    failures += 1
+    code_row = conn.execute(
+        "SELECT failures FROM pairing_code WHERE id = 1").fetchone()
+    code_failures = (code_row[0] if code_row else 0) + 1
+    if code_row:
+        conn.execute("UPDATE pairing_code SET failures = ? WHERE id = 1",
+                     (code_failures,))
+    locked = False
+    if failures >= FAILURES_PER_MINUTE or code_failures >= FAILURES_PER_CODE:
+        locked_until = now + LOCK_MINUTES * 60
+        locked = True
+        if code_failures >= FAILURES_PER_CODE:
+            conn.execute("DELETE FROM pairing_code WHERE id = 1")
+    conn.execute(
+        "INSERT OR REPLACE INTO pairing_guard (id, window_start, failures, locked_until) "
+        "VALUES (1, ?, ?, ?)", (window_start, failures, locked_until))
+    return locked
+
+
 def _record_failure(settings, now: float) -> bool:
     """Count one failed try; True when pairing is now locked.
 
@@ -108,29 +134,20 @@ def _record_failure(settings, now: float) -> bool:
     """
     if not GUARD_ENABLED:
         return False
-    locked = False
     with _lock, _connect(settings, immediate=True) as conn:
-        row = conn.execute(
-            "SELECT window_start, failures, locked_until FROM pairing_guard WHERE id = 1").fetchone()
-        window_start, failures, locked_until = row if row else (now, 0, 0.0)
-        if now - (window_start or now) >= 60:
-            window_start, failures = now, 0
-        failures += 1
-        code_row = conn.execute(
-            "SELECT failures FROM pairing_code WHERE id = 1").fetchone()
-        code_failures = (code_row[0] if code_row else 0) + 1
-        if code_row:
-            conn.execute("UPDATE pairing_code SET failures = ? WHERE id = 1",
-                         (code_failures,))
-        if failures >= FAILURES_PER_MINUTE or code_failures >= FAILURES_PER_CODE:
-            locked_until = now + LOCK_MINUTES * 60
-            locked = True
-            if code_failures >= FAILURES_PER_CODE:
-                conn.execute("DELETE FROM pairing_code WHERE id = 1")
-        conn.execute(
-            "INSERT OR REPLACE INTO pairing_guard (id, window_start, failures, locked_until) "
-            "VALUES (1, ?, ?, ?)", (window_start, failures, locked_until))
-    return locked
+        return _record_failure_on(conn, now)
+
+
+def delete_pending(settings) -> None:
+    """Delete any pending pairing code and its guessing record.
+
+    Turning phone access off calls this after closing the door, so a
+    code made before `off` can never be redeemed afterwards — not even
+    if access is turned back on within its five minutes.
+    """
+    with _lock, _connect(settings) as conn:
+        conn.execute("DELETE FROM pairing_code")
+        conn.execute("DELETE FROM pairing_guard")
 
 
 def redeem_code(settings, code, name, *, now: float) -> str:
@@ -138,40 +155,73 @@ def redeem_code(settings, code, name, *, now: float) -> str:
 
     It does: check the lock, the code's hash and its five minutes, make
     the phone's session, and spend the code so it works once. It
-    refuses: while locked (even with the right code), after five
-    minutes, after a new code was made, for a sixth phone, and for a
-    bad name. It must never: log the code, or let two holders of one
-    code both win — spending is one conditional delete.
+    refuses: while phone access is off, while locked (even with the
+    right code), after five minutes, after a new code was made, for a
+    sixth phone, and for a bad name. It must never: log the code, or
+    let two holders of one code both win — the door check, the session
+    and spending the code are one immediate store transaction.
     """
     if not isinstance(code, str) or len(code) > 64:
         raise ValueError("That code isn't right. Check it and try again.")
-    with _lock, _connect(settings) as conn:
-        row = conn.execute(
-            "SELECT locked_until FROM pairing_guard WHERE id = 1").fetchone()
-        locked_until = row[0] if row else 0.0
-        code_row = conn.execute(
-            "SELECT code_hash, expires_at FROM pairing_code WHERE id = 1").fetchone()
-    if GUARD_ENABLED and locked_until and now < locked_until:
-        raise ValueError(
-            "Too many tries. Pairing is paused for 15 minutes; make a new "
-            "code on the computer after that.")
-    ok = (code_row is not None and now < code_row[1]
-          and secrets.compare_digest(_code_hash(code.strip().upper()), code_row[0]))
-    if not ok:
-        locked = _record_failure(settings, now)
+    from .access import is_phone_on
+
+    # One immediate transaction for the whole trade: the door check,
+    # the lock and code checks, the new session and spending the code.
+    # Two processes can't race it, and a session made here is either
+    # inside this transaction or not there at all — turning access off
+    # (door first, then every session) can never leave one behind.
+    session_id = None
+    refusal = None
+    failed = False
+    locked = False
+    with _lock, _connect(settings, immediate=True) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS phone_sessions "
+            "(id_hash TEXT PRIMARY KEY, name TEXT NOT NULL, created_at REAL, "
+            "last_used REAL, expires_at REAL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS push_subscriptions "
+            "(session_hash TEXT NOT NULL, endpoint TEXT NOT NULL, "
+            "p256dh TEXT, auth TEXT, created_at REAL, "
+            "PRIMARY KEY (session_hash, endpoint))")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS push_state "
+            "(session_hash TEXT PRIMARY KEY, last_sent REAL)")
+        if not is_phone_on(settings):
+            refusal = ("Phone access is off. Turn it on on the computer, "
+                       "then add this phone again.")
+        else:
+            row = conn.execute(
+                "SELECT locked_until FROM pairing_guard WHERE id = 1").fetchone()
+            locked_until = row[0] if row else 0.0
+            code_row = conn.execute(
+                "SELECT code_hash, expires_at FROM pairing_code WHERE id = 1").fetchone()
+            if GUARD_ENABLED and locked_until and now < locked_until:
+                refusal = ("Too many tries. Pairing is paused for 15 minutes; "
+                           "make a new code on the computer after that.")
+            elif not (code_row is not None and now < code_row[1]
+                      and secrets.compare_digest(
+                          _code_hash(code.strip().upper()), code_row[0])):
+                failed = True
+                locked = _record_failure_on(conn, now) if GUARD_ENABLED else False
+            else:
+                try:
+                    session_id = _insert_session_on(conn, name, now=now)
+                except ValueError as exc:  # a sixth phone, or a bad name
+                    refusal = str(exc)
+                else:
+                    conn.execute(
+                        "DELETE FROM pairing_code WHERE id = 1 AND code_hash = ?",
+                        (code_row[0],))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO pairing_guard "
+                        "(id, window_start, failures, locked_until) "
+                        "VALUES (1, ?, 0, 0)", (now,))
+    if failed:
         _audit(settings, "lockout" if locked else "failed", now)
         raise ValueError("That code isn't right, or it has run out. "
                          "Make a new one on the computer and try again.")
-    store = PhoneStore(_db_path(settings))
-    session_id = store.create_session(name, now=now)  # refuses a sixth phone first
-    with _lock, _connect(settings) as conn:
-        cur = conn.execute("DELETE FROM pairing_code WHERE id = 1 AND code_hash = ?",
-                           (code_row[0],))
-        conn.execute(
-            "INSERT OR REPLACE INTO pairing_guard (id, window_start, failures, locked_until) "
-            "VALUES (1, ?, 0, 0)", (now,))
-    if cur.rowcount == 0:
-        store.revoke_session(session_id)  # another holder spent it first
-        raise ValueError("That code was just used. Make a new one on the computer.")
+    if refusal is not None:
+        raise ValueError(refusal)
     _audit(settings, "paired", now)
     return session_id

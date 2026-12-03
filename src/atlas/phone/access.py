@@ -181,6 +181,22 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
     # Only Atlas's own records are ever removed (rule 13 guard above).
     for _path in _recorded_extra_files(manifest):
         pass  # never reached: the guard returns no paths, on purpose
+    # First, close the door: delete the record the front door reads, so
+    # the private name stops reaching Atlas on the very next request.
+    # Everything else ends after that, so nothing ended here can be
+    # remade behind the closed door — redemption refuses while off,
+    # in the same store transaction that would have made the session.
+    closed = False
+    try:
+        manifest_path(settings).unlink()
+        closed = True
+        lines.append("Closed the private door: the private name no longer reaches Atlas.")
+    except FileNotFoundError:
+        if manifest is None:
+            lines.append("Phone access was already off; nothing to undo.")
+    except OSError:
+        lines.append("Couldn't remove the phone-access record; phone access is off in effect "
+                     "once Atlas restarts.")
     try:
         from .devices import PhoneStore, phone_db_path
 
@@ -190,6 +206,13 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
         lines.append(f"Signed out {count} phone(s)." if count else "No phones were signed in.")
     except Exception:  # noqa: BLE001 - off must finish even without the store
         lines.append("No phones were signed in.")
+    try:
+        from .pairing import delete_pending
+
+        delete_pending(settings)
+        lines.append("Deleted any pending pairing code.")
+    except Exception:  # noqa: BLE001 - off must finish even without the store
+        pass
     try:
         from .push import delete_vapid_key
 
@@ -203,16 +226,8 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
                      if removed else
                      "The private network's serving entry was already gone (or the "
                      "network program isn't there); nothing else to remove there.")
-        lines.append("Closed the private door: the private name no longer reaches Atlas.")
-    try:
-        manifest_path(settings).unlink()
+    if closed:
         lines.append("Removed the phone-access record.")
-    except FileNotFoundError:
-        if manifest is None:
-            lines.append("Phone access was already off; nothing to undo.")
-    except OSError:
-        lines.append("Couldn't remove the phone-access record; phone access is off in effect "
-                     "once Atlas restarts.")
     return [redact_secrets(line) for line in lines]
 
 
@@ -236,11 +251,18 @@ def disable_if_unsafe(settings, *, runner=None) -> bool:
     except OSError:
         pass
     # Turning off here ends the phones too, as `atlas phone off` does:
-    # no session or subscription may live on behind a closed door.
+    # no session, subscription or pairing code may live on behind a
+    # closed door.
     try:
         from .devices import PhoneStore, phone_db_path
 
         PhoneStore(phone_db_path(settings)).revoke_all()
+    except Exception:  # noqa: BLE001 - closing the door comes first
+        pass
+    try:
+        from .pairing import delete_pending
+
+        delete_pending(settings)
     except Exception:  # noqa: BLE001 - closing the door comes first
         pass
     try:
