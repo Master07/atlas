@@ -46,14 +46,26 @@ def speak_argv(text: str, backend: str = "say", voice: str | None = None) -> lis
     return argv
 
 
-def transcribe_file(audio: str, model: str = "base", language: str | None = None) -> str:
+def transcribe_file(
+    audio: str,
+    model: str = "base",
+    language: str | None = None,
+    *,
+    timeout: int = 600,
+    run=None,
+) -> str:
+    """Transcribe a local audio file to text with Whisper; "ERROR …" when it couldn't.
+
+    `timeout` and `run` are seams for the cockpit's voice step: it gives Whisper a shorter limit
+    and passes its own sandboxed runner (a program run as `run(argv, timeout)`). Their defaults
+    keep `atlas voice` exactly as before: `run_cli` with a 600-second timeout."""
     if not Path(audio).exists():
         return f"ERROR no such audio file: {audio}"
+    run_program = run if run is not None else lambda argv, seconds: run_cli(
+        argv, timeout=seconds, max_output=4000)
     out_dir = tempfile.mkdtemp(prefix="atlas-stt-")
     try:
-        result = run_cli(
-            transcribe_argv(audio, model, language, out_dir), timeout=600, max_output=4000
-        )
+        result = run_program(transcribe_argv(audio, model, language, out_dir), timeout)
         if result.startswith("ERROR"):
             return result
         txt = Path(out_dir) / f"{Path(audio).stem}.txt"
