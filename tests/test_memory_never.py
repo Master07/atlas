@@ -282,6 +282,20 @@ def test_an_expired_approval_does_not_save_a_line(tmp_path, monkeypatch):
     assert get(settings, approval)["status"] == "expired"
 
 
+def test_never_on_a_missing_approval_writes_nothing(tmp_path, monkeypatch):
+    from atlas.memory_never import entries, list_path
+
+    settings = _settings(tmp_path)
+    client, auth = _client(settings, monkeypatch)
+    refused = client.post(
+        "/api/approvals/no-such-card", headers=auth,
+        json={"decision": "never", "lines": ["keep the window open"]})
+    assert refused.status_code == 400
+    assert entries(settings) == []
+    assert not (settings.state_dir / "job_approvals.json").exists()
+    assert not list_path(settings).exists()
+
+
 def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
     from atlas.job_approvals import get
     from atlas.memory_never import entries
