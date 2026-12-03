@@ -1089,3 +1089,11 @@ Each phase builds clean seams so nothing built in E1 or E2 has to be rewritten w
    machine (already decided for screen-needing roles such as Wren) or a virtual machine per employee is a stronger
    boundary. Should money and HR roles (such as Iris and Hazel) move off the owner's Mac?
    - **Recommendation:** keep the pilot (Juno) on the owner's Mac; revisit this boundary before hiring Iris and Hazel.
+
+**The owner's answers (4 December 2026):** the owner agreed this design and took every recommendation above:
+working and control folders on the internal disk under `/Library/Atlas/`, with records on the external drive once
+`probe-ext-ownership` passes (otherwise the internal fallback); one cockpit port with a view per employee; model
+prices pre-filled from a dated table and pinned in the signed hire record; the `cryptography` library; and the pilot
+on the owner's Mac, with the move to one virtual machine per employee on a dedicated machine reconsidered before
+Iris and Hazel. The socket protocol is kept transport-neutral so it can later run over an authenticated link to a
+virtual machine. The macOS probes in section 7.4 still decide the details before the E3a and E3b briefs.

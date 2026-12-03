@@ -527,3 +527,11 @@ Markdown and JSON:
      loop. Alternatively, if the owner prefers connector-side polling inside Juno, approve **Option A** (exempting
      only scheduled `gh_read_issue` and `gh_read_pr_comments` on the named repository cadence while keeping every
      other read, clone, shell command, and external write gated by a single-action owner card).
+
+**The owner's answers (4 December 2026):** the owner agreed this design and took every recommendation above:
+three runs with fresh hidden seeds per change; a $6 cap per run ($18 per three-run gate), failing closed; weekly
+runs during probation and before each widening renewal; a hard fail for a missing required pull-request section;
+two or three repository-shaped tasks added for the first real repository; only real tasks count towards the 20
+(evaluation runs, refused or parked intakes and practice-repository tasks don't); verified signed commits on every
+push; and, on probation, the strict option (Option B): scheduled issue checks run in the owner's control process,
+and Juno makes no read without an approval card.
