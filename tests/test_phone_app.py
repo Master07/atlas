@@ -36,10 +36,12 @@ def test_manifest_same_origin(tmp_path, monkeypatch):
 def test_service_worker_caches_only_shell(tmp_path, monkeypatch):
     r = client(tmp_path, monkeypatch).get("/sw.js")
     assert r.status_code == 200
-    assert "/api/" not in r.text.split("fetch")[0] or "startsWith('/api/')" in r.text
+    assert "startsWith('/api/')" in r.text  # API requests pass straight through
     # the fixed cache list itself holds no API path
-    head = r.text.split("addEventListener('fetch'")[0]
-    assert "/api/" not in head.replace("'/api/'", "").replace('"/api/"', "")
+    import re
+
+    shell = re.search(r"const SHELL = \[([^\]]*)\]", r.text)
+    assert shell and "/api/" not in shell.group(1)
     assert "Atlas has something for you" in r.text
 
 
