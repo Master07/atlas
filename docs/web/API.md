@@ -87,9 +87,38 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/browser/sites` | GET | Auth | no | `{sites:[{site,level}]}`, level `read` or `act` |
 | `/api/browser/sites/{site}` | DELETE | Auth | yes | 204, or 404 when it wasn't allowed |
 | `/api/browser/shots/{name}` | GET | Auth | no | the outlined screenshot for a browser card (`[a-f0-9]{32}.jpg` only), `image/jpeg` |
+| `/api/voice/transcribe` | POST | Auth | yes | body = the recording, `Content-Type` = `audio/webm`, `audio/ogg` or `audio/mp4` → `{text,seconds}`; 413 too big, 415 wrong type, 422 couldn't (plain `detail`), 423 suspended, 429 one at a time |
 
 Unknown API paths and unsupported methods still pass the same boundary before 404/405.
 OPTIONS has no special exemption and supplies no CORS permission.
+
+Every response, at both doors and on refusals, also carries
+`Permissions-Policy: microphone=(self), camera=(), geolocation=()`: only the cockpit's own page may
+ask for the microphone (its voice button). The voice route is chat, so a paired phone may use it;
+it turns the upload into text on this computer (see [VOICE.md](VOICE.md)) and never starts a run.
+
+## Voice (phase 8) — `POST /api/voice/transcribe`
+
+The microphone button next to the message box records in the browser and uploads the raw
+recording as the request body (no multipart), with the `Content-Type` MediaRecorder gave
+(`audio/webm`, `audio/ogg` or `audio/mp4`; parameters such as `codecs=opus` are ignored). The
+route checks the label **and** the first bytes name the same container, turns the recording into
+text on this computer, and returns `{"text": "…", "seconds": 12.3}`. It never starts a run, writes
+to a conversation or touches the agent, and nothing is sent: the person edits and presses Send.
+
+- **Who may call it:** a signed-in computer session or the Bearer token at loopback (a write needs
+  the exact Origin), or a phone session at the private name (a write needs `Origin: https://<name>`).
+  Without a session: 401; a computer session with a foreign Origin: 403; a phone cookie at
+  loopback: 401.
+- **Limits:** at most 2 MB and 60 seconds; one transcription at a time (a second gets 429);
+  refused while Atlas is suspended (423).
+- **Refusals** carry one plain sentence in `detail`: 413 too big, 415 wrong type, 422 couldn't use
+  it (too long, nothing heard, took too long, speech-to-text not set up, sandbox refusal),
+  423 suspended, 429 busy, 400 nothing was recorded. A program's own output never reaches it.
+- **The recording** lives only in a private owner-only temp folder and is deleted however the work
+  ends. **The transcript** is the person's own words: it is returned through the same masking as
+  every answer, never written to a log, the audit log or a conversation; the audit gets one
+  `atlas_voice` line per transcription (who, how many seconds, whether it worked).
 
 ## Phone access (P5b)
 

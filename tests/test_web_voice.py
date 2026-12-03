@@ -1,0 +1,409 @@
+"""The voice route through the real ASGI app (rules 1, 2, 3, 8, 12, 13).
+
+Fakes only: a recording runner stands in for ffmpeg (writes a short WAV) and Whisper (writes the
+`.txt`). No test runs Whisper, downloads a model, or touches a microphone.
+"""
+from __future__ import annotations
+
+import io
+import json
+import stat
+import time
+import wave
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from atlas.config import Settings
+from atlas.interfaces.web import build_app
+
+NAME = "my-mac.tailscale123.ts.net"
+WEBM = b"\x1a\x45\xdf\xa3" + b"\x9f\x42\x86\x81" + b"\x00" * 300
+OGG = b"OggS" + b"\x00\x02" + b"\x00" * 300
+MP4 = b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 300
+PHRASE = "planted-voice-phrase-42"
+
+
+class Runner:
+    def run(self, text, **kwargs):
+        return "ok"
+
+    def reset(self):
+        pass
+
+
+def wav_bytes(seconds: float = 1.0, rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buf.getvalue()
+
+
+class Programs:
+    """The one seam for both programs: ffmpeg writes a short WAV, Whisper writes the `.txt`."""
+
+    def __init__(self, seconds: float = 1.0, text: str = PHRASE, fail: str = "") -> None:
+        self.calls: list[list[str]] = []
+        self.seconds, self.text, self.fail = seconds, text, fail
+
+    def __call__(self, argv: list[str], timeout: int) -> str:
+        self.calls.append(list(argv))
+        if self.fail:
+            return self.fail
+        if argv[0] == "ffmpeg":
+            Path(argv[-1]).write_bytes(wav_bytes(self.seconds))
+            return "(no output)"
+        out_dir = Path(argv[argv.index("--output_dir") + 1])
+        Path(out_dir, Path(argv[1]).stem + ".txt").write_text(self.text, encoding="utf-8")
+        return "done"
+
+
+def make_settings(tmp_path, *, phone_on: bool = False) -> Settings:
+    s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    s.web.port = 8765
+    if phone_on:
+        (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
+            {"version": 1, "enabled": True, "private_name": NAME, "cockpit_port": 8765}), encoding="utf-8")
+    return s
+
+
+def make_app(tmp_path, monkeypatch, *, phone_on: bool = False, programs=None):
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    s = make_settings(tmp_path, phone_on=phone_on)
+    programs = programs or Programs()
+    app = build_app(s, runner=Runner(), voice_run=programs)
+    app.state.voice_programs = programs
+    return app, s
+
+
+def bearer(app) -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1:8765",
+                      headers={"Authorization": "Bearer " + app.state.auth.token})
+
+
+def computer_cookie(app) -> dict:
+    return {"Cookie": "atlas_session=" + app.state.auth.login()}
+
+
+def phone_cookie(s, name="Test phone") -> str:
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    return PhoneStore(phone_db_path(s)).create_session(name, now=time.time())
+
+
+def inbox_left(tmp_path) -> list[str]:
+    """Anything the route left in the per-user temp folder (pointed at the test's by TMPDIR)."""
+    import tempfile
+
+    return [p.name for p in Path(tempfile.gettempdir()).iterdir()
+            if p.name.startswith("atlas_voice_guard") or p.name.startswith("voice-guard")]
+
+
+# --- rule 1: only a signed-in session may upload; a refusal writes and runs nothing ---------------
+
+
+def test_without_a_session_it_is_401(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    programs = app.state.voice_programs
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    r = client.post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 401
+    assert programs.calls == []
+
+
+def test_a_computer_session_with_a_foreign_origin_is_403(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    programs = app.state.voice_programs
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    for origin in ("https://evil.example", "null"):
+        r = client.post("/api/voice/transcribe", content=WEBM,
+                        headers={"Content-Type": "audio/webm", "Origin": origin, **computer_cookie(app)})
+        assert r.status_code == 403
+    assert programs.calls == []
+
+
+def test_a_phone_cookie_at_loopback_is_401(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch, phone_on=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    r = client.post("/api/voice/transcribe", content=WEBM,
+                    headers={"Content-Type": "audio/webm", "Cookie": "atlas_phone=" + phone_cookie(s)})
+    assert r.status_code == 401
+    assert app.state.voice_programs.calls == []
+
+
+def test_a_phone_session_at_the_private_name_is_allowed(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch, phone_on=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    r = client.post("/api/voice/transcribe", content=WEBM, headers={
+        "Host": NAME, "Cookie": "atlas_phone=" + phone_cookie(s),
+        "Origin": f"https://{NAME}", "Content-Type": "audio/webm"})
+    assert r.status_code == 200 and r.json()["text"] == PHRASE
+
+
+def test_the_bearer_token_at_loopback_is_allowed(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 200 and r.json()["text"] == PHRASE
+
+
+def test_a_computer_session_with_the_right_origin_is_allowed(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    r = client.post("/api/voice/transcribe", content=WEBM,
+                    headers={"Content-Type": "audio/webm", "Origin": "http://127.0.0.1:8765",
+                             **computer_cookie(app)})
+    assert r.status_code == 200 and r.json()["text"] == PHRASE
+
+
+# --- rule 2: size is checked before anything is written or decoded -------------------------------
+
+
+def asgi_call(app, body_chunks, headers, *, count=False):
+    """Drive the real ASGI app directly, so the body is served in pieces and its pulling counted."""
+    import asyncio
+
+    state = {"pulled": 0, "index": 0, "started": False}
+
+    async def receive():
+        if not state["started"]:
+            state["started"] = True
+            return {"type": "http.request", "body": b"", "more_body": True}
+        if state["index"] < len(body_chunks):
+            chunk = body_chunks[state["index"]]
+            state["index"] += 1
+            state["pulled"] += len(chunk)
+            return {"type": "http.request", "body": chunk, "more_body": state["index"] < len(body_chunks)}
+        return {"type": "http.disconnect"}
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/api/voice/transcribe", "raw_path": b"/api/voice/transcribe",
+             "query_string": b"", "root_path": "", "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+             "client": ("127.0.0.1", 5555), "server": ("127.0.0.1", 8765)}
+
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, body, state["pulled"]
+
+
+def auth_headers(app, **extra) -> dict:
+    return {"authorization": "Bearer " + app.state.auth.token, "host": "127.0.0.1:8765", **extra}
+
+
+def test_a_content_length_over_the_limit_is_413_without_reading_the_body(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    status, body, pulled = asgi_call(app, [b"x" * (3 * 1024 * 1024)], {
+        **auth_headers(app, content_type="audio/webm"),
+        "content-length": str(3 * 1024 * 1024)})
+    assert status == 413
+    assert json.loads(body)["detail"].startswith("That recording is too big")
+    assert pulled == 0  # the body was never pulled
+    assert app.state.voice_programs.calls == []
+
+
+def test_a_chunked_body_without_a_length_is_refused_at_the_limit(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    chunks = [b"x" * (64 * 1024) for _ in range(800)]     # 50 MB
+    status, _, pulled = asgi_call(app, chunks, auth_headers(app, content_type="audio/webm"))
+    assert status == 413
+    # Reading stopped at the limit plus at most one chunk, not the whole 50 MB.
+    assert pulled <= 2 * 1024 * 1024 + 64 * 1024
+    assert pulled < 3 * 1024 * 1024
+    assert app.state.voice_programs.calls == []
+
+
+def test_an_empty_body_is_400_nothing_was_recorded(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch)
+    r = bearer(app).post("/api/voice/transcribe", content=b"",
+                          headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Nothing was recorded. Tap the microphone, say a few words, then tap Stop."
+    assert app.state.voice_programs.calls == []
+
+
+# --- rule 3: only the expected audio types; nothing written, nothing run ------------------------
+
+
+@pytest.mark.parametrize("content_type,body", [
+    ("audio/webm", b"RIFF\x24\x00\x00\x00WAVEfmt "),                    # a WAV
+    ("audio/webm", b"<!doctype html><html><body>hi</body></html>"),     # an HTML page
+    ("audio/webm", b"#EXTM3U\n#EXT-X-VERSION:3\nsegment1.ts\n"),        # an HLS playlist
+    ("audio/webm", b"ffconcat version 1.0\nfile 'http://evil.example/x'\n"),  # an ffconcat file
+    ("audio/webm", MP4),                                               # an MP4 called WebM
+    ("audio/mp4", WEBM),                                               # a WebM called MP4
+    ("video/webm", WEBM),                                              # video, not audio
+    (None, WEBM),
+])
+def test_a_wrong_type_is_415_and_nothing_runs(tmp_path, monkeypatch, content_type, body):
+    app, _ = make_app(tmp_path, monkeypatch)
+    headers = {"Content-Type": content_type} if content_type else {}
+    r = bearer(app).post("/api/voice/transcribe", content=body, headers=headers)
+    assert r.status_code == 415
+    assert r.json()["detail"].startswith("That recording isn't in a format Atlas can use.")
+    assert app.state.voice_programs.calls == []
+
+
+@pytest.mark.parametrize("container,body", [("audio/webm", WEBM), ("audio/ogg", OGG), ("audio/mp4", MP4)])
+def test_the_three_types_are_transcribed(tmp_path, monkeypatch, container, body):
+    app, _ = make_app(tmp_path, monkeypatch)
+    r = bearer(app).post("/api/voice/transcribe", content=body, headers={"Content-Type": container})
+    assert r.status_code == 200 and r.json()["text"] == PHRASE
+
+
+# --- rule 8: one at a time, and not while suspended --------------------------------------------
+
+
+def test_a_second_upload_while_one_runs_is_429_and_leaves_the_first_alone(tmp_path, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class Slow(Programs):
+        def __call__(self, argv, timeout):
+            if argv[0] == "whisper":
+                started.set()
+                release.wait(10)
+            return super().__call__(argv, timeout)
+
+    app, _ = make_app(tmp_path, monkeypatch, programs=Slow())
+    first_holder = {}
+
+    def first():
+        first_holder["r"] = bearer(app).post(
+            "/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        assert started.wait(10)
+        second = bearer(app).post("/api/voice/transcribe", content=WEBM,
+                                  headers={"Content-Type": "audio/webm"})
+        assert second.status_code == 429
+        assert second.json()["detail"] == ("Atlas is still transcribing another recording. "
+                                           "Wait for it to finish, then try again.")
+    finally:
+        release.set()
+        thread.join(10)
+    assert first_holder["r"].status_code == 200 and first_holder["r"].json()["text"] == PHRASE
+
+
+def test_an_upload_while_suspended_writes_and_runs_nothing(tmp_path, monkeypatch):
+    from atlas.lifecycle import suspension
+
+    app, s = make_app(tmp_path, monkeypatch)
+    suspension.suspend(s, "holiday", by="cockpit")
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 423 and r.json()["detail"].startswith("Atlas is suspended")
+    assert app.state.voice_programs.calls == []
+
+
+# --- rule 12: the transcript stays out of every record ------------------------------------------
+
+
+def test_the_audit_has_one_voice_line_and_no_part_of_the_text(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch)
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.json()["text"] == PHRASE
+    audit = (s.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    assert PHRASE not in audit
+    rows = [json.loads(line) for line in audit.splitlines()]
+    voice = [row for row in rows if row.get("tool") == "atlas_voice"]
+    assert len(voice) == 1
+    assert voice[0]["caller"] == "computer" and voice[0]["verdict"] == "transcribed"
+    assert isinstance(voice[0]["seconds"], (int, float))
+
+
+def test_no_part_of_the_text_reaches_the_service_log_or_a_conversation(tmp_path, monkeypatch):
+    from atlas.providers.errors import set_error_log
+
+    app, s = make_app(tmp_path, monkeypatch)
+    log = s.state_dir / "errors.log"
+    set_error_log(log)
+    try:
+        bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    finally:
+        set_error_log(None)
+    files = [p for p in s.state_dir.rglob("*") if p.is_file()]
+    for path in files:
+        data = path.read_bytes().decode("utf-8", errors="ignore")
+        assert PHRASE not in data, path
+    assert not (s.state_dir / "sessions.db").exists() or PHRASE not in (s.state_dir / "sessions.db").read_bytes().decode("utf-8", errors="ignore")
+
+
+def test_the_phone_caller_is_named_in_the_audit(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch, phone_on=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    client.post("/api/voice/transcribe", content=WEBM, headers={
+        "Host": NAME, "Cookie": "atlas_phone=" + phone_cookie(s),
+        "Origin": f"https://{NAME}", "Content-Type": "audio/webm"})
+    rows = [json.loads(line) for line in (s.state_dir / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    voice = [row for row in rows if row.get("tool") == "atlas_voice"]
+    assert voice and voice[0]["caller"] == "phone"
+
+
+# --- rule 13: Permissions-Policy on every response, at both doors and on refusals ---------------
+
+
+def test_every_answer_carries_the_permissions_policy(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch, phone_on=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    expected = "microphone=(self), camera=(), geolocation=()"
+    cases = [
+        client.get("/"),                                                   # an HTML page
+        client.get("/api/health", headers={"Authorization": "Bearer " + app.state.auth.token}),
+        client.get("/api/health"),                                         # a 401
+        client.get("/", headers={"Host": "evil.example:8765"}),            # a 421
+        client.post("/api/voice/transcribe", content=WEBM,
+                    headers={"Content-Type": "audio/webm"}),              # a voice 401
+    ]
+    for response in cases:
+        assert response.headers["permissions-policy"] == expected
+
+
+# --- the whole path through the real ASGI app, and the temp folder left empty (§1.13) -----------
+
+
+def test_the_whole_path_from_a_computer_session(tmp_path, monkeypatch):
+    import tempfile
+
+    app, s = make_app(tmp_path, monkeypatch)
+    before = {p.name for p in Path(tempfile.gettempdir()).iterdir()}
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM,
+                         headers={"Content-Type": "audio/webm;codecs=opus"})
+    assert r.status_code == 200
+    assert r.json()["text"] == PHRASE and r.json()["seconds"] == 1.0
+    after = {p.name for p in Path(tempfile.gettempdir()).iterdir()}
+    assert not any(name.startswith("atlas-voice-") for name in after - before)
+    rows = [json.loads(line) for line in (s.state_dir / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(row.get("tool") == "atlas_voice" for row in rows)
+    assert PHRASE not in (s.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+
+
+def test_the_whole_path_from_a_paired_phone(tmp_path, monkeypatch):
+    app, s = make_app(tmp_path, monkeypatch, phone_on=True)
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    cookie = "atlas_phone=" + phone_cookie(s)
+    r = client.post("/api/voice/transcribe", content=WEBM, headers={
+        "Host": NAME, "Cookie": cookie, "Origin": f"https://{NAME}", "Content-Type": "audio/webm"})
+    assert r.status_code == 200 and r.json()["text"] == PHRASE
+    # The computer's routes are refused at the private door, but this one is chat, so it is open.
+    assert client.get("/api/health", headers={"Host": NAME, "Cookie": cookie}).status_code == 200
+
+
+def test_a_failing_transcription_is_one_plain_sentence(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch, programs=Programs(fail="ERROR exit=1: secret sk-live-123456789 path=/x"))
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail == "Atlas couldn't use that recording. Try again."
+    assert "sk-live" not in detail and "/x" not in detail

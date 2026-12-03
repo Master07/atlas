@@ -36,6 +36,9 @@ from .upload import (
     sniff,
 )
 
+#: :func:`classify`'s name at the package boundary: does the label and the first bytes agree?
+validate = classify
+
 __all__ = [
     "CONTENT_TYPES",
     "Heard",
@@ -51,5 +54,6 @@ __all__ = [
     "sniff",
     "sweep",
     "transcribe",
+    "validate",
     "write_recording",
 ]

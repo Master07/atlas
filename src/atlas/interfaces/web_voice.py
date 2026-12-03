@@ -1,0 +1,102 @@
+"""Voice in the cockpit route: `POST /api/voice/transcribe` (rules 1, 2, 3, 8, 12).
+
+The cockpit's microphone button uploads a recording as the request body; this route turns it
+into text on this computer and returns `{"text": …, "seconds": …}`. It never starts a run, writes
+to a conversation or touches the agent, and it never sends the recording anywhere.
+
+The thin part lives here (reading the door's caller, the size and type checks, the lock, the
+suspension check and the audit line); the work is in `atlas.speech`. The front door
+(`web_auth.WebGuard`) already decides who may call a `/api/` route, so this route opens only to a
+signed-in computer session or the Bearer token at loopback, or a phone session at the private
+name.
+"""
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from .. import speech
+from ..audit import write as audit_write
+from ..lifecycle import suspension
+from ..providers.errors import redact_payload
+from ..speech.transcribe import NOTHING_RECORDED, TOO_BIG
+from ..tools._cli import run_cli
+
+
+def busy_sentence() -> str:
+    """The plain reason a second upload gets while one is still being transcribed (rule 8)."""
+    return "Atlas is still transcribing another recording. Wait for it to finish, then try again."
+
+
+def _audit(settings, caller: str, seconds: float, ok: bool) -> None:
+    """One audit line per transcription: who (computer or phone), how long, whether it worked.
+    Never the text. Auditing must not break the answer."""
+    try:
+        audit_write(settings, {"ts": time.time(), "session_id": None, "surface": "web",
+                                "tool": "atlas_voice", "verdict": "transcribed" if ok else "refused",
+                                "reason": "voice", "caller": caller, "seconds": round(float(seconds), 1),
+                                "approval": None}, {})
+    except Exception:  # noqa: BLE001 - a failed audit write must not lose the transcript
+        pass
+
+
+def install_voice_routes(app, settings, run=None) -> None:
+    """Mount the one voice route on `app`, and the lock that lets one transcription run at a time.
+
+    `run` is the program seam `(argv, timeout) -> output` for both ffmpeg and Whisper; the default
+    is `run_cli`, which runs them in the helper sandbox with the cockpit's settings. Tests pass a
+    fake. The lock is per app, so it never leaks between tests or two cockpits."""
+    lock = threading.Lock()
+
+    def program(argv: list[str], seconds: int) -> str:
+        return (run if run is not None else (lambda a, t: run_cli(a, timeout=t)))(argv, seconds)
+
+    async def transcribe_route(request: Request):
+        caller = request.scope.get("atlas_caller", "computer")
+        # rule 2: the length is checked before anything is written or decoded; a body without a
+        # length (chunked) is read in pieces and refused at the limit; an empty body is refused.
+        promised = speech.declared_length(request.headers.get("content-length"))
+        if promised is not None and promised > speech.MAX_BYTES:
+            return JSONResponse({"detail": TOO_BIG}, status_code=413)
+        body, too_big = await speech.read_limited(request.stream(), speech.MAX_BYTES)
+        if too_big:
+            return JSONResponse({"detail": TOO_BIG}, status_code=413)
+        if not body:
+            return JSONResponse({"detail": NOTHING_RECORDED}, status_code=400)
+        # rule 3: the label *and* the first bytes must name the same container.
+        container, reason = speech.validate(request.headers.get("content-type"), body[:64])
+        if container is None:
+            return JSONResponse({"detail": reason}, status_code=415)
+        # rule 8: refuse while suspended, and while another recording is being transcribed.
+        if suspension.is_suspended(settings):
+            return JSONResponse({"detail": suspension.message(settings)}, status_code=423)
+        if not lock.acquire(blocking=False):
+            return JSONResponse({"detail": busy_sentence()}, status_code=429)
+        try:
+            heard = await asyncio.to_thread(_work, settings, body, container, program)
+        finally:
+            lock.release()
+        _audit(settings, caller, heard.seconds, heard.ok)
+        if not heard.ok:
+            return JSONResponse({"detail": heard.reason}, status_code=422)
+        # rule 12: the transcript is the person's own words; it leaves through the same mask as
+        # every API answer (RedactJSONResponses also re-redacts the whole body).
+        return redact_payload({"text": heard.text, "seconds": round(float(heard.seconds), 1)})
+
+    app.post("/api/voice/transcribe")(transcribe_route)
+    app.state.voice_lock = lock
+    app.state.voice_programs = run  # the injected runner, so a test can see what ran
+
+
+def _work(settings, body: bytes, container: str, program):
+    """The blocking part, off the event loop's thread: decode and transcribe in the helper sandbox
+    with the cockpit's own settings (`run_cli` reads the settings from this context)."""
+    from ..browser.actions import using_settings
+
+    with using_settings(settings):
+        return speech.transcribe(body, container, program, model=settings.voice.stt_model,
+                                 limit=speech.MAX_SECONDS)

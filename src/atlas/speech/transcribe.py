@@ -102,7 +102,21 @@ def _is_timeout(output: str) -> bool:
     return "timed out" in output.lower()
 
 
+def _sandbox_sentence(output: str) -> str | None:
+    """The helper sandbox's own sentence when it refused to run the program (strict mode, no
+    sandbox), so the person hears what the computer needs; else None."""
+    from ..tools.shell_sandbox import CANT_START, NO_SANDBOX_STRICT
+
+    for sentence in (NO_SANDBOX_STRICT, CANT_START):
+        if sentence in output:
+            return sentence
+    return None
+
+
 def _with_timeout(output: str, fallback: str) -> str:
+    sandbox = _sandbox_sentence(output)
+    if sandbox is not None:
+        return sandbox
     return TOOK_TOO_LONG if _is_timeout(output) else fallback
 
 

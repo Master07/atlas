@@ -28,6 +28,9 @@ _PHONE_FORBIDDEN_PREFIXES = (
 )
 _PHONE_FORBIDDEN_SKILL_SUFFIXES = ("/enable", "/disable", "/test")
 
+#: Only the cockpit's own page may use the microphone; no page may use the camera or the location.
+_PERMISSIONS_POLICY = "microphone=(self), camera=(), geolocation=()"
+
 
 class WebAuth:
     def __init__(self, settings, rotate=False):
@@ -245,7 +248,10 @@ class WebGuard:
             if message['type'] == 'http.response.start':
                 headers = list(message.get('headers', []))
                 headers.extend([(b'content-security-policy', b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
-                                (b'x-content-type-options', b'nosniff'), (b'referrer-policy', b'no-referrer')])
+                                (b'x-content-type-options', b'nosniff'), (b'referrer-policy', b'no-referrer'),
+                                # rule 13: only the cockpit's own page may ask for the microphone
+                                # (the voice button); no page may use the camera or your location.
+                                (b'permissions-policy', _PERMISSIONS_POLICY.encode())])
                 if api:
                     headers.append((b'cache-control', b'no-store'))
                 message['headers'] = headers
