@@ -1,0 +1,115 @@
+/* Phone access (P5b): Settings card, the pairing page, push sign-up.
+   The QR code holds the address only — never the pairing code. */
+import { useEffect, useState } from 'preact/hooks';
+import { api } from './api';
+import { qrPath } from './qr';
+
+type PhoneStatus = Awaited<ReturnType<typeof api.phoneStatus>>;
+
+function when(ts: number): string {
+  return ts ? new Date(ts * 1000).toLocaleString() : 'unknown';
+}
+
+export function QrCode({ address }: { address: string }) {
+  const { size, path } = qrPath(`${address}/#pair`);
+  return <svg class="qr" viewBox={`0 0 ${size} ${size}`} role="img"
+    aria-label={`Code for ${address}`} width="180" height="180">
+    <rect width={size} height={size} fill="#fff" />
+    <path d={path} fill="#000" />
+  </svg>;
+}
+
+export function PhoneAccess() {
+  const [status, setStatus] = useState<PhoneStatus | null>(null);
+  const [code, setCode] = useState('');
+  const [error, setError] = useState('');
+  const load = () => api.phoneStatus().then(setStatus).catch(e => setError(String(e?.message ?? e)));
+  useEffect(() => { void load(); }, []);
+  async function addPhone() {
+    setError('');
+    try {
+      const made = await api.phonePairing();
+      setCode(made.code);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not make a pairing code.');
+    }
+  }
+  async function signOut(name: string) {
+    try {
+      await api.phoneRemove(name);
+      void load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not sign that phone out.');
+    }
+  }
+  if (!status) return <article class="card pad stack"><h3>Phone access</h3>
+    <p class="hint">Loading…</p></article>;
+  return <article class="card pad stack">
+    <h3>Phone access</h3>
+    {error && <p role="alert" class="errorline">{error}</p>}
+    {!status.on ? <p class="hint">
+      Off. Turn it on from a terminal with <code>atlas phone on</code>, then add a phone here.
+    </p> : <>
+      <p>On. Phones reach Atlas at <strong class="plain-text">{status.address}</strong> —
+        only devices signed in to your private network can open it.</p>
+      <button type="button" class="btn small primary" onClick={() => void addPhone()}>Add a phone</button>
+      {code && status.address && <div class="stack pair-box">
+        <QrCode address={status.address} />
+        <p>On the phone, open the address (or scan the code), then enter this code within five minutes:</p>
+        <p class="pair-code">{code}</p>
+        <p class="hint">The code works once. The picture holds the address only, never the code.</p>
+      </div>}
+      {status.phones.length === 0
+        ? <p class="hint">No phones yet.</p>
+        : <ul class="phone-list">{status.phones.map(p => <li key={p.name}>
+          <span><strong>{p.name}</strong> — added {when(p.added)}, last used {when(p.last_used)}</span>
+          <button type="button" class="btn small" onClick={() => void signOut(p.name)}>Sign out</button>
+        </li>)}</ul>}
+    </>}
+  </article>;
+}
+
+export function PairPage() {
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState('');
+  async function pair() {
+    setError('');
+    try {
+      await api.phonePair(code.trim(), name.trim());
+      setDone(true);
+      await subscribePush().catch(() => {});
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Pairing did not work. Check the code and try again.');
+    }
+  }
+  if (done) return <main class="pair-page stack">
+    <h1>You're signed in</h1>
+    <p>This phone stays signed in for 30 days. Add Atlas to your home screen to open it like an app.</p>
+    <a class="btn primary" href="/#chat">Open Atlas</a>
+  </main>;
+  return <main class="pair-page stack">
+    <h1>Add this phone</h1>
+    <p>Give this phone a name, and enter the one-time code shown on the computer. It works once, for five minutes.</p>
+    {error && <p role="alert" class="errorline">{error}</p>}
+    <label>Phone name <input value={name} onInput={e => setName((e.target as HTMLInputElement).value)}
+      placeholder="Navneet's iPhone" maxLength={40} /></label>
+    <label>Pairing code <input value={code} onInput={e => setCode((e.target as HTMLInputElement).value)}
+      placeholder="From the computer" autoComplete="one-time-code" /></label>
+    <button type="button" class="btn primary" disabled={!name.trim() || !code.trim()}
+      onClick={() => void pair()}>Pair this phone</button>
+  </main>;
+}
+
+/** Ask for notifications and send the empty-push subscription to Atlas. */
+export async function subscribePush(): Promise<void> {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  const registration = await navigator.serviceWorker.ready;
+  const { public_key: key } = await api.pushKey();
+  const subscription = await registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: key
+  });
+  await api.pushSubscribe(subscription.toJSON());
+}

@@ -10,6 +10,7 @@ import { Skills } from './Skills';
 import { Approvals, History } from './Queues';
 import { MessageView, ToolChip, ApprovalCard } from './Chat';
 import { Home } from './Home';
+import { PairPage } from './Phone';
 import { LivePane } from './LiveOutput';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
@@ -140,6 +141,7 @@ export function App({ loginError = false }: { loginError?: boolean }) {
       window.removeEventListener('popstate', credential);
     };
   }, []);
+  if (location.hash.startsWith('#pair')) return <PairPage />;
   return auth ? <Cockpit onUnauthorized={() => setAuth(false)} /> : <Login
     initialError={fragmentError ? loginFailure : ''}
     onLogin={() => setAuth(true)}

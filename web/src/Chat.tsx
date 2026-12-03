@@ -5,6 +5,7 @@ import type { Approval, Data, Message, ToolEvent } from './types';
 import { Permissions, SandboxState, safetyReview, summaryLabel } from './ToolReview';
 import { Inputs, capital, toolName, words, toolError, englishValue } from './ToolLanguage';
 import { Markdown } from './Markdown';
+import { api } from './api';
 
 // A tool's output is the user's data: show it exactly as returned, never reworded.
 function outputText(value: string) {
@@ -160,6 +161,10 @@ export function ApprovalCard({
   autoFocus?: boolean;
 }) {
   const ref = useRef<HTMLElement>(null);
+  const [onPhone, setOnPhone] = useState(false);
+  useEffect(() => {
+    void api.phoneStatus().then(s => setOnPhone(s.caller === 'phone')).catch(() => {});
+  }, []);
   const [now, setNow] = useState(Date.now());
   const [chosen, setChosen] = useState('');
   const [error, setError] = useState('');
@@ -378,6 +383,8 @@ export function ApprovalCard({
       <span>{error}</span>
     </div>}
 
+    {proposing && onPhone && <p class="hint review-on-computer">Review on your computer</p>}
+
     {resolved ? <div class="choices">
       <span class={`pill ${resolved === 'deny' ? 'bad' : 'ok'}`}>
         Decision: {decisionLabel(resolved)}
@@ -401,13 +408,13 @@ export function ApprovalCard({
       {canGrant && <button
         type="button"
         class="btn small"
-        disabled={busy}
+        disabled={busy || (proposing && onPhone)}
         onClick={() => void choose('session')}
       >Allow for this conversation</button>}
       <button
         type="button"
         class="btn small primary"
-        disabled={busy}
+        disabled={busy || (proposing && onPhone)}
         onClick={() => void choose('allow')}
       >{allowButtonLabel(proposing, toolCard, isMemory, isSkillPropose)}</button>
     </div>}

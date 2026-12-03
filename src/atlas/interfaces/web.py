@@ -539,6 +539,30 @@ def build_app(
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                             headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
+    @app.get("/manifest.webmanifest")
+    def manifest():
+        path = WEB_UI / "manifest.webmanifest"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="application/manifest+json",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/sw.js")
+    def service_worker():
+        path = WEB_UI / "sw.js"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="text/javascript",
+                            headers={"Cache-Control": "no-store", "Service-Worker-Allowed": "/"})
+
+    @app.get("/icon.svg")
+    def app_icon():
+        path = WEB_UI / "icon.svg"
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(path, media_type="image/svg+xml",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
     @app.get("/api/events")
     async def events(request: Request, session: str | None = None):
         from fastapi.responses import StreamingResponse
