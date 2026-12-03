@@ -152,6 +152,101 @@ def test_remove_serve_with_unreadable_status_removes_nothing():
     assert remove_serve_entry(runner=runner, cockpit_port=8765) is False
 
 
+# fix round 2, finding 1: only the recorded private name's HTTPS 443
+# root handler, proxying exactly the recorded target, is Atlas's entry
+def _serve_runner(serve, calls):
+    def runner(argv):
+        calls.append(list(argv))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps(serve))
+        return (0, "")
+
+    return runner
+
+
+NAME = "my-mac.tailscale123.ts.net"
+
+
+def test_remove_serve_443_other_port_8443_cockpit_port_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    serve = {"Web": {
+        f"{NAME}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9999"}}},
+        f"{NAME}:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}}}}
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_port_prefix_80_vs_8080_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    serve = {"Web": {
+        f"{NAME}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8080"}}}}}
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=80,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_target_with_extra_path_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    serve = {"Web": {
+        f"{NAME}:443": {"Handlers": {
+            "/": {"Proxy": "http://127.0.0.1:8765/unrelated"}}}}}
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_mention_on_another_handler_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    # cockpit port only on a non-root handler; root serves another port
+    serve = {"Web": {
+        f"{NAME}:443": {"Handlers": {
+            "/": {"Proxy": "http://127.0.0.1:3000"},
+            "/other": {"Proxy": "http://127.0.0.1:8765"}}}}}
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_other_private_name_443_removes_nothing():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    calls: list = []
+    serve = {"Web": {
+        f"{NAME}:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}},
+        "other-machine.tailscale123.ts.net:443": {"Handlers": {
+            "/": {"Proxy": "http://127.0.0.1:8765"}}}}}
+    runner = _serve_runner(serve, calls)
+    assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                              private_name=NAME) is False
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_remove_serve_exact_target_and_trailing_slash_remove():
+    from atlas.phone.tailnet import remove_serve_entry
+
+    for proxy in ("http://127.0.0.1:8765", "http://127.0.0.1:8765/"):
+        calls: list = []
+        serve = {"Web": {
+            f"{NAME}:443": {"Handlers": {"/": {"Proxy": proxy}}}}}
+        runner = _serve_runner(serve, calls)
+        assert remove_serve_entry(runner=runner, cockpit_port=8765,
+                                  private_name=NAME) is True, proxy
+        assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
 @pytest.mark.parametrize("dns", [
     "evil\nname.ts.net.", "a b.ts.net.", "../../evil", "bad_name.ts.net.",
     "-bad.ts.net.", "bad..ts.net.", "a" * 300 + ".ts.net.",

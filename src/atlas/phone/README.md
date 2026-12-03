@@ -11,7 +11,7 @@ imports nothing from `atlas.interfaces`: the cockpit calls into it.
 
 | Module | Job | Rules it keeps |
 |---|---|---|
-| `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry (removal checks the entry still serves the recorded cockpit port) | 2, 5 |
+| `tailnet.py` | The private-network seam: installed, signed in, private name, serve/funnel status, add/remove the one serve entry (removal only when the recorded name's HTTPS 443 root handler proxies exactly the recorded target) | 2, 5 |
 | `access.py` | Phone access on/off, its manifest record, status, the undo (door closes first; a serve entry is removed only for a complete, valid record) | 1, 2, 13, 14 |
 | `devices.py` | Stored phone sessions (hashed, 30 days, at most 5) and their push subscriptions; expired phones are pruned, with their subscriptions and push records, before the cap, the list and any push | 8 |
 | `pairing.py` | One-time pairing codes (10 chars, 5 minutes) and the guessing limit (5 tries → 15-minute lock); redemption refuses while access is off, in the same store transaction that makes the session | 6, 7 |
@@ -60,9 +60,13 @@ this is called tried-for-real (see `docs/KNOWN_LIMITS.md`):
    HTTPS on 443 at the private name to the loopback cockpit, and
    `tailscale serve --https=443 off` removes exactly that entry.
    Removal first reads `tailscale serve status --json` and runs only
-   when an entry there sends requests to `http://127.0.0.1:<port>`
-   for the recorded cockpit port (the `Web … Handlers … Proxy` shape
-   above is the assumed spelling of that target).
+   when the HTTPS 443 handler for the recorded private name (the
+   `Web["<private name>:443"].Handlers["/"].Proxy` shape) is exactly
+   `http://127.0.0.1:<port>` for the recorded cockpit port. The
+   trailing-slash spelling `http://127.0.0.1:<port>/` counts as the
+   same target, in case the status writes it that way; any other
+   target (another port, a longer port, an extra path, or the
+   cockpit port only on another handler) removes nothing.
 4. Requests passed through arrive at the cockpit from loopback with
    the private name as Host (with or without `:443`); the phone's
    browser sends `Origin: https://<private name>` for writes.

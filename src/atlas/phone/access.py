@@ -174,6 +174,14 @@ def _recorded_serve_port(manifest: dict | None) -> int | None:
     return port
 
 
+def _recorded_private_name(manifest: dict | None) -> str | None:
+    """The private name of a complete ownership record, else None."""
+    if _recorded_serve_port(manifest) is None:
+        return None
+    assert isinstance(manifest, dict)
+    return tailnet.valid_private_name(manifest.get("private_name"))
+
+
 def _recorded_extra_files(manifest: dict | None) -> list[Path]:
     """Files outside Atlas's own records that turning off may remove: none.
 
@@ -245,11 +253,14 @@ def turn_off(settings, *, runner=None, now_fn=None) -> list[str]:
         lines.append("The phone-access record wasn't complete, so Atlas left the "
                      "private network's serving entry as it was.")
     elif recorded_port is not None:
-        removed = tailnet.remove_serve_entry(runner=runner, cockpit_port=recorded_port)
+        removed = tailnet.remove_serve_entry(
+            runner=runner, cockpit_port=recorded_port,
+            private_name=_recorded_private_name(manifest))
         lines.append("Removed the private network's serving entry for this computer."
                      if removed else
-                     "The private network's serving entry was already gone (or the "
-                     "network program isn't there); nothing else to remove there.")
+                     "Atlas left the private network's serving entry as it was: "
+                     "it wasn't serving this cockpit at the recorded name, or "
+                     "was already gone, so nothing was removed there.")
     if closed:
         lines.append("Removed the phone-access record.")
     return [redact_secrets(line) for line in lines]

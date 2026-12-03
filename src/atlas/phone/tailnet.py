@@ -193,32 +193,69 @@ def add_serve_entry(*, runner: Runner | None = None,
     return code == 0
 
 
-def _serves_cockpit_port(serve: dict, cockpit_port: int) -> bool:
-    """True when a serve-status document sends HTTPS to the cockpit port."""
-    needle = f"127.0.0.1:{cockpit_port}"
-    stack = [serve]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            stack.extend(node.values())
-        elif isinstance(node, list):
-            stack.extend(node)
-        elif isinstance(node, str) and needle in node:
+def _serves_cockpit_port(serve: dict, cockpit_port: int,
+                         private_name: str | None = None) -> bool:
+    """True only when the recorded name's HTTPS 443 entry is Atlas's.
+
+    It does: read the `Web` entry for `<private name>:443` (or, when
+    no name is given, any `*:443` entry), take its root (`/`) handler,
+    and compare that handler's whole proxy target with
+    `http://127.0.0.1:<cockpit_port>`. The trailing-slash spelling
+    `http://127.0.0.1:<cockpit_port>/` counts as the same target.
+    It refuses: a 443 entry proxying another port, a longer port the
+    recorded one is a prefix of (80 vs 8080), a target with an extra
+    path, the cockpit port mentioned on any other handler or entry,
+    and any entry for another private name.
+    """
+    web = serve.get("Web")
+    if not isinstance(web, dict):
+        return False
+    expected = {f"http://127.0.0.1:{cockpit_port}",
+                f"http://127.0.0.1:{cockpit_port}/"}
+    if private_name is not None:
+        name = valid_private_name(private_name)
+        if name is None:
+            return False
+        wanted = f"{name}:443"
+        entry = None
+        for key, value in web.items():
+            if isinstance(key, str) and key.lower() == wanted:
+                entry = value
+                break
+        if not isinstance(entry, dict):
+            return False
+        entries = [entry]
+    else:
+        entries = [value for key, value in web.items()
+                   if isinstance(key, str) and key.lower().endswith(":443")
+                   and isinstance(value, dict)]
+    for entry in entries:
+        handlers = entry.get("Handlers")
+        if not isinstance(handlers, dict):
+            continue
+        root = handlers.get("/")
+        if not isinstance(root, dict):
+            continue
+        if root.get("Proxy") in expected:
             return True
     return False
 
 
 def remove_serve_entry(*, runner: Runner | None = None,
-                       cockpit_port: int) -> bool:
-    """Remove the HTTPS 443 serve entry, only if it serves this cockpit.
+                       cockpit_port: int,
+                       private_name: str | None = None) -> bool:
+    """Remove the HTTPS 443 serve entry, only if it is Atlas's own.
 
     It does: read the serve status first, and run the removal only
-    when the entry there sends requests to `http://127.0.0.1:<port>`
-    for the given cockpit port — an entry serving anything else is
-    not Atlas's to remove. It must never: run a funnel command, or
-    remove an entry it could not check. True when it removed Atlas's
-    entry; a missing program, an unreadable status or an entry that
-    is not Atlas's is False, and callers carry on regardless.
+    when the HTTPS 443 handler for the recorded private name proxies
+    to exactly `http://127.0.0.1:<port>` (or that target with one
+    trailing slash). An entry serving anything else — another port,
+    a longer port, an extra path, or the cockpit port only on some
+    other handler — is not Atlas's to remove, so nothing is removed.
+    It must never: run a funnel command, or remove an entry it could
+    not check. True when it removed Atlas's entry; a missing program,
+    an unreadable status or an entry that is not Atlas's is False,
+    and callers carry on regardless.
     """
     run = runner or default_runner
     try:
@@ -226,7 +263,8 @@ def remove_serve_entry(*, runner: Runner | None = None,
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return False
     serve = _parse_json(out) if code == 0 else None
-    if serve is None or not _serves_cockpit_port(serve, cockpit_port):
+    if serve is None or not _serves_cockpit_port(
+            serve, cockpit_port, private_name=private_name):
         return False
     try:
         code, _ = run(["serve", "--https=443", "off"])

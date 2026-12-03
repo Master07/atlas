@@ -166,6 +166,38 @@ def test_off_with_an_incomplete_record_removes_no_serve_entry(tmp_path, record):
                for line in lines), lines
 
 
+# fix round 2, finding 1 (via `off`): a 443 entry proxying another
+# port is not Atlas's, even when the cockpit port appears elsewhere
+def test_off_leaves_443_entry_that_proxies_another_port(tmp_path):
+    from atlas.phone.access import turn_off
+
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
+        {"version": 1, "enabled": True,
+         "private_name": "my-mac.tailscale123.ts.net", "cockpit_port": 8765,
+         "serve": {"https_port": 443, "target": "http://127.0.0.1:8765"}}),
+        encoding="utf-8")
+    calls: list = []
+    serve = {"Web": {
+        "my-mac.tailscale123.ts.net:443": {"Handlers": {
+            "/": {"Proxy": "http://127.0.0.1:9999"}}},
+        "my-mac.tailscale123.ts.net:8443": {"Handlers": {
+            "/": {"Proxy": "http://127.0.0.1:8765"}}}}}
+
+    def runner(argv):
+        calls.append(list(argv))
+        if argv[0] == "status":
+            return (0, json.dumps(GOOD))
+        if argv[:2] == ["serve", "status"]:
+            return (0, json.dumps(serve))
+        return (0, "")
+
+    lines = turn_off(settings(tmp_path), runner=runner)
+    assert not any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert any("left the private network's serving entry as it was" in line
+               for line in lines), lines
+
+
 # rule 14: no secret in what a user sees  (security guard)
 def test_phone_status_hides_secrets_and_raw_output(tmp_path):
     from atlas.phone.access import phone_status, turn_on
