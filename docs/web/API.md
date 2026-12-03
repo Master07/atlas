@@ -91,6 +91,30 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 Unknown API paths and unsupported methods still pass the same boundary before 404/405.
 OPTIONS has no special exemption and supplies no CORS permission.
 
+## Phone access (P5b)
+
+While phone access is on (`atlas phone on`), exactly one more authority is accepted: the
+computer's private name (`<machine>.<tailnet>.ts.net`, with or without `:443`). There the only
+credential is the `atlas_phone` cookie (a stored phone session, hashed server-side, 30 days);
+the cockpit token, a `Bearer` header and a computer session are refused, and phone sessions are
+refused at the loopback door. `/api/login` at the private name is 403. A write at the private
+name needs `Origin: https://<private name>` exactly; `/api/events` needs that or
+`Sec-Fetch-Site: same-origin`. The phone cookie is always `Secure; HttpOnly; SameSite=Strict`.
+
+| Route | Method | Who | Result |
+|---|---|---|---|
+| `/api/phone/pairing` | POST | computer (loopback) | `{code,address,expires_in}` — the one-time code, shown here only |
+| `/api/phone/pair` | POST | no session, private name only | `{code,name}` → `{ok}` and the `atlas_phone` cookie |
+| `/api/phone/status` | GET | computer or phone | `{on,address,caller,phones:[{name,added,last_used}]}` — never an id or code |
+| `/api/phone/phones/{name}` | DELETE | computer (loopback) | `{ok}`; signs that phone (and its push) out |
+| `/api/phone/push/key` | GET | phone | the push public key for subscribing |
+| `/api/phone/push/subscribe` | POST | phone | `{endpoint,keys}` → `{ok}`; only push-service hosts over HTTPS |
+
+A phone session gets 403 ("Do this on your computer") for approving a `tool_propose` card
+(denying is allowed), resuming, settings writes, and adding or signing out phones. The app
+shell (`/`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`) needs no session at
+either door.
+
 ## Sessions and runs
 
 IDs are 12 hexadecimal characters. Listing accepts `limit` (clamped to 500) and `offset`.

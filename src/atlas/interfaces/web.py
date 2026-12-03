@@ -454,6 +454,67 @@ def build_app(
         response.delete_cookie("atlas_session", path="/")
         return response
 
+    # --- Phone access (P5b): pairing, the phone list, push -----------------
+    # Thin routes over atlas.phone's stated interface; the door rules
+    # (who may call these, from where) live in WebGuard.
+    @app.post("/api/phone/pairing")
+    def phone_pairing(request: Request):
+        import time as _time
+
+        from ..phone import pairing
+
+        code = pairing.create_code(settings, now=_time.time())
+        from ..phone.access import phone_address
+
+        return {"code": code, "address": phone_address(settings), "expires_in": 300}
+
+    @app.post("/api/phone/pair")
+    async def phone_pair(request: Request):
+        import time as _time
+
+        if not request.scope.get("atlas_private"):
+            raise HTTPException(403, "Pairing only works at the phone address. "
+                                     "Open it on the phone and try again.")
+        length = request.headers.get("content-length")
+        if length is not None and length.isdigit() and int(length) > 65536:
+            raise HTTPException(413, "That request is too big.")
+        try:
+            data = await request.json()
+        except Exception:
+            raise HTTPException(400, "That code isn't right. Check it and try again.")
+        if not isinstance(data, dict):
+            raise HTTPException(400, "That code isn't right. Check it and try again.")
+        from ..phone import pairing
+
+        try:
+            session_id = pairing.redeem_code(
+                settings, data.get("code"), data.get("name"), now=_time.time())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        response = JSONResponse({"ok": True})
+        response.set_cookie("atlas_phone", session_id, httponly=True, secure=True,
+                            samesite="strict", path="/", max_age=30 * 24 * 3600)
+        return response
+
+    @app.get("/api/phone/status")
+    def phone_status_route(request: Request):
+        from ..phone.access import is_phone_on, phone_address
+        from ..phone.devices import PhoneStore, phone_db_path
+
+        phones = PhoneStore(phone_db_path(settings)).list_phones() if is_phone_on(settings) else []
+        return {"on": is_phone_on(settings), "address": phone_address(settings),
+                "caller": request.scope.get("atlas_caller", "computer"),
+                "phones": [{"name": p["name"], "added": p["created_at"],
+                            "last_used": p["last_used"]} for p in phones]}
+
+    @app.delete("/api/phone/phones/{name}")
+    def phone_remove_route(name: str):
+        from ..phone.devices import PhoneStore, phone_db_path
+
+        if not PhoneStore(phone_db_path(settings)).revoke_by_name(name):
+            raise HTTPException(404, "No signed-in phone with that name.")
+        return {"ok": True}
+
     @app.get("/")
     def index():
         path = WEB_UI / "index.html"
@@ -559,9 +620,23 @@ def build_app(
     def resolve_approval(
         approval_id: str,
         body: ApprovalBody,
+        request: Request,
     ) -> dict:
         if body.decision not in {"allow", "session", "deny"}:
             raise HTTPException(400, "invalid decision")
+        if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
+            # Rule 9 (security guard): a phone may deny a tool-propose
+            # card, never approve one — reviewing code needs the computer.
+            pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
+            record = None
+            if pending is None:
+                from .. import job_approvals
+
+                record = job_approvals.get(settings, approval_id)
+            tool = (pending or {}).get("tool") or (record or {}).get("tool")
+            kind = (pending or {}).get("kind") or (record or {}).get("kind")
+            if tool == "tool_propose" or kind == "tool_propose":
+                raise HTTPException(403, "Review on your computer")
         try:
             resolved = broker.resolve(approval_id, body.decision)
         except ValueError as exc:
