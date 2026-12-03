@@ -127,14 +127,24 @@ export function qrMatrix(text: string): boolean[][] {
   finder(3, 3);
   finder(size - 4, 3);
   finder(3, size - 4);
-  for (let i = 0; i < size; i++) {
+  // Timing runs only between the finders (and their white borders):
+  // drawing it across the whole row and column would paint over the
+  // finder patterns' solid borders.
+  for (let i = 8; i < size - 8; i++) {
     set(i, 6, i % 2 === 0);
     set(6, i, i % 2 === 0);
   }
+  // Alignment patterns at every required centre except the three
+  // that would overlap the finders, drawn (and so reserved) before
+  // any data is placed.
   const positions = ALIGN[version] || [];
-  for (const y of positions) {
-    for (const x of positions) {
-      if (!reserved[y][x]) {
+  if (positions.length) {
+    const first = positions[0];
+    const last = positions[positions.length - 1];
+    for (const y of positions) {
+      for (const x of positions) {
+        if ((x === first && y === first) || (x === last && y === first)
+          || (x === first && y === last)) continue;
         for (let dy = -2; dy <= 2; dy++) {
           for (let dx = -2; dx <= 2; dx++) {
             set(x + dx, y + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
