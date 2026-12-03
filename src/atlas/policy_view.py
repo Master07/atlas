@@ -52,6 +52,7 @@ PROTECTED_LABELS = {
     "suspension.json": "whether Atlas is paused",
     "tasks.db": "background tasks",
     "lifecycle-blocked.json": "the count of blocked actions",
+    "memory-never.json": "lines you asked never to suggest",
 }
 
 _KEYS_HINTS = ("/.ssh", "/.aws", "/.gnupg", "/.kube", "/.docker", "/.netrc",

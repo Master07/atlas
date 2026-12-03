@@ -123,6 +123,9 @@ def test_protected_entries_have_plain_labels(tmp_path):
     groups = policy_groups(settings, home=tmp_path)
     entries = {Path(e["path"]).name: e for g in groups["protected"] for e in g["entries"]}
     assert "what Atlas remembers" in entries["MEMORY.md"]["label"]
+    label = entries["memory-never.json"]["label"]
+    assert "never" in label.lower()
+    assert "_" not in label
 
 
 def test_policy_feed_has_sandbox_and_groups(tmp_path):
