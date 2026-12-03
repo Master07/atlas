@@ -69,6 +69,45 @@ export function PhoneAccess() {
   </article>;
 }
 
+/** On a phone: the one place to turn notifications on. iPhone and iPad
+ * only allow it from the app added to the home screen, and only after a
+ * tap, so this is a button, never an automatic prompt. */
+export function PhoneNotifications() {
+  const supported = typeof window !== 'undefined' && 'serviceWorker' in navigator
+    && 'PushManager' in window && 'Notification' in window;
+  const [state, setState] = useState<string>(
+    supported ? Notification.permission : 'unsupported');
+  const [message, setMessage] = useState('');
+  async function turnOn() {
+    setMessage('');
+    try {
+      const answer = await Notification.requestPermission();
+      setState(answer);
+      if (answer !== 'granted') {
+        setMessage('Notifications are off for Atlas. You can allow them in this device\'s settings.');
+        return;
+      }
+      await subscribePush();
+      setMessage('Notifications are on. They say only "Atlas has something for you".');
+    } catch {
+      setMessage('Notifications could not be turned on. Try again in a moment.');
+    }
+  }
+  return <article class="card pad stack">
+    <h3>Notifications on this phone</h3>
+    {state === 'unsupported'
+      ? <p class="hint">Add Atlas to your home screen (Share, then Add to Home Screen), open it from
+        there, and come back here to turn notifications on.</p>
+      : <>
+        <p class="hint">A notification says only "Atlas has something for you". Nothing about your
+          tasks or files passes through the notification service.</p>
+        <button type="button" class="btn small primary" onClick={() => void turnOn()}>
+          {state === 'granted' ? 'Turn notifications on again' : 'Turn on notifications'}</button>
+      </>}
+    {message && <p role="status">{message}</p>}
+  </article>;
+}
+
 /** True when the server served this page through the phone door (the
  * private name). The server decides, by the door the request came through;
  * the address in the browser is never used to guess it. */
