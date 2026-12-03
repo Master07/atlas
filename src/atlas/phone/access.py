@@ -149,7 +149,11 @@ def turn_on(settings, *, runner=None, now_fn=None) -> list[str]:
     `web.host` isn't on this computer (naming the setting), and when
     the network is missing, not signed in, unreadable or sharing to
     the internet — writing nothing and asking for no serve entry
-    then. It must never: run an internet-sharing command, bind a
+    then. If opening the door fails after the serving entry was
+    added, a record that was already there is restored untouched;
+    on a first `on` the entry is rolled back, or the new record is
+    kept as the ownership record so `off` can remove the entry.
+    It must never: run an internet-sharing command, bind a
     listener, or show raw program output or any secret.
     """
     with _hold_phone_lock(settings):
@@ -180,6 +184,7 @@ def _turn_on_locked(settings, *, runner=None, now_fn=None) -> list[str]:
         "serve": {"https_port": 443, "target": f"http://127.0.0.1:{settings.web.port}"},
         "created_at": (now_fn or time.time)(),
     }
+    prior = _read_manifest(settings)
     _write_manifest(settings, record)
     # Open the shared door last: pairing may proceed only once the
     # manifest and the serve entry are both in place.
@@ -188,10 +193,26 @@ def _turn_on_locked(settings, *, runner=None, now_fn=None) -> list[str]:
 
         PhoneStore(phone_db_path(settings)).open_door()
     except Exception as exc:  # noqa: BLE001 - leave no half-open door
-        try:
-            manifest_path(settings).unlink()
-        except OSError:
+        if prior is not None:
+            # A record was already there and the door and the serving
+            # entry still match it: put it back untouched, so `off`
+            # can still undo what the earlier `on` set up.
+            try:
+                _write_manifest(settings, prior)
+            except OSError:
+                pass
+        elif not tailnet.remove_serve_entry(
+                runner=runner, cockpit_port=settings.web.port,
+                private_name=status.dns_name):
+            # First `on`, and the serving entry could not be rolled
+            # back: keep the new record as the ownership record, so
+            # `atlas phone off` can still remove the entry later.
             pass
+        else:
+            try:
+                manifest_path(settings).unlink()
+            except OSError:
+                pass
         raise PhoneError(
             "Phone access isn't on: Atlas couldn't open the phone door. "
             "Try `atlas phone on` again.") from exc

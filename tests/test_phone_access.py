@@ -550,6 +550,81 @@ def test_phone_off_command_exits_non_zero_when_sign_out_fails(
     assert "couldn't sign the phones out" in result.output
 
 
+# fix round 3, finding 2: a failed `on` keeps or restores the
+# ownership record (or rolls the serving entry back), so `off`
+# can still remove the entry; a repeat `on` never deletes the
+# prior good record
+def test_failed_repeat_on_keeps_the_good_record(tmp_path, monkeypatch):
+    import sqlite3
+
+    from atlas.phone.access import PhoneError, turn_off, turn_on
+    from atlas.phone.devices import PhoneStore
+
+    runner, calls = runner_for()
+    s = settings(tmp_path)
+    turn_on(s, runner=runner)
+    before = json.loads(
+        (tmp_path / "state" / "phone-manifest.json").read_text(encoding="utf-8"))
+    real_open = PhoneStore.open_door
+
+    def locked_open(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(PhoneStore, "open_door", locked_open)
+    with pytest.raises(PhoneError):
+        turn_on(s, runner=runner)
+    after = json.loads(
+        (tmp_path / "state" / "phone-manifest.json").read_text(encoding="utf-8"))
+    assert after == before
+    # `off` can still remove the serving entry the record names
+    monkeypatch.setattr(PhoneStore, "open_door", real_open)
+    calls.clear()
+    turn_off(s, runner=runner)
+    assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+
+
+def test_failed_first_on_rolls_back_the_serving_entry(tmp_path, monkeypatch):
+    import sqlite3
+
+    from atlas.phone.access import PhoneError, turn_on
+    from atlas.phone.devices import PhoneStore
+
+    runner, calls = runner_for()
+
+    def locked_open(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(PhoneStore, "open_door", locked_open)
+    with pytest.raises(PhoneError):
+        turn_on(settings(tmp_path), runner=runner)
+    assert not (tmp_path / "state" / "phone-manifest.json").exists()
+    assert any(c[:2] == ["serve", "--https=443"] for c in calls), calls
+
+
+def test_failed_first_on_keeps_the_record_when_the_entry_stays(
+        tmp_path, monkeypatch):
+    import sqlite3
+
+    from atlas.phone.access import PhoneError, turn_on
+    from atlas.phone.devices import PhoneStore
+
+    serve = {"Web": {"my-mac.tailscale123.ts.net:443": {"Handlers": {
+        "/": {"Proxy": "http://127.0.0.1:9999"}}}}}
+    runner, calls = runner_for(serve=serve)
+
+    def locked_open(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(PhoneStore, "open_door", locked_open)
+    with pytest.raises(PhoneError):
+        turn_on(settings(tmp_path), runner=runner)
+    record = json.loads(
+        (tmp_path / "state" / "phone-manifest.json").read_text(encoding="utf-8"))
+    assert record["cockpit_port"] == 8765
+    assert record["private_name"] == "my-mac.tailscale123.ts.net"
+
+
 def test_off_off_is_harmless(tmp_path):
     from atlas.phone.access import is_phone_on, turn_off, turn_on
     from atlas.phone.pairing import create_code, redeem_code
