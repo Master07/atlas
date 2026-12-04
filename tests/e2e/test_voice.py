@@ -64,12 +64,11 @@ def test_record_upload_and_read_the_text_unsent(page, cockpit, login, monkeypatc
     expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
 
 
-def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit, login, monkeypatch):
+def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit, login, monkeypatch,
+                                                                  expected_http_errors):
     # Finding T (375 px): a long voice error line inside `.voice` used to widen the composer row and
     # squeeze the message box, because the form did not wrap. The note now takes its own full-width
     # line below the composer row, so the message box keeps its width and nothing overflows the page.
-    page.set_viewport_size({"width": 375, "height": 780})
-
     def transcribe(argv, timeout):
         from pathlib import Path
         if argv[0] == "ffmpeg":
@@ -79,9 +78,13 @@ def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit,
         return "ERROR 'whisper' is not installed"
 
     monkeypatch.setattr(web_voice, "run_cli", lambda argv, timeout=30, **_: transcribe(argv, timeout))
+    # The upload is refused on purpose (422, the plain "not set up" sentence).
+    expected_http_errors.add((cockpit.base + "/api/voice/transcribe", 422))
 
     login(page)
     new_session(page)
+    # Phone width once the conversation is open (the shared helper uses the wide layout's side menu).
+    page.set_viewport_size({"width": 375, "height": 780})
     box = page.get_by_label("Message Atlas")
     page.get_by_label("Record a voice message").click()
     stop = page.get_by_role("button", name=re.compile(r"^Stop recording"))
