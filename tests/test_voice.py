@@ -125,3 +125,26 @@ def test_voice_config_defaults() -> None:
     assert isinstance(voice.seconds, int)
     assert voice.silence_seconds > 0
     assert voice.wake_word == ""
+
+
+def test_transcribe_argv_passes_the_hint_to_whisper() -> None:
+    # Phase 8 real check: without a hint, the default model heard "Hey Atlas" as "Hey, at least".
+    argv = transcribe_argv("a.wav", "base", None, "/tmp/out", hint="Atlas")
+    assert argv[argv.index("--initial_prompt") + 1] == "Atlas"
+
+
+def test_transcribe_argv_no_hint_no_option() -> None:
+    assert "--initial_prompt" not in transcribe_argv("a.wav", "base", None, "/tmp/out", hint="")
+
+
+def test_a_hint_starting_with_a_dash_is_never_read_as_an_option() -> None:
+    argv = transcribe_argv("a.wav", "base", None, "/tmp/out", hint="--output_dir /elsewhere")
+    value = argv[argv.index("--initial_prompt") + 1]
+    assert not value.startswith("-") and value.strip() == "--output_dir /elsewhere"
+    assert argv.count("--output_dir") == 1
+
+
+def test_the_hint_defaults_to_atlas() -> None:
+    from atlas.config import Settings
+
+    assert Settings().voice.stt_hint == "Atlas"

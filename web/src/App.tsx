@@ -12,6 +12,7 @@ import { MessageView, ToolChip, ApprovalCard } from './Chat';
 import { Home } from './Home';
 import { PairPage, atPhoneDoor } from './Phone';
 import { LivePane } from './LiveOutput';
+import { MicButton } from './voice/MicButton';
 import { api, ApiError, consumeFragment } from './api';
 import { connect, initial, reduce } from './store';
 import { timeline } from './timeline';
@@ -173,6 +174,8 @@ function Cockpit({
   const [live, dispatch] = useReducer(reduce, initial);
   const [dismissedTask, setDismissedTask] = useState<Record<string, boolean>>({});
   const [lifecycleAtLoad, setLifecycleAtLoad] = useState<LifecycleState | null>(null);
+  // Voice in the cockpit ships switched off; the computer's setting decides. Off until it answers.
+  const [voiceOn, setVoiceOn] = useState(false);
   const [suspendOpen, setSuspendOpen] = useState(false);
   const [epoch, setEpoch] = useState(0);
   const [settled, setSettled] = useState<Approval[]>([]);
@@ -338,6 +341,7 @@ function Cockpit({
     read(api.policy(), p => setPolicy(p ?? {}), () => setPolicyLoading(false));
     // The banner is extra: if the browser's state can't be read, there's simply no banner.
     void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
+    void api.voice().then(state => { if (active) setVoiceOn(Boolean(state?.on)); }).catch(() => {});
     // Suspend (L1): a trigger, a terminal or Telegram can change it from elsewhere, so check every few seconds.
     const readLifecycle = () => api.lifecycle().then(state => { if (active) setLifecycleAtLoad(state); })
       .catch(() => {});
@@ -783,15 +787,18 @@ function Cockpit({
                   }
                 }}
               />
-              <button
-                type="button"
-                class="btn icon"
-                disabled
-                title="Voice in the cockpit comes later"
-                aria-label="Voice in the cockpit comes later"
-              >
-                <Icon name="mic" />
-              </button>
+              <MicButton
+                sessionId={sid}
+                suspended={suspended}
+                available={voiceOn}
+                disabled={Boolean(sending[sid] || running)}
+                onText={(target, value) => {
+                  setDrafts(old => ({ ...old, [target]: (old[target] || '') + (old[target] ? ' ' : '') + value }));
+                  // Focus only the conversation on screen now, not the one from the render that
+                  // started the recording.
+                  if (currentSession.current === target) composerRef.current?.focus();
+                }}
+              />
               {sid && running && <button
                 type="button"
                 class="btn danger"

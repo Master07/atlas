@@ -81,6 +81,7 @@ export const api = {
   }),
   reset: () => request('reset', 'POST'),
   lifecycle: () => request<LifecycleState>('lifecycle'),
+  voice: () => request<{ on: boolean }>('voice'),
   suspendAtlas: (reason: string) => request<LifecycleState>('lifecycle/suspend', 'POST', { reason }),
   resumeAtlas: (reason: string) => request<LifecycleState>('lifecycle/resume', 'POST', { reason }),
   tasks: () => request<{ tasks: Task[]; max_running: number }>('tasks'),
@@ -138,7 +139,29 @@ export const api = {
   fieldtest: () => request<{
     summary: Data;
     no_results: boolean;
-  }>('fieldtest/summary')
+  }>('fieldtest/summary'),
+  // Voice in the cockpit (phase 8): the raw recording is the body; the answer is the text, unsent.
+  transcribe: async (recording: Blob): Promise<{ text: string; seconds: number }> => {
+    const epoch = credentialEpoch;
+    const response = await fetch('/api/voice/transcribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': recording.type || 'audio/webm' },
+      body: recording
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (epoch !== credentialEpoch) throw new DOMException('Obsolete request', 'AbortError');
+    if (!response.ok) {
+      // The same as request(): a 401 means the session is gone, so ask the person to sign in or
+      // pair again and expire every request in flight from before.
+      if (response.status === 401) {
+        credentialEpoch++;
+        window.dispatchEvent(new CustomEvent('atlas:unauthorized', {detail: {path: 'voice/transcribe'}}));
+      }
+      throw new ApiError(response.status, payload.detail || 'Atlas couldn’t use that recording. Try again.');
+    }
+    return payload as { text: string; seconds: number };
+  }
 };
 export async function consumeFragment() {
   let token = new URLSearchParams(location.hash.slice(1)).get('token');

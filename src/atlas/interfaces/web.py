@@ -108,7 +108,8 @@ def _default_runner(settings: Settings, session_id: str | None = None) -> AgentR
 
 
 def build_app(
-    settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None
+    settings: Settings, runner: Any | None = None, broker: ApprovalBroker | None = None,
+    voice_run: Any | None = None,
 ):
     from fastapi import FastAPI, HTTPException, Query
     from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
@@ -794,6 +795,14 @@ def build_app(
 
     from .web_reads import install_read_routes
     install_read_routes(app, settings)
+    # Voice in the cockpit (phase 8): a thin route over atlas.speech. The start-up sweep removes
+    # leftover recordings an earlier crash left in the per-user temp folder (rule 5).
+    from .web_voice import install_voice_routes
+
+    install_voice_routes(app, settings, voice_run)
+    from ..speech import sweep
+
+    app.state.voice_swept = sweep()
     return app
 
 
