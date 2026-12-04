@@ -99,6 +99,9 @@ it turns the upload into text on this computer (see [VOICE.md](VOICE.md)) and ne
 
 ## Voice (phase 8) — `POST /api/voice/transcribe`
 
+Shipped switched off (`voice.cockpit = false`): while off, the route answers 403 with a plain sentence before
+reading the body, and `GET /api/voice` answers `{"on": false}`, which the cockpit uses to label its button.
+
 The microphone button next to the message box records in the browser and uploads the raw
 recording as the request body (no multipart), with the `Content-Type` MediaRecorder gave
 (`audio/webm`, `audio/ogg` or `audio/mp4`; parameters such as `codecs=opus` are ignored). The

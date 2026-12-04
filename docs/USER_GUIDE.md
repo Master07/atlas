@@ -351,6 +351,7 @@ seconds = 10                        # max length
 silence_seconds = 1.2               # stop after this much silence
 noise_db = -35
 wake_word = ""                      # optional, e.g. "atlas"
+cockpit = false                     # the cockpit's microphone button; off until speech is accurate enough
 tts_backend = "say"
 ```
 
@@ -370,8 +371,8 @@ Provider keys (`OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API
   also list, suggest and stop background tasks (`/tasks`, `/task`, `/stop`); see **Background tasks from
   Telegram** above.
 - **Voice** — press Enter, speak, pause: it stops on silence, transcribes with Whisper, acts, and
-  speaks the reply. Optional `wake_word` drops transcripts that don't contain it. In the cockpit,
-  the microphone button beside the message box records a spoken message, turns it into text on
+  speaks the reply. Optional `wake_word` drops transcripts that don't contain it. In the cockpit
+  (switched off for now; `cockpit = true` under `[voice]` turns it on), the microphone button beside the message box records a spoken message, turns it into text on
   this computer, and drops the text in the box unsent for you to edit and send; setup, limits and
   every message are in [docs/web/VOICE.md](web/VOICE.md).
 - **Scheduler** — cron jobs + heartbeat from config; output is logged and (if Telegram is enabled)

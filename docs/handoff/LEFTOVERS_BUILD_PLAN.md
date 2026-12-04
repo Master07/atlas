@@ -84,11 +84,12 @@ throwaway clone on the external drive, §1.20), the reviewer is the third-family
 its cage (`scripts/agy-contained.sh`), and the second model family is the second reviewer. Brief:
 [P8_VOICE_PROMPT.md](P8_VOICE_PROMPT.md).
 
-**Phase 8 parked (the owner, 2026-12-04):** built, reviewed by both reviewers (two rounds, every finding fixed) and
+**Phase 8 ships switched off (the owner, 2026-12-04):** built, reviewed by both reviewers (two rounds, every finding fixed) and
 through the local gate, but the owner's real check found the transcription not accurate enough with the local
 Whisper `base` model ("Hey Atlas" heard as "Hey Bless"). The owner will research the speech engine first, with
-the planned Raspberry Pi device in mind. The branch `feat/p8-voice` holds the work, unpushed; the recording,
-upload, sandbox and cockpit parts don't depend on the engine.
+the planned Raspberry Pi device in mind. Until then voice in the cockpit ships switched off behind a setting
+(`voice.cockpit`, default off: the button only says so, and the route refuses before reading anything); the
+recording, upload, sandbox and cockpit parts don't depend on the engine, so a better one slots in behind them.
 
 Phases 4 and 5 overlap the employee plan's E2a (one Atlas process run as a service). Phase 4's brief is written
 against E2a's design, so the service isn't built twice.

@@ -4,6 +4,11 @@ The microphone button next to the message box records a short voice message and 
 text **on this computer**, so you can speak instead of typing. The text lands in the message box,
 unsent; you read it, edit it, and press **Send** as usual.
 
+**Switched off for now.** The local speech model isn't accurate enough yet (see
+[KNOWN_LIMITS](../KNOWN_LIMITS.md)), so the button ships switched off: tapping it only says so. To try
+it anyway, add `cockpit = true` under `[voice]` in your settings and restart the cockpit. While it is
+off, the computer also refuses uploads (403, the same sentence), before reading or running anything.
+
 ## Setting it up
 
 Voice needs two programs on the computer:
@@ -19,7 +24,7 @@ goes out. After that it works offline.
 
 **Names it should hear right:** `voice.stt_hint` (default `"Atlas"`) tells Whisper which words to
 expect. Without it, the `base` model heard "Hey Atlas" as "Hey, at least". Add other names you say
-often, separated by commas, for example `stt_hint = "Atlas, Navneet, Juno"` under `[voice]` in your
+often, separated by commas, for example `stt_hint = "Atlas, Juno, Mira"` under `[voice]` in your
 settings. It is used by the cockpit's microphone and by `atlas voice`.
 
 If either program is missing, the button says so in one sentence:
@@ -83,9 +88,12 @@ the microphone works there. **Built, not yet tried on a real phone.**
 | Nothing was heard | Atlas didn't hear any words. Try again, a little closer to the microphone. |
 | It took too long | That took too long. Try again with a shorter recording. |
 | Another recording is still being transcribed | Atlas is still transcribing another recording. Wait for it to finish, then try again. |
+| Voice is switched off | Voice messages are switched off for now, because speech recognition isn't accurate enough yet. The voice guide explains how to switch them on. |
 | Atlas is paused | Atlas is suspended… Resume it to send messages (the suspension's own sentence). |
 
 ## The route
+
+`GET /api/voice` answers `{"on": true|false}`: whether the cockpit's voice switch is on.
 
 `POST /api/voice/transcribe` takes the raw recording as the request body (no multipart) with the
 `Content-Type` the browser's MediaRecorder gave (`audio/webm`, `audio/ogg` or `audio/mp4`) and

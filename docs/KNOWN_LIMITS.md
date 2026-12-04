@@ -191,11 +191,12 @@ Last updated 2026-11-29.
 - **Transcription runs on the computer's processor:** a long recording can take a while with a larger model.
 - **A recording is at most 60 seconds and 2 MB, and one is transcribed at a time.** A second tap while one runs is
   refused in a sentence.
-- **Not accurate enough yet; phase 8 is parked (the owner, 2026-12-04).** In the owner's real check the recording,
-  upload and transcription all worked, but the `base` Whisper model on the processor misheard everyday speech: "Hey
-  Atlas" came out as "Hey, at least", and with `voice.stt_hint` ("Atlas") as "Hey Bless". The owner parked the phase
-  to research the speech engine first, with Atlas's planned Raspberry Pi device in mind (an engine that runs well
-  on small hardware without sending audio out). Closes when: a speech engine is chosen and the real check passes.
+- **Not accurate enough yet, so it ships switched off (the owner, 2026-12-04).** In the owner's real check the
+  recording, upload and transcription all worked, but the `base` Whisper model on the processor misheard everyday
+  speech: "Hey Atlas" came out as "Hey, at least", and with `voice.stt_hint` ("Atlas") as "Hey Bless". The button
+  ships switched off (`voice.cockpit = false`; a tap only says so) while the owner researches the speech engine,
+  with Atlas's planned Raspberry Pi device in mind (an engine that runs well on small hardware without sending
+  audio out). Closes when: a speech engine is chosen, the real check passes, and the switch defaults to on.
 - **Stopping the cockpit during a transcription waits for it** (up to the 2-minute transcription limit) instead of
   stopping ffmpeg or Whisper at once. If the cockpit is killed instead, the recording's temp folder is removed at
   the next cockpit start.
