@@ -172,6 +172,23 @@ def _known_secret_snapshot() -> list[str]:
 _SENSITIVE_NAME = (
     r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
 )
+# Field names on a stored approval. The same names as above, matched the same
+# way (case does not matter, and a dash or underscore does not matter), plus
+# passwd, cookie and private_key, which are credentials even though the text
+# rules do not label them.
+_FIELD_NAME = re.compile(rf"(?i)(?:{_SENSITIVE_NAME}|passwd|cookie|private[_-]?key)")
+
+
+def sensitive_field(name: str) -> bool:
+    """Whether a stored field's name is a credential.
+
+    Matched the same way as the names :func:`sanitize` treats as sensitive
+    (password, token, api_key, authorization, secret, and the rest of that
+    list), plus passwd, cookie and private_key. Case does not matter, and
+    neither does a dash versus an underscore. Must never treat an ordinary
+    name, such as path, note or city, as a credential.
+    """
+    return isinstance(name, str) and bool(_FIELD_NAME.fullmatch(name))
 _SENSITIVE_KV = re.compile(
     rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )

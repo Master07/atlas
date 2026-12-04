@@ -341,3 +341,58 @@ def test_the_approval_file_is_readable_only_by_its_owner(tmp_path: Path, monkeyp
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert seen["temp"] == 0o600
     assert jobs.JOB_APPROVALS_FILENAME == "job_approvals.json"
+
+
+def test_a_structured_credential_is_masked_and_an_ordinary_field_is_kept(tmp_path: Path) -> None:
+    """A password or token inside a dict is masked whole, including in a list and in extra.
+
+    An ordinary path, a note and a job name stay as written.
+    """
+    settings = make_settings(tmp_path)
+    request(
+        settings,
+        "learned_call",
+        {
+            "password": "cranberry!",
+            "path": "/work/report.txt",
+            "note": "bring the notes",
+            "rows": [
+                {"password": "cranberry!", "name": "Ada"},
+                {"note": "still ordinary", "city": "Paris"},
+            ],
+            "secret": {"plain": "cranberry!", "hint": "the fruit"},
+        },
+        "confirm",
+        30,
+        extra={
+            "job_name": "Morning notes",
+            "context": {"token": "corp-token-99887766", "city": "Paris"},
+            "passwd": "cranberry!",
+            "cookie": "session-crumb",
+            "private_key": "begin-private",
+            "api_key": "corp-token-99887766",
+            "authorization": "Bearer corp-token-99887766",
+            "Api-Key": "still-secret",
+            "Private-Key": "begin-private",
+        },
+    )
+    text = _file(settings).read_text(encoding="utf-8")
+    for secret in ("cranberry", "corp-token-99887766", "session-crumb", "begin-private", "still-secret"):
+        assert secret not in text, secret
+    record = json.loads(text)[0]
+    assert record["args"]["password"] == "[redacted]"
+    assert record["args"]["secret"] == "[redacted]"
+    assert record["args"]["path"] == "/work/report.txt"
+    assert record["args"]["note"] == "bring the notes"
+    assert record["args"]["rows"][0] == {"password": "[redacted]", "name": "Ada"}
+    assert record["args"]["rows"][1] == {"note": "still ordinary", "city": "Paris"}
+    assert record["context"]["token"] == "[redacted]"
+    assert record["context"]["city"] == "Paris"
+    assert record["passwd"] == "[redacted]"
+    assert record["cookie"] == "[redacted]"
+    assert record["private_key"] == "[redacted]"
+    assert record["api_key"] == "[redacted]"
+    assert record["authorization"] == "[redacted]"
+    assert record["Api-Key"] == "[redacted]"
+    assert record["Private-Key"] == "[redacted]"
+    assert record["job_name"] == "Morning notes"

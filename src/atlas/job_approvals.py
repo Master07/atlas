@@ -12,7 +12,7 @@ from pathlib import Path
 from ._filelock import exclusive_lock
 from .approvals import redact_args
 from .config import Settings
-from .providers.errors import mask_everything, redact_values
+from .providers.errors import mask_everything, redact_values, sensitive_field
 
 PENDING = "pending"
 MAX_RECORDS = 200
@@ -113,33 +113,48 @@ def _write(path: Path, records: list[dict]) -> None:
 
 
 def _mask_stored(value):
-    """Mask every stored string as strongly as Atlas can.
+    """Mask every stored string, and the whole value under a credential field.
 
     Passwords, tokens, authorization headers, user:pass addresses, key shapes
-    and registered secrets are covered. A number that is itself a secret is
-    masked the same way as on a card, so the file and the card match. Must
-    never leave one of those values in the clear.
+    and registered secrets are covered. A dict is walked, including a list of
+    dicts, and the value under a sensitive field name (password, token,
+    api_key, and the other names :func:`sensitive_field` matches) is replaced
+    whole, so a nested object cannot keep the secret. A number that is itself
+    a secret is masked the same way as on a card, so the file and the card
+    match. Must never leave one of those values in the clear, and must never
+    change an ordinary field such as a path or a note.
     """
     if isinstance(value, str):
         return mask_everything(value)
     if isinstance(value, dict):
-        return {
-            mask_everything(key) if isinstance(key, str) else key: _mask_stored(item)
-            for key, item in value.items()
-        }
+        masked = {}
+        for key, item in value.items():
+            name = mask_everything(key) if isinstance(key, str) else key
+            if isinstance(key, str) and sensitive_field(key):
+                masked[name] = "[redacted]"
+            else:
+                masked[name] = _mask_stored(item)
+        return masked
     if isinstance(value, (list, tuple)):
         return [_mask_stored(item) for item in value]
     return redact_values(value)
 
 
 def _mask_extra(extra: dict) -> dict:
-    """Mask string values that arrived with the request, except exact digests."""
+    """Mask values that arrived with the request, except exact digests.
+
+    A credential field is replaced whole, the same way as an argument. A
+    digest a later check compares character for character is stored unchanged.
+    """
     masked = {}
     for key, value in extra.items():
         if key in _EXACT_DIGESTS and isinstance(value, str):
             masked[key] = value
             continue
         name = mask_everything(key) if isinstance(key, str) else key
+        if isinstance(key, str) and sensitive_field(key):
+            masked[name] = "[redacted]"
+            continue
         masked[name] = _mask_stored(value)
     return masked
 
@@ -206,7 +221,8 @@ def request(
 
     Every stored string is masked with ``mask_everything`` (passwords, tokens,
     authorization headers, user:pass addresses, key shapes and registered
-    secrets), including the preview and string values passed in ``extra``.
+    secrets), including the preview and values passed in ``extra``. A dict
+    value under a credential field name is replaced whole, at every level.
     The card shows those same stored values. The activity log is a different
     record and still stores shapes only. Must never store a secret's own
     characters, and must never keep a value after the card stops waiting.
