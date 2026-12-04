@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -8,7 +11,7 @@ import pytest
 
 from atlas.approvals import Confirmation
 from atlas.config import Settings
-from atlas.job_approvals import list_pending, request, resolve, status, wait
+from atlas.job_approvals import complete_pending, get, list_pending, request, resolve, status, wait
 
 
 def make_settings(tmp_path: Path) -> Settings:
@@ -27,7 +30,7 @@ def test_request_is_pending_and_redacts_args(tmp_path: Path) -> None:
     assert pending[0]["args"]["path"] == "notes.txt"
     stored = (settings.state_dir / "job_approvals.json").read_text()
     assert secret not in stored
-    assert "*" * len(secret) in stored
+    assert "[redacted]" in stored
     assert "notes.txt" in stored
 
 
@@ -99,18 +102,17 @@ def test_a_scheduled_write_and_a_message_show_every_value(monkeypatch, tmp_path:
     monkeypatch.setattr(scheduler, "build_client", lambda *a, **k: None)
     monkeypatch.setattr(scheduler, "deliver", lambda *_a, **_k: False)
     monkeypatch.setattr(scheduler, "queue_wait", lambda *_a, **_k: "deny")
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace = Path("/work")
     settings = Settings(workspace=workspace, state_dir=tmp_path / "state", job_approvals=True)
     settings.approval_timeout = 30
     settings.policy.include_cwd = False
-    target = workspace / "report.txt"
+    target = str(workspace / "report.txt")
     content = "the quarterly numbers"
     scheduler._job_agent(settings, "Morning notes")._execute("fs_write", {
-        "path": str(target), "content": content, "overwrite": False,
+        "path": target, "content": content, "overwrite": False,
     })
     write = list_pending(settings)[-1]
-    assert write["args"]["path"] == str(target)
+    assert write["args"]["path"] == target
     assert write["args"]["content"] == content
     assert write["args"]["overwrite"] is False
 
@@ -130,14 +132,14 @@ def test_a_scheduled_write_and_a_message_show_every_value(monkeypatch, tmp_path:
     scheduler.job_confirm(settings, Confirmation(
         tool="fs_write",
         question="Save this text?",
-        args={"path": str(target), "content": secret, "overwrite": True},
+        args={"path": target, "content": secret, "overwrite": True},
         reason="requires confirmation",
     ))
     masked = get(settings, list_pending(settings)[-1]["id"])
     dumped = json.dumps(masked["args"])
     assert secret not in dumped
-    assert masked["args"]["content"] == "*" * len(secret)
-    assert masked["args"]["path"] == str(target)
+    assert masked["args"]["content"] == "[redacted]"
+    assert masked["args"]["path"] == target
     assert masked["args"]["overwrite"] is True
 
     log = (settings.state_dir / "audit.jsonl").read_text(encoding="utf-8")
@@ -147,3 +149,195 @@ def test_a_scheduled_write_and_a_message_show_every_value(monkeypatch, tmp_path:
     logged = [row for row in read(settings, limit=20) if row.get("tool") == "fs_write"]
     assert logged
     assert all(isinstance(value, str) and value.startswith("<") for value in logged[0]["args"].values())
+
+
+# A password written into a settings file, and a command that carries a token
+# and a user:pass address. Neither is an Atlas-registered credential.
+ENV_LINE = "password=cranberry!\n"
+CURL = "curl -H 'Authorization: Bearer corp-token-99887766' https://user:pass@host/sync"
+CLEAR = ("cranberry", "corp-token-99887766", "user:pass@")
+VISIBLE = "the quarterly numbers"
+
+
+def _file(settings: Settings) -> Path:
+    return settings.state_dir / "job_approvals.json"
+
+
+def _no_clear_secrets(text: str) -> None:
+    for secret in CLEAR:
+        assert secret not in text, secret
+
+
+def test_stored_job_values_mask_passwords_tokens_and_addresses(tmp_path, monkeypatch) -> None:
+    """A waiting card keeps values, but not a password, a bearer token or user:pass.
+
+    The file, the approvals list and the event stream all show the same masked
+    text. After the answer, the file keeps shapes only.
+    """
+    from fastapi.testclient import TestClient
+
+    from atlas.interfaces.web import build_app
+
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    settings = make_settings(tmp_path)
+
+    class Runner:
+        def run(self, text, **kwargs):
+            return "ok"
+
+        def reset(self):
+            pass
+
+    app = build_app(settings, runner=Runner())
+    client = TestClient(app, base_url="http://127.0.0.1:8765")
+    auth = {"Authorization": "Bearer " + app.state.auth.token}
+    approval_id = request(
+        settings,
+        "fs_write",
+        {"path": "/work/service.env", "content": ENV_LINE, "command": CURL},
+        "confirm",
+        30,
+        preview=ENV_LINE,
+        extra={"question": CURL, "note": ENV_LINE, "job_name": "Morning notes"},
+    )
+    stored = _file(settings).read_text(encoding="utf-8")
+    _no_clear_secrets(stored)
+    assert "[redacted]" in stored
+    assert "/work/service.env" in stored
+
+    listed = client.get("/api/approvals", headers=auth)
+    assert listed.status_code == 200, listed.text
+    _no_clear_secrets(listed.text)
+    card = next(row for row in listed.json()["jobs"] if row["id"] == approval_id)
+    on_disk = next(row for row in json.loads(stored) if row["id"] == approval_id)
+    assert card["args"] == on_disk["args"]
+    assert card["preview"] == on_disk["preview"]
+    assert card["question"] == on_disk["question"]
+
+    streamed = json.dumps([event for event in app.state.bus.ring if event["kind"] == "approval"])
+    _no_clear_secrets(streamed)
+    assert approval_id in streamed
+
+    assert resolve(settings, approval_id, "deny") is True
+    after = _file(settings).read_text(encoding="utf-8")
+    _no_clear_secrets(after)
+    record = get(settings, approval_id)
+    assert record["status"] == "deny"
+    assert record["args"]["path"].startswith("<str:")
+    assert record["args"]["content"].startswith("<")
+    assert "preview" not in record
+    assert "question" not in record
+    assert "note" not in record
+    assert "service.env" not in after
+
+
+def _arm(settings: Settings, timeout: float = 30) -> str:
+    return request(
+        settings,
+        "fs_write",
+        {"path": "/work/service.env", "content": VISIBLE},
+        "confirm",
+        timeout,
+        preview=VISIBLE + " in full",
+        extra={"question": "Write " + VISIBLE + "?", "content": VISIBLE, "job_name": "Morning notes"},
+    )
+
+
+def _expire(settings: Settings, approval_id: str) -> None:
+    path = _file(settings)
+    records = json.loads(path.read_text(encoding="utf-8"))
+    for record in records:
+        if record.get("id") == approval_id:
+            record["expires"] = 0
+    path.write_text(json.dumps(records), encoding="utf-8")
+
+
+def _assert_only_shapes(settings: Settings, approval_id: str) -> None:
+    record = get(settings, approval_id)
+    assert record is not None
+    assert record["status"] != "pending"
+    text = _file(settings).read_text(encoding="utf-8")
+    assert VISIBLE not in text
+    assert record["args"]["content"].startswith("<str:")
+    assert record["args"]["path"].startswith("<str:")
+    assert "preview" not in record
+    assert "question" not in record
+    assert "content" not in record
+    assert record["job_name"] == "Morning notes"
+
+
+@pytest.mark.parametrize("path", [
+    "allowed",
+    "denied",
+    "allowed_by_the_checker",
+    "denied_by_the_checker",
+    "withdrawn",
+    "expired_while_waiting",
+    "expired_noticed_when_allowing",
+    "expired_noticed_when_denying",
+    "expired_noticed_when_listed",
+    "expired_noticed_when_waiting",
+    "expired_noticed_when_another_card_is_asked",
+])
+def test_values_leave_the_file_once_the_card_is_not_waiting(path: str, tmp_path: Path) -> None:
+    """Every way a card stops waiting replaces its values with shapes."""
+    settings = make_settings(tmp_path)
+    approval_id = _arm(settings)
+    assert VISIBLE in _file(settings).read_text(encoding="utf-8")
+    if path == "allowed":
+        assert resolve(settings, approval_id, "allow") is True
+    elif path == "denied":
+        assert resolve(settings, approval_id, "deny") is True
+    elif path == "allowed_by_the_checker":
+        assert complete_pending(settings, approval_id, "allow") == "ok"
+    elif path == "denied_by_the_checker":
+        assert complete_pending(settings, approval_id, "deny") == "ok"
+    elif path == "withdrawn":
+        assert wait(settings, approval_id, 5, poll=0.01, cancelled=lambda: True) == "withdrawn"
+    elif path == "expired_while_waiting":
+        assert wait(settings, approval_id, 0.2, poll=0.05) == "expired"
+    elif path == "expired_noticed_when_allowing":
+        _expire(settings, approval_id)
+        assert resolve(settings, approval_id, "allow") is False
+    elif path == "expired_noticed_when_denying":
+        _expire(settings, approval_id)
+        assert complete_pending(settings, approval_id, "deny") == "stale"
+    elif path == "expired_noticed_when_listed":
+        _expire(settings, approval_id)
+        assert list_pending(settings) == []
+    elif path == "expired_noticed_when_waiting":
+        _expire(settings, approval_id)
+        assert wait(settings, approval_id, 0.2, poll=0.05) == "expired"
+    elif path == "expired_noticed_when_another_card_is_asked":
+        _expire(settings, approval_id)
+        request(settings, "fs_write", {"path": "other.txt", "content": "still waiting"}, "confirm", 30)
+        assert "still waiting" in _file(settings).read_text(encoding="utf-8")
+    else:
+        raise AssertionError(path)
+    _assert_only_shapes(settings, approval_id)
+
+
+def test_the_approval_file_is_readable_only_by_its_owner(tmp_path: Path, monkeypatch) -> None:
+    """The queue file and the temp file it is written through are owner-only."""
+    import atlas.job_approvals as jobs
+
+    seen: dict[str, int] = {}
+    real_replace = os.replace
+
+    def spy(src, dst):
+        if os.name != "nt":
+            seen["temp"] = stat.S_IMODE(os.stat(src).st_mode)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    previous = os.umask(0o022)
+    try:
+        request(make_settings(tmp_path), "fs_write", {"path": "notes.txt"}, "confirm", 30)
+    finally:
+        os.umask(previous)
+    if os.name == "nt":
+        pytest.skip("Windows does not use POSIX permission bits")
+    path = tmp_path / "state" / "job_approvals.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert seen["temp"] == 0o600
+    assert jobs.JOB_APPROVALS_FILENAME == "job_approvals.json"

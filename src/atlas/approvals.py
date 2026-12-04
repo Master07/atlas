@@ -136,12 +136,19 @@ def _grant_key(confirmation: Confirmation) -> str:
     return f"{confirmation.session_id}:{confirmation.tool}:{_args_hash(confirmation.args)}"
 
 
-def _redact_args(args: dict) -> dict:
-    """Arg shapes only (type + length), never values — safe for logs."""
+def redact_args(args: dict) -> dict:
+    """The shape of each argument: its type and how long it is, never the value.
+
+    The activity log uses this, and a job approval uses it once the card is no
+    longer waiting. Must never copy an argument's own characters.
+    """
     return {
         str(key): f"<{type(value).__name__}:{len(str(value))}>"
         for key, value in args.items()
     }
+
+
+_redact_args = redact_args
 
 
 @dataclass
