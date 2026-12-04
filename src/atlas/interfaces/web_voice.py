@@ -38,7 +38,7 @@ def _audit(settings, caller: str, seconds: float, ok: bool) -> None:
     try:
         audit_write(settings, {"ts": time.time(), "session_id": None, "surface": "web",
                                 "tool": "atlas_voice", "verdict": "transcribed" if ok else "refused",
-                                "reason": "voice", "caller": caller, "seconds": round(float(seconds), 1),
+                                "reason": "voice: transcribed" if ok else "voice: refused", "caller": caller, "seconds": round(float(seconds), 1),
                                 "approval": None}, {})
     except Exception:  # noqa: BLE001 - a failed audit write must not lose the transcript
         pass

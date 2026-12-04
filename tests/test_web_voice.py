@@ -518,6 +518,8 @@ def test_the_audit_has_one_voice_line_and_no_part_of_the_text(tmp_path, monkeypa
     assert len(voice) == 1
     assert voice[0]["caller"] == "computer" and voice[0]["verdict"] == "transcribed"
     assert isinstance(voice[0]["seconds"], (int, float))
+    # The audit's reason says what happened, not the catch-all "policy decision".
+    assert voice[0]["reason"] == "voice: transcribed"
 
 
 def test_no_part_of_the_text_reaches_the_service_log_or_a_conversation(tmp_path, monkeypatch):
