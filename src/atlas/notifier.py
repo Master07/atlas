@@ -98,6 +98,14 @@ class DesktopNotifier:
             pass
         return 1
 
+    def _waiting_jobs(self) -> list[dict]:
+        """Scheduled approvals that are waiting, or none when the file cannot be read.
+
+        A damaged file must not stop the budget warning or a suspension notice.
+        """
+        records, _ok = job_approvals.read_pending(self.settings)
+        return records
+
     def _baseline(self, now: float) -> None:
         """The first tick: everything already waiting or pending is past."""
         self._started_at = now
@@ -105,7 +113,7 @@ class DesktopNotifier:
         for task in self.store.list(include_cleared=True):
             if task.state == "waiting":
                 self.store.mark_notified(f"task-waiting:{task.id}")
-        for record in job_approvals.list_pending(self.settings):
+        for record in self._waiting_jobs():
             self.store.mark_notified(f"job-approval:{record.get('id')}")
 
     # -- one pass ------------------------------------------------------------
@@ -137,7 +145,7 @@ class DesktopNotifier:
                                    f"Task waiting for you: {task.title}")
             elif self.store.is_notified(waiting_key):
                 self.store.clear_notified(waiting_key)  # that wait is over; the next one is new
-        for record in job_approvals.list_pending(self.settings):
+        for record in self._waiting_jobs():
             sent += self._send(f"job-approval:{record.get('id')}", "Atlas: approval needed",
                                "A scheduled job is waiting for your OK.")
         try:

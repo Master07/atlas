@@ -121,8 +121,12 @@ def install_read_routes(app, settings):
             text = settings.memory_file.read_text(encoding='utf-8')
         except FileNotFoundError:
             text = ''
-        return {'text': text, 'size': len(text.encode('utf-8')),
-                'proposal_pending': any(r.get('kind') == 'memory_proposal' for r in job_approvals.list_pending(settings))}
+        pending, ok = job_approvals.read_pending(settings)
+        body = {'text': text, 'size': len(text.encode('utf-8')),
+                'proposal_pending': bool(ok and any(r.get('kind') == 'memory_proposal' for r in pending))}
+        if not ok:
+            body['note'] = job_approvals.UNREADABLE
+        return body
 
     @app.get('/api/jobs')
     def jobs():
@@ -134,11 +138,13 @@ def install_read_routes(app, settings):
         except FileNotFoundError:
             lines = []
         from .. import job_approvals
+        pending, ok = job_approvals.read_pending(settings)
         waiting: dict[str, list[str]] = {}
-        for record in job_approvals.list_pending(settings):
-            name = record.get("job_name")
-            if isinstance(name, str) and name and record.get("kind") != "memory_proposal":
-                waiting.setdefault(name, []).append(str(record.get("id")))
+        if ok:
+            for record in pending:
+                name = record.get("job_name")
+                if isinstance(name, str) and name and record.get("kind") != "memory_proposal":
+                    waiting.setdefault(name, []).append(str(record.get("id")))
         result = []
         for job in settings.jobs:
             item = describe_job(job)
@@ -148,7 +154,10 @@ def install_read_routes(app, settings):
             item['next_fire_time'] = next_fire.isoformat() if next_fire else None
             item['last_result'] = next((line for line in reversed(lines) if f'[{job.name}]' in line), None)
             result.append(item)
-        return {'jobs': result}
+        body = {'jobs': result}
+        if not ok:
+            body['note'] = job_approvals.UNREADABLE
+        return body
 
     @app.get('/api/policy')
     def policy():

@@ -136,9 +136,11 @@ export const api = {
     text: string;
     size: number;
     proposal_pending: boolean;
+    note?: string;
   }>('memory'),
   jobs: () => request<{
     jobs: Data[];
+    note?: string;
   }>('jobs'),
   phoneStatus: () => request<{
     on: boolean; address: string | null; caller: string;

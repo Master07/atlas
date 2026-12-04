@@ -718,14 +718,28 @@ def build_app(
             ]
         }
 
+    def _scheduled_record(approval_id: str):
+        """One scheduled approval, or 503 when that list could not be read.
+
+        The sentence is the fixed one. Nothing from the file is returned.
+        """
+        from .. import job_approvals
+        _rows, ok = job_approvals.read_pending(settings)
+        if not ok:
+            raise HTTPException(503, job_approvals.UNREADABLE)
+        return job_approvals.get(settings, approval_id)
+
     @app.get("/api/approvals")
     def approvals() -> dict:
         from .. import job_approvals
         from ..memory_maintenance import MEMORY_PROPOSAL_KIND
-        pending = job_approvals.list_pending(settings)
+        pending, ok = job_approvals.read_pending(settings)
         live = broker.list_pending()
-        return redact_payload({"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
-                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live})
+        payload = {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
+        if not ok:
+            payload["note"] = job_approvals.UNREADABLE
+        return redact_payload(payload)
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
@@ -747,7 +761,15 @@ def build_app(
             if pending is None or not ((pending or {}).get("tool") or (pending or {}).get("kind")):
                 from .. import job_approvals
 
-                record = job_approvals.get(settings, approval_id)
+                if pending is None:
+                    record = _scheduled_record(approval_id)
+                else:
+                    try:
+                        record = job_approvals.get(settings, approval_id)
+                    except ValueError as exc:
+                        if str(exc) != job_approvals.UNREADABLE:
+                            raise
+                        record = None
             tool = (pending or {}).get("tool") or (record or {}).get("tool")
             kind = (pending or {}).get("kind") or (record or {}).get("kind")
             if (body.decision == "session"
@@ -766,6 +788,11 @@ def build_app(
                     settings, approval_id, body.lines, body.proposal_sha256)
             except NeverError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            except ValueError as exc:
+                from ..job_approvals import UNREADABLE
+                if str(exc) != UNREADABLE:
+                    raise
+                raise HTTPException(503, UNREADABLE) from None
             if outcome in {"missing", "wrong"}:
                 raise HTTPException(400, "That decision does not apply here.")
             if outcome != "ok":
@@ -784,7 +811,7 @@ def build_app(
             raise HTTPException(400, str(exc)) from exc
         if not resolved:
             from .. import job_approvals, memory_maintenance
-            record = job_approvals.get(settings, approval_id)
+            record = _scheduled_record(approval_id)
             if record is None:
                 raise HTTPException(404, "no such pending approval")
             if decision == "session":

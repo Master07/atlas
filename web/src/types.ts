@@ -80,6 +80,7 @@ export interface Queues {
   live: Approval[];
   jobs: Approval[];
   memory: Approval[];
+  note?: string;
 }
 export interface Manifest {
   hosts: string[];

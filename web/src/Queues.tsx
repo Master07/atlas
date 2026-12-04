@@ -79,8 +79,10 @@ export function Approvals({
   ];
   const totalPending = byTab.conv.length + byTab.task.length + byTab.jobs.length + byTab.memory.length;
   const activeMeta = TABS.find(t => t.id === tab) || TABS[0];
+  const note = typeof queues?.note === 'string' ? queues.note : '';
 
   return <div class="stack">
+    {note && <p class="banner warn" role="status">{note}</p>}
     <div
       role="tablist"
       aria-label="Where the requests come from"

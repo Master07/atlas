@@ -332,7 +332,8 @@ function Cockpit({
     read(api.approvals(), q => setQueues({
       live: Array.isArray(q?.live) ? q.live : [],
       jobs: Array.isArray(q?.jobs) ? q.jobs : [],
-      memory: Array.isArray(q?.memory) ? q.memory : []
+      memory: Array.isArray(q?.memory) ? q.memory : [],
+      note: typeof q?.note === 'string' ? q.note : ''
     }));
     read(api.health(), h => setHealth(h ?? {}));
     read(api.policy(), p => setPolicy(p ?? {}), () => setPolicyLoading(false));

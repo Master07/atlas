@@ -1381,6 +1381,12 @@ def maintain_memory(
         except (MemoryProposalError, OSError) as exc:
             console.print(f"[red]cannot stage the proposal: {escape(str(exc))}[/red]")
             raise typer.Exit(1)
+        except ValueError as exc:
+            from atlas.job_approvals import UNREADABLE
+            if str(exc) != UNREADABLE:
+                raise
+            console.print(UNREADABLE, style="red", markup=False, highlight=False)
+            raise typer.Exit(1) from None
         console.print(
             "Proposal written to MEMORY.proposed.md — "
             f"approval requested: {approval_id}"
@@ -1399,12 +1405,22 @@ def maintain_memory(
     console.print(f"[green]Updated[/green] {path}")
 
 
+def _say_queue_unreadable() -> None:
+    """Print the one sentence and stop. Never a traceback, never the file."""
+    from atlas.job_approvals import UNREADABLE
+
+    console.print(UNREADABLE, style="red", markup=False, highlight=False)
+    raise typer.Exit(1)
+
+
 @approvals_app.command("list")
 def approvals_list() -> None:
     """List pending scheduled-job approvals."""
-    from atlas.job_approvals import list_pending
+    from atlas.job_approvals import read_pending
 
-    pending = list_pending(load_settings())
+    pending, ok = read_pending(load_settings())
+    if not ok:
+        _say_queue_unreadable()
     if not pending:
         console.print("No pending approvals.")
         return
@@ -1424,11 +1440,17 @@ def approvals_list() -> None:
 
 
 def _resolve_job_approval(approval_id: str, decision: str) -> None:
-    from atlas.job_approvals import get
+    from atlas.job_approvals import UNREADABLE, get
     from atlas.memory_maintenance import resolve_proposal_approval
 
     settings = load_settings()
-    resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    try:
+        resolved, refusal = resolve_proposal_approval(settings, approval_id, decision)
+    except ValueError as exc:
+        if str(exc) != UNREADABLE:
+            raise
+        _say_queue_unreadable()
+        return
     if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
         console.print(f"[red]{escape(refusal)}[/red]")
         raise typer.Exit(1)
@@ -1464,9 +1486,15 @@ def approvals_deny(approval_id: str) -> None:
 @approvals_app.command("show")
 def approvals_show(approval_id: str) -> None:
     """Show one job approval in full, including its untruncated preview."""
-    from atlas.job_approvals import get
+    from atlas.job_approvals import UNREADABLE, get
 
-    record = get(load_settings(), approval_id)
+    try:
+        record = get(load_settings(), approval_id)
+    except ValueError as exc:
+        if str(exc) != UNREADABLE:
+            raise
+        _say_queue_unreadable()
+        return
     if record is None:
         console.print(f"[red]No approval with id {approval_id}.[/red]")
         raise typer.Exit(1)

@@ -19,6 +19,10 @@ PENDING = "pending"
 MAX_RECORDS = 200
 JOB_APPROVALS_FILENAME = "job_approvals.json"
 
+# What a person sees when the file is there but cannot be read or parsed.
+# Never the parser's text, and never anything from the file.
+UNREADABLE = "The scheduled-job approvals could not be read."
+
 # Digests a later check compares character for character. Masking them would
 # make every memory proposal look changed, so a real one could not be saved.
 # They are not the proposal's text; that text is in the preview, which is masked.
@@ -176,24 +180,25 @@ def _load(path: Path) -> tuple[list[dict], bool]:
     """Read the queue and say whether it must be saved again.
 
     A missing file is an empty queue. An existing file that cannot be read
-    or parsed raises, and nothing is written. Old records are masked or
-    reduced here. A file that anyone else can read is saved again so it
-    becomes owner-only, even when no card changes its answer. Must never
-    replace a file that could not be read.
+    or parsed raises :data:`UNREADABLE`, and nothing is written. The error
+    does not quote the file. Old records are masked or reduced here. A
+    file that anyone else can read is saved again so it becomes owner-only,
+    even when no card changes its answer. Must never replace a file that
+    could not be read.
     """
     if not path.is_file():
         return [], False
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise ValueError("The approval list could not be read.") from exc
+        raise ValueError(UNREADABLE) from exc
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
         # The parser's own message quotes the file. Keep that off the error.
-        raise ValueError("The approval list could not be read.") from None
+        raise ValueError(UNREADABLE) from None
     if not isinstance(data, list):
-        raise ValueError("The approval list could not be read.")
+        raise ValueError(UNREADABLE)
     records: list[dict] = []
     changed = False
     for item in data:
@@ -565,6 +570,26 @@ def get(settings: Settings, approval_id: str) -> dict | None:
         if dirty:
             _write(path, records)
     return found
+
+
+def read_pending(settings: Settings) -> tuple[list[dict], bool]:
+    """Waiting scheduled approvals, and whether that list could be read.
+
+    Returns the waiting records and True when the file could be read. A
+    missing file is an empty list and still True. Returns an empty list
+    and False when the file is there but could not be read or parsed.
+    That failure does not write and does not raise, so a screen or a
+    notification can carry on. A change to the list still goes through
+    the functions that raise, so a damaged file is never replaced. Must
+    never return records from a file that could not be read, and must
+    never include the file's own text.
+    """
+    try:
+        return list_pending(settings), True
+    except ValueError as exc:
+        if str(exc) != UNREADABLE:
+            raise
+        return [], False
 
 
 def list_pending(settings: Settings) -> list[dict]:

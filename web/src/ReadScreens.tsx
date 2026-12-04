@@ -96,6 +96,7 @@ export function Memory({
     text: string;
     size: number;
     proposal_pending: boolean;
+    note?: string;
   }>();
   const [error, setError] = useState('');
   const [listError, setListError] = useState('');
@@ -121,6 +122,7 @@ export function Memory({
   }
   return data
     ? <div class="stack">
+      {data.note && <p class="banner warn" role="status">{data.note}</p>}
       <MemoryBody memory={data} pending={pending} decide={decide} workspace={workspace} />
       <article class="card pad stack">
         <h3>Never suggest these</h3>
@@ -234,9 +236,13 @@ function formatJobInputs(inputs: unknown): string {
 export function Schedules({ configFile }: { configFile?: string }) {
   const [jobs, setJobs] = useState<Data[] | null>(null);
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   useEffect(() => {
     api.jobs()
-      .then(r => setJobs(Array.isArray(r?.jobs) ? r.jobs : []))
+      .then(r => {
+        setJobs(Array.isArray(r?.jobs) ? r.jobs : []);
+        setNote(typeof r?.note === 'string' ? r.note : '');
+      })
       .catch(fail(setError));
   }, []);
 
@@ -253,6 +259,8 @@ export function Schedules({ configFile }: { configFile?: string }) {
       <Icon name="alert" />
       <span>{error}</span>
     </div>}
+
+    {note && <p class="banner warn" role="status">{note}</p>}
 
     {jobs === null && !error ? <p class="muted">Loading scheduled jobs…</p>
       : jobs !== null && safeJobs.length === 0 ? <div class="empty card">
