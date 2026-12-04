@@ -2,13 +2,11 @@
 // the microphone only on a tap and released at every ending, and the label for screen readers
 // (rules 9, 11). A stub seam and a stub upload, so no test opens a real microphone or reaches the
 // service.
-import { readFileSync } from 'node:fs';
 import { afterEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { MicButton } from './MicButton';
 import { MESSAGES, type Recording, type RecorderCallbacks, type Seam } from './recorder';
-
-const styles = readFileSync('src/styles.css', 'utf8');
+import styles from '../styles.css?raw';
 
 afterEach(() => {
   cleanup();
