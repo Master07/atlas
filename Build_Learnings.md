@@ -654,6 +654,40 @@ Each entry: what happened, the lesson, and how to apply it next time.
   instead of the shared row, record deliveries per recipient, and test with two store objects on one file,
   interleaved. Demo with two real processes, not one.
 
+### 4.9 Storing what a card shows turns a display rule into a storage rule
+- **What happened:** P6 made scheduled-job approval cards show each value, so the values had to be saved while the
+  card waited. The masking written for a live screen was then judged as a rule for data on disk, and six review
+  rounds followed. Each round guessed better from the text what was a path, a key or a count, and each guess opened
+  a new gap (a path rule let a key through; a plural rule hid `max_tokens`; a Windows path with `@` looked like a
+  password). The fixes that stuck were structural: a table in code of which tool argument is a location, a field
+  name rule, the query and fragment always masked, and a damaged file refused rather than replaced. What can't be
+  decided structurally became a known limit.
+- **Apply:** before a feature saves something it only displayed, decide the storage rule first (what is kept, by
+  where it came from, not what it looks like), and write the limit down. Offer the owner a stop point after the
+  second round that only moves the gap.
+
+### 4.10 Refusing to read a damaged file must not stop everything that reads it
+- **What happened:** the fix "never overwrite a file that can't be read" made every reader raise, so one damaged
+  approval file hid live approvals, broke two screens, silenced budget alerts and gave tracebacks in the terminal
+  and Telegram. Both reviewers found it; then a list holding `[null]` slipped past the first fix, and so did a read
+  that broke between two calls.
+- **Apply:** split readers from writers. Writers refuse; readers get "not available" plus one plain sentence and
+  carry on. List every caller of the store (web, terminal, Telegram, notifier) and test each with a damaged file,
+  wrong-shaped content, and the file breaking between two reads.
+
+### 4.11 Root in the Linux check can read anything
+- **What happened:** tests that made a file unreadable with mode 000 passed on macOS and failed in the Linux
+  container, which runs as root.
+- **Apply:** a permission test checks the file really can't be read and skips if it can; keep a second case
+  (damaged content) that runs everywhere.
+
+### 4.12 A wait loop must not match itself, and a caged reviewer waits for any cockpit
+- **What happened:** a loop waiting for `atlas web` to stop used `pgrep -f "atlas web"`, which matched the loop's
+  own command line, so it never ended. Separately, the caged second reviewer refuses to start while another
+  session's cockpit is running.
+- **Apply:** match the process by a pattern the waiter's own command can't contain (`bin/atlas web`), and check for
+  a running cockpit before starting a caged review.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,
