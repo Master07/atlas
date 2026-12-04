@@ -159,6 +159,17 @@ def test_export_and_filter_stay_fast_on_a_long_log(tmp_path, fastest):
     assert fastest(run, tries=3) < 1.0
 
 
+def test_a_scheduled_job_is_named_in_the_export(tmp_path):
+    from atlas.audit_export import build_export
+
+    settings = _settings(tmp_path)
+    _name, body = build_export(settings, records=[
+        _record("shell_run", surface="job", reason="policy: confirm", duration_ms=5, ts=1),
+    ], known_tools={"shell_run"})
+    rows = list(csv.reader(io.StringIO(body.decode("utf-8"))))
+    assert rows[1][5] == "A scheduled job"
+
+
 def test_a_damaged_log_does_not_stop_the_export_or_the_filter(tmp_path, monkeypatch):
     """A bad timestamp, duration, tool or value is skipped, and the rest is still exported."""
     from atlas.audit_export import build_export

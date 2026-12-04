@@ -39,6 +39,7 @@ _WHERE = {
     "cli": "Terminal",
     "telegram": "Telegram",
     "schedule": "A scheduled job",
+    "job": "A scheduled job",
 }
 _HEADER = ["When", "Kind of action", "Tool", "Decision", "How it was decided",
            "Where from", "How long"]
