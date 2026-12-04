@@ -62,6 +62,28 @@ def mask_everything(text: str) -> str:
     return _mask_spans(text, _secret_spans(text) + displayed_secret_spans(text))
 
 
+def mask_stored_text(text: str) -> str:
+    """Mask a value kept on a waiting approval, without hiding ordinary text.
+
+    The same rules as :func:`mask_everything`, except the unlabelled key-shape
+    rule does not treat an ordinary path, file name or sentence as a key. That
+    rule matches one long run of letters, digits, slashes and dashes, so
+    ``/Users/ada/Documents/Q3-2024/report.txt`` would otherwise be stored as
+    ``[redacted].txt``. A run is kept when it is a path whose pieces are words,
+    years or quarters, or a dashed name that contains a word. A password, an
+    authorization header, a user:pass address, a prefixed or unlabelled key
+    and a registered secret are still masked.
+
+    This does not change :func:`mask_everything`. Callers that log tracebacks
+    keep the stricter rule. Must never hide an ordinary path or sentence, and
+    must never leave a password, a bearer token or a registered secret in the
+    clear.
+    """
+    if not text:
+        return text
+    return _mask_spans(text, _secret_spans(text, keep_ordinary=True) + displayed_secret_spans(text))
+
+
 def report_unexpected(exc: BaseException, where: str) -> str:
     """Log an unexpected error once, with an id, and return the plain message that names it.
 
@@ -330,7 +352,49 @@ def _labelled_id(text: str, m: re.Match) -> bool:
     return bool(_UUID.fullmatch(m[0]) and _ID_LABEL.search(text[max(0, m.start() - 24):m.start()]))
 
 
-def _secret_spans(text: str) -> list[tuple[int, int]]:
+_WORD = re.compile(r"^[A-Za-z][a-z]{2,}$")
+
+
+def _ordinary_piece(part: str) -> bool:
+    """One word, quarter, year or two-digit month or day."""
+    if _WORD.fullmatch(part):
+        return True
+    if re.fullmatch(r"Q[1-4]", part):
+        return True
+    if re.fullmatch(r"(?:19|20)\d{2}", part):
+        return True
+    return bool(re.fullmatch(r"\d{2}", part))
+
+
+def _ordinary_segment(part: str) -> bool:
+    """A path piece: a word or date, or those joined by a dash."""
+    if _ordinary_piece(part):
+        return True
+    if "-" not in part and "_" not in part:
+        return False
+    bits = [bit for bit in re.split(r"[-_]+", part) if bit]
+    return bool(bits) and all(_ordinary_piece(bit) for bit in bits)
+
+
+def _ordinary_run(token: str) -> bool:
+    """A path or a dashed file name, rather than an unlabelled key.
+
+    A path is split on slashes; every piece must be a word, a year, a
+    quarter or a date. A name with no slash is kept only when a dash or
+    underscore splits it and one piece is a word. An unlabelled key has
+    neither shape, so the key-shape rule still masks it.
+    """
+    if "/" in token or "\\" in token:
+        parts = [part for part in re.split(r"[\\/]+", token) if part not in ("", ".", "..")]
+        return bool(parts) and all(_ordinary_segment(part) for part in parts)
+    if "-" not in token and "_" not in token:
+        return False
+    bits = [bit for bit in re.split(r"[-_]+", token) if bit]
+    return bool(bits) and any(_WORD.fullmatch(bit) for bit in bits) and all(
+        _ordinary_piece(bit) for bit in bits)
+
+
+def _secret_spans(text: str, *, keep_ordinary: bool = False) -> list[tuple[int, int]]:
     spans = registered_spans_across_layout(text)
     for secret in _known_secret_snapshot():
         pos = 0
@@ -341,7 +405,8 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
         spans.extend(m.span() for m in pattern.finditer(text))
     spans.extend(m.span() for m in _UUID.finditer(text) if not _labelled_id(text, m))
     spans.extend(m.span() for m in _CANDIDATE_RUN.finditer(text)
-                 if _looks_key_like(m[0]) and not _labelled_id(text, m))
+                 if _looks_key_like(m[0]) and not _labelled_id(text, m)
+                 and not (keep_ordinary and _ordinary_run(m[0])))
     for pattern in (_SENSITIVE_KV, _HTML_VALUE):
         for m in pattern.finditer(text):
             # Last participating capture is the value (the KV first group is its label).

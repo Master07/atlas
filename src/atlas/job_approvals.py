@@ -12,7 +12,7 @@ from pathlib import Path
 from ._filelock import exclusive_lock
 from .approvals import redact_args
 from .config import Settings
-from .providers.errors import mask_everything, redact_values, sensitive_field
+from .providers.errors import mask_stored_text, redact_values, sensitive_field
 
 PENDING = "pending"
 MAX_RECORDS = 200
@@ -125,11 +125,11 @@ def _mask_stored(value):
     change an ordinary field such as a path or a note.
     """
     if isinstance(value, str):
-        return mask_everything(value)
+        return mask_stored_text(value)
     if isinstance(value, dict):
         masked = {}
         for key, item in value.items():
-            name = mask_everything(key) if isinstance(key, str) else key
+            name = mask_stored_text(key) if isinstance(key, str) else key
             if isinstance(key, str) and sensitive_field(key):
                 masked[name] = "[redacted]"
             else:
@@ -151,7 +151,7 @@ def _mask_extra(extra: dict) -> dict:
         if key in _EXACT_DIGESTS and isinstance(value, str):
             masked[key] = value
             continue
-        name = mask_everything(key) if isinstance(key, str) else key
+        name = mask_stored_text(key) if isinstance(key, str) else key
         if isinstance(key, str) and sensitive_field(key):
             masked[name] = "[redacted]"
             continue
@@ -219,13 +219,15 @@ def request(
 ) -> str:
     """Queue one approval. Values stay only while the card is waiting.
 
-    Every stored string is masked with ``mask_everything`` (passwords, tokens,
+    Every stored string is masked with ``mask_stored_text`` (passwords, tokens,
     authorization headers, user:pass addresses, key shapes and registered
-    secrets), including the preview and values passed in ``extra``. A dict
-    value under a credential field name is replaced whole, at every level.
-    The card shows those same stored values. The activity log is a different
-    record and still stores shapes only. Must never store a secret's own
-    characters, and must never keep a value after the card stops waiting.
+    secrets), including the preview, the reason and values passed in
+    ``extra``. An ordinary path, file name or sentence is kept. A dict value
+    under a credential field name is replaced whole, at every level. The card
+    shows those same stored values. The activity log is a different record
+    and still stores shapes only. Must never store a secret's own characters,
+    must never hide an ordinary path, and must never keep a value after the
+    card stops waiting.
     """
     approval_id = uuid.uuid4().hex[:12]
     now = time.time()
@@ -233,7 +235,7 @@ def request(
         "id": approval_id,
         "tool": tool,
         "surface": "schedule",
-        "reason": mask_everything(reason) if isinstance(reason, str) else reason,
+        "reason": mask_stored_text(reason) if isinstance(reason, str) else reason,
         "args": _mask_stored(args if isinstance(args, dict) else {}),
         "preview": _mask_stored(preview),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),

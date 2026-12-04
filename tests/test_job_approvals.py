@@ -396,3 +396,48 @@ def test_a_structured_credential_is_masked_and_an_ordinary_field_is_kept(tmp_pat
     assert record["Api-Key"] == "[redacted]"
     assert record["Private-Key"] == "[redacted]"
     assert record["job_name"] == "Morning notes"
+
+
+def test_an_ordinary_path_and_a_sentence_stay_while_secrets_are_masked(tmp_path: Path) -> None:
+    """A waiting approval keeps a path, a dashed file name and a sentence with a date.
+
+    A password, a bearer token, a user:pass address, a key shape and a
+    registered secret in the same record are still masked.
+    """
+    from atlas.providers.errors import register_secret
+
+    path = "/Users/ada/Documents/Q3-2024/report.txt"
+    filename = "Q3-2024-quarterly-report.txt"
+    sentence = "Notes from 2024-03-15 about the Q3-2024-quarterly-report file."
+    key = "AbCdEf12AbCdEf12AbCdEf12"
+    registered = "registered-secret-value"
+    register_secret(registered)
+    settings = make_settings(tmp_path)
+    request(
+        settings,
+        "fs_write",
+        {
+            "path": path,
+            "name": filename,
+            "note": sentence,
+            "content": "password=cranberry!",
+            "header": "Authorization: Bearer corp-token-99887766",
+            "url": "https://user:pass@host/sync",
+            "blob": key,
+            "echo": f"the value is {registered} today",
+            "both": f"password=cranberry! see {path}",
+        },
+        "confirm",
+        30,
+        preview=f"{sentence} {path}",
+    )
+    text = _file(settings).read_text(encoding="utf-8")
+    record = json.loads(text)[0]
+    assert record["args"]["path"] == path
+    assert record["args"]["name"] == filename
+    assert record["args"]["note"] == sentence
+    assert record["args"]["both"] == f"password=[redacted] see {path}"
+    assert record["preview"] == f"{sentence} {path}"
+    for secret in ("cranberry", "corp-token-99887766", "user:pass@", key, registered):
+        assert secret not in text, secret
+    assert "[redacted]" in text
