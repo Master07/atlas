@@ -101,3 +101,9 @@ def test_stored_credential_names_are_masked_and_a_wordlist_path_stays(tmp_path: 
 ])
 def test_ordinary_counts_and_prose_are_not_hidden(text: str) -> None:
     assert mask_everything(text) == text
+
+
+def test_a_credential_plural_label_hides_the_value() -> None:
+    masked = mask_everything("access_tokens=cranberry! refresh_tokens: blueberry! max_tokens=4096")
+    assert "cranberry" not in masked and "blueberry" not in masked
+    assert "max_tokens=4096" in masked

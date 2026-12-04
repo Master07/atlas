@@ -270,7 +270,8 @@ def _known_secret_snapshot() -> list[str]:
 _CREDENTIAL_WORD = (
     r"x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|"
     r"private[_-]?key|secret[_-]access[_-]key|secret[_-]?key|signing[_-]?key|access[_-]?key|"
-    r"encryption[_-]?key|passphrase|password|passwd|secret|token|cookie"
+    r"encryption[_-]?key|passphrase|password|passwd|secret|"
+    r"(?:access|refresh|auth|api|session|bearer|id|oauth|csrf)[_-]tokens|token|cookie"
 )
 # Plurals (tokens, cookies) are left out of the inline rule on purpose:
 # max_tokens=4096 and "Cookies: prefers oatmeal" are ordinary text.
