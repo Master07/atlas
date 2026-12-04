@@ -27,6 +27,10 @@ CREDENTIALS = [
     "dbPassword",
     "authToken",
     "sessionCookie",
+    "encryption_key",
+    "DBPassword",
+    "JWTToken",
+    "access_tokens",
 ]
 
 ORDINARY = [
@@ -38,6 +42,12 @@ ORDINARY = [
     "path",
     "note",
     "city",
+    "max_tokens",
+    "maxTokens",
+    "input_tokens",
+    "output_tokens",
+    "completion_tokens",
+    "max_completion_tokens",
 ]
 
 
@@ -80,3 +90,14 @@ def test_stored_credential_names_are_masked_and_a_wordlist_path_stays(tmp_path: 
         assert stored[name] == "kept", name
     assert "cranberry" not in text
     assert records[1]["args"]["wordlist"] == wordlist
+
+
+@pytest.mark.parametrize("text", [
+    "Invalid value for 'max_tokens': 8192 is greater than the maximum 4096",
+    '{"max_tokens": 4096, "input_tokens": 12000, "output_tokens": 500}',
+    "x-ratelimit-remaining-tokens: 50000",
+    "- Cookies: prefers oatmeal raisin",
+    "Managing secrets: see docs/SECURITY.md",
+])
+def test_ordinary_counts_and_prose_are_not_hidden(text: str) -> None:
+    assert mask_everything(text) == text

@@ -59,3 +59,30 @@ def test_a_stored_web_fetch_address_hides_the_query_and_the_password(tmp_path: P
     assert "user:pass" not in text
     assert "pass@" not in text
     assert ORDINARY in stored
+
+
+def test_a_windows_path_with_an_at_sign_is_kept() -> None:
+    for path in (
+        r"C:\Users\ada\shots\hero@2x.png",
+        r"C:\Users\ada\app\node_modules\@types\node\index.d.ts",
+    ):
+        assert mask_location_text(path) == path
+
+
+def test_a_fragment_credential_is_hidden() -> None:
+    for url in (
+        "https://app.example.com/callback#refreshToken=cranberry!&clientSecret=blueberry!",
+        "https://app.example.com/cb?state=1#refreshToken=cranberry!",
+    ):
+        masked = mask_location_text(url)
+        assert "cranberry" not in masked and "blueberry" not in masked
+        assert masked.startswith("https://app.example.com/c")
+
+
+def test_a_schemeless_address_with_a_password_hides_its_query() -> None:
+    masked = mask_location_text(
+        "user:pass@example.com/path?sig=AbCd1234/EfGh5678/IjKl9012&refreshToken=cranberry!"
+    )
+    assert masked.startswith("[redacted]@example.com/path?")
+    assert "AbCd1234" not in masked and "cranberry" not in masked
+    assert "cranberry" not in mask_location_text("user:pass@example.com/p#refreshToken=cranberry!")

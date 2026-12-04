@@ -99,7 +99,7 @@ def mask_location_text(text: str) -> str:
 
 # A password before the host, with no scheme, or with only "//". A scheme
 # such as https:// is already covered by _USERINFO.
-_BARE_USERINFO = re.compile(r"^(//)?([^/\s@:]{1,256}):([^/\s@]{1,256})@")
+_BARE_USERINFO = re.compile(r"^(//)?([^/\\\s@:]{1,256}):([^/\\\s@]{1,256})@")
 
 
 def _is_web_address(text: str) -> bool:
@@ -114,7 +114,7 @@ def _split_address(text: str) -> tuple[str, str]:
 
     A file path is returned whole. The rest starts at the first ? or #.
     """
-    if not _is_web_address(text):
+    if not _is_web_address(text) and not _BARE_USERINFO.match(text):
         return text, ""
     for index, char in enumerate(text):
         if char in "?#":
@@ -128,10 +128,10 @@ def _mask_address_tail(tail: str) -> str:
         query, sep, frag = tail[1:].partition("#")
         masked = "?" + _redact_query_values(query)
         if sep:
-            masked += "#" + frag
+            masked += "#" + _redact_query_values(frag)
     elif tail.startswith("#"):
         before, sep, query = tail[1:].partition("?")
-        masked = "#" + before + ("?" + _redact_query_values(query) if sep else "")
+        masked = "#" + _redact_query_values(before) + ("?" + _redact_query_values(query) if sep else "")
     else:
         masked = tail
     return mask_everything(masked)
@@ -270,8 +270,10 @@ def _known_secret_snapshot() -> list[str]:
 _CREDENTIAL_WORD = (
     r"x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|"
     r"private[_-]?key|secret[_-]access[_-]key|secret[_-]?key|signing[_-]?key|access[_-]?key|"
-    r"passphrase|passwords|password|passwd|secrets|secret|tokens|token|cookies|cookie"
+    r"encryption[_-]?key|passphrase|password|passwd|secret|token|cookie"
 )
+# Plurals (tokens, cookies) are left out of the inline rule on purpose:
+# max_tokens=4096 and "Cookies: prefers oatmeal" are ordinary text.
 _SENSITIVE_NAME = rf"(?:{_CREDENTIAL_WORD}|key)"
 # A stored field is a credential when the name is one of these words, or a
 # longer name that ends in that word after a dash or an underscore
@@ -283,9 +285,15 @@ _SENSITIVE_NAME = rf"(?:{_CREDENTIAL_WORD}|key)"
 _CREDENTIAL_TAIL = (
     r"x[_-]?api[_-]?key|api[_-]?key|apikey|access[_-]?token|authorization|"
     r"private[_-]?key|secret[_-]?(?:access[_-]?)?key|signing[_-]?key|access[_-]?key|"
-    r"passphrase|passwords|password|passwd|secrets|secret|tokens|token|cookies|cookie"
+    r"encryption[_-]?key|passphrase|passwords|password|passwd|secrets|secret|token|cookies|cookie"
 )
-_FIELD_NAME = re.compile(rf"(?i)(?:^|.*[_-])(?:{_CREDENTIAL_TAIL})$|^key$")
+# "tokens" alone, or after a word that names a credential (access_tokens,
+# refresh_tokens). max_tokens, input_tokens and the other counts stay ordinary.
+_FIELD_NAME = re.compile(
+    rf"(?i)(?:^|.*[_-])(?:{_CREDENTIAL_TAIL})$|^key$|^tokens$"
+    r"|(?:^|.*[_-])(?:access|refresh|auth|api|session|bearer|id|oauth|csrf)[_-]tokens$"
+)
+_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
 
 
@@ -295,12 +303,13 @@ def sensitive_field(name: str) -> bool:
     The same words :func:`sanitize` treats as sensitive (password, token,
     api_key, authorization, secret, and the rest of that list), plus passwd,
     cookie, private_key, secret_key, secret_access_key, signing_key,
-    access_key and passphrase, and the plurals passwords, secrets, tokens
-    and cookies. A longer name matches when it ends in one of those words
+    access_key, encryption_key and passphrase, and the plurals passwords,
+    secrets and cookies; tokens only alone or as access_tokens, refresh_tokens
+    and the like, so max_tokens and input_tokens stay ordinary counts. A longer name matches when it ends in one of those words
     after a dash or an underscore, such as db_password, refresh_token,
     client_secret, x_api_key or aws_secret_access_key. A camelCase name is
     split first, so refreshToken, clientSecret, dbPassword, authToken and
-    sessionCookie match too. Case does not matter, and neither does a dash
+    sessionCookie match too, and so does an acronym such as DBPassword. Case does not matter, and neither does a dash
     versus an underscore. Bare key matches only the exact name.
     token_count, password_hint, keyboard, my_key and primary_key are
     ordinary. Must never treat an ordinary name, such as path, note or
@@ -308,7 +317,8 @@ def sensitive_field(name: str) -> bool:
     """
     if not isinstance(name, str) or not name:
         return False
-    return bool(_FIELD_NAME.fullmatch(_CAMEL_BOUNDARY.sub(r"\1_\2", name)))
+    split = _CAMEL_BOUNDARY.sub(r"\1_\2", _ACRONYM_BOUNDARY.sub(r"\1_\2", name))
+    return bool(_FIELD_NAME.fullmatch(split))
 
 
 # The underscore in refresh_token is a word character, so a word boundary
