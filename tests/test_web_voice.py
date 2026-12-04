@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from atlas.config import Settings
+from atlas.interfaces import web_voice
 from atlas.interfaces.web import build_app
 
 NAME = "my-mac.tailscale123.ts.net"
@@ -62,9 +63,10 @@ class Programs:
         return "done"
 
 
-def make_settings(tmp_path, *, phone_on: bool = False) -> Settings:
+def make_settings(tmp_path, *, phone_on: bool = False, voice_on: bool = True) -> Settings:
     s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
     s.web.port = 8765
+    s.voice.cockpit = voice_on
     if phone_on:
         (tmp_path / "state").mkdir(parents=True, exist_ok=True)
         (tmp_path / "state" / "phone-manifest.json").write_text(json.dumps(
@@ -72,9 +74,9 @@ def make_settings(tmp_path, *, phone_on: bool = False) -> Settings:
     return s
 
 
-def make_app(tmp_path, monkeypatch, *, phone_on: bool = False, programs=None):
+def make_app(tmp_path, monkeypatch, *, phone_on: bool = False, programs=None, voice_on: bool = True):
     monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
-    s = make_settings(tmp_path, phone_on=phone_on)
+    s = make_settings(tmp_path, phone_on=phone_on, voice_on=voice_on)
     programs = programs or Programs()
     app = build_app(s, runner=Runner(), voice_run=programs)
     app.state.voice_programs = programs
@@ -705,3 +707,28 @@ def test_the_cockpit_gives_whisper_the_configured_hint(tmp_path, monkeypatch):
     assert r.status_code == 200
     whisper = [a for a in seen if a[0] == "whisper"][0]
     assert whisper[whisper.index("--initial_prompt") + 1] == "Atlas, Navneet"
+
+
+# --- shipped switched off: voice in the cockpit waits for a better speech engine ---------------------
+
+
+def test_voice_in_the_cockpit_is_off_unless_the_settings_turn_it_on():
+    assert Settings().voice.cockpit is False
+
+
+def test_an_upload_is_refused_in_plain_words_while_voice_is_off(tmp_path, monkeypatch):
+    programs = Programs()
+    app, s = make_app(tmp_path, monkeypatch, programs=programs, voice_on=False)
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 403
+    assert r.json()["detail"] == web_voice.OFF
+    assert "_" not in r.json()["detail"] and "." in r.json()["detail"]
+    assert programs.calls == []
+    assert not (s.state_dir / "audit.jsonl").exists() or "atlas_voice" not in (s.state_dir / "audit.jsonl").read_text()
+
+
+def test_the_cockpit_can_ask_whether_voice_is_on(tmp_path, monkeypatch):
+    app, _ = make_app(tmp_path, monkeypatch, voice_on=False)
+    assert bearer(app).get("/api/voice").json() == {"on": False}
+    app2, _ = make_app(tmp_path / "b", monkeypatch, voice_on=True)
+    assert bearer(app2).get("/api/voice").json() == {"on": True}

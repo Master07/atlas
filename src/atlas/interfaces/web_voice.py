@@ -27,6 +27,11 @@ from ..speech.transcribe import NOTHING_RECORDED, TOO_BIG
 from ..tools._cli import run_cli
 
 
+# The refusal while the cockpit's voice switch is off. Plain words; the voice guide says how to turn it on.
+OFF = ("Voice messages are switched off for now, because speech recognition isn't accurate enough yet. "
+       "The voice guide explains how to switch them on.")
+
+
 def busy_sentence() -> str:
     """The plain reason a second upload gets while one is still being transcribed (rule 8)."""
     return "Atlas is still transcribing another recording. Wait for it to finish, then try again."
@@ -57,8 +62,14 @@ def install_voice_routes(app, settings, run=None) -> None:
         chosen = app.state.voice_programs
         return (chosen if chosen is not None else (lambda a, t: run_cli(a, timeout=t)))(argv, seconds)
 
+    async def voice_status():
+        return {"on": bool(settings.voice.cockpit)}
+
     async def transcribe_route(request: Request):
         caller = request.scope.get("atlas_caller", "computer")
+        # Switched off: refuse before reading, writing or running anything.
+        if not settings.voice.cockpit:
+            return JSONResponse({"detail": OFF}, status_code=403)
         # rule 2: the length is checked before anything is written or decoded; a body without a
         # length (chunked) is read in pieces and refused at the limit; an empty body is refused.
         promised = speech.declared_length(request.headers.get("content-length"))
@@ -89,6 +100,7 @@ def install_voice_routes(app, settings, run=None) -> None:
         return redact_payload({"text": heard.text, "seconds": round(float(heard.seconds), 1)})
 
     app.post("/api/voice/transcribe")(transcribe_route)
+    app.get("/api/voice")(voice_status)
     app.state.voice_lock = lock
     app.state.voice_programs = run  # the injected runner, so a test can see what ran
 

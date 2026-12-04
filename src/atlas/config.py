@@ -156,6 +156,9 @@ class VoiceConfig(BaseModel):
     stt_model: str = "base"  # whisper model name
     # Words Whisper should expect (names especially); without it "Hey Atlas" was heard as "Hey, at least".
     stt_hint: str = "Atlas"
+    # The cockpit's microphone button. Off until a more accurate local speech engine is chosen
+    # (docs/web/VOICE.md); `atlas voice` on the command line is not affected.
+    cockpit: bool = False
     tts_backend: str = "say"  # say | sag
     tts_voice: str = ""
 
