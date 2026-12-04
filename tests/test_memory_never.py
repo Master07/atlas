@@ -384,24 +384,26 @@ def test_never_on_a_missing_approval_writes_nothing(tmp_path, monkeypatch):
 
 
 def _finishes(fn, seconds=2):
-    """Run ``fn`` on this thread, and fail if it is still going after ``seconds``.
+    """Run ``fn`` in the background, and fail if it is still going after ``seconds``.
 
-    A signal interrupts a loop that would otherwise hang the run.
+    A daemon thread is used so a function that does not return cannot hold the
+    run open. This does not use an alarm signal, which some systems do not have.
     """
-    import signal
+    caught = []
 
-    def _raise(signum, frame):
-        raise TimeoutError("did not finish")
+    def run():
+        try:
+            fn()
+        except Exception as exc:
+            caught.append(exc)
 
-    previous = signal.signal(signal.SIGALRM, _raise)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        fn()
-    except TimeoutError:
-        raise AssertionError(f"did not finish within {seconds} seconds") from None
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise AssertionError(f"did not finish within {seconds} seconds")
+    if caught:
+        raise caught[0]
 
 
 def test_a_blank_line_and_a_bullet_only_line_finish(tmp_path):
@@ -423,6 +425,28 @@ def test_a_blank_line_and_a_bullet_only_line_finish(tmp_path):
             pass
 
     _finishes(run)
+
+
+def test_the_timeout_helper_works_without_an_alarm_signal(monkeypatch):
+    """The helper has to finish, and to give up, where an alarm signal does not exist."""
+    import signal
+
+    monkeypatch.delattr(signal, "SIGALRM", raising=False)
+    monkeypatch.delattr(signal, "setitimer", raising=False)
+    monkeypatch.delattr(signal, "ITIMER_REAL", raising=False)
+    ran = []
+
+    def run():
+        ran.append("done")
+
+    _finishes(run, seconds=2)
+    assert ran == ["done"]
+
+    def hang():
+        time.sleep(2)
+
+    with pytest.raises(AssertionError, match="did not finish"):
+        _finishes(hang, seconds=0.05)
 
 
 def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
