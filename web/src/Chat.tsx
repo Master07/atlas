@@ -454,7 +454,7 @@ export function ApprovalCard({
     {proposing && onPhone && <p class="hint review-on-computer">Review on your computer</p>}
 
     {resolved ? <div class="choices">
-      <span class={`pill ${resolved === 'deny' ? 'bad' : 'ok'}`}>
+      <span class={`pill ${resolved === 'deny' || resolved === 'never' ? 'bad' : 'ok'}`}>
         Decision: {decisionLabel(resolved)}
       </span>
     </div> : expired ? <p class="hint">
@@ -581,10 +581,11 @@ function browserTitle(a: Approval) {
 }
 
 function decisionLabel(value: string) {
-  if (value === 'session') {
-    return 'Allowed for this conversation';
-  }
-  return value === 'allow' ? 'Allowed once' : 'Not allowed';
+  if (value === 'session') return 'Allowed for this conversation';
+  if (value === 'allow') return 'Allowed once';
+  if (value === 'allow_read') return 'Allowed for reading only';
+  if (value === 'never') return 'Not saved · added to never suggest';
+  return 'Not allowed';
 }
 
 function allowButtonLabel(

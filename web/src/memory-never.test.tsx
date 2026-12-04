@@ -25,6 +25,9 @@ test('Never suggest this sends the ticked lines and not the heading', async () =
   expect(r.getByText('likes tea').textContent).toBe('likes tea');
   fireEvent.click(r.getByRole('button', { name: 'Never suggest this' }));
   await waitFor(() => expect(decide).toHaveBeenCalledWith('m1', 'never', ['likes tea', 'a new fact']));
+  await waitFor(() => expect(r.container.textContent).toContain('Decision: Not saved · added to never suggest'));
+  expect(r.container.querySelector('.pill.bad')?.textContent).toContain('Not saved');
+  expect(r.container.querySelector('.pill.ok')).toBeNull();
 });
 
 test('the memory page lists a line and Remove drops it', async () => {

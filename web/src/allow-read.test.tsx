@@ -15,6 +15,9 @@ test('Allow reading only is on an act site card and not on a read card', async (
   />);
   fireEvent.click(act.getByRole('button', { name: 'Allow reading only' }));
   await waitFor(() => expect(decide).toHaveBeenCalledWith('s1', 'allow_read'));
+  await waitFor(() => expect(act.container.textContent).toContain('Decision: Allowed for reading only'));
+  expect(act.container.querySelector('.pill.ok')?.textContent).toContain('Allowed for reading only');
+  expect(act.container.textContent).not.toContain('Not allowed');
   act.unmount();
   const read = render(<ApprovalCard
     approval={{
