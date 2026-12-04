@@ -42,14 +42,19 @@ export function PathText({ value }: { value: string }) {
   </Fragment>)}</code>;
 }
 
-function GroupSummary({ groups, showLabels = false }: { groups: Group[]; showLabels?: boolean }) {
+function countWord(title: string, count: number): string {
+  const one = /\bfiles\b/i.test(title) ? 'file' : 'place';
+  return count === 1 ? one : `${one}s`;
+}
+
+function GroupSummary({ groups, showLabels = false, omitTitle = false }: { groups: Group[]; showLabels?: boolean; omitTitle?: boolean }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   if (!groups.length) return <span>None</span>;
   return <div class="stack">{groups.map(g => {
     const long = g.entries.length > 3;
     const expanded = !long || Boolean(open[g.title]);
     return <div key={g.title} class="stack">
-      <p class="plain-text">{g.title}: {g.count} {g.count === 1 ? 'place' : 'places'}
+      <p class="plain-text">{omitTitle ? null : <>{g.title}: </>}{g.count} {countWord(g.title, g.count)}
         {long && <> · <button type="button" class="linkish"
           onClick={() => setOpen(old => ({ ...old, [g.title]: !old[g.title] }))}>
           {expanded ? 'Hide' : 'Show all'}</button></>}
@@ -83,11 +88,11 @@ function describeSecretSource(source: unknown): string {
   return 'Source unavailable';
 }
 
-function secretLabel(name: string): string {
+export function secretLabel(name: string): string {
   const labels: Record<string, string> = {
     atlas_web_token: 'Cockpit sign-in code', web_token: 'Cockpit sign-in code',
     telegram_bot_token: 'Telegram bot key', openai_api_key: 'OpenAI key',
-    anthropic_api_key: 'Anthropic key', gemini_api_key: 'Gemini key'
+    xai_api_key: 'xAI key', anthropic_api_key: 'Anthropic key', gemini_api_key: 'Gemini key'
   };
   return labels[name.toLowerCase()] || capital(words(name.toLowerCase()));
 }
@@ -194,7 +199,7 @@ export function SettingsBody({ policy, summary, budget, browserCard }: {
         <h3>Safety</h3>
         <dl class="kv">
           <dt>How Atlas asks</dt><dd class="plain-text">{describeMode(safePolicy.mode)}</dd>
-          <dt>Folders it may work in</dt><dd><GroupSummary groups={allowedGroups} /></dd>
+            <dt>Folders it may work in</dt><dd><GroupSummary groups={allowedGroups} omitTitle /></dd>
           <dt>Never touches</dt><dd><GroupSummary groups={deniedGroups} /></dd>
           <dt>Atlas's protected files</dt><dd><GroupSummary groups={protectedGroups} showLabels />
             <span class="hint"> Tools can read them but never change them.</span></dd>

@@ -1,7 +1,7 @@
 import { render, fireEvent, cleanup } from '@testing-library/preact';
 import { test, expect, afterEach } from 'vitest';
 import { Home } from './Home';
-import { PathText, SettingsBody } from './Settings';
+import { PathText, SettingsBody, secretLabel } from './Settings';
 
 afterEach(cleanup);
 
@@ -93,6 +93,42 @@ test('no monthly cap does not invent a warning amount', () => {
       warn_at: 0.8, warn_usd: 0 }} />);
   expect(r.container.textContent).toContain('No monthly cap set');
   expect(r.container.textContent).not.toContain('warns you at');
+});
+
+test('protected files are counted as files and the work folders are not named twice', () => {
+  const many = {
+    ...policy,
+    groups: {
+      ...policy.groups,
+      protected: [{ title: "Atlas's protected files", count: 2, entries: [
+        { path: '/Users/sam/Atlas/workspace/MEMORY.md', display: '~/Atlas/workspace/MEMORY.md', label: 'what Atlas remembers' },
+        { path: '/Users/sam/Atlas/workspace/USER.md', display: '~/Atlas/workspace/USER.md', label: 'what Atlas knows about you' }
+      ] }]
+    }
+  };
+  const r = render(<SettingsBody policy={many} summary={undefined} />);
+  const text = r.container.textContent || '';
+  expect(text).toContain("Atlas's protected files: 2 files");
+  expect(text).not.toContain("Atlas's protected files: 2 places");
+  expect(text).toContain('Folders it may work in');
+  expect(text).not.toContain('Folders Atlas may work in');
+});
+
+const knownKeys = [
+  'OPENAI_API_KEY', 'XAI_API_KEY', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY',
+  'TELEGRAM_BOT_TOKEN', 'ATLAS_WEB_TOKEN'
+];
+
+test('every known key has a plain label', () => {
+  const secrets = Object.fromEntries(knownKeys.map(name => [name, 'unset']));
+  const r = render(<SettingsBody policy={{ ...policy, secrets }} summary={undefined} />);
+  for (const name of knownKeys) {
+    const label = secretLabel(name);
+    expect(label.toLowerCase(), `${name} -> ${label}`).not.toContain('api');
+    expect(label, `${name} -> ${label}`).not.toContain('_');
+    expect(r.container.textContent).toContain(label);
+  }
+  expect(r.container.textContent).toContain('xAI key');
 });
 
 test('a path keeps repeated spaces and still breaks at a slash', () => {
