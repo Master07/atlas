@@ -115,7 +115,15 @@ export function atPhoneDoor(doc: Document = document): boolean {
   return doc.querySelector('meta[name="atlas-door"]')?.getAttribute('content') === 'phone';
 }
 
-export function PairPage({ signedOut = false }: { signedOut?: boolean }) {
+/* Open the cockpit with a fresh page load. Changing only the part after #
+   keeps the pairing page on screen: the app doesn't learn that this
+   phone is now signed in until the page loads again. */
+export function openCockpit(loc: Pick<Location, 'replace' | 'reload'> = location) {
+  loc.replace('/#chat');
+  loc.reload();
+}
+
+export function PairPage({ signedOut = false, open = openCockpit }: { signedOut?: boolean; open?: () => void }) {
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [done, setDone] = useState(false);
@@ -133,7 +141,7 @@ export function PairPage({ signedOut = false }: { signedOut?: boolean }) {
   if (done) return <main class="pair-page stack">
     <h1>You're signed in</h1>
     <p>This phone stays signed in for 30 days. Add Atlas to your home screen to open it like an app.</p>
-    <a class="btn primary" href="/#chat">Open Atlas</a>
+    <a class="btn primary" href="/#chat" onClick={(e) => { e.preventDefault(); open(); }}>Open Atlas</a>
   </main>;
   return <main class="pair-page stack">
     <h1>Add this phone</h1>
