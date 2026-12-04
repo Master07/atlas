@@ -337,6 +337,38 @@ def test_an_expired_approval_does_not_save_a_line(tmp_path, monkeypatch):
     assert get(settings, approval)["status"] == "expired"
 
 
+def test_a_phone_is_refused_never_and_reading_only_before_the_card_is_looked_up(tmp_path, monkeypatch):
+    import atlas.job_approvals as jobs
+    from atlas.job_approvals import request
+    from atlas.memory_never import entries
+
+    settings = _settings(tmp_path)
+    looked: list = []
+    real_get = jobs.get
+
+    def watching(*args, **kwargs):
+        looked.append(args)
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, "get", watching)
+    client, _auth = _client(settings, monkeypatch)
+    phone = _phone(settings)
+    shell_id = request(settings, "shell_run", {"command": "true"}, "asks", 60)
+    for decision, body in (
+        ("never", {"decision": "never", "lines": ["likes tea"]}),
+        ("allow_read", {"decision": "allow_read"}),
+    ):
+        looked.clear()
+        missing = client.post("/api/approvals/no-such-card", headers=phone, json=body)
+        assert missing.status_code == 403, decision
+        assert "computer" in missing.json()["detail"].lower()
+        refused = client.post(f"/api/approvals/{shell_id}", headers=phone, json=body)
+        assert refused.status_code == 403, decision
+        assert looked == [], decision
+    assert jobs.get(settings, shell_id)["status"] == "pending"
+    assert entries(settings) == []
+
+
 def test_never_on_a_missing_approval_writes_nothing(tmp_path, monkeypatch):
     from atlas.memory_never import entries, list_path
 

@@ -734,7 +734,7 @@ def build_app(
     ) -> dict:
         if body.decision not in {"allow", "session", "deny", "never", "allow_read"}:
             raise HTTPException(400, "invalid decision")
-        if request.scope.get("atlas_caller") == "phone" and body.decision == "allow_read":
+        if request.scope.get("atlas_caller") == "phone" and body.decision in {"allow_read", "never"}:
             raise HTTPException(403, "Do this on your computer")
         if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
             # Rule 9 (security guard): a phone may deny any card, but
