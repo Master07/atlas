@@ -20,7 +20,7 @@ def test_pending_redacts_reason(tmp_path, monkeypatch):
                             telegram=TelegramConfig(enabled=True, allow_users=[111]))
         monkeypatch.setattr(telegram, 'get_secret', lambda *a, **k: 'dummy')
         monkeypatch.setattr(telegram, '_build_agent', lambda settings: SimpleNamespace(new_session=lambda: None))
-        monkeypatch.setattr(telegram, 'pending_job_approvals', lambda settings: [{'id':'demo','tool':'shell','reason':SECRET}])
+        monkeypatch.setattr(telegram, 'read_job_approvals', lambda settings: ([{'id':'demo','tool':'shell','reason':SECRET}], True))
         app = telegram.build_application(settings)
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(message=message, effective_message=message, effective_user=SimpleNamespace(id=111))

@@ -94,15 +94,31 @@ export const api = {
   discardTask: (id: string) => request<Task>('tasks/' + name(id) + '/discard', 'POST'),
   clearTask: (id: string) => request<Task>('tasks/' + name(id) + '/clear', 'POST'),
   approvals: () => request<Queues>('approvals'),
-  decide: (id: string, decision: string) => request('approvals/' + name(id), 'POST', {
-    decision
-  }),
+  decide: (id: string, decision: string, lines?: string[], proposal?: string) =>
+    request('approvals/' + name(id), 'POST', {
+      decision,
+      ...(lines ? { lines } : {}),
+      ...(proposal !== undefined ? { proposal_sha256: proposal } : {})
+    }),
+  memoryNever: () => request<{ entries: { id: string; text: string }[] }>('memory/never'),
+  memoryNeverRemove: (id: string) => request('memory/never/' + name(id), 'DELETE'),
   usage: (days: number) => request<UsageSummary>('usage?' + new URLSearchParams({
     days: String(days)
   })),
   audit: (filters: Record<string, string>) => request<{
     records: Data[];
   }>('audit?' + new URLSearchParams(filters)),
+  auditExport: async () => {
+    const response = await fetch('/api/audit/export', { credentials: 'same-origin' });
+    if (!response.ok) {
+      throw new ApiError(response.status, response.status === 403
+        ? 'Do this on your computer.'
+        : 'The activity export could not be downloaded.');
+    }
+    const text = await response.text();
+    const match = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') || '');
+    return { name: match?.[1] || 'activity.csv', text };
+  },
   skills: () => request<{
     skills: Skill[];
   }>('skills'),
@@ -121,9 +137,11 @@ export const api = {
     text: string;
     size: number;
     proposal_pending: boolean;
+    note?: string;
   }>('memory'),
   jobs: () => request<{
     jobs: Data[];
+    note?: string;
   }>('jobs'),
   phoneStatus: () => request<{
     on: boolean; address: string | null; caller: string;

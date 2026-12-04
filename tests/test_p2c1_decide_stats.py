@@ -63,9 +63,12 @@ def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
     assert stats["fs"] > 0
     assert stats["fs_ms"] >= 0.0
     if sys.platform == "darwin":
-        assert stats["norm"] == 50  # +2 tasks.db and the blocked-actions count; audit log and its rotated backup are protected; +1 browser folder (P4e); +1 HEARTBEAT.md; +1 suspension record (L1)
+        # +1 the never-suggest list (memory-never.json). Earlier pins: +2 tasks.db
+        # and the blocked-actions count; the audit log and its rotated backup;
+        # +1 browser folder (P4e); +1 HEARTBEAT.md; +1 suspension record (L1).
+        assert stats["norm"] == 51
         assert stats["hits"] == 3
-        assert stats["fs"] == 63  # +2 tasks.db and the blocked-actions count; +1: the browser folder (P4e); +1: HEARTBEAT.md; +1: suspension record (L1)
+        assert stats["fs"] == 64
 
 
 @pytest.mark.parametrize(

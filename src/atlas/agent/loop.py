@@ -567,13 +567,11 @@ class Agent:
             note_blocked(self.settings, name)  # trigger B (L1)
             return f"DENIED by policy: {reason}"
         if decision == "ask":
-            arg_preview = ", ".join(f"{k}={v!r}" for k, v in args.items())
-            if name == "tool_propose":
-                question = f"Add a new tool: {proposal.name}? ({reason})"
-            elif reviewed_tool is not None or browser_review is not None:
+            if reviewed_tool is not None or browser_review is not None:
                 question = ""
             else:
-                question = f"Allow {name}({arg_preview})? ({reason})"
+                from ..approval_questions import question_for
+                question = question_for(name, args)
             if preview:
                 question = question + f"\n\n{preview}" if question else preview
             question = redact_secrets(question)
@@ -625,6 +623,12 @@ class Agent:
                 if self._stopped():
                     return "STOPPED by you while this waited for your OK."
                 return "Tool not approved (declined or blocked by policy)."
+            if self.confirm_detail_fn is not None and confirmation.approval_decision == "allow_read":
+                # Only ever lowers an act-level site grant to reading. Must never
+                # pass the asked level through, and must never raise a level.
+                if name != "browser_allow_site" or str(args.get("level")) != "act":
+                    return "Tool not approved (declined or blocked by policy)."
+                args = {**args, "level": "read"}
 
         # Whatever happened while this waited for an answer, an approval given meanwhile doesn't let it run: Stop,
         # a suspension (L1), or a task's time limit (P5a). The step was already counted, so it isn't counted again.

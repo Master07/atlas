@@ -121,8 +121,12 @@ def install_read_routes(app, settings):
             text = settings.memory_file.read_text(encoding='utf-8')
         except FileNotFoundError:
             text = ''
-        return {'text': text, 'size': len(text.encode('utf-8')),
-                'proposal_pending': any(r.get('kind') == 'memory_proposal' for r in job_approvals.list_pending(settings))}
+        pending, ok = job_approvals.read_pending(settings)
+        body = {'text': text, 'size': len(text.encode('utf-8')),
+                'proposal_pending': bool(ok and any(r.get('kind') == 'memory_proposal' for r in pending))}
+        if not ok:
+            body['note'] = job_approvals.UNREADABLE
+        return body
 
     @app.get('/api/jobs')
     def jobs():
@@ -133,31 +137,45 @@ def install_read_routes(app, settings):
             lines = (settings.state_dir/'jobs.log').read_text(encoding='utf-8').splitlines()
         except FileNotFoundError:
             lines = []
+        from .. import job_approvals
+        pending, ok = job_approvals.read_pending(settings)
+        waiting: dict[str, list[str]] = {}
+        if ok:
+            for record in pending:
+                name = record.get("job_name")
+                if isinstance(name, str) and name and record.get("kind") != "memory_proposal":
+                    waiting.setdefault(name, []).append(str(record.get("id")))
         result = []
         for job in settings.jobs:
             item = describe_job(job)
+            item["waiting"] = waiting.get(job.name, [])
             trigger = CronTrigger.from_crontab(job.cron)
             next_fire = trigger.get_next_fire_time(None, datetime.now().astimezone())
             item['next_fire_time'] = next_fire.isoformat() if next_fire else None
             item['last_result'] = next((line for line in reversed(lines) if f'[{job.name}]' in line), None)
             result.append(item)
-        return {'jobs': result}
+        body = {'jobs': result}
+        if not ok:
+            body['note'] = job_approvals.UNREADABLE
+        return body
 
     @app.get('/api/policy')
     def policy():
-        from ..safety.policy import _protected_paths
-        from ..secrets import source_of, _known_secret_names
+        from ..policy_view import describe_policy
+        from ..safety.policy import protected_paths
+        from ..secrets import known_secret_names, source_of
         p = settings.policy
         return dict(mode=p.mode, shell_allowlist=p.shell_allowlist,
                     allowed_roots=[str(p) for p in settings.allowed_roots()],
                     deny_paths=[str(p) for p in settings.deny_roots()],
-                    protected_paths=[str(p) for p in _protected_paths(settings)],
+                    protected_paths=[str(p) for p in protected_paths(settings)],
                     browser_allowlist=p.browser_allowlist, app_allowlist=p.app_allowlist,
                     allow_browser=p.allow_browser, security_enabled=p.security_enabled,
                     surfaces=settings.surfaces.model_dump(), provider=settings.provider,
                     model=settings.model, platform=effective_platform(), version=__version__,
                     config_file=str(find_config_file() or default_config_dir()/'config.toml'),
-                    secrets={name: source_of(name) or 'unset' for name in _known_secret_names(settings)})
+                    secrets={name: source_of(name) or 'unset' for name in known_secret_names(settings)},
+                    **describe_policy(settings))
 
     @app.get('/api/fieldtest/summary')
     def fieldtest_summary(dir: str | None = None):

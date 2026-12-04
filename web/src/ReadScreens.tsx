@@ -6,6 +6,8 @@ import { api } from './api';
 import { PhoneAccess, PhoneNotifications, atPhoneDoor } from './Phone';
 import { capital, englishValue, toolName, words } from './ToolLanguage';
 import type { Approval, BrowserSite, Data, LifecycleState, UsageSummary } from './types';
+import { SettingsBody } from './Settings';
+export { SettingsBody } from './Settings';
 import { fillClass } from './Meter';
 
 const text = (v: unknown): string => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '—';
@@ -94,11 +96,24 @@ export function Memory({
     text: string;
     size: number;
     proposal_pending: boolean;
+    note?: string;
   }>();
   const [error, setError] = useState('');
+  const [listError, setListError] = useState('');
+  const [never, setNever] = useState<{ id: string; text: string }[]>([]);
   useEffect(() => {
     api.memory().then(setData).catch(fail(setError));
+    api.memoryNever().then(r => setNever(r.entries || [])).catch(fail(setListError));
   }, []);
+  async function removeLine(id: string) {
+    setListError('');
+    try {
+      await api.memoryNeverRemove(id);
+      setNever(old => old.filter(row => row.id !== id));
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : 'That line could not be removed.');
+    }
+  }
   if (error) {
     return <div role="alert" class="errorline">
       <Icon name="alert" />
@@ -106,7 +121,24 @@ export function Memory({
     </div>;
   }
   return data
-    ? <MemoryBody memory={data} pending={pending} decide={decide} workspace={workspace} />
+    ? <div class="stack">
+      {data.note && <p class="banner warn" role="status">{data.note}</p>}
+      <MemoryBody memory={data} pending={pending} decide={decide} workspace={workspace} />
+      <article class="card pad stack">
+        <h3>Never suggest these</h3>
+        {listError && <p role="alert" class="errorline">{listError}</p>}
+        {never.length === 0
+          ? <p class="muted">None yet. Tick a line on a memory suggestion to keep it off future suggestions.</p>
+          : <ul class="stack">
+            {never.map(row => <li key={row.id} class="row between">
+              <span class="plain-text">{row.text}</span>
+              {!atPhoneDoor() && <button type="button" class="btn small" onClick={() => void removeLine(row.id)}>
+                Remove
+              </button>}
+            </li>)}
+          </ul>}
+      </article>
+    </div>
     : <p class="muted">Loading memory…</p>;
 }
 
@@ -204,9 +236,13 @@ function formatJobInputs(inputs: unknown): string {
 export function Schedules({ configFile }: { configFile?: string }) {
   const [jobs, setJobs] = useState<Data[] | null>(null);
   const [error, setError] = useState('');
+  const [note, setNote] = useState('');
   useEffect(() => {
     api.jobs()
-      .then(r => setJobs(Array.isArray(r?.jobs) ? r.jobs : []))
+      .then(r => {
+        setJobs(Array.isArray(r?.jobs) ? r.jobs : []);
+        setNote(typeof r?.note === 'string' ? r.note : '');
+      })
       .catch(fail(setError));
   }, []);
 
@@ -223,6 +259,8 @@ export function Schedules({ configFile }: { configFile?: string }) {
       <Icon name="alert" />
       <span>{error}</span>
     </div>}
+
+    {note && <p class="banner warn" role="status">{note}</p>}
 
     {jobs === null && !error ? <p class="muted">Loading scheduled jobs…</p>
       : jobs !== null && safeJobs.length === 0 ? <div class="empty card">
@@ -290,6 +328,10 @@ export function Schedules({ configFile }: { configFile?: string }) {
                 <dd>{enabled ? formatDateTime(j.next_fire_time) : "Won't run while it's off"}</dd>
                 <dt>Last run</dt>
                 <dd class="plain-text">{j.last_result ? text(j.last_result) : 'Never'}</dd>
+                {Array.isArray(j.waiting) && j.waiting.length > 0 && <>
+                  <dt>Now</dt>
+                  <dd><a href="#approvals/jobs">Waiting for you</a></dd>
+                </>}
               </dl>
 
               {typeof j.cron === 'string' && scheduleText !== j.cron && <details>
@@ -350,7 +392,7 @@ function formatArgShapes(args: unknown): string {
 }
 
 function decisionBadge(verdict: unknown, approval: unknown): { cls: string; label: string } {
-  const v = String(verdict ?? '');
+  const v = typeof verdict === 'string' ? verdict : '';
   const a = typeof approval === 'string' ? approval : '';
   if (v === 'allow') return { cls: 'pill ok', label: 'your rules allow it' };
   if (v === 'deny') return { cls: 'pill bad', label: 'blocked' };
@@ -358,10 +400,11 @@ function decisionBadge(verdict: unknown, approval: unknown): { cls: string; labe
     if (a === 'allow') return { cls: 'pill violet', label: 'you allowed once' };
     if (a === 'session') return { cls: 'pill violet', label: 'you allowed for this conversation' };
     if (a === 'deny') return { cls: 'pill bad', label: 'you said no' };
-    return { cls: 'pill warn', label: a ? `asked you (${a})` : 'asked you' };
+    if (a === 'allow_read') return { cls: 'pill violet', label: 'you allowed reading only' };
+    if (a === 'never') return { cls: 'pill bad', label: 'you asked never to suggest this' };
+    return { cls: 'pill warn', label: 'asked you' };
   }
-  const extra = a ? ` · ${a}` : '';
-  return { cls: 'pill', label: (v || '—') + extra };
+  return { cls: 'pill', label: 'recorded' };
 }
 
 function formatSurface(surface: unknown): string {
@@ -556,6 +599,20 @@ export function UsagePanel({
   </article>;
 }
 
+const ACTIVITY_KINDS: [string, string][] = [
+  ['files', 'Files'],
+  ['programs', 'Programs'],
+  ['websites', 'Websites and browser'],
+  ['memory', 'Memory'],
+  ['skills', 'Skills and tools'],
+  ['screen', 'Screen'],
+  ['messages', 'Messages'],
+  ['voice', 'Voice'],
+  ['security', 'Security checks'],
+  ['apps', 'Other apps'],
+  ['other', 'Other']
+];
+
 export function Audit({
   budget
 }: {
@@ -564,6 +621,7 @@ export function Audit({
   const [records, setRecords] = useState<Data[]>([]);
   const [tool, setTool] = useState('');
   const [verdict, setVerdict] = useState('');
+  const [kind, setKind] = useState('');
   const [filters, setFilters] = useState<Record<string, string>>({});
   const [before, setBefore] = useState('');
   const [error, setError] = useState('');
@@ -596,23 +654,53 @@ export function Audit({
       .filter(t => t && !knownActionSet.has(t))
   ));
 
-  const applyFilter = (nextTool: string, nextVerdict: string) => {
+  const applyFilter = (nextTool: string, nextVerdict: string, nextKind = kind) => {
     setTool(nextTool);
     setVerdict(nextVerdict);
+    setKind(nextKind);
     setRecords([]);
     setBefore('');
     setError('');
     setFilters({
       ...(nextTool ? { tool: nextTool } : {}),
-      ...(nextVerdict ? { verdict: nextVerdict } : {})
+      ...(nextVerdict ? { verdict: nextVerdict } : {}),
+      ...(nextKind ? { kind: nextKind } : {})
     });
   };
+
+  async function download() {
+    setError('');
+    try {
+      const file = await api.auditExport();
+      const url = URL.createObjectURL(new Blob([file.text], { type: 'text/csv' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The activity export could not be downloaded.');
+    }
+  }
 
   return <div class="split">
     <article class="card pad stack">
       <div class="row between">
         <h3>What Atlas did</h3>
         <div class="row">
+          <label class="sr" for="f-kind">Kind of action</label>
+          <select
+            id="f-kind"
+            class="compact-select"
+            value={kind}
+            onChange={e => applyFilter(tool, verdict, e.currentTarget.value)}
+          >
+            <option value="">Every kind</option>
+            {ACTIVITY_KINDS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+          {!atPhoneDoor() && <button type="button" class="btn small" onClick={() => void download()}>
+            Export
+          </button>}
           <label class="sr" for="f-action">Action</label>
           <select
             id="f-action"
@@ -696,266 +784,6 @@ function RuleList({ items }: { items: unknown }) {
   return <ul class="rule-list">
     {list.map((item, i) => <li key={i}><code>{text(item)}</code></li>)}
   </ul>;
-}
-
-function describeMode(mode: unknown): string {
-  if (mode === 'readonly') return 'Read-only: looks only, changes nothing';
-  if (mode === 'full-auto') return 'Runs most actions without asking';
-  if (mode === 'normal') return 'Normal: asks before it changes files, runs programs or acts on websites';
-  if (typeof mode === 'string' && mode) return 'Custom rules (see Technical details)';
-  return 'Normal: asks before it changes files, runs programs or acts on websites';
-}
-
-function describeSecretSource(source: unknown): string {
-  if (source === 'keychain' || source === 'keyring') return "from your Mac's keychain (the key itself is never shown)";
-  if (source === 'env') return 'from an environment setting';
-  if (source === 'unset') return 'not set';
-  return 'Source unavailable';
-}
-
-function secretLabel(name: string): string {
-  const labels: Record<string, string> = {
-    atlas_web_token: 'Cockpit sign-in code',
-    web_token: 'Cockpit sign-in code',
-    telegram_bot_token: 'Telegram bot key',
-    openai_api_key: 'OpenAI key',
-    anthropic_api_key: 'Anthropic key',
-    gemini_api_key: 'Gemini key'
-  };
-  return labels[name.toLowerCase()] || capital(words(name.toLowerCase()));
-}
-
-function surfaceLabel(name: string): string {
-  if (name === 'web') return 'This cockpit';
-  if (name === 'cli') return 'Terminal';
-  if (name === 'telegram') return 'Telegram';
-  return capital(words(name));
-}
-
-type FieldTestRow = {
-  total: number;
-  pass: number;
-  fail: number;
-  skip: number;
-  error?: number;
-  pass_rate?: number;
-  p50_ms?: number;
-  p95_ms?: number;
-};
-
-function isFieldTestRow(v: unknown): v is FieldTestRow {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
-  const r = v as Record<string, unknown>;
-  return typeof r.total === 'number' && typeof r.pass === 'number'
-    && typeof r.fail === 'number' && typeof r.skip === 'number';
-}
-
-function FieldTestResults({
-  summary
-}: {
-  summary: { summary: Data; no_results: boolean } | undefined;
-}) {
-  if (!summary) return <p class="muted">Loading field-test results…</p>;
-  if (summary.no_results || !Object.keys(summary.summary ?? {}).length) {
-    return <div class="empty">
-      <span class="tile"><Icon name="pulse" /></span>
-      <strong>No field-test results yet</strong>
-    </div>;
-  }
-  const entries = summary.summary && typeof summary.summary === 'object'
-    ? Object.entries(summary.summary)
-    : [];
-  const structured = entries.length > 0 && entries.every(([, v]) => isFieldTestRow(v));
-  if (!structured) {
-    return <details>
-      <summary>Technical details</summary>
-      <pre class="code">{text(summary.summary)}</pre>
-    </details>;
-  }
-  return <div class="stack">
-    <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          {['Machine · test pack', 'Passed', 'Failed', 'Skipped', 'Typical (median)', '95th percentile'].map(c => <th
-            key={c}
-          >
-            {c}
-          </th>)}
-        </tr>
-      </thead>
-      <tbody>
-        {entries.map(([key, raw]) => {
-          const row = raw as FieldTestRow;
-          const pct = typeof row.pass_rate === 'number'
-            ? Math.round(row.pass_rate * 100)
-            : row.total > 0 ? Math.round((row.pass / row.total) * 100) : 0;
-          const failed = row.fail + (typeof row.error === 'number' ? row.error : 0);
-          return <tr key={key}>
-            <td>{key.replace('/', ' · ')}</td>
-            <td>{row.pass} ({pct}%)</td>
-            <td>{failed}</td>
-            <td>{row.skip}</td>
-            <td>{formatDuration(row.p50_ms)}</td>
-            <td>{formatDuration(row.p95_ms)}</td>
-          </tr>;
-        })}
-      </tbody>
-    </table>
-    </div>
-    <details>
-      <summary>Technical details</summary>
-      <pre class="code">{text(summary.summary)}</pre>
-    </details>
-  </div>;
-}
-
-export function SettingsBody({
-  policy,
-  summary,
-  budget,
-  browserCard
-}: {
-  policy: Data;
-  summary: {
-    summary: Data;
-    no_results: boolean;
-  } | undefined;
-  budget?: LifecycleState['budget'];
-  browserCard?: ComponentChildren;
-}) {
-  const safePolicy = policy && typeof policy === 'object' ? policy : {};
-  const configFile = typeof safePolicy.config_file === 'string' && safePolicy.config_file
-    ? safePolicy.config_file
-    : '~/.config/atlas/config.toml';
-  const secrets = safePolicy.secrets && typeof safePolicy.secrets === 'object'
-    ? Object.entries(safePolicy.secrets as Data)
-    : [];
-  const surfacesObj = safePolicy.surfaces && typeof safePolicy.surfaces === 'object'
-    ? (safePolicy.surfaces as Data)
-    : null;
-  const allowMutations = Array.isArray(surfacesObj?.allow_mutations) ? surfacesObj.allow_mutations.map(String) : [];
-  const allowSecurity = Array.isArray(surfacesObj?.allow_security) ? surfacesObj.allow_security.map(String) : [];
-  const surfaceNames = surfacesObj
-    ? Array.from(new Set(['web', 'cli', 'telegram', ...allowMutations, ...allowSecurity]))
-    : [];
-  const hasBrowserPolicy = 'allow_browser' in safePolicy || 'browser_allowlist' in safePolicy;
-
-  return <div class="stack">
-    <p class="muted">
-      These are the rules Atlas enforces, read from <code>{configFile}</code>. Change them there; only
-      browser sites can be removed here.
-    </p>
-
-    <div class="grid2">
-      <article class="card pad stack">
-        <h3>Safety</h3>
-        <dl class="kv">
-          <dt>How Atlas asks</dt>
-          <dd class="plain-text">{describeMode(safePolicy.mode)}</dd>
-
-          <dt>Folders it may work in</dt>
-          <dd><RuleList items={safePolicy.allowed_roots} /></dd>
-
-          <dt>Never touches</dt>
-          <dd><RuleList items={safePolicy.deny_paths} /></dd>
-
-          <dt>Atlas's protected files</dt>
-          <dd>
-            <RuleList items={safePolicy.protected_paths} />
-            {Array.isArray(safePolicy.protected_paths) && safePolicy.protected_paths.length > 0 && (
-              <span class="hint"> Tools can read them but never change them.</span>
-            )}
-          </dd>
-
-          <dt>Programs it may run</dt>
-          <dd><RuleList items={safePolicy.shell_allowlist} /></dd>
-
-          <dt>Mac apps and tools it may use</dt>
-          <dd><RuleList items={safePolicy.app_allowlist} /></dd>
-
-          <dt>Security scanning tools</dt>
-          <dd>{safePolicy.security_enabled === true ? 'On' : 'Off'}</dd>
-        </dl>
-      </article>
-
-      <article class="card pad stack">
-        <h3>Where Atlas can be reached</h3>
-        {surfaceNames.length > 0 ? <dl class="kv">
-          {surfaceNames.map(s => {
-            const canMutate = s === 'cli' || allowMutations.includes(s);
-            const canSec = s === 'cli' || allowSecurity.includes(s);
-            return <Fragment key={s}>
-              <dt>{surfaceLabel(s)}</dt>
-              <dd>
-                {canMutate ? 'Can approve changes' : 'Can only approve reading'} ·{' '}
-                {canSec ? "can run security tools when they're on" : "can't run security tools"}
-              </dd>
-            </Fragment>;
-          })}
-        </dl> : <p class="hint">Surface permissions are read from your settings file.</p>}
-      </article>
-
-      {browserCard ?? (hasBrowserPolicy && <article class="card pad stack">
-        <h3>Browser</h3>
-        <dl class="kv">
-          <dt>Web and browser tools</dt>
-          <dd>{safePolicy.allow_browser === false ? 'Off' : 'On'}</dd>
-          <dt>Sites web fetching may reach</dt>
-          <dd><RuleList items={safePolicy.browser_allowlist} /></dd>
-        </dl>
-      </article>)}
-
-      <article class="card pad stack">
-        <h3>Keys and models</h3>
-        <dl class="kv">
-          {safePolicy.model !== undefined && <>
-            <dt>Main model</dt>
-            <dd>
-              {text(safePolicy.model)}
-              {safePolicy.provider === 'ollama' ? ' · on this computer' : ''}
-            </dd>
-          </>}
-          {secrets.map(([k, v]) => <Fragment key={k}>
-            <dt>{secretLabel(k)}</dt>
-            <dd class="plain-text">{describeSecretSource(v)}</dd>
-          </Fragment>)}
-          {budget && <>
-            <dt>Monthly budget</dt>
-            <dd>
-              {budget.budget_usd > 0
-                ? `$${Number(budget.budget_usd).toFixed(2)} (it warns you as spending gets close)`
-                : 'No monthly cap set'}
-            </dd>
-          </>}
-        </dl>
-        <details>
-          <summary>Technical details</summary>
-          <dl class="kv">
-            {safePolicy.mode !== undefined && <>
-              <dt>Policy mode</dt><dd><code>{text(safePolicy.mode)}</code></dd>
-            </>}
-            {safePolicy.provider !== undefined && <>
-              <dt>Provider</dt><dd><code>{text(safePolicy.provider)}</code></dd>
-            </>}
-            {safePolicy.platform !== undefined && <>
-              <dt>Platform</dt><dd><code>{text(safePolicy.platform)}</code></dd>
-            </>}
-            {safePolicy.version !== undefined && <>
-              <dt>Atlas version</dt><dd><code>{text(safePolicy.version)}</code></dd>
-            </>}
-            <dt>Settings file</dt><dd><code>{configFile}</code></dd>
-          </dl>
-        </details>
-      </article>
-
-      <article class="card pad stack">
-        <h3>Field tests</h3>
-        <p class="hint">Results of the last test run on each test machine.</p>
-        <FieldTestResults summary={summary} />
-      </article>
-    </div>
-  </div>;
 }
 
 export function Settings({

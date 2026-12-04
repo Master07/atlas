@@ -2,9 +2,11 @@
 
 What Atlas doesn't do yet, does weakly, or hasn't been verified on. Each entry says where it came from and what
 would close it. Lessons about *how* Atlas was built live in `Build_Learnings.md`; this file is about the product.
-Last updated 2026-11-29.
+Last updated 2026-12-04.
 
 ## Verification gaps
+- **The "file can't be read" tests skip on Linux** in the local check, which runs as root in a container: root can
+  read a file with no read permission. The "damaged file" tests cover the same paths there. (P6.)
 - **Merged without hosted CI.** GitHub Actions minutes ran out on 2026-11-28 and return on 2026-12-04. #13 to #17
   were merged on local checks (`scripts/local_ci.sh`: macOS, Linux in Docker, browser and frontend tests).
   **Windows hasn't run them.** Closes when: CI re-runs on `main` after 2026-12-04.
@@ -125,13 +127,30 @@ Last updated 2026-11-29.
 ## Cockpit
 - **Restarting `atlas web` straight after stopping it can say the port is in use** for up to about 30 seconds on
   macOS, while old connections close. Wait, or use `--port`.
-- **Generic approval cards show the raw request** ("Allow screen_capture(path=…)? (requires confirmation)") under
-  the plain title. It's the same for every built-in tool without its own card. Closes when: approval questions
-  are written in plain English for each tool.
 - **This computer only (until you turn phone access on).** The cockpit binds loopback only; with
   `atlas phone on` it also answers at this computer's private name, to phone sessions only (P5b).
 - **The keyboard-shortcut hint was removed from approval cards** in the redesign. The shortcuts (Ctrl or Cmd+Enter
   to allow, Esc to deny) still work, and are tested.
+- **A sandbox that fails to start** (Atlas running inside another sandbox) shows only when a program runs.
+  Settings can't know that in advance.
+- **"Never suggest this" matches a whole line exactly.** A line that is worded differently can still be suggested.
+- **The activity export** says what kind of action happened and how it was decided. It never includes what was
+  in the action, so it can't show what a command or a file change was.
+- **A job's approval names that job.** Approvals from Telegram and from background tasks don't name a job,
+  because they aren't jobs.
+- **A scheduled job's approval keeps a secret that slashes cut into short pieces, if it sits in a file path or in
+  the path part of a web address.** A folder name and a secret cut that way look the same, so Atlas doesn't
+  guess. A password in the address, and anything after the first `?` or `#`, is still hidden, and so is a
+  secret Atlas already knows. (P6 reviews.) Closes when: approvals store where a value came from, not the text.
+- **A short secret under an ordinary name is stored as written on a scheduled job's approval.** For example, a
+  10-character password inside the text of a file to be saved, with no label like `password=`. Values under
+  credential names (`password`, `refresh_token`, `clientSecret`…), key shapes and secrets Atlas knows are hidden.
+  The approval is kept owner-only on this computer and reduced to shapes once decided. (P6 reviews.)
+- **Approval cards for a live conversation use the lighter masking** that was there before P6; only scheduled
+  jobs' approvals, which are saved to disk, use the stronger one. The owner chose to keep it that way for P6.
+- **When the saved scheduled-job approvals can't be read** (a damaged file), the cockpit, Telegram and the
+  terminal say so in one sentence and carry on; nothing can be approved from that list until the file is fixed
+  or removed by hand. Atlas never overwrites it.
 
 ## Background tasks (P5a)
 - **Tasks run only while the cockpit runs** — `atlas web`, or the background service (`atlas service install`).

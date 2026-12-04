@@ -30,7 +30,9 @@ class RunBody(BaseModel):
 
 
 class ApprovalBody(BaseModel):
-    decision: str = "deny"  # allow | session | deny
+    decision: str = "deny"  # allow | session | deny | never
+    lines: list[str] = []  # for "never": indexes of the suggestion's added lines
+    proposal_sha256: str = ""
 
 
 WEB_UI = Path(__file__).with_name("web_ui")
@@ -681,9 +683,20 @@ def build_app(
         }
 
     @app.get("/api/audit")
-    def audit(limit: int = 100, before: float | None = None, tool: str | None = None, verdict: str | None = None):
+    def audit(limit: int = 100, before: float | None = None, tool: str | None = None,
+              verdict: str | None = None, kind: str | None = None):
         from ..audit import read
-        return {"records": read(settings, limit, before, tool, verdict)}
+        try:
+            return {"records": read(settings, limit, before, tool, verdict, kind=kind)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/audit/export")
+    def audit_export():
+        from ..audit_export import build_export
+        filename, body = build_export(settings)
+        return Response(content=body, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @app.get("/api/usage")
     def usage_summary(days: int = Query(30, ge=1, le=366)):
@@ -706,14 +719,30 @@ def build_app(
             ]
         }
 
+    def _scheduled_record(approval_id: str):
+        """One scheduled approval, or 503 when that list could not be read.
+
+        The sentence is the fixed one. Nothing from the file is returned.
+        """
+        from .. import job_approvals
+        try:
+            return job_approvals.get(settings, approval_id)
+        except ValueError as exc:
+            if str(exc) != job_approvals.UNREADABLE:
+                raise
+            raise HTTPException(503, job_approvals.UNREADABLE) from None
+
     @app.get("/api/approvals")
     def approvals() -> dict:
         from .. import job_approvals
         from ..memory_maintenance import MEMORY_PROPOSAL_KIND
-        pending = job_approvals.list_pending(settings)
+        pending, ok = job_approvals.read_pending(settings)
         live = broker.list_pending()
-        return redact_payload({"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
-                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live})
+        payload = {"live": live, "jobs": [r for r in pending if r.get("kind") != MEMORY_PROPOSAL_KIND],
+                "memory": [r for r in pending if r.get("kind") == MEMORY_PROPOSAL_KIND], "approvals": live}
+        if not ok:
+            payload["note"] = job_approvals.UNREADABLE
+        return redact_payload(payload)
 
     @app.post("/api/approvals/{approval_id}")
     def resolve_approval(
@@ -721,8 +750,10 @@ def build_app(
         body: ApprovalBody,
         request: Request,
     ) -> dict:
-        if body.decision not in {"allow", "session", "deny"}:
+        if body.decision not in {"allow", "session", "deny", "never", "allow_read"}:
             raise HTTPException(400, "invalid decision")
+        if request.scope.get("atlas_caller") == "phone" and body.decision in {"allow_read", "never"}:
+            raise HTTPException(403, "Do this on your computer")
         if request.scope.get("atlas_caller") == "phone" and body.decision != "deny":
             # Rule 9 (security guard): a phone may deny any card, but
             # allowing one that would save a skill or tool, change what
@@ -733,7 +764,15 @@ def build_app(
             if pending is None or not ((pending or {}).get("tool") or (pending or {}).get("kind")):
                 from .. import job_approvals
 
-                record = job_approvals.get(settings, approval_id)
+                if pending is None:
+                    record = _scheduled_record(approval_id)
+                else:
+                    try:
+                        record = job_approvals.get(settings, approval_id)
+                    except ValueError as exc:
+                        if str(exc) != job_approvals.UNREADABLE:
+                            raise
+                        record = None
             tool = (pending or {}).get("tool") or (record or {}).get("tool")
             kind = (pending or {}).get("kind") or (record or {}).get("kind")
             if (body.decision == "session"
@@ -743,26 +782,73 @@ def build_app(
                 detail = ("Review on your computer" if tool == "tool_propose"
                           or kind == "tool_propose" else "Do this on your computer")
                 raise HTTPException(403, detail)
+        decision = body.decision
+        if decision == "never":
+            from ..memory_maintenance import remember_and_deny
+            from ..memory_never import NeverError
+            try:
+                outcome = remember_and_deny(
+                    settings, approval_id, body.lines, body.proposal_sha256)
+            except NeverError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except ValueError as exc:
+                from ..job_approvals import UNREADABLE
+                if str(exc) != UNREADABLE:
+                    raise
+                raise HTTPException(503, UNREADABLE) from None
+            if outcome in {"missing", "wrong"}:
+                raise HTTPException(400, "That decision does not apply here.")
+            if outcome != "ok":
+                raise HTTPException(409, "approval stale")
+            return {"ok": True}
+        if decision == "allow_read":
+            pending = next((p for p in broker.list_pending() if p.get("id") == approval_id), None)
+            asked = ((pending or {}).get("args") or {}).get("level")
+            if (pending or {}).get("tool") != "browser_allow_site" or (pending or {}).get("kind") != "browser_site":
+                raise HTTPException(400, "That decision does not apply here.")
+            if asked != "act":
+                raise HTTPException(400, "This already asks only to read.")
         try:
-            resolved = broker.resolve(approval_id, body.decision)
+            resolved = broker.resolve(approval_id, decision)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if not resolved:
             from .. import job_approvals, memory_maintenance
-            record = job_approvals.get(settings, approval_id)
+            record = _scheduled_record(approval_id)
             if record is None:
                 raise HTTPException(404, "no such pending approval")
-            if body.decision == "session":
+            if decision == "session":
                 raise HTTPException(400, "job approvals cannot be session granted")
             from ..lifecycle.suspension import is_suspended
-            if body.decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
+            if decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
                 raise HTTPException(423, memory_maintenance.SUSPENDED_REFUSAL)
-            if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
-                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, body.decision)
-                if refusal or not resolved:
-                    raise HTTPException(409, refusal or "approval stale")
-            elif not job_approvals.resolve(settings, approval_id, body.decision):
-                raise HTTPException(409, "approval stale")
+            try:
+                if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
+                    resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
+                else:
+                    resolved, refusal = job_approvals.resolve(settings, approval_id, decision), None
+            except ValueError as exc:
+                if str(exc) != job_approvals.UNREADABLE:
+                    raise
+                raise HTTPException(503, job_approvals.UNREADABLE) from None
+            if refusal or not resolved:
+                raise HTTPException(409, refusal or "approval stale")
+        return {"ok": True}
+
+    @app.get("/api/memory/never")
+    def memory_never_list() -> dict:
+        from ..memory_never import entries
+        return redact_payload({"entries": entries(settings)})
+
+    @app.delete("/api/memory/never/{entry_id}")
+    def memory_never_remove(entry_id: str) -> dict:
+        from ..memory_never import NeverError, remove
+        try:
+            found = remove(settings, entry_id)
+        except NeverError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not found:
+            raise HTTPException(404, "That line is not on the list.")
         return {"ok": True}
 
     @app.post("/api/run")

@@ -12,7 +12,7 @@ from pathlib import Path
 from .taint import url_parts
 from .logs import DEFAULT_MAX_BYTES, append_log
 
-DECISIONS = {"allow", "session", "deny"}
+DECISIONS = {"allow", "session", "deny", "allow_read"}
 
 #: Tools that always need a human decision. Teaching or forgetting a skill can
 #: never be auto-approved (not even in full-auto mode or via auto_approve) and
@@ -136,12 +136,19 @@ def _grant_key(confirmation: Confirmation) -> str:
     return f"{confirmation.session_id}:{confirmation.tool}:{_args_hash(confirmation.args)}"
 
 
-def _redact_args(args: dict) -> dict:
-    """Arg shapes only (type + length), never values — safe for logs."""
+def redact_args(args: dict) -> dict:
+    """The shape of each argument: its type and how long it is, never the value.
+
+    The activity log uses this, and a job approval uses it once the card is no
+    longer waiting. Must never copy an argument's own characters.
+    """
     return {
         str(key): f"<{type(value).__name__}:{len(str(value))}>"
         for key, value in args.items()
     }
+
+
+_redact_args = redact_args
 
 
 @dataclass
@@ -197,7 +204,7 @@ class ApprovalBroker:
         result = self._decide(surface, confirmation, notify, requester, stop, timeout, on_wait)
         confirmation.approval_decision = result
         self._log(surface, confirmation, result)
-        return result in {"allow", "session"}
+        return result in {"allow", "session", "allow_read"}
 
     def _decide(
         self, surface: str, confirmation: Confirmation, notify, requester: str | None,
@@ -281,6 +288,16 @@ class ApprovalBroker:
     def resolve(
         self, approval_id: str, decision: str, requester: str | None = None
     ) -> bool:
+        """Record a decision on a pending approval.
+
+        ``allow_read`` is stored only for a website card that asks to read and
+        act, and that check uses the same lock as the decision. Refuses it on
+        any other card and leaves that card pending. A decision that is not
+        one of the known ones is stored as deny.
+
+        Must never raise a website's level, and must never decide an approval
+        that already has an answer or has expired.
+        """
         if decision not in DECISIONS:
             decision = "deny"
         with self._lock:
@@ -292,6 +309,16 @@ class ApprovalBroker:
                 return False
             if decision == "session" and not _grantable(approval.confirmation):
                 raise ValueError("This action asks every time. Choose Allow this time or Don't allow.")
+            if decision == "allow_read":
+                # Same lock as the decision: the card checked is the card decided.
+                # Must never store this decision for any other tool, and must
+                # never raise a level.
+                conf = approval.confirmation
+                args = conf.args if isinstance(conf.args, dict) else {}
+                if conf.tool != "browser_allow_site" or conf.kind != "browser_site":
+                    raise ValueError("That decision does not apply here.")
+                if args.get("level") != "act":
+                    raise ValueError("This already asks only to read.")
             approval.decision = decision
             approval.event.set()
             return True

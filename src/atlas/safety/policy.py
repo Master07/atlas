@@ -192,7 +192,18 @@ def _protected_paths(settings: Settings) -> list[Path]:
         state / "suspension.json",
         state / "tasks.db",  # background tasks (P5a): only the user's Start and the task runner change them
         state / "lifecycle-blocked.json",  # the blocked-actions count (L1 trigger B)
+        # Lines the person said never to suggest again. Only they can change it.
+        state / "memory-never.json",
     ]
+
+
+def protected_paths(settings: Settings) -> list[Path]:
+    """Workspace control files that tools may read but never write.
+
+    The public name for :func:`_protected_paths`, for screens and descriptions
+    that list the files without reaching into a private name.
+    """
+    return _protected_paths(settings)
 
 
 def _folder_mode(path: Path, folders: dict) -> str | None:

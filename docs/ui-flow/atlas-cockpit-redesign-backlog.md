@@ -28,13 +28,13 @@ Each item says what it is, why it isn't there, and what adding it would take.
 | **"Give guidance" while Atlas is working** | You can't steer a running turn; a second message waits until Atlas finishes. | Letting a running conversation accept a message between steps, without that message skipping any checks. |
 | **Teaching by watching you work** (the "Atlas is observing" screen) | Teaching happens in a conversation; Atlas can't watch your screen to learn a task. | Screen or app observation, with consent each time. It would also need the personal-data remover (employee-kit part) before anything goes to the model. |
 | **"Names, totals and account numbers are not kept"** | Nothing removes personal data today; only keys Atlas knows about are hidden. | The personal-data remover from the employee kit, run before the model. |
-| **"Never remember this"** on memory suggestions | A memory suggestion can only be saved or turned down. | A list of things Atlas must not suggest again. |
-| **Export of the activity log** | No export exists. | A download of the content-free audit log (kinds of details only, never the details). |
+| **"Never remember this"** on memory suggestions | **Built.** Tick a line and choose Never suggest this. The line is left out of later suggestions. Matching is a whole line, exactly. | A list of things Atlas must not suggest again. |
+| **Export of the activity log** | **Built.** Activity has Export on the computer. The file has no contents of the actions. A phone cannot download it. | A download of the content-free audit log (kinds of details only, never the details). |
 | **Search and notifications buttons** | Neither exists. | A search across conversations, and a place for notifications (task finished, budget warning, suspended). |
 | **"+" (attach a file) in the message box** | Not built. | See "Ideas for later" below. |
 | **"Run with inputs"** for a skill | Skills are started from a conversation, not run on their own from this screen. | A "run this skill now" action that opens a conversation with the inputs filled in. |
 | **"+ Schedule task"** | See "Editing scheduled jobs" above. | As above. |
-| **Choosing "Read" or "Read and act"** when Atlas asks for a new website | You can only allow or refuse the exact level Atlas asked for. | Letting the approval answer change the level (for example, allow "Read" when Atlas asked for "Read and act"). |
+| **Choosing "Read" or "Read and act"** when Atlas asks for a new website | **Built.** A card that asks to act has Allow reading only. That saves reading, and an action on the site still asks. | Letting the approval answer change the level (for example, allow "Read" when Atlas asked for "Read and act"). |
 | **Highlighting the exact suspicious words** in text Atlas wants to type | Atlas only knows that something came from outside text, not which words. (For web addresses it marks the values after “?” when they may hold outside text, and the prototype shows that.) | Tracking which words came from where, through every step. |
 | **Mail, Calendar and Contacts tools** | These are blocked on purpose (built-in deny list). | A deliberate decision to allow them, with their own approvals. |
 
@@ -44,8 +44,8 @@ The rebuild would need these. They're small, but they don't exist in the server 
 
 | Shown in the prototype | Missing today |
 |---|---|
-| Home: "Atlas works in `~/Atlas/workspace`" | The settings feed lists the folders Atlas may work in, but not which one is the workspace. |
-| Settings: "Sandbox for programs: Standard…" | The settings feed doesn't say which sandbox mode programs run in (standard, strict or off). |
+| Home: "Atlas works in `~/Atlas/workspace`" | **Built.** The settings feed names the workspace, and Home shows it. |
+| Settings: "Sandbox for programs: Standard…" | **Built.** Settings says whether programs run in a sandbox on this computer. |
 
 Already available, so no change is needed:
 - the dry-run "name = value" box (the page turns it into the inputs Atlas expects);
@@ -58,10 +58,10 @@ Already available, so no change is needed:
 |---|---|
 | **A "+" button to attach files** in the message box (in the first prototype) | Uploading a file into the workspace from the cockpit, with the usual approval to read it. |
 | **Highlight only the part of a web address that came from outside text** | Atlas knows only that the query might hold outside text, not which value, so today every value is marked. Needs tracking per value. |
-| **Name the scheduled job on its approval card, and show "waiting for you" on the job's line** | Job approvals don't record which job asked, and the job list only knows each job's last finished run. |
-| **Filter activity by kind of action** (for example "anything with files") | Activity can be filtered by one exact action and by how it was decided; groups of actions would need a new filter. |
+| **Name the scheduled job on its approval card, and show "waiting for you" on the job's line** | **Built.** The card names the job the scheduler started, and the job's line says Waiting for you while that approval is pending. |
+| **Filter activity by kind of action** (for example "anything with files") | **Built.** Activity can be filtered by kind, and the computer can export a log with no action contents. |
 | **Show how long a background task has really worked** (minutes, not counting pauses) | Tasks record when they started, not their working time; the prototype shows the start time and the limit instead. |
-| **Show the "warn at" level** for the budget in Settings | The suspension check says whether to warn, not at what level. |
+| **Show the "warn at" level** for the budget in Settings | **Built.** Settings shows the share of the monthly cap that raises a warning, and the amount, when a cap is set. |
 
 ## Keep these when rebuilding (real cockpit states the prototype doesn't draw)
 

@@ -38,7 +38,7 @@ export function Approvals({
   sessions = []
 }: {
   queues: Queues;
-  decide: (id: string, d: string) => Promise<unknown>;
+  decide: (id: string, d: string, lines?: string[], digest?: string) => Promise<unknown>;
   subTab?: string;
   sessions?: Session[];
 }) {
@@ -79,8 +79,10 @@ export function Approvals({
   ];
   const totalPending = byTab.conv.length + byTab.task.length + byTab.jobs.length + byTab.memory.length;
   const activeMeta = TABS.find(t => t.id === tab) || TABS[0];
+  const note = typeof queues?.note === 'string' ? queues.note : '';
 
   return <div class="stack">
+    {note && <p class="banner warn" role="status">{note}</p>}
     <div
       role="tablist"
       aria-label="Where the requests come from"
@@ -158,8 +160,8 @@ export function Approvals({
           queueKind={tab}
           sessionTitle={sessionTitle}
           autoFocus={false}
-          decide={async (id, d) => {
-            await decide(id, d);
+          decide={async (id, d, lines, digest) => {
+            await decide(id, d, lines, digest);
             setSettled(old => ({
               ...old,
               [tab]: [...(old[tab] || []), {

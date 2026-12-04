@@ -71,12 +71,19 @@ review round and the lead check:
 | 3 | **P5c Telegram catch-up** | `/tasks`, `/task <goal>`, `/stop <id>`, and a short message when a task ends | Yes: a new way to start work |
 | 4 | **Start at login and notifications** (part of P4c) | `atlas service install|uninstall|status` (launchd first, then systemd and Task Scheduler), and desktop notifications for a finished task, a waiting request, a budget warning and a suspension | Yes: an always-on process |
 | 5 | **P5b Atlas on your phone** | A private link to this computer, the cockpit installable on a phone, notifications there | Yes: the cockpit leaves loopback |
-| 6 | **Small cockpit items** | The settings feed names the workspace and the sandbox mode; other small items from the cockpit backlog chosen with the owner | Low |
+| 6 | **Small cockpit items** | The settings feed names the workspace and the sandbox mode; a plain-English Settings that fits iPad and phone; the budget's warning level; plain approval questions; "never suggest this" for memory; activity filter and export; the job named on its approval; "allow reading only" for a website | Yes, four items: approval wording, site levels, the export, the job's name |
 | 7 | **Custom providers and a model per task** | OpenAI-compatible services by base URL with a keyring key; a model per skill or job, with a fallback | Yes: keys and endpoints |
 | 8 | **Voice in the cockpit** | The microphone button works, through the existing speech-to-text step | Yes: microphone permission |
 
 Phase 5 builds the owner's own phone link only (the owner, 2026-12-03: now, not after the employee pilot), in a
 package the employee plan's owner control process takes over later; brief: [P5B_PHONE_PROMPT.md](P5B_PHONE_PROMPT.md).
+Phase 6's items were chosen by the owner on 2026-12-04, from the cockpit backlog: the Settings rework ("the
+Settings view on the iPad is very bad; it needs to change and show plain English"), the budget's warning level,
+plain-English approval questions, "never suggest this" on memory suggestions, the activity export, the job named on
+its approval card, the activity filter by kind, and "allow reading only" for a website. Four of them are
+security-relevant, so the phase gets a second reviewer and harness cases; brief:
+[P6_COCKPIT_ITEMS_PROMPT.md](P6_COCKPIT_ITEMS_PROMPT.md).
+
 **Order change (the owner, 2026-12-04):** phase 8 runs now, alongside the planning of phase 6, before phase 7.
 Phase 8 keeps its frontend in its own files and rebases on `main` before its PR. Its team differs from the usual:
 the builder is the command-line coding agent with its fastest low-cost model (safety switched off only in a

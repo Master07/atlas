@@ -39,11 +39,15 @@ export interface Approval {
   code?: string;
   id: string;
   tool?: string;
+  job_name?: string;
   args?: Data;
   risk?: string;
   reason?: string;
   question?: string;
   preview?: string;
+  proposal_sha256?: string;
+  /** Server numbers for "Never suggest this". The card keeps n as sent. */
+  memory_lines?: { n: number; label: string }[];
   grantable?: boolean;
   created_at?: number;
   expires_at?: number;
@@ -76,6 +80,7 @@ export interface Queues {
   live: Approval[];
   jobs: Approval[];
   memory: Approval[];
+  note?: string;
 }
 export interface Manifest {
   hosts: string[];
@@ -185,5 +190,6 @@ export interface LifecycleState {
   reason: string;
   by: string;
   trigger: string;
-  budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean };
+  budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean;
+    warn_at?: number; warn_usd?: number };
 }

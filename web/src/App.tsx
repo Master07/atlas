@@ -335,7 +335,8 @@ function Cockpit({
     read(api.approvals(), q => setQueues({
       live: Array.isArray(q?.live) ? q.live : [],
       jobs: Array.isArray(q?.jobs) ? q.jobs : [],
-      memory: Array.isArray(q?.memory) ? q.memory : []
+      memory: Array.isArray(q?.memory) ? q.memory : [],
+      note: typeof q?.note === 'string' ? q.note : ''
     }));
     read(api.health(), h => setHealth(h ?? {}));
     read(api.policy(), p => setPolicy(p ?? {}), () => setPolicyLoading(false));
@@ -446,8 +447,8 @@ function Cockpit({
       fail(e);
     }
   }
-  async function decide(id: string, decision: string) {
-    await api.decide(id, decision);
+  async function decide(id: string, decision: string, lines?: string[], digest?: string) {
+    await api.decide(id, decision, lines, digest);
     const liveList = queues.live ?? [];
     const a = liveList.find(item => item.id === id) || (live.approvals ?? []).find(item => item.id === id);
     if (a) {
@@ -829,7 +830,7 @@ function Cockpit({
         </div> : <SecondaryScreen
           view={view}
           subTab={part}
-          queues={{live: pending, jobs: jobQueue, memory: memoryQueue}}
+          queues={{live: pending, jobs: jobQueue, memory: memoryQueue, note: queues.note}}
           sessions={safeSessions}
           runningSessions={live.running}
           sessionsLoading={sessionsLoading}

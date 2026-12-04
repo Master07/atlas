@@ -60,8 +60,10 @@ def budget_status(settings) -> dict:
     """For the cockpit: the budget, this month's spend, and whether to warn."""
     budget = float(settings.lifecycle.monthly_budget_usd)
     spend, complete = month_spend(settings)
+    warn_at = float(settings.lifecycle.budget_warn_at)
     return {"budget_usd": budget, "spend_usd": round(spend, 4), "complete": complete,
-            "warn": budget > 0 and spend >= budget * settings.lifecycle.budget_warn_at,
+            "warn_at": warn_at, "warn_usd": round(budget * warn_at, 4) if budget > 0 else 0.0,
+            "warn": budget > 0 and spend >= budget * warn_at,
             "reached": budget > 0 and spend >= _threshold(settings)}
 
 

@@ -748,6 +748,23 @@ textarea {
   gap: 14px;
 }
 
+/* Settings (phase 6): one column of cards, paths break only at a slash. */
+.settings-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+code.path {
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: pre-wrap;
+}
+.verbatim-value {
+  margin: 0;
+  white-space: pre-wrap;
+  font: inherit;
+}
+
 .grid3 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1898,6 +1915,31 @@ pre.code.task-goal {
   }
   .scrim {
     display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rail {
+    position: fixed;
+    z-index: 80;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 270px;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform .2s, visibility .2s;
+    box-shadow: var(--shadow);
+  }
+  .rail.open {
+    transform: none;
+    visibility: visible;
+  }
+  .menu-btn, .top-suspend {
+    display: inline-flex;
   }
 }
 

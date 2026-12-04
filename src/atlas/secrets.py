@@ -106,6 +106,15 @@ def _known_secret_names(settings) -> list[str]:
     return ordered
 
 
+def known_secret_names(settings) -> list[str]:
+    """The secret names Atlas knows about, never their values.
+
+    The public name for :func:`_known_secret_names`, for screens that list
+    where each key comes from.
+    """
+    return _known_secret_names(settings)
+
+
 def register_known_secrets(settings) -> None:
     """Load (and so register) every secret Atlas knows about, whether or not this process
     uses it: `atlas run` never reads the web token, but must still mask it if a reply or

@@ -143,6 +143,47 @@ function toEpochMs(value: unknown): number {
   return typeof value === 'string' ? Date.parse(value) || 0 : 0;
 }
 
+/** Every argument value, exactly as sent. Labels are Atlas's words; values are not. */
+export function VerbatimArgs({ args }: { args?: Data }) {
+  const entries = Object.entries(args || {});
+  if (!entries.length) return null;
+  return <div class="verbatim-args">{entries.map(([key, value]) => <div key={key}>
+    <small>{capital(words(String(key)))}</small>
+    <pre class="plain-text verbatim-value" data-arg={key}>{exactArg(value)}</pre>
+  </div>)}</div>;
+}
+
+function exactArg(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value == null) return '';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** The server's line numbers and labels. Kept as sent: no dropping, no renumbering. */
+function numberedMemoryLines(approval: Approval): { n: number; label: string }[] {
+  const raw = approval.memory_lines;
+  if (!Array.isArray(raw)) return [];
+  const lines: { n: number; label: string }[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as { n?: unknown; label?: unknown };
+    if (typeof row.n !== 'number' || !Number.isInteger(row.n) || row.n < 0) continue;
+    if (typeof row.label !== 'string') continue;
+    lines.push({ n: row.n, label: row.label });
+  }
+  return lines;
+}
+
+function askingBecause(reason: string): string {
+  if (reason === 'requires confirmation') return 'Atlas asks before it does this.';
+  if (reason === 'folder policy requires confirmation') return 'The folder rules say to ask first.';
+  return reason;
+}
+
 export function ApprovalCard({
   approval: a,
   decide,
@@ -153,7 +194,7 @@ export function ApprovalCard({
   autoFocus = true
 }: {
   approval: Approval;
-  decide: (id: string, d: string) => Promise<unknown>;
+  decide: (id: string, d: string, lines?: string[], digest?: string) => Promise<unknown>;
   queue?: boolean;
   queueKind?: 'conv' | 'task' | 'jobs' | 'memory';
   sessionTitle?: string;
@@ -186,6 +227,25 @@ export function ApprovalCard({
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [a.id, resolved, autoFocus]);
+
+  async function neverSuggest() {
+    if (busy || resolved || remaining === 0 || ticked.length === 0) return;
+    setBusy(true);
+    setError('');
+    try {
+      await decide(
+        a.id,
+        'never',
+        ticked.map(String),
+        typeof a.proposal_sha256 === 'string' ? a.proposal_sha256 : ''
+      );
+      setChosen('never');
+    } catch (e) {
+      setError(toolError(e instanceof Error ? e.message : 'Could not record decision. Try again.'));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function choose(d: string) {
     if (busy || resolved || remaining === 0) {
@@ -227,6 +287,8 @@ export function ApprovalCard({
   const siteLevel = a.args?.level === 'act'
     ? 'Read and act: open pages, and click, type and choose (with your OK each time)'
     : 'Read: only look at pages';
+  const memoryLines = isMemory ? numberedMemoryLines(a) : [];
+  const [ticked, setTicked] = useState<number[]>(memoryLines.map(line => line.n));
   const jobFacts = isJob ? buildJobFacts(a) : [];
   const plainFactRows = !browserAction && !browserSite && !toolCard && !isMemory && !isJob
     ? buildPlainFacts(a, urlEntries.length > 0)
@@ -331,15 +393,34 @@ export function ApprovalCard({
       </>
       : isMemory ? <>
         {a.preview && <pre class="diff">{a.preview}</pre>}
+        {!settled && memoryLines.length > 0 && <fieldset class="stack">
+          <legend>Tick the lines Atlas should never suggest</legend>
+          {memoryLines.map(line => <label key={line.n} class="row">
+            <input
+              type="checkbox"
+              checked={ticked.includes(line.n)}
+              onChange={() => setTicked(old => old.includes(line.n)
+                ? old.filter(item => item !== line.n)
+                : [...old, line.n])}
+            />
+            <span class="plain-text">{line.label}</span>
+          </label>)}
+        </fieldset>}
       </>
       : isJob ? <>
+        {typeof a.question === 'string' && a.question !== '' && (
+          <p class="plain-text approval-question">{a.question}</p>
+        )}
+        <VerbatimArgs args={a.args} />
         {jobFacts.length > 0 && <div class="facts">
           {jobFacts.map(([label, val]) => <div key={label}>
             <small>{label}</small>
             <strong class="plain-text">{val}</strong>
           </div>)}
         </div>}
-        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{a.reason}</span></p>}
+        {a.reason && <p class="hint">
+          Why Atlas is asking: <span class="plain-text">{askingBecause(String(a.reason))}</span>
+        </p>}
         {a.preview && <section class="approval-preview stack">
           <h4>Details</h4>
           <pre class="code wrapped">{a.preview}</pre>
@@ -353,8 +434,9 @@ export function ApprovalCard({
           </div>)}
         </div>}
         {urlEntries.length > 0 && <ApprovalUrls approval={a} />}
-        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{a.reason}</span></p>}
-        {a.question && <p class="plain-text">{a.question}</p>}
+        {a.question && <p class="plain-text approval-question">{a.question}</p>}
+        <VerbatimArgs args={a.args} />
+        {a.reason && <p class="hint">Why Atlas is asking: <span class="plain-text">{askingBecause(a.reason)}</span></p>}
         {a.preview && <section class="approval-preview stack">
           <h4>{previewHeading(a, isSkillPropose)}</h4>
           <pre class="code wrapped">{a.preview}</pre>
@@ -372,10 +454,6 @@ export function ApprovalCard({
         <h4>Inputs</h4>
         <Inputs args={a.args} descriptions={a.input_descriptions} />
       </>}
-      {isJob && a.args && Object.keys(a.args).length > 0 && <>
-        <h4>Detail kinds</h4>
-        <Inputs args={a.args} />
-      </>}
     </details>
 
     {error && <div role="alert" class="errorline">
@@ -386,7 +464,7 @@ export function ApprovalCard({
     {proposing && onPhone && <p class="hint review-on-computer">Review on your computer</p>}
 
     {resolved ? <div class="choices">
-      <span class={`pill ${resolved === 'deny' ? 'bad' : 'ok'}`}>
+      <span class={`pill ${resolved === 'deny' || resolved === 'never' ? 'bad' : 'ok'}`}>
         Decision: {decisionLabel(resolved)}
       </span>
     </div> : expired ? <p class="hint">
@@ -405,6 +483,18 @@ export function ApprovalCard({
         disabled={busy}
         onClick={() => void choose('deny')}
       >{proposing || isMemory ? "Don't save" : "Don't allow"}</button>
+      {browserSite && a.args?.level === 'act' && !onPhone && <button
+        type="button"
+        class="btn small"
+        disabled={busy}
+        onClick={() => void choose('allow_read')}
+      >Allow reading only</button>}
+      {isMemory && !onPhone && memoryLines.length > 0 && <button
+        type="button"
+        class="btn small"
+        disabled={busy || ticked.length === 0}
+        onClick={() => void neverSuggest()}
+      >Never suggest this</button>}
       {canGrant && <button
         type="button"
         class="btn small"
@@ -501,10 +591,11 @@ function browserTitle(a: Approval) {
 }
 
 function decisionLabel(value: string) {
-  if (value === 'session') {
-    return 'Allowed for this conversation';
-  }
-  return value === 'allow' ? 'Allowed once' : 'Not allowed';
+  if (value === 'session') return 'Allowed for this conversation';
+  if (value === 'allow') return 'Allowed once';
+  if (value === 'allow_read') return 'Allowed for reading only';
+  if (value === 'never') return 'Not saved · added to never suggest';
+  return 'Not allowed';
 }
 
 function allowButtonLabel(
@@ -558,6 +649,10 @@ function cardEyebrow(a: Approval, isMemory: boolean, isJob: boolean): string {
   return friendlyTool(a.tool);
 }
 
+function scheduledJobName(a: Approval): string {
+  return typeof a.job_name === 'string' ? a.job_name.trim() : '';
+}
+
 function cardOrigin(
   a: Approval,
   isMemory: boolean,
@@ -566,9 +661,11 @@ function cardOrigin(
 ): string {
   if (a.task_title) return `From background task: ${a.task_title}`;
   if (a.task_id) return 'From background task';
-  if (isJob) {
+  const job = scheduledJobName(a);
+  if (isJob || job) {
+    const who = job || 'A scheduled job';
     const created = typeof a.created === 'string' ? formatIsoShort(a.created) : '';
-    return created ? `A scheduled job, ${created}` : 'A scheduled job';
+    return created ? `${who}, ${created}` : who;
   }
   if (isMemory) return 'Memory update suggestion';
   if (sessionTitle) return `Conversation: ${sessionTitle}`;
@@ -614,9 +711,8 @@ function cardTitle(a: Approval, isMemory: boolean, isJob: boolean): string {
   if (a.kind === 'learned_call') return 'Use your ' + words((a.tool || '').replace(/^learned_/, '')) + ' tool';
   if (isMemory) return 'Update what Atlas remembers?';
   if (isJob) {
-    return a.tool
-      ? `Let a scheduled job ${friendlyTool(a.tool).toLowerCase()}?`
-      : 'Allow this scheduled job action?';
+    const who = typeof a.job_name === 'string' && a.job_name ? a.job_name : 'A scheduled job';
+    return a.tool ? `${who} is asking: ${friendlyTool(a.tool)}` : `${who} needs your OK.`;
   }
   return approvalTitle(a);
 }
@@ -662,8 +758,7 @@ function cardLead(a: Approval, isMemory: boolean, isJob: boolean): string {
     return 'Atlas reads its memory at the start of every conversation.';
   }
   if (isJob) {
-    return "Jobs run with nobody watching, so Atlas keeps only the kind of each detail here, not the details. "
-      + "If you're not sure what it's for, don't allow it.";
+    return "Jobs run with nobody watching. Check every value below before you allow it.";
   }
   if (a.tool === 'web_search') return 'The search words are sent to DuckDuckGo.';
   if (a.tool === 'web_fetch') {
@@ -709,22 +804,7 @@ function buildJobFacts(a: Approval): [string, string][] {
   if (a.tool) {
     rows.push(['Action', friendlyTool(a.tool)]);
   }
-  const argEntries = Object.entries(a.args || {});
-  if (argEntries.length > 0) {
-    const summary = argEntries.map(([k, v]) => `${words(k)}: ${describeJobShape(v)}`).join(' · ');
-    rows.push(['Details', summary]);
-  }
   return rows;
-}
-
-function describeJobShape(v: unknown): string {
-  if (typeof v !== 'string') return englishValue(v);
-  const match = /^<([a-zA-Z_]+):(\d+)>$/.exec(v);
-  if (!match) return v;
-  const [, kind, len] = match;
-  const plainKind = kind === 'str' ? 'text' : kind === 'int' || kind === 'float' ? 'number'
-    : kind === 'bool' ? 'yes/no' : kind === 'list' ? 'list' : kind;
-  return `${plainKind} (${len} chars)`;
 }
 
 function buildPlainFacts(a: Approval, hasUrls: boolean): [string, string][] {

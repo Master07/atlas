@@ -62,6 +62,110 @@ def mask_everything(text: str) -> str:
     return _mask_spans(text, _secret_spans(text) + displayed_secret_spans(text))
 
 
+def mask_location_text(text: str) -> str:
+    """Mask secrets inside a value kept because it is a tool's location argument.
+
+    The stored-value masker calls this only for an argument named in its
+    location table (a path, a folder, or an address the card already shows).
+    Every other string uses :func:`mask_everything`. A labelled password, a
+    registered secret, a prefixed key and an unlabelled key shape are still
+    masked.
+
+    A web address (it has a scheme, or it starts with ``//``) keeps its
+    scheme, host and path. A password in the user-info is masked, including
+    a schemeless ``user:pass@host`` and one that starts with ``//``.
+    Everything from the first ``?`` or ``#`` is masked with
+    :func:`mask_everything`, and a query parameter whose name is a
+    credential has its whole value masked.
+
+    A slash-split secret inside a file path, or inside the path of a web
+    address, is a known limit. A folder name and a secret cut by slashes
+    look the same, so this function does not guess. It must never leave a
+    password, a registered secret, a key shape that stands on its own, or
+    a query or fragment secret in the clear.
+    """
+    if not text:
+        return text
+    head, tail = _split_address(text)
+    spans = _secret_spans(head, location=True) + displayed_secret_spans(head)
+    userinfo = _BARE_USERINFO.match(head)
+    if userinfo:
+        spans.append((userinfo.start(2), userinfo.end(3)))
+    masked = _mask_spans(head, spans)
+    if tail:
+        masked += _mask_address_tail(tail)
+    return masked
+
+
+# A password before the host, with no scheme, or with only "//". A scheme
+# such as https:// is already covered by _USERINFO.
+_BARE_USERINFO = re.compile(r"^(//)?([^/\\\s@:]{1,256}):([^/\\\s@]{1,256})@")
+
+
+def _is_web_address(text: str) -> bool:
+    """True when the value is a web address: a scheme, or a leading //."""
+    if text.startswith("//"):
+        return True
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text))
+
+
+def _split_address(text: str) -> tuple[str, str]:
+    """Split a web address into the part before the query and the rest.
+
+    A file path is returned whole. The rest starts at the first ? or #.
+    """
+    if not _is_web_address(text) and not _BARE_USERINFO.match(text):
+        return text, ""
+    # A ? or # inside a password (user:p?ss@host) is not the start of the
+    # query. Scan from the end of the user part, when there is one.
+    scheme = re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//", text)
+    start = scheme.end() if scheme else 0
+    userinfo = re.match(r"[^/\\\s@]*@", text[start:])
+    if userinfo:
+        start += userinfo.end()
+    for index in range(start, len(text)):
+        if text[index] in "?#":
+            return text[:index], text[index:]
+    return text, ""
+
+
+def _mask_address_tail(tail: str) -> str:
+    """Mask a query or a fragment, and a credential parameter's whole value."""
+    if tail.startswith("?"):
+        query, sep, frag = tail[1:].partition("#")
+        masked = "?" + _redact_query_values(query)
+        if sep:
+            masked += "#" + _redact_fragment(frag)
+    elif tail.startswith("#"):
+        masked = "#" + _redact_fragment(tail[1:])
+    else:
+        masked = tail
+    return mask_everything(masked)
+
+
+def _redact_fragment(frag: str) -> str:
+    """A fragment may hold parameters itself, or a route and then ?parameters."""
+    before, sep, query = frag.partition("?")
+    return _redact_query_values(before) + ("?" + _redact_query_values(query) if sep else "")
+
+
+def _redact_query_values(query: str) -> str:
+    """Replace the value of each credential parameter. The name stays."""
+    parts = []
+    for piece in query.split("&"):
+        name, sep, _value = piece.partition("=")
+        if sep and _query_name_is_credential(name):
+            parts.append(name + "=[redacted]")
+        else:
+            parts.append(piece)
+    return "&".join(parts)
+
+
+def _query_name_is_credential(name: str) -> bool:
+    bare = urllib.parse.unquote_plus(name).strip().strip("\"'")
+    return sensitive_field(bare) or sensitive_field(name)
+
+
 def report_unexpected(exc: BaseException, where: str) -> str:
     """Log an unexpected error once, with an id, and return the plain message that names it.
 
@@ -169,11 +273,74 @@ def _known_secret_snapshot() -> list[str]:
 # K1.2: the *value* of a sensitive field — in a query string, a form body,
 # JSON, or a header — with any of '=', ':' or '": ' as the separator.
 # ---------------------------------------------------------------------------
-_SENSITIVE_NAME = (
-    r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
+# Longer words come first. A repeating prefix of word_ pieces is not used:
+# on a long dash-separated line that prefix takes time that grows with the
+# square of the line. A compound label is the word itself, with a dash or
+# an underscore immediately before it (refresh_token, client_secret). Bare
+# "key" is not accepted there, so keyboard, my_key and primary_key stay
+# ordinary. token_count and password_hint stay too.
+_CREDENTIAL_WORD = (
+    r"x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|"
+    r"private[_-]?key|secret[_-]access[_-]key|secret[_-]?key|signing[_-]?key|access[_-]?key|"
+    r"encryption[_-]?key|passphrase|password|passwd|secret|"
+    r"(?:access|refresh|auth|api|session|bearer|id|oauth|csrf)[_-]tokens|token|cookie"
 )
+# Plurals (tokens, cookies) are left out of the inline rule on purpose:
+# max_tokens=4096 and "Cookies: prefers oatmeal" are ordinary text.
+_SENSITIVE_NAME = rf"(?:{_CREDENTIAL_WORD}|key)"
+# A stored field is a credential when the name is one of these words, or a
+# longer name that ends in that word after a dash or an underscore
+# (db_password, refresh_token, client_secret, secret_key, aws_secret_access_key).
+# camelCase is split first, so refreshToken matches the same way as
+# refresh_token. Bare "key" matches only that exact name, so keyboard,
+# my_key and primary_key stay ordinary. token_count and password_hint stay
+# too: a count is not a token, and a hint is not a password.
+_CREDENTIAL_TAIL = (
+    r"x[_-]?api[_-]?key|api[_-]?key|apikey|access[_-]?token|authorization|"
+    r"private[_-]?key|secret[_-]?(?:access[_-]?)?key|signing[_-]?key|access[_-]?key|"
+    r"encryption[_-]?key|passphrase|passwords|password|passwd|secrets|secret|token|cookies|cookie"
+)
+# "tokens" alone, or after a word that names a credential (access_tokens,
+# refresh_tokens). max_tokens, input_tokens and the other counts stay ordinary.
+_FIELD_NAME = re.compile(
+    rf"(?i)(?:^|.*[_-])(?:{_CREDENTIAL_TAIL})$|^key$|^tokens$"
+    r"|(?:^|.*[_-])(?:access|refresh|auth|api|session|bearer|id|oauth|csrf)[_-]tokens$"
+)
+_ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
+
+
+def sensitive_field(name: str) -> bool:
+    """Whether a stored field's name is a credential.
+
+    The same words :func:`sanitize` treats as sensitive (password, token,
+    api_key, authorization, secret, and the rest of that list), plus passwd,
+    cookie, private_key, secret_key, secret_access_key, signing_key,
+    access_key, encryption_key and passphrase, and the plurals passwords,
+    secrets and cookies; tokens only alone or as access_tokens, refresh_tokens
+    and the like, so max_tokens and input_tokens stay ordinary counts. A longer name matches when it ends in one of those words
+    after a dash or an underscore, such as db_password, refresh_token,
+    client_secret, x_api_key or aws_secret_access_key. A camelCase name is
+    split first, so refreshToken, clientSecret, dbPassword, authToken and
+    sessionCookie match too, and so does an acronym such as DBPassword. Case does not matter, and neither does a dash
+    versus an underscore. Bare key matches only the exact name.
+    token_count, password_hint, keyboard, my_key and primary_key are
+    ordinary. Must never treat an ordinary name, such as path, note or
+    city, as a credential.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    split = _CAMEL_BOUNDARY.sub(r"\1_\2", _ACRONYM_BOUNDARY.sub(r"\1_\2", name))
+    return bool(_FIELD_NAME.fullmatch(split))
+
+
+# The underscore in refresh_token is a word character, so a word boundary
+# does not fall before token. A dash or underscore may introduce the word.
+# Bare key is only the whole label.
 _SENSITIVE_KV = re.compile(
-    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
+    rf"(?i)((?:(?<=[_-])(?:{_CREDENTIAL_WORD})|(?<![A-Za-z0-9_]){_SENSITIVE_NAME})"
+    rf"\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})"
+    rf"(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )
 
 # A plain Authorization header owns its entire line, including legacy chunks.
@@ -313,7 +480,7 @@ def _labelled_id(text: str, m: re.Match) -> bool:
     return bool(_UUID.fullmatch(m[0]) and _ID_LABEL.search(text[max(0, m.start() - 24):m.start()]))
 
 
-def _secret_spans(text: str) -> list[tuple[int, int]]:
+def _secret_spans(text: str, *, location: bool = False) -> list[tuple[int, int]]:
     spans = registered_spans_across_layout(text)
     for secret in _known_secret_snapshot():
         pos = 0
@@ -323,8 +490,21 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
     for pattern in (_PREFIXED_KEY, _JWT):
         spans.extend(m.span() for m in pattern.finditer(text))
     spans.extend(m.span() for m in _UUID.finditer(text) if not _labelled_id(text, m))
-    spans.extend(m.span() for m in _CANDIDATE_RUN.finditer(text)
-                 if _looks_key_like(m[0]) and not _labelled_id(text, m))
+    # A location was chosen by the argument's name. The unlabelled key-shape
+    # rule also matches a long location, because a slash counts as part of the
+    # run. That whole run is kept. A key shape that stands on its own between
+    # the slashes is still masked, as are registered secrets and labelled passwords.
+    for match in _CANDIDATE_RUN.finditer(text):
+        token = match[0]
+        if not _looks_key_like(token) or _labelled_id(text, match):
+            continue
+        if location and ("/" in token or "\\" in token):
+            base = match.start()
+            for piece in re.finditer(r"[^/\\]+", token):
+                if len(piece[0]) >= 24 and _looks_key_like(piece[0]):
+                    spans.append((base + piece.start(), base + piece.end()))
+            continue
+        spans.append(match.span())
     for pattern in (_SENSITIVE_KV, _HTML_VALUE):
         for m in pattern.finditer(text):
             # Last participating capture is the value (the KV first group is its label).

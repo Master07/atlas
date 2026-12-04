@@ -22,7 +22,7 @@ Only two leftovers stand in the way, and both already have a place in the employ
 |---|---|---|
 | **Hosted CI on Windows and GitHub's macOS** | The Windows fixes and the macOS tool-sandbox fix (#42) have only been checked locally. CI now runs only when started by hand. | One hand-started run: `gh workflow run tests -r main -f systems=all` (about 125 billed minutes) |
 | **The security harness on recent work** | Ran 2 December against `main` at a4af9e1 (the redesigned cockpit included): all ten Atlas suites passed, 1,489 checks, none failed (cockpit 52, shell policy 1,110, secret leak 136, tool runner 15, live output 15, browser 39, shell sandbox 30, tasks 24, suspend 26, container attacks 42). | Done |
-| **The outside review of the old prototype** (`codex_review.md`, not committed) | Triaged 2 December against the merged cockpit: sign-in and sign-out, deleting conversations, the real routine approval (never allowed for a whole conversation), routine versions, the dry-run caveat, the outside-text web-address warning, key status without values, runtime values from the server and no inline styles are all in. Still open: the settings feed doesn't name the workspace (phase 6), and model failures appear only in their conversation, not in Activity (left as is). | Done; the file can be deleted |
+| **The outside review of the old prototype** (`codex_review.md`, not committed) | Triaged 2 December against the merged cockpit: sign-in and sign-out, deleting conversations, the real routine approval (never allowed for a whole conversation), routine versions, the dry-run caveat, the outside-text web-address warning, key status without values, runtime values from the server and no inline styles are all in. The settings feed now names the workspace (phase 6). Still open: model failures appear only in their conversation, not in Activity (left as is). | Done; the file can be deleted |
 
 ## Parts of P4, P5 and P6 not built
 
@@ -53,9 +53,11 @@ Everything the redesign showed as planned, took out, or left for later is in
 - voice inside the cockpit (built, switched off by default until speech is accurate enough; leftovers phase 8: the microphone button turns a recording into text in the
   message box, unsent), and speaking in your own voice on this Mac;
 - editing scheduled jobs and settings from the cockpit, each change approved and logged;
-- two small server additions the redesign needs: which folder is the workspace, and which sandbox mode programs
-  run in;
-- smaller ideas: attaching files, search, notifications, exporting the activity log, "never remember this".
+- which folder is the workspace, and which sandbox mode programs run in (built, leftovers phase 6);
+- exporting the activity log, filtering it by kind, and "never suggest this" on a memory line (built, leftovers phase 6);
+- naming the job on its approval, "Waiting for you" on that job's line, and allowing a website for reading only
+  (built, leftovers phase 6);
+- still open: attaching files, search, and notifications.
 
 The personal-data remover these ideas mention is part of the employee kit, so it is built there.
 

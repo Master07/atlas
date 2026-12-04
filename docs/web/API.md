@@ -67,8 +67,9 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/run` | POST | Auth | yes | `{instruction}` → `{reply}`, synchronous compatibility |
 | `/api/reset` | POST | Auth | yes | `{ok}`, clears default session history |
 | `/api/approvals` | GET | Auth | no | `{live,jobs,memory,approvals}` |
-| `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"}` → `{ok}` |
-| `/api/audit` | GET | Auth | no | `{records}` |
+| `/api/approvals/{id}` | POST | Auth | yes | `{decision:"allow"\|"session"\|"deny"\|"never"\|"allow_read", lines?}` → `{ok}`. `never` is only for a memory suggestion. `allow_read` is only for a website card that asks to act, and it grants reading. A phone gets 403 for both and nothing changes. |
+| `/api/audit` | GET | Auth | no | `{records}`; optional `kind` (a listed kind of action, else 400) |
+| `/api/audit/export` | GET | Auth | no | CSV download of the log without arguments. Computer only: a phone session gets 403 |
 | `/api/usage` | GET | Auth | no | `?days=1..366` (default 30) → `{days,total,by_day,models,sources,sessions}` token counts and estimated cost |
 | `/api/skills` | GET | Auth | no | `{skills}` |
 | `/api/skills/{name}` | GET | Auth | no | `{rendered,versions}` |
@@ -77,8 +78,10 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/skills/{name}/disable` | POST | Auth | yes | `{ok}` |
 | `/api/skills/{name}/test` | POST | Auth | yes | `{inputs}` → `{dry_run:true,steps}` |
 | `/api/memory` | GET | Auth | no | `{text,size,proposal_pending}` |
-| `/api/jobs` | GET | Auth | no | `{jobs}` |
-| `/api/policy` | GET | Auth | no | effective policy and config edit path |
+| `/api/memory/never` | GET | Auth | no | `{entries:[{id,text}]}`. Secret-shaped text is masked. A phone may read it. |
+| `/api/memory/never/{id}` | DELETE | Auth | yes | Removes one line. A phone gets 403 and the line stays. |
+| `/api/jobs` | GET | Auth | no | `{jobs}`; each job gains `waiting`, the ids of its pending approvals |
+| `/api/policy` | GET | Auth | no | effective policy, `workspace`, `sandbox` and plain `groups` over the exact lists, plus the config edit path |
 | `/api/fieldtest/summary` | GET | Auth | no | `{dir,summary,no_results}` |
 | `/api/browser/state` | GET | Auth | no | `{open,taken_over,url,closed_by_you}`; never starts the browser |
 | `/api/browser/takeover` | POST | Auth | yes | you have the browser: nothing is blocked, Atlas's browser tools wait |
@@ -191,7 +194,7 @@ wait (24 hours by default).
 
 | Route | What it does |
 |---|---|
-| `GET /api/lifecycle` | `{suspended, since, reason, by, trigger, history, budget:{budget_usd, spend_usd, complete, warn, reached}}` |
+| `GET /api/lifecycle` | `{suspended, since, reason, by, trigger, history, budget:{budget_usd, spend_usd, complete, warn_at, warn_usd, warn, reached}}` |
 | `POST /api/lifecycle/suspend` | `{reason}`: suspend Atlas; everything running stops |
 | `POST /api/lifecycle/resume` | `{reason}`: resume; 400 without a reason |
 
@@ -257,8 +260,15 @@ grants. Live grants are scoped to session plus exact tool arguments.
 `ok`, `error` (nullable category), `duration_ms`, and `args` shapes (`<type:length>`).
 Raw policy reasons can contain arguments, so only fixed reason categories are persisted.
 Arguments, tool outputs and exception text never enter audit records. Both files are protected.
-`/api/audit` accepts `limit` (≤500), epoch `before`, exact `tool` and `verdict`; it returns newest
-first and skips malformed lines across both files.
+`/api/audit` accepts `limit` (≤500), epoch `before`, exact `tool`, `verdict` and `kind`
+(`files`, `programs`, `websites`, `memory`, `skills`, `screen`, `messages`, `voice`,
+`security`, `apps`, `other`). Anything else for `kind` is 400 with a plain message. It
+returns newest first and skips malformed lines across both files. `before` still means
+"older than this time" when `kind` is set. `GET /api/audit/export` downloads a CSV whose
+columns are when, kind of action, tool, decision, how it was decided, where from and how
+long. It never includes argument names or shapes, ids, or a reason that is not a fixed
+category. A tool name that is not one of Atlas's tools is "an unknown tool". A phone
+session is refused by the computer-only read list on the door.
 
 ## Screen data
 

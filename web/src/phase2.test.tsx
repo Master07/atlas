@@ -236,8 +236,9 @@ test('skill_propose, memory diff, scheduled job, and screenshot approval cards k
   expect(r.getByRole('button', { name: 'Save skill' })).toBeTruthy();
   expect(r.container.querySelector('pre.diff')?.textContent).toBe('+ - Weekly updates use three headings.');
   expect(r.getByRole('button', { name: 'Save change' })).toBeTruthy();
-  expect(r.container.textContent).toContain('only the kind of each detail');
-  expect(r.container.textContent).toContain('text (14 chars)');
+  expect(r.container.textContent).toContain('Check every value below');
+  expect(r.container.textContent).toContain('<str:14>');
+  expect(r.container.textContent).toContain('<str:80>');
   expect(r.container.textContent).toContain('Atlas saves a picture of your screen.');
   expect(r.queryByRole('button', { name: 'Allow for this conversation' })).toBeNull();
 });

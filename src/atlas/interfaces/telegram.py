@@ -15,7 +15,8 @@ from ..approvals import (
     is_session_grantable,
 )
 from ..config import Settings, default_config_dir
-from ..job_approvals import list_pending as pending_job_approvals
+from ..job_approvals import UNREADABLE as JOB_APPROVALS_UNREADABLE
+from ..job_approvals import read_pending as read_job_approvals
 from ..memory_maintenance import resolve_proposal_approval
 from ..providers import build_client
 from ..secrets import get_secret
@@ -672,7 +673,10 @@ def build_application(settings: Settings):
     async def on_pending(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
-        items = await asyncio.to_thread(pending_job_approvals, settings)
+        items, ok = await asyncio.to_thread(read_job_approvals, settings)
+        if not ok:
+            await _send(update.message, JOB_APPROVALS_UNREADABLE)
+            return
         if not items:
             await _send(update.message, "No pending job approvals.")
             return
@@ -685,9 +689,15 @@ def build_application(settings: Settings):
                 f"Usage: /{'approve' if decision == 'allow' else 'deny'} <id>"
             )
             return
-        resolved, refusal = await asyncio.to_thread(
-            resolve_proposal_approval, settings, context_args[0], decision
-        )
+        try:
+            resolved, refusal = await asyncio.to_thread(
+                resolve_proposal_approval, settings, context_args[0], decision
+            )
+        except ValueError as exc:
+            if str(exc) != JOB_APPROVALS_UNREADABLE:
+                raise
+            await _send(update.message, JOB_APPROVALS_UNREADABLE)
+            return
         if not resolved and refusal is not None:  # refused before anything was decided (Atlas is suspended)
             await _send(update.message, refusal)
         elif not resolved:

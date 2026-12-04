@@ -366,6 +366,13 @@ Provider keys (`OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API
 - **CLI** — `atlas chat` / `atlas run`. Confirmation prompts require a real terminal.
 - **Web cockpit** — `atlas web` → `http://127.0.0.1:8765`. Approval cards, live log, new session.
   A non-loopback bind requires `ATLAS_WEB_TOKEN`.
+  - **Settings** names the workspace folder, says whether programs run in a sandbox on this computer, and shows
+    the monthly warning level when a spending cap is set. Places and keys are listed in plain groups.
+  - **Activity** can be filtered by the kind of action. On the computer, Export downloads a spreadsheet of when,
+    what kind, which tool, the decision, how it was decided, where from and how long. It does not include what
+    was in the action. A phone cannot download it.
+  - **Scheduled jobs** name the job on its approval card. A job's line says Waiting for you while you haven't
+    answered.
 - **Telegram** — off by default. Needs `telegram.enabled = true`, a bot token, and numeric
   `allow_users`. Do not share a token with another poller (e.g. OpenClaw). In your private chat you can
   also list, suggest and stop background tasks (`/tasks`, `/task`, `/stop`); see **Background tasks from
@@ -385,7 +392,9 @@ Provider keys (`OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API
 `workspace/` holds `IDENTITY.md`, `SOUL.md`, `USER.md`, and `MEMORY.md`. These are injected into the
 prompt. Each CLI session appends a short note to `workspace/memory/YYYY-MM-DD.md`. Run
 `atlas maintain-memory` to distill recent notes into `MEMORY.md` (the model gets no tools; it only
-returns text that Atlas writes).
+returns text that Atlas writes). In the cockpit, a suggestion shows the change. You can save it, turn it
+down, or tick lines and choose Never suggest this so those exact lines are left out next time. The Memory
+page lists those lines and, on the computer, can remove one. A line already in memory is not removed by this.
 
 Because memory files are injected and agent-writable, review them if the workspace is shared or
 synced — a poisoned note can persist instructions across sessions.
