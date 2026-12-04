@@ -261,20 +261,31 @@ def _known_secret_snapshot() -> list[str]:
 # K1.2: the *value* of a sensitive field — in a query string, a form body,
 # JSON, or a header — with any of '=', ':' or '": ' as the separator.
 # ---------------------------------------------------------------------------
+# A credential word, or a name_ that ends in one (refresh_token, client_secret).
+# Bare "key" is listed on its own so keyboard, my_key and primary_key stay
+# ordinary. token_count and password_hint stay too.
+_SENSITIVE_WORD = (
+    r"x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|"
+    r"private[_-]?key|secret[_-]?(?:access[_-]?)?key|signing[_-]?key|access[_-]?key|"
+    r"passphrase|passwords|password|passwd|secrets|secret|tokens|token|cookies|cookie"
+)
 _SENSITIVE_NAME = (
-    r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
+    rf"(?:(?:[A-Za-z0-9]+[_-])+(?:{_SENSITIVE_WORD})|(?:{_SENSITIVE_WORD})|key)"
 )
 # A stored field is a credential when the name is one of these words, or a
 # longer name that ends in that word after a dash or an underscore
-# (db_password, refresh_token, client_secret, x_api_key). The text masker
-# already treats the dash forms as sensitive labels. Bare "key" matches only
-# that exact name, so keyboard and my_key stay ordinary. token_count and
-# password_hint stay too: a count is not a token, and a hint is not a password.
+# (db_password, refresh_token, client_secret, secret_key, aws_secret_access_key).
+# camelCase is split first, so refreshToken matches the same way as
+# refresh_token. Bare "key" matches only that exact name, so keyboard,
+# my_key and primary_key stay ordinary. token_count and password_hint stay
+# too: a count is not a token, and a hint is not a password.
 _CREDENTIAL_TAIL = (
     r"x[_-]?api[_-]?key|api[_-]?key|apikey|access[_-]?token|authorization|"
-    r"password|passwd|secret|token|cookie|private[_-]?key"
+    r"private[_-]?key|secret[_-]?(?:access[_-]?)?key|signing[_-]?key|access[_-]?key|"
+    r"passphrase|passwords|password|passwd|secrets|secret|tokens|token|cookies|cookie"
 )
 _FIELD_NAME = re.compile(rf"(?i)(?:^|.*[_-])(?:{_CREDENTIAL_TAIL})$|^key$")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
 
 
 def sensitive_field(name: str) -> bool:
@@ -282,15 +293,23 @@ def sensitive_field(name: str) -> bool:
 
     The same words :func:`sanitize` treats as sensitive (password, token,
     api_key, authorization, secret, and the rest of that list), plus passwd,
-    cookie and private_key. A longer name matches when it ends in one of
-    those words after a dash or an underscore, such as db_password,
-    refresh_token, client_secret or x_api_key. Case does not matter, and
-    neither does a dash versus an underscore. Bare key matches only the
-    exact name. token_count and password_hint are ordinary: a count is not
-    a token, and a hint is not a password. Must never treat an ordinary
-    name, such as path, note or city, as a credential.
+    cookie, private_key, secret_key, secret_access_key, signing_key,
+    access_key and passphrase, and the plurals passwords, secrets, tokens
+    and cookies. A longer name matches when it ends in one of those words
+    after a dash or an underscore, such as db_password, refresh_token,
+    client_secret, x_api_key or aws_secret_access_key. A camelCase name is
+    split first, so refreshToken, clientSecret, dbPassword, authToken and
+    sessionCookie match too. Case does not matter, and neither does a dash
+    versus an underscore. Bare key matches only the exact name.
+    token_count, password_hint, keyboard, my_key and primary_key are
+    ordinary. Must never treat an ordinary name, such as path, note or
+    city, as a credential.
     """
-    return isinstance(name, str) and bool(_FIELD_NAME.fullmatch(name))
+    if not isinstance(name, str) or not name:
+        return False
+    return bool(_FIELD_NAME.fullmatch(_CAMEL_BOUNDARY.sub(r"\1_\2", name)))
+
+
 _SENSITIVE_KV = re.compile(
     rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )

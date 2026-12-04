@@ -122,6 +122,8 @@ _LOCATION_ARGS: dict[str, frozenset[str]] = {
     "shell_run": frozenset({"cwd"}),
     "browser_open": frozenset({"url"}),
     "web_fetch": frozenset({"url"}),
+    # The word list is a file. The address this tool scans is not listed.
+    "security_ffuf": frozenset({"wordlist"}),
     "browser_screenshot": frozenset({"path"}),
     "screen_capture": frozenset({"path"}),
     "peekaboo_screenshot": frozenset({"path"}),
