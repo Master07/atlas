@@ -155,23 +155,69 @@ def _load(path: Path) -> tuple[list[dict], bool]:
     return records, changed or not _owner_only(path)
 
 
-def _write(path: Path, records: list[dict]) -> None:
-    """Write the queue so only its owner can read it.
+def _require_private(fd: int) -> None:
+    """Raise unless this new file is owner-only. Nothing has been written yet.
 
-    The temp file is created owner-only and then renamed over the real file,
-    so neither copy is left readable by anyone else on this computer. Windows
-    has no POSIX mode; the file follows that system's own rules.
+    Windows has no POSIX mode. Must never return when the file is still
+    readable by anyone else.
     """
-    tmp = path.with_suffix(".tmp")
+    if os.name == "nt":
+        return
+    if stat.S_IMODE(os.fstat(fd).st_mode) == 0o600:
+        return
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError as exc:
+        raise PermissionError("The approval file could not be kept private.") from exc
+    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+        raise PermissionError("The approval file could not be kept private.")
+
+
+def _write(path: Path, records: list[dict]) -> None:
+    """Replace the queue through a new private file in the same folder.
+
+    The file is created exclusively, checked to be owner-only, and only then
+    written. If the mode cannot be set, this raises and the queue is left as
+    it was. A temp file left by an earlier crash is removed and never reused.
+    Windows has no POSIX mode; the file follows that system's own rules.
+    Must never write the payload into a file anyone else can read.
+    """
     payload = json.dumps(records, indent=2).encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    path.parent.mkdir(parents=True, exist_ok=True)
+    leftover = path.with_suffix(".tmp")
+    try:
+        leftover.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise PermissionError("The approval file could not be kept private.") from exc
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if os.name == "nt":
         fd = os.open(tmp, flags)
     else:
         fd = os.open(tmp, flags, 0o600)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
+        _require_private(fd)
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written == 0:
+                raise OSError("The approval file could not be written.")
+            view = view[written:]
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp, path)
     except BaseException:
         try:
             tmp.unlink()
@@ -180,15 +226,10 @@ def _write(path: Path, records: list[dict]) -> None:
         raise
     if os.name != "nt":
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-    os.replace(tmp, path)
-    if os.name != "nt":
-        try:
             os.chmod(path, 0o600)
-        except OSError:
-            pass
+        except OSError as exc:
+            if stat.S_IMODE(path.stat().st_mode) != 0o600:
+                raise PermissionError("The approval file could not be kept private.") from exc
 
 
 def _mask_stored(value):

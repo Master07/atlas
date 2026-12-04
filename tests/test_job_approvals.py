@@ -505,3 +505,69 @@ def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) ->
     if os.name == "nt":
         pytest.skip("Windows does not use POSIX permission bits")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_leftover_temp_file_never_receives_the_payload(tmp_path: Path, monkeypatch) -> None:
+    """A readable temp file left by a crash is not reused for the new payload."""
+    if os.name == "nt":
+        pytest.skip("Windows does not use POSIX permission bits")
+    settings = make_settings(tmp_path)
+    state = settings.state_dir
+    state.mkdir(parents=True)
+    leftover = state / "job_approvals.tmp"
+    leftover.write_bytes(b"OLD")
+    os.chmod(leftover, 0o644)
+    opened: list[tuple[str, int, int]] = []
+    real_open = os.open
+
+    def spy_open(file, flags, *args, **kwargs):
+        fd = real_open(file, flags, *args, **kwargs)
+        opened.append((os.path.basename(os.fspath(file)), flags, stat.S_IMODE(os.fstat(fd).st_mode)))
+        return fd
+
+    monkeypatch.setattr(os, "open", spy_open)
+    request(settings, "fs_write", {"content": "password=cranberry!"}, "confirm", 30)
+    names = [name for name, _flags, _mode in opened]
+    assert "job_approvals.tmp" not in names
+    assert any(
+        name.startswith(".job_approvals.json.") and flags & os.O_EXCL and mode == 0o600
+        for name, flags, mode in opened
+    )
+    assert not leftover.exists()
+    text = _file(settings).read_text(encoding="utf-8")
+    assert "cranberry" not in text
+    assert "fs_write" in text
+
+
+def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> None:
+    """If the new file cannot be made owner-only, the queue is left unchanged."""
+    if os.name == "nt":
+        pytest.skip("Windows does not use POSIX permission bits")
+    settings = make_settings(tmp_path)
+    path = _file(settings)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"untouched": true}', encoding="utf-8")
+    os.chmod(path, 0o600)
+
+    def boom(*_args, **_kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(os, "chmod", boom)
+    monkeypatch.setattr(os, "fchmod", boom, raising=False)
+    real_fstat = os.fstat
+
+    def loose(fd):
+        current = real_fstat(fd)
+        return os.stat_result((stat.S_IFREG | 0o644,) + tuple(current)[1:])
+
+    monkeypatch.setattr(os, "fstat", loose)
+    with pytest.raises(PermissionError):
+        request(settings, "fs_write", {"content": "password=cranberry!"}, "confirm", 30)
+    text = path.read_text(encoding="utf-8")
+    assert text == '{"untouched": true}'
+    assert "cranberry" not in text
+    for child in path.parent.iterdir():
+        if not child.is_file() or child.name in {path.name, "job_approvals.lock"}:
+            continue
+        assert b"cranberry" not in child.read_bytes()
+        assert b"fs_write" not in child.read_bytes()
