@@ -679,6 +679,36 @@ def test_a_leftover_temp_file_never_receives_the_payload(tmp_path: Path, monkeyp
     assert "fs_write" in text
 
 
+def test_compound_secret_names_are_masked_and_ordinary_names_stay(tmp_path: Path) -> None:
+    """A name that ends in a secret word is masked whole. A count or a hint is not.
+
+    password_hint stays: it names a hint, not the password. token_count stays:
+    it names how many tokens, not a token.
+    """
+    secrets = {
+        "db_password": "cranberry!",
+        "db-password": "cranberry!",
+        "x_api_key": "corp-token-99887766",
+        "refresh_token": "corp-token-99887766",
+        "client_secret": "cranberry!",
+        "x-auth-token": "corp-token-99887766",
+    }
+    ordinary = {
+        "token_count": "forty two",
+        "password_hint": "a fruit",
+    }
+    settings = make_settings(tmp_path)
+    request(settings, "learned_call", {**secrets, **ordinary}, "confirm", 30)
+    text = _file(settings).read_text(encoding="utf-8")
+    record = json.loads(text)[0]["args"]
+    for name in secrets:
+        assert record[name] == "[redacted]", name
+    assert record["token_count"] == "forty two"
+    assert record["password_hint"] == "a fruit"
+    assert "cranberry" not in text
+    assert "corp-token-99887766" not in text
+
+
 def test_an_unreadable_queue_is_left_unchanged(tmp_path: Path, monkeypatch) -> None:
     """A missing file is an empty queue. An existing file that cannot be read is not replaced."""
     settings = make_settings(tmp_path)

@@ -189,20 +189,30 @@ def _known_secret_snapshot() -> list[str]:
 _SENSITIVE_NAME = (
     r"(?:x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|token|secret|password|key)"
 )
-# Field names on a stored approval. The same names as above, matched the same
-# way (case does not matter, and a dash or underscore does not matter), plus
-# passwd, cookie and private_key, which are credentials even though the text
-# rules do not label them.
-_FIELD_NAME = re.compile(rf"(?i)(?:{_SENSITIVE_NAME}|passwd|cookie|private[_-]?key)")
+# A stored field is a credential when the name is one of these words, or a
+# longer name that ends in that word after a dash or an underscore
+# (db_password, refresh_token, client_secret, x_api_key). The text masker
+# already treats the dash forms as sensitive labels. Bare "key" matches only
+# that exact name, so keyboard and my_key stay ordinary. token_count and
+# password_hint stay too: a count is not a token, and a hint is not a password.
+_CREDENTIAL_TAIL = (
+    r"x[_-]?api[_-]?key|api[_-]?key|apikey|access[_-]?token|authorization|"
+    r"password|passwd|secret|token|cookie|private[_-]?key"
+)
+_FIELD_NAME = re.compile(rf"(?i)(?:^|.*[_-])(?:{_CREDENTIAL_TAIL})$|^key$")
 
 
 def sensitive_field(name: str) -> bool:
     """Whether a stored field's name is a credential.
 
-    Matched the same way as the names :func:`sanitize` treats as sensitive
-    (password, token, api_key, authorization, secret, and the rest of that
-    list), plus passwd, cookie and private_key. Case does not matter, and
-    neither does a dash versus an underscore. Must never treat an ordinary
+    The same words :func:`sanitize` treats as sensitive (password, token,
+    api_key, authorization, secret, and the rest of that list), plus passwd,
+    cookie and private_key. A longer name matches when it ends in one of
+    those words after a dash or an underscore, such as db_password,
+    refresh_token, client_secret or x_api_key. Case does not matter, and
+    neither does a dash versus an underscore. Bare key matches only the
+    exact name. token_count and password_hint are ordinary: a count is not
+    a token, and a hint is not a password. Must never treat an ordinary
     name, such as path, note or city, as a credential.
     """
     return isinstance(name, str) and bool(_FIELD_NAME.fullmatch(name))
