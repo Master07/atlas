@@ -384,7 +384,7 @@ function formatArgShapes(args: unknown): string {
 }
 
 function decisionBadge(verdict: unknown, approval: unknown): { cls: string; label: string } {
-  const v = String(verdict ?? '');
+  const v = typeof verdict === 'string' ? verdict : '';
   const a = typeof approval === 'string' ? approval : '';
   if (v === 'allow') return { cls: 'pill ok', label: 'your rules allow it' };
   if (v === 'deny') return { cls: 'pill bad', label: 'blocked' };
@@ -392,10 +392,11 @@ function decisionBadge(verdict: unknown, approval: unknown): { cls: string; labe
     if (a === 'allow') return { cls: 'pill violet', label: 'you allowed once' };
     if (a === 'session') return { cls: 'pill violet', label: 'you allowed for this conversation' };
     if (a === 'deny') return { cls: 'pill bad', label: 'you said no' };
-    return { cls: 'pill warn', label: a ? `asked you (${a})` : 'asked you' };
+    if (a === 'allow_read') return { cls: 'pill violet', label: 'you allowed reading only' };
+    if (a === 'never') return { cls: 'pill bad', label: 'you asked never to suggest this' };
+    return { cls: 'pill warn', label: 'asked you' };
   }
-  const extra = a ? ` · ${a}` : '';
-  return { cls: 'pill', label: (v || '—') + extra };
+  return { cls: 'pill', label: 'recorded' };
 }
 
 function formatSurface(surface: unknown): string {
