@@ -47,7 +47,13 @@ function countWord(title: string, count: number): string {
   return count === 1 ? one : `${one}s`;
 }
 
-function GroupSummary({ groups, showLabels = false, omitTitle = false }: { groups: Group[]; showLabels?: boolean; omitTitle?: boolean }) {
+function GroupSummary({
+  groups, showLabels = false, omitTitle = false
+}: {
+  groups: Group[];
+  showLabels?: boolean;
+  omitTitle?: boolean;
+}) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   if (!groups.length) return <span>None</span>;
   return <div class="stack">{groups.map(g => {
