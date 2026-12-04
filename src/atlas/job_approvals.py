@@ -69,15 +69,23 @@ def _lock(settings: Settings):
         yield
 
 
+# The type names redact_args writes. Anything else that looks like <text:digits>
+# is still the original value and has to be shaped or dropped.
+_SHAPE_KINDS = frozenset({"str", "int", "float", "bool", "list", "dict", "NoneType"})
+
+
 def _already_shapes(args) -> bool:
-    """True when every argument is already a type-and-length shape."""
+    """True when every argument is already a type-and-length shape.
+
+    A string that merely looks like ``<text:digits>`` is not a shape.
+    """
     if not isinstance(args, dict):
         return False
     for value in args.values():
         if not isinstance(value, str) or len(value) < 4 or value[0] != "<" or value[-1] != ">":
             return False
-        kind, _, size = value[1:-1].partition(":")
-        if not kind or not size.isdigit():
+        kind, sep, size = value[1:-1].partition(":")
+        if not sep or kind not in _SHAPE_KINDS or not size.isascii() or not size.isdigit():
             return False
     return True
 
@@ -124,20 +132,26 @@ def _remask_pending(record: dict) -> dict:
     for key, value in record.items():
         if key in _STRUCTURAL:
             updated[key] = value
-        elif key == "args" and isinstance(value, dict):
-            updated[key] = _mask_args(tool, value)
-        else:
-            updated[key] = _mask_stored(value)
+            continue
+        name = mask_everything(key) if isinstance(key, str) else key
+        if isinstance(key, str) and sensitive_field(key):
+            updated[name] = "[redacted]"
+            continue
+        if key == "args" and isinstance(value, dict):
+            updated[name] = _mask_args(tool, value)
+            continue
+        updated[name] = _mask_stored(value)
     return updated
 
 
 def _normalize_record(record: dict) -> dict:
     """Bring one stored record up to the current rules.
 
-    A waiting record is masked again. A finished record is reduced to shapes
-    and loses every value-bearing field, the same way a card does when it
-    stops waiting. Must never change a record that already follows the rules,
-    and must never turn a waiting card into a finished one.
+    A waiting record is masked again, including a top-level extra field whose
+    name is a credential. A finished record is reduced to shapes, and every
+    kept field that can hold text, including the reason, is masked. Must
+    never change a record that already follows the rules, and must never
+    turn a waiting card into a finished one.
     """
     if record.get("status") == PENDING:
         return _remask_pending(record)
@@ -336,12 +350,19 @@ def _due(record: dict, now: float) -> bool:
         return False
 
 
-def _stop_waiting(record: dict, new_status: str) -> None:
-    """The card is no longer waiting: keep shapes, drop the values.
+# Kept after the card stops waiting, but not free text: identifiers, digests
+# and the shaped arguments. Every other kept field is masked.
+_LEFT_AS_IS = _EXACT_DIGESTS | frozenset({
+    "id", "tool", "surface", "status", "kind", "session_id", "created", "expires", "args",
+})
 
-    Must never leave the text of an argument, a preview, or any other
-    value-bearing field on a card that has been answered, withdrawn or has
-    expired. Digests a later check compares exactly are kept.
+
+def _stop_waiting(record: dict, new_status: str) -> None:
+    """The card is no longer waiting: keep shapes, mask or drop the values.
+
+    Must never leave the text of an argument, a preview, a reason, or any
+    other value-bearing field on a card that has been answered, withdrawn
+    or has expired. Digests a later check compares exactly are kept.
     """
     args = record.get("args")
     if not _already_shapes(args):
@@ -350,6 +371,14 @@ def _stop_waiting(record: dict, new_status: str) -> None:
     for key in list(record):
         if key not in _KEEP:
             del record[key]
+            continue
+        if key in _LEFT_AS_IS:
+            continue
+        value = record[key]
+        if isinstance(value, str):
+            record[key] = mask_everything(value)
+        else:
+            record[key] = _mask_stored(value)
 
 
 def _expire_if_due(settings: Settings, approval_id: str) -> bool:

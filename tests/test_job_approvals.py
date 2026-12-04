@@ -579,6 +579,74 @@ def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) ->
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+def test_older_records_do_not_keep_a_leftover_secret(tmp_path: Path) -> None:
+    """A pending extra field is masked by its name, and a finished record keeps no secret.
+
+    A value is not treated as already reduced just because it looks like <text:digits>.
+    """
+    settings = make_settings(tmp_path)
+    path = _file(settings)
+    path.parent.mkdir(parents=True)
+    later = time.time() + 3600
+    path.write_text(json.dumps([
+        {
+            "id": "old-wait",
+            "tool": "learned_call",
+            "surface": "schedule",
+            "reason": "confirm",
+            "status": "pending",
+            "args": {"note": "hello"},
+            "created": "2020-01-01T00:00:00",
+            "expires": later,
+            "token": "corp-token-99887766",
+            "passwd": "cranberry!",
+            "cookie": "session-crumb",
+            "secret": {"plain": "cranberry!"},
+        },
+        {
+            "id": "old-done",
+            "tool": "fs_write",
+            "surface": "schedule",
+            "reason": "password=cranberry!",
+            "status": "deny",
+            "args": {"note": "<cranberry:99>", "path": "/work/report.txt"},
+            "preview": "password=cranberry!",
+            "created": "2020-01-01T00:00:00",
+            "expires": later,
+        },
+        {
+            "id": "old-shape",
+            "tool": "fs_write",
+            "surface": "schedule",
+            "reason": "confirm",
+            "status": "pending",
+            "args": {"note": "<cranberry:99>"},
+            "created": "2020-01-01T00:00:00",
+            "expires": later,
+        },
+    ]), encoding="utf-8")
+    os.chmod(path, 0o600)
+    pending = list_pending(settings)
+    assert [row["id"] for row in pending] == ["old-wait", "old-shape"]
+    waiting = next(row for row in pending if row["id"] == "old-wait")
+    assert waiting["token"] == "[redacted]"
+    assert waiting["passwd"] == "[redacted]"
+    assert waiting["cookie"] == "[redacted]"
+    assert waiting["secret"] == "[redacted]"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    done = next(row for row in saved if row["id"] == "old-done")
+    assert "preview" not in done
+    assert "cranberry" not in done["reason"]
+    assert done["args"]["note"] != "<cranberry:99>"
+    assert done["args"]["note"].startswith("<str:")
+    assert resolve(settings, "old-shape", "deny") is True
+    text = path.read_text(encoding="utf-8")
+    assert "corp-token-99887766" not in text
+    assert "session-crumb" not in text
+    assert "cranberry" not in text
+    assert "<cranberry:99>" not in text
+
+
 def test_a_leftover_temp_file_never_receives_the_payload(tmp_path: Path, monkeypatch) -> None:
     """A readable temp file left by a crash is not reused for the new payload."""
     if os.name == "nt":
