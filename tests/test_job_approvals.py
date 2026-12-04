@@ -346,7 +346,8 @@ def test_the_approval_file_is_readable_only_by_its_owner(tmp_path: Path, monkeyp
 def test_a_structured_credential_is_masked_and_an_ordinary_field_is_kept(tmp_path: Path) -> None:
     """A password or token inside a dict is masked whole, including in a list and in extra.
 
-    An ordinary path, a note and a job name stay as written.
+    A short note and a job name stay as written. This tool does not name
+    path as a location, and the strong masker leaves this short path as written.
     """
     settings = make_settings(tmp_path)
     request(
@@ -398,49 +399,120 @@ def test_a_structured_credential_is_masked_and_an_ordinary_field_is_kept(tmp_pat
     assert record["job_name"] == "Morning notes"
 
 
-def test_an_ordinary_path_and_a_sentence_stay_while_secrets_are_masked(tmp_path: Path) -> None:
-    """A waiting approval keeps a path, a dashed file name and a sentence with a date.
+def test_a_file_path_stays_and_other_text_follows_the_strong_masker(tmp_path: Path) -> None:
+    """fs_write's path is a location, so it is stored as written.
 
-    A password, a bearer token, a user:pass address, a key shape and a
-    registered secret in the same record are still masked.
+    A file name, a sentence and the preview are not location arguments, so
+    they follow the strong masker. A password, a bearer token, a user:pass
+    address, a key shape and a registered secret are masked.
     """
-    from atlas.providers.errors import register_secret
+    from atlas.providers.errors import mask_everything, register_secret, reset_known_secrets
 
     path = "/Users/ada/Documents/Q3-2024/report.txt"
     filename = "Q3-2024-quarterly-report.txt"
     sentence = "Notes from 2024-03-15 about the Q3-2024-quarterly-report file."
     key = "AbCdEf12AbCdEf12AbCdEf12"
     registered = "registered-secret-value"
+    both = f"password=cranberry! see {path}"
+    preview = f"{sentence} {path}"
+    reset_known_secrets()
     register_secret(registered)
-    settings = make_settings(tmp_path)
-    request(
-        settings,
-        "fs_write",
-        {
-            "path": path,
-            "name": filename,
-            "note": sentence,
-            "content": "password=cranberry!",
-            "header": "Authorization: Bearer corp-token-99887766",
-            "url": "https://user:pass@host/sync",
-            "blob": key,
-            "echo": f"the value is {registered} today",
-            "both": f"password=cranberry! see {path}",
-        },
-        "confirm",
-        30,
-        preview=f"{sentence} {path}",
-    )
-    text = _file(settings).read_text(encoding="utf-8")
+    try:
+        settings = make_settings(tmp_path)
+        request(
+            settings,
+            "fs_write",
+            {
+                "path": path,
+                "name": filename,
+                "note": sentence,
+                "content": "password=cranberry!",
+                "header": "Authorization: Bearer corp-token-99887766",
+                "url": "https://user:pass@host/sync",
+                "blob": key,
+                "echo": f"the value is {registered} today",
+                "both": both,
+            },
+            "confirm",
+            30,
+            preview=preview,
+        )
+        text = _file(settings).read_text(encoding="utf-8")
+    finally:
+        reset_known_secrets()
     record = json.loads(text)[0]
     assert record["args"]["path"] == path
-    assert record["args"]["name"] == filename
-    assert record["args"]["note"] == sentence
-    assert record["args"]["both"] == f"password=[redacted] see {path}"
-    assert record["preview"] == f"{sentence} {path}"
+    assert record["args"]["name"] == mask_everything(filename)
+    assert record["args"]["note"] == mask_everything(sentence)
+    assert record["args"]["both"] == mask_everything(both)
+    assert record["preview"] == mask_everything(preview)
+    assert filename not in text
     for secret in ("cranberry", "corp-token-99887766", "user:pass@", key, registered):
         assert secret not in text, secret
     assert "[redacted]" in text
+
+
+def test_a_location_is_kept_and_every_other_string_follows_the_strong_masker(tmp_path: Path) -> None:
+    """A path stays only when it is that tool's location argument.
+
+    The same characters in the file's contents follow the strong masker.
+    A location that holds a password, a registered secret or a key shape
+    is still masked.
+    """
+    from atlas.providers.errors import mask_everything, register_secret, reset_known_secrets
+
+    slashy = "abcd/efgh/ijkl/2024/mnopqr"
+    numbered = "/Users/ada/project123/report.txt"
+    dated = "/Users/ada/Documents/Q3-2024/report.txt"
+    key = "AbCdEf12AbCdEf12AbCdEf12"
+    registered = "registered-secret-value-99"
+    reset_known_secrets()
+    register_secret(registered)
+    try:
+        settings = make_settings(tmp_path)
+        request(
+            settings, "fs_write",
+            {"path": numbered, "content": slashy},
+            "confirm", 30,
+        )
+        request(
+            settings, "fs_write",
+            {"path": dated, "content": dated},
+            "confirm", 30,
+        )
+        request(
+            settings, "fs_write",
+            {
+                "path": f"/srv/password=x/{registered}/notes.txt",
+                "content": "notes",
+            },
+            "confirm", 30,
+        )
+        request(
+            settings, "fs_write",
+            {"path": f"/Users/ada/{key}/report.txt", "content": "notes"},
+            "confirm", 30,
+        )
+        saved = json.loads(_file(settings).read_text(encoding="utf-8"))
+    finally:
+        reset_known_secrets()
+    assert saved[0]["args"]["path"] == numbered
+    assert saved[0]["args"]["content"] == mask_everything(slashy)
+    assert slashy not in saved[0]["args"]["content"]
+    assert saved[1]["args"]["path"] == dated
+    assert saved[1]["args"]["content"] == mask_everything(dated)
+    assert saved[1]["args"]["content"] != dated
+    held = saved[2]["args"]["path"]
+    assert "password=x" not in held
+    assert registered not in held
+    shaped = saved[3]["args"]["path"]
+    assert key not in shaped
+    assert shaped.startswith("/Users/ada/")
+    assert shaped.endswith("/report.txt")
+    text = _file(settings).read_text(encoding="utf-8")
+    assert registered not in text
+    assert key not in text
+    assert "password=x" not in text
 
 
 def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) -> None:

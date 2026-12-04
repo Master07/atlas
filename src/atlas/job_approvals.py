@@ -13,7 +13,7 @@ from pathlib import Path
 from ._filelock import exclusive_lock
 from .approvals import redact_args
 from .config import Settings
-from .providers.errors import mask_stored_text, redact_values, sensitive_field
+from .providers.errors import mask_everything, mask_location_text, redact_values, sensitive_field
 
 PENDING = "pending"
 MAX_RECORDS = 200
@@ -87,13 +87,45 @@ _STRUCTURAL = _EXACT_DIGESTS | frozenset({
     "id", "tool", "surface", "status", "created", "expires", "kind", "session_id",
 })
 
+# A stored string is kept as written only when it is one of these arguments
+# of that tool: the place the action applies to. Chosen by the argument's
+# name, never by guessing from the text. Every other string is masked with
+# mask_everything.
+#
+# File tools: the card shows the file or folder.
+# shell_run "cwd": the card shows the folder the program runs in.
+# browser_open and web_fetch "url": those cards already show the address
+# (the address table, and the value under the question). A url on any other
+# tool is not listed, so it follows the strong masker.
+# Screenshot and transcribe "path": the card shows the file the picture or
+# the recording comes from.
+_LOCATION_ARGS: dict[str, frozenset[str]] = {
+    "fs_list": frozenset({"path"}),
+    "fs_read": frozenset({"path"}),
+    "fs_write": frozenset({"path"}),
+    "fs_mkdir": frozenset({"path"}),
+    "fs_delete": frozenset({"path"}),
+    "fs_move": frozenset({"src", "dst"}),
+    "fs_search": frozenset({"root"}),
+    "shell_run": frozenset({"cwd"}),
+    "browser_open": frozenset({"url"}),
+    "web_fetch": frozenset({"url"}),
+    "browser_screenshot": frozenset({"path"}),
+    "screen_capture": frozenset({"path"}),
+    "peekaboo_screenshot": frozenset({"path"}),
+    "voice_transcribe": frozenset({"path"}),
+}
+
 
 def _remask_pending(record: dict) -> dict:
     """Mask a waiting record that was saved before the current rules."""
+    tool = record.get("tool") if isinstance(record.get("tool"), str) else ""
     updated = {}
     for key, value in record.items():
         if key in _STRUCTURAL:
             updated[key] = value
+        elif key == "args" and isinstance(value, dict):
+            updated[key] = _mask_args(tool, value)
         else:
             updated[key] = _mask_stored(value)
     return updated
@@ -232,24 +264,26 @@ def _write(path: Path, records: list[dict]) -> None:
                 raise PermissionError("The approval file could not be kept private.") from exc
 
 
-def _mask_stored(value):
+def _mask_stored(value, *, location: bool = False):
     """Mask every stored string, and the whole value under a credential field.
 
-    Passwords, tokens, authorization headers, user:pass addresses, key shapes
-    and registered secrets are covered. A dict is walked, including a list of
-    dicts, and the value under a sensitive field name (password, token,
-    api_key, and the other names :func:`sensitive_field` matches) is replaced
-    whole, so a nested object cannot keep the secret. A number that is itself
-    a secret is masked the same way as on a card, so the file and the card
-    match. Must never leave one of those values in the clear, and must never
-    change an ordinary field such as a path or a note.
+    A string is masked with :func:`mask_everything`, with no exception, unless
+    ``location`` is set. That is used only for a location argument named in
+    :data:`_LOCATION_ARGS`: the text is kept, and a password, a registered
+    secret or a key shape inside it is still masked. A dict is walked,
+    including a list of dicts, and the value under a sensitive field name
+    (password, token, api_key, and the other names :func:`sensitive_field`
+    matches) is replaced whole, so a nested object cannot keep the secret.
+    A number that is itself a secret is masked the same way as on a card, so
+    the file and the card match. Must never leave one of those values in the
+    clear. Must never keep a string just because it looks like a path.
     """
     if isinstance(value, str):
-        return mask_stored_text(value)
+        return mask_location_text(value) if location else mask_everything(value)
     if isinstance(value, dict):
         masked = {}
         for key, item in value.items():
-            name = mask_stored_text(key) if isinstance(key, str) else key
+            name = mask_everything(key) if isinstance(key, str) else key
             if isinstance(key, str) and sensitive_field(key):
                 masked[name] = "[redacted]"
             else:
@@ -260,18 +294,34 @@ def _mask_stored(value):
     return redact_values(value)
 
 
+def _mask_args(tool: str, args: dict) -> dict:
+    """Mask a tool's arguments. Only a named location argument is kept."""
+    locations = _LOCATION_ARGS.get(tool, frozenset())
+    masked = {}
+    for key, item in args.items():
+        name = mask_everything(key) if isinstance(key, str) else key
+        if isinstance(key, str) and sensitive_field(key):
+            masked[name] = "[redacted]"
+            continue
+        is_location = isinstance(key, str) and isinstance(item, str) and key in locations
+        masked[name] = _mask_stored(item, location=is_location)
+    return masked
+
+
 def _mask_extra(extra: dict) -> dict:
     """Mask values that arrived with the request, except exact digests.
 
     A credential field is replaced whole, the same way as an argument. A
     digest a later check compares character for character is stored unchanged.
+    Nothing here is a location argument: those are only the tool's own
+    arguments named in :data:`_LOCATION_ARGS`.
     """
     masked = {}
     for key, value in extra.items():
         if key in _EXACT_DIGESTS and isinstance(value, str):
             masked[key] = value
             continue
-        name = mask_stored_text(key) if isinstance(key, str) else key
+        name = mask_everything(key) if isinstance(key, str) else key
         if isinstance(key, str) and sensitive_field(key):
             masked[name] = "[redacted]"
             continue
@@ -341,15 +391,16 @@ def request(
 ) -> str:
     """Queue one approval. Values stay only while the card is waiting.
 
-    Every stored string is masked with ``mask_stored_text`` (passwords, tokens,
-    authorization headers, user:pass addresses, key shapes and registered
-    secrets), including the preview, the reason and values passed in
-    ``extra``. An ordinary path, file name or sentence is kept. A dict value
-    under a credential field name is replaced whole, at every level. The card
-    shows those same stored values. The activity log is a different record
-    and still stores shapes only. Must never store a secret's own characters,
-    must never hide an ordinary path, and must never keep a value after the
-    card stops waiting.
+    Every stored string is masked with ``mask_everything``, including the
+    preview, the reason and values passed in ``extra``. The one exception is
+    a location argument named for that tool in ``_LOCATION_ARGS`` (a file
+    path, a folder, or an address the card already shows): that value is
+    kept, unless it holds a password, a registered secret or a key shape.
+    A dict value under a credential field name is replaced whole, at every
+    level. The card shows those same stored values. The activity log is a
+    different record and still stores shapes only. Must never store a
+    secret's own characters, must never keep a string just because it looks
+    like a path, and must never keep a value after the card stops waiting.
     """
     approval_id = uuid.uuid4().hex[:12]
     now = time.time()
@@ -357,8 +408,8 @@ def request(
         "id": approval_id,
         "tool": tool,
         "surface": "schedule",
-        "reason": mask_stored_text(reason) if isinstance(reason, str) else reason,
-        "args": _mask_stored(args if isinstance(args, dict) else {}),
+        "reason": mask_everything(reason) if isinstance(reason, str) else reason,
+        "args": _mask_args(tool, args if isinstance(args, dict) else {}),
         "preview": _mask_stored(preview),
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "expires": now + max(0.2, float(timeout)),
