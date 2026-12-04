@@ -261,17 +261,18 @@ def _known_secret_snapshot() -> list[str]:
 # K1.2: the *value* of a sensitive field — in a query string, a form body,
 # JSON, or a header — with any of '=', ':' or '": ' as the separator.
 # ---------------------------------------------------------------------------
-# A credential word, or a name_ that ends in one (refresh_token, client_secret).
-# Bare "key" is listed on its own so keyboard, my_key and primary_key stay
+# Longer words come first. A repeating prefix of word_ pieces is not used:
+# on a long dash-separated line that prefix takes time that grows with the
+# square of the line. A compound label is the word itself, with a dash or
+# an underscore immediately before it (refresh_token, client_secret). Bare
+# "key" is not accepted there, so keyboard, my_key and primary_key stay
 # ordinary. token_count and password_hint stay too.
-_SENSITIVE_WORD = (
+_CREDENTIAL_WORD = (
     r"x-api-key|api[_-]?key|apikey|access[_-]?token|authorization|"
-    r"private[_-]?key|secret[_-]?(?:access[_-]?)?key|signing[_-]?key|access[_-]?key|"
+    r"private[_-]?key|secret[_-]access[_-]key|secret[_-]?key|signing[_-]?key|access[_-]?key|"
     r"passphrase|passwords|password|passwd|secrets|secret|tokens|token|cookies|cookie"
 )
-_SENSITIVE_NAME = (
-    rf"(?:(?:[A-Za-z0-9]+[_-])+(?:{_SENSITIVE_WORD})|(?:{_SENSITIVE_WORD})|key)"
-)
+_SENSITIVE_NAME = rf"(?:{_CREDENTIAL_WORD}|key)"
 # A stored field is a credential when the name is one of these words, or a
 # longer name that ends in that word after a dash or an underscore
 # (db_password, refresh_token, client_secret, secret_key, aws_secret_access_key).
@@ -310,8 +311,13 @@ def sensitive_field(name: str) -> bool:
     return bool(_FIELD_NAME.fullmatch(_CAMEL_BOUNDARY.sub(r"\1_\2", name)))
 
 
+# The underscore in refresh_token is a word character, so a word boundary
+# does not fall before token. A dash or underscore may introduce the word.
+# Bare key is only the whole label.
 _SENSITIVE_KV = re.compile(
-    rf"(?i)(\b{_SENSITIVE_NAME}\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
+    rf"(?i)((?:(?<=[_-])(?:{_CREDENTIAL_WORD})|(?<![A-Za-z0-9_]){_SENSITIVE_NAME})"
+    rf"\b(?:[\"']\s{{0,8}}|\s{{0,8}})[:=]\s{{0,8}})"
+    rf"(?:\"([^\"]{{0,4096}})\"|'([^']{{0,4096}})'|([^\"'\s&,;}}<]+))"
 )
 
 # A plain Authorization header owns its entire line, including legacy chunks.
