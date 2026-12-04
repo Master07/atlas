@@ -87,7 +87,8 @@ Every row has the Host check and security headers. **Auth** means Bearer or cook
 | `/api/browser/sites` | GET | Auth | no | `{sites:[{site,level}]}`, level `read` or `act` |
 | `/api/browser/sites/{site}` | DELETE | Auth | yes | 204, or 404 when it wasn't allowed |
 | `/api/browser/shots/{name}` | GET | Auth | no | the outlined screenshot for a browser card (`[a-f0-9]{32}.jpg` only), `image/jpeg` |
-| `/api/voice/transcribe` | POST | Auth | yes | body = the recording, `Content-Type` = `audio/webm`, `audio/ogg` or `audio/mp4` → `{text,seconds}`; 413 too big, 415 wrong type, 422 couldn't (plain `detail`), 423 suspended, 429 one at a time |
+| `/api/voice` | GET | Auth | yes | → `{on}`: whether voice in the cockpit is switched on |
+| `/api/voice/transcribe` | POST | Auth | yes | body = the recording, `Content-Type` = `audio/webm`, `audio/ogg` or `audio/mp4` → `{text,seconds}`; 403 switched off, 413 too big, 415 wrong type, 422 couldn't (plain `detail`), 423 suspended, 429 one at a time |
 
 Unknown API paths and unsupported methods still pass the same boundary before 404/405.
 OPTIONS has no special exemption and supplies no CORS permission.
