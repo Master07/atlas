@@ -175,19 +175,25 @@ def _owner_only(path: Path) -> bool:
 def _load(path: Path) -> tuple[list[dict], bool]:
     """Read the queue and say whether it must be saved again.
 
-    Old records are masked or reduced here. A file that anyone else can
-    read is saved again so it becomes owner-only, even when no card changes
-    its answer. A missing or unreadable file is left as it is. Must never
+    A missing file is an empty queue. An existing file that cannot be read
+    or parsed raises, and nothing is written. Old records are masked or
+    reduced here. A file that anyone else can read is saved again so it
+    becomes owner-only, even when no card changes its answer. Must never
     replace a file that could not be read.
     """
     if not path.is_file():
         return [], False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return [], False
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("The approval list could not be read.") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        # The parser's own message quotes the file. Keep that off the error.
+        raise ValueError("The approval list could not be read.") from None
     if not isinstance(data, list):
-        return [], False
+        raise ValueError("The approval list could not be read.")
     records: list[dict] = []
     changed = False
     for item in data:

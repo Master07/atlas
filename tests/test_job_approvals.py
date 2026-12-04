@@ -679,6 +679,39 @@ def test_a_leftover_temp_file_never_receives_the_payload(tmp_path: Path, monkeyp
     assert "fs_write" in text
 
 
+def test_an_unreadable_queue_is_left_unchanged(tmp_path: Path, monkeypatch) -> None:
+    """A missing file is an empty queue. An existing file that cannot be read is not replaced."""
+    settings = make_settings(tmp_path)
+    path = _file(settings)
+    path.parent.mkdir(parents=True)
+    original = b'[{"id": "kept", "status": "pending"}]'
+    path.write_bytes(original)
+    real_read = Path.read_text
+
+    def boom(self, *args, **kwargs):
+        if Path(self) == path:
+            raise PermissionError("denied")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    with pytest.raises(ValueError, match="could not be read"):
+        request(settings, "fs_write", {"path": "notes.txt", "content": "new"}, "confirm", 30)
+    assert path.read_bytes() == original
+
+
+def test_an_unparseable_queue_is_left_unchanged(tmp_path: Path) -> None:
+    """An existing file that is not a list of approvals is not replaced."""
+    settings = make_settings(tmp_path)
+    path = _file(settings)
+    path.parent.mkdir(parents=True)
+    original = b'{"not": "a list"'
+    path.write_bytes(original)
+    with pytest.raises(ValueError, match="could not be read"):
+        request(settings, "fs_write", {"path": "notes.txt"}, "confirm", 30)
+    assert path.read_bytes() == original
+    assert "notes.txt" not in path.read_bytes().decode("utf-8")
+
+
 def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> None:
     """If the new file cannot be made owner-only, the queue is left unchanged."""
     if os.name == "nt":
@@ -686,7 +719,7 @@ def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> Non
     settings = make_settings(tmp_path)
     path = _file(settings)
     path.parent.mkdir(parents=True)
-    path.write_text('{"untouched": true}', encoding="utf-8")
+    path.write_text("[]", encoding="utf-8")
     os.chmod(path, 0o600)
 
     def boom(*_args, **_kwargs):
@@ -704,7 +737,7 @@ def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> Non
     with pytest.raises(PermissionError):
         request(settings, "fs_write", {"content": "password=cranberry!"}, "confirm", 30)
     text = path.read_text(encoding="utf-8")
-    assert text == '{"untouched": true}'
+    assert text == "[]"
     assert "cranberry" not in text
     for child in path.parent.iterdir():
         if not child.is_file() or child.name in {path.name, "job_approvals.lock"}:
