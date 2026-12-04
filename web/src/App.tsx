@@ -823,7 +823,7 @@ function Cockpit({
         </div> : <SecondaryScreen
           view={view}
           subTab={part}
-          queues={{live: pending, jobs: jobQueue, memory: memoryQueue}}
+          queues={{live: pending, jobs: jobQueue, memory: memoryQueue, note: queues.note}}
           sessions={safeSessions}
           runningSessions={live.running}
           sessionsLoading={sessionsLoading}

@@ -61,3 +61,19 @@ test('scheduled jobs still list and show the same note', async () => {
   expect(r.getByRole('status').textContent).toBe(NOTE);
   expect(r.queryByRole('link', { name: 'Waiting for you' })).toBeNull();
 });
+
+import { act } from '@testing-library/preact';
+import { App } from './App';
+test('the whole cockpit passes the note to Waiting for you', async () => {
+  class Stream { close() {} addEventListener() {} }
+  vi.stubGlobal('EventSource', Stream);
+  vi.spyOn(api, 'sessions').mockResolvedValue({sessions: []});
+  vi.spyOn(api, 'approvals').mockResolvedValue({live: [], jobs: [], memory: [], note: NOTE} as never);
+  vi.spyOn(api, 'health').mockResolvedValue({});
+  vi.spyOn(api, 'policy').mockResolvedValue({});
+  history.replaceState(null, '', '#approvals');
+  const r = render(<App />);
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(r.container.textContent).toContain(NOTE);
+  vi.unstubAllGlobals();
+});
