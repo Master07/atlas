@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 import uuid
 import threading
@@ -68,12 +69,90 @@ def _lock(settings: Settings):
         yield
 
 
-def _read(path: Path) -> list[dict]:
+def _already_shapes(args) -> bool:
+    """True when every argument is already a type-and-length shape."""
+    if not isinstance(args, dict):
+        return False
+    for value in args.values():
+        if not isinstance(value, str) or len(value) < 4 or value[0] != "<" or value[-1] != ">":
+            return False
+        kind, _, size = value[1:-1].partition(":")
+        if not kind or not size.isdigit():
+            return False
+    return True
+
+
+# Fields a waiting record must keep exactly. Everything else is masked again.
+_STRUCTURAL = _EXACT_DIGESTS | frozenset({
+    "id", "tool", "surface", "status", "created", "expires", "kind", "session_id",
+})
+
+
+def _remask_pending(record: dict) -> dict:
+    """Mask a waiting record that was saved before the current rules."""
+    updated = {}
+    for key, value in record.items():
+        if key in _STRUCTURAL:
+            updated[key] = value
+        else:
+            updated[key] = _mask_stored(value)
+    return updated
+
+
+def _normalize_record(record: dict) -> dict:
+    """Bring one stored record up to the current rules.
+
+    A waiting record is masked again. A finished record is reduced to shapes
+    and loses every value-bearing field, the same way a card does when it
+    stops waiting. Must never change a record that already follows the rules,
+    and must never turn a waiting card into a finished one.
+    """
+    if record.get("status") == PENDING:
+        return _remask_pending(record)
+    cleaned = dict(record)
+    status = cleaned.get("status")
+    if not isinstance(status, str) or not status:
+        status = "deny"
+    _stop_waiting(cleaned, status)
+    return cleaned
+
+
+def _owner_only(path: Path) -> bool:
+    if os.name == "nt" or not path.is_file():
+        return True
+    try:
+        return stat.S_IMODE(path.stat().st_mode) == 0o600
+    except OSError:
+        return False
+
+
+def _load(path: Path) -> tuple[list[dict], bool]:
+    """Read the queue and say whether it must be saved again.
+
+    Old records are masked or reduced here. A file that anyone else can
+    read is saved again so it becomes owner-only, even when no card changes
+    its answer. A missing or unreadable file is left as it is. Must never
+    replace a file that could not be read.
+    """
+    if not path.is_file():
+        return [], False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-    return data if isinstance(data, list) else []
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return [], False
+    if not isinstance(data, list):
+        return [], False
+    records: list[dict] = []
+    changed = False
+    for item in data:
+        if not isinstance(item, dict):
+            records.append(item)
+            continue
+        updated = _normalize_record(item)
+        if updated != item:
+            changed = True
+        records.append(updated)
+    return records, changed or not _owner_only(path)
 
 
 def _write(path: Path, records: list[dict]) -> None:
@@ -174,7 +253,8 @@ def _stop_waiting(record: dict, new_status: str) -> None:
     expired. Digests a later check compares exactly are kept.
     """
     args = record.get("args")
-    record["args"] = redact_args(args if isinstance(args, dict) else {})
+    if not _already_shapes(args):
+        record["args"] = redact_args(args if isinstance(args, dict) else {})
     record["status"] = new_status
     for key in list(record):
         if key not in _KEEP:
@@ -187,7 +267,7 @@ def _expire_if_due(settings: Settings, approval_id: str) -> bool:
     changed = False
     with _lock(settings):
         path = _path(settings)
-        records = _read(path)
+        records, dirty = _load(path)
         for record in records:
             if record.get("id") != approval_id or record.get("status") != PENDING:
                 continue
@@ -195,16 +275,17 @@ def _expire_if_due(settings: Settings, approval_id: str) -> bool:
                 _stop_waiting(record, "expired")
                 changed = True
             break
-        if changed:
+        if changed or dirty:
             _write(path, records)
     return changed
 
 
 def _mutate(settings: Settings, fn):
     with _lock(settings):
-        records = _read(_path(settings))
+        path = _path(settings)
+        records, _dirty = _load(path)
         result = fn(records)
-        _write(_path(settings), records)
+        _write(path, records)
         return result
 
 
@@ -300,9 +381,9 @@ def complete_pending(settings: Settings, approval_id: str, decision: str, *,
 
     with _lock(settings):
         path = _path(settings)
-        records = _read(path)
+        records, dirty = _load(path)
         outcome = apply(records)
-        if changed:
+        if changed or dirty:
             _write(path, records)
     if outcome == "ok":
         _emit(settings, "approval_resolved", {"id": approval_id, "decision": decision})
@@ -333,25 +414,37 @@ def resolve(settings: Settings, approval_id: str, decision: str) -> bool:
 
 def status(settings: Settings, approval_id: str) -> str | None:
     with _lock(settings):
-        for record in _read(_path(settings)):
+        path = _path(settings)
+        records, dirty = _load(path)
+        found = None
+        for record in records:
             if record.get("id") == approval_id:
-                return record.get("status")
-    return None
+                found = record.get("status")
+                break
+        if dirty:
+            _write(path, records)
+    return found
 
 
 def get(settings: Settings, approval_id: str) -> dict | None:
     with _lock(settings):
-        for record in _read(_path(settings)):
+        path = _path(settings)
+        records, dirty = _load(path)
+        found = None
+        for record in records:
             if record.get("id") == approval_id:
-                return record
-    return None
+                found = record
+                break
+        if dirty:
+            _write(path, records)
+    return found
 
 
 def list_pending(settings: Settings) -> list[dict]:
     now = time.time()
     with _lock(settings):
         path = _path(settings)
-        records = _read(path)
+        records, dirty = _load(path)
         changed = False
         pending = []
         for record in records:
@@ -362,7 +455,7 @@ def list_pending(settings: Settings) -> list[dict]:
                 changed = True
                 continue
             pending.append(record)
-        if changed:
+        if changed or dirty:
             _write(path, records)
     return pending
 

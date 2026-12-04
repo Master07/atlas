@@ -441,3 +441,67 @@ def test_an_ordinary_path_and_a_sentence_stay_while_secrets_are_masked(tmp_path:
     for secret in ("cranberry", "corp-token-99887766", "user:pass@", key, registered):
         assert secret not in text, secret
     assert "[redacted]" in text
+
+
+def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) -> None:
+    """Records saved before this change are cleaned on the first read.
+
+    A denied record loses its values and its preview. A waiting record's
+    password is masked and its ordinary path stays. The file is saved
+    owner-only even though no card changed its answer.
+    """
+    settings = make_settings(tmp_path)
+    path = _file(settings)
+    path.parent.mkdir(parents=True)
+    later = time.time() + 3600
+    path.write_text(json.dumps([
+        {
+            "id": "old-deny",
+            "tool": "fs_write",
+            "surface": "schedule",
+            "reason": "confirm",
+            "status": "deny",
+            "args": {"path": "/secret/place.txt", "content": "the quarterly numbers"},
+            "preview": "the quarterly numbers in full",
+            "question": "Write the quarterly numbers?",
+            "created": "2020-01-01T00:00:00",
+            "expires": later,
+        },
+        {
+            "id": "old-wait",
+            "tool": "fs_write",
+            "surface": "schedule",
+            "reason": "confirm",
+            "status": "pending",
+            "args": {"password": "cranberry!", "path": "/work/report.txt"},
+            "preview": "password=cranberry!",
+            "created": "2020-01-01T00:00:00",
+            "expires": later,
+            "job_name": "Morning notes",
+        },
+    ]), encoding="utf-8")
+    os.chmod(path, 0o644)
+    pending = list_pending(settings)
+    assert [row["id"] for row in pending] == ["old-wait"]
+    text = path.read_text(encoding="utf-8")
+    assert "cranberry" not in text
+    assert "the quarterly numbers" not in text
+    saved = json.loads(text)
+    denied = next(row for row in saved if row["id"] == "old-deny")
+    waiting = next(row for row in saved if row["id"] == "old-wait")
+    assert denied["status"] == "deny"
+    assert "preview" not in denied
+    assert "question" not in denied
+    assert denied["args"]["content"].startswith("<str:")
+    assert denied["args"]["path"].startswith("<str:")
+    assert waiting["status"] == "pending"
+    assert waiting["args"]["password"] == "[redacted]"
+    assert waiting["args"]["path"] == "/work/report.txt"
+    assert "cranberry" not in waiting["preview"]
+    assert waiting["job_name"] == "Morning notes"
+    again = path.read_text(encoding="utf-8")
+    list_pending(settings)
+    assert path.read_text(encoding="utf-8") == again
+    if os.name == "nt":
+        pytest.skip("Windows does not use POSIX permission bits")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
