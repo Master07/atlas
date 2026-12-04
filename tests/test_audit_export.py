@@ -212,3 +212,30 @@ def test_a_damaged_log_does_not_stop_the_export_or_the_filter(tmp_path, monkeypa
     assert rows[5][5] == "not recorded"  # where from is not text
     assert rows[6][6] == "not recorded"  # duration is not a number
     assert rows[7][6] == "not recorded"
+
+
+def test_an_oversized_json_integer_duration_is_not_recorded(tmp_path, monkeypatch):
+    """A duration parsed from JSON as a huge integer must not stop the export."""
+    settings = _settings(tmp_path)
+    huge = -(10 ** 400)
+    rows = [
+        {"ts": 3, "tool": "fs_write", "verdict": "allow", "surface": "web",
+         "reason": "policy: confirm", "duration_ms": 12},
+        {"ts": 2, "tool": "fs_write", "verdict": "allow", "surface": "web",
+         "reason": "policy: confirm", "duration_ms": huge},
+    ]
+    log = settings.state_dir / "audit.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    loaded = json.loads(log.read_text(encoding="utf-8").splitlines()[1])
+    assert type(loaded["duration_ms"]) is int
+    assert loaded["duration_ms"] == huge
+    _app, client, auth = _client(settings, monkeypatch)
+    exported = client.get("/api/audit/export", headers=auth)
+    assert exported.status_code == 200, exported.text
+    text = exported.text
+    assert str(huge) not in text
+    parsed = list(csv.reader(io.StringIO(text)))
+    durations = [row[-1] for row in parsed[1:]]
+    assert "12 ms" in durations
+    assert "not recorded" in durations

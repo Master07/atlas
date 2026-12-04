@@ -116,7 +116,19 @@ def _tool_cell(name, known: set[str]) -> str:
 
 
 def _duration(ms) -> str:
-    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms):
+    """How long the action took. Anything that is not a real duration is "not recorded".
+
+    A JSON integer can be far larger than any clock. Checking that with a float
+    conversion raises OverflowError, so an integer that cannot fit in a float
+    is not recorded and is never converted.
+    """
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return "not recorded"
+    if isinstance(ms, int):
+        # 2**1024 is the first integer that cannot be a float.
+        if ms.bit_length() > 1024:
+            return "not recorded"
+    elif not math.isfinite(ms):
         return "not recorded"
     if ms >= 1000:
         return f"{ms / 1000:.1f} s"
