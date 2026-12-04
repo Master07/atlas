@@ -157,3 +157,47 @@ def test_export_and_filter_stay_fast_on_a_long_log(tmp_path, fastest):
         assert b"Kind of action" in body
 
     assert fastest(run, tries=3) < 1.0
+
+
+def test_a_damaged_log_does_not_stop_the_export_or_the_filter(tmp_path, monkeypatch):
+    """A bad timestamp, duration, tool or value is skipped, and the rest is still exported."""
+    from atlas.audit_export import build_export
+
+    settings = _settings(tmp_path)
+    damaged = [
+        {"ts": 1e309, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": 10},
+        {"ts": 1e20, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": 10},
+        {"ts": 5, "tool": 123, "verdict": "allow", "surface": "web", "duration_ms": 10},
+        {"ts": 4, "tool": "fs_write", "verdict": [], "surface": {}, "duration_ms": -1e309},
+        {"ts": 2, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": 12,
+         "reason": "policy: confirm"},
+    ]
+    log = settings.state_dir / "audit.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("\n".join(json.dumps(row) for row in damaged) + "\n", encoding="utf-8")
+    _app, client, auth = _client(settings, monkeypatch)
+    listed = client.get("/api/audit", headers=auth, params={"kind": "files"})
+    assert listed.status_code == 200, listed.text
+    exported = client.get("/api/audit/export", headers=auth)
+    assert exported.status_code == 200, exported.text
+    assert "12 ms" in exported.text
+    assert "not recorded" in exported.text
+
+    _name, body = build_export(settings, records=[
+        {"ts": float("inf"), "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": 1},
+        {"ts": 1e20, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": 1},
+        {"ts": 1, "tool": 123, "verdict": "allow", "surface": "web", "duration_ms": 1},
+        {"ts": 1, "tool": "fs_write", "verdict": [], "surface": "web", "duration_ms": 1},
+        {"ts": 1, "tool": "fs_write", "verdict": "allow", "surface": {}, "duration_ms": 1},
+        {"ts": 1, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": float("nan")},
+        {"ts": 1, "tool": "fs_write", "verdict": "allow", "surface": "web", "duration_ms": float("-inf")},
+    ], known_tools={"fs_write"})
+    text = body.decode("utf-8")
+    rows = list(csv.reader(io.StringIO(text)))
+    assert rows[1][0] == "not recorded"  # infinite timestamp
+    assert rows[2][0] == "not recorded"  # timestamp the clock cannot hold
+    assert rows[3][2] == "an unknown tool"  # tool is not text
+    assert rows[4][3] == "not recorded"  # decision is not text
+    assert rows[5][5] == "not recorded"  # where from is not text
+    assert rows[6][6] == "not recorded"  # duration is not a number
+    assert rows[7][6] == "not recorded"

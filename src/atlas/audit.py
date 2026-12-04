@@ -1,5 +1,6 @@
 """Shareable decision records. Arguments and outputs never enter this file."""
 import json
+import math
 import threading
 from .logs import append_log
 from .approvals import _redact_args
@@ -66,8 +67,24 @@ def read(settings, limit=100, before=None, tool=None, verdict=None, kind=None, c
                     if before is not None and row['ts'] >= before: continue
                     if tool is not None and row.get('tool') != tool: continue
                     if verdict is not None and row.get('verdict') != verdict: continue
+                    if isinstance(row.get('ts'), float) and not math.isfinite(row['ts']):
+                        continue
                     if kind_of is not None and kind_of(row.get('tool')) != kind: continue
-                    records.append(row)
+                    records.append(_finite(row))
                 except (ValueError, TypeError):
                     continue
     return sorted(records, key=lambda r:r['ts'], reverse=True)[:max(0, min(limit, cap))]
+
+
+def _finite(row: dict) -> dict:
+    """A copy with non-finite numbers removed, so a damaged line can be sent as JSON.
+
+    A missing duration or timestamp is shown as not recorded. Must never raise
+    because a value is not a number the clock or JSON can hold.
+    """
+    out = {}
+    for key, value in row.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        out[key] = value
+    return out

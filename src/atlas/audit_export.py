@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from datetime import datetime, timezone
 
 KINDS = {
@@ -46,7 +47,7 @@ _FORMULA = "=+-@"
 
 def kind_of(tool: str | None) -> str:
     """The kind of action ``tool`` belongs to. Never raises."""
-    name = tool or ""
+    name = tool if isinstance(tool, str) else ""
     if name.startswith("fs_"):
         return "files"
     if name == "shell_run":
@@ -86,9 +87,12 @@ def _cell(value: str) -> str:
 
 def _when(ts) -> str:
     try:
-        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError, OSError):
-        return "time not recorded"
+        value = float(ts)
+        if not math.isfinite(value):
+            return "not recorded"
+        return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "not recorded"
 
 
 def _decided(reason) -> str:
@@ -111,7 +115,7 @@ def _tool_cell(name, known: set[str]) -> str:
 
 
 def _duration(ms) -> str:
-    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms):
         return "not recorded"
     if ms >= 1000:
         return f"{ms / 1000:.1f} s"
@@ -123,13 +127,15 @@ def _rows(records, known: set[str]) -> list[list[str]]:
     for row in records:
         if not isinstance(row, dict):
             continue
+        verdict = row.get("verdict")
+        surface = row.get("surface")
         out.append([
             _cell(_when(row.get("ts"))),
             _cell(KINDS.get(kind_of(row.get("tool")), "Other")),
             _cell(_tool_cell(row.get("tool"), known)),
-            _cell(_DECISIONS.get(row.get("verdict"), "Recorded")),
+            _cell(_DECISIONS.get(verdict, "Recorded") if isinstance(verdict, str) else "not recorded"),
             _cell(_decided(row.get("reason"))),
-            _cell(_WHERE.get(row.get("surface"), "This computer")),
+            _cell(_WHERE.get(surface, "This computer") if isinstance(surface, str) else "not recorded"),
             _cell(_duration(row.get("duration_ms"))),
         ])
     return out
