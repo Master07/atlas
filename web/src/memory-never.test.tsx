@@ -9,6 +9,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+test('Never suggest this sends the line number, not the text on the card', async () => {
+  const decide = vi.fn(async () => undefined);
+  const shown = 'Reports live at [redacted].txt';
+  const r = render(<ApprovalCard
+    approval={{
+      id: 'm2',
+      kind: 'memory_proposal',
+      tool: 'memory_apply',
+      proposal_sha256: 'digest-path',
+      preview: `--- a\n+++ b\n@@\n+# MEMORY.md\n+${shown}\n`
+    } as never}
+    queue
+    queueKind="memory"
+    decide={decide}
+  />);
+  expect(r.getByText(shown).textContent).toBe(shown);
+  fireEvent.click(r.getByRole('button', { name: 'Never suggest this' }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith('m2', 'never', ['0'], 'digest-path'));
+  const sent = String((decide.mock.calls[0] as unknown[])[2]);
+  expect(sent).not.toContain('[redacted]');
+  expect(sent).not.toContain('Reports');
+});
+
 test('Never suggest this sends the ticked lines and not the heading', async () => {
   const decide = vi.fn(async () => undefined);
   const r = render(<ApprovalCard
@@ -16,6 +39,7 @@ test('Never suggest this sends the ticked lines and not the heading', async () =
       id: 'm1',
       kind: 'memory_proposal',
       tool: 'memory_apply',
+      proposal_sha256: 'digest-1',
       preview: '--- a\n+++ b\n@@\n+# MEMORY.md\n+- likes tea\n+a new fact\n'
     } as never}
     queue
@@ -24,7 +48,7 @@ test('Never suggest this sends the ticked lines and not the heading', async () =
   />);
   expect(r.getByText('likes tea').textContent).toBe('likes tea');
   fireEvent.click(r.getByRole('button', { name: 'Never suggest this' }));
-  await waitFor(() => expect(decide).toHaveBeenCalledWith('m1', 'never', ['likes tea', 'a new fact']));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith('m1', 'never', ['0', '1'], 'digest-1'));
   await waitFor(() => expect(r.container.textContent).toContain('Decision: Not saved · added to never suggest'));
   expect(r.container.querySelector('.pill.bad')?.textContent).toContain('Not saved');
   expect(r.container.querySelector('.pill.ok')).toBeNull();

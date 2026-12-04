@@ -261,10 +261,10 @@ def complete_pending(settings: Settings, approval_id: str, decision: str, *,
                      kind: str | None = None, before=None) -> str:
     """Store ``decision`` on an approval that is still pending.
 
-    ``before`` runs under the same lock, and only when this approval is still
-    pending, not expired, and of ``kind`` when one is given. If ``before``
-    raises, the approval file is left unchanged. Returns ``ok``, ``missing``,
-    ``wrong`` or ``stale``.
+    ``before`` is called with the pending record, under the same lock, and
+    only when this approval is still pending, not expired, and of ``kind``
+    when one is given. If ``before`` raises, the approval file is left
+    unchanged. Returns ``ok``, ``missing``, ``wrong`` or ``stale``.
 
     Refuses a decision other than allow or deny. When the card stops waiting,
     including when it has already expired, its argument values are replaced
@@ -292,7 +292,7 @@ def complete_pending(settings: Settings, approval_id: str, decision: str, *,
                 changed = True
                 return "stale"
             if before is not None:
-                before()
+                before(record)
             _stop_waiting(record, decision)
             changed = True
             return "ok"

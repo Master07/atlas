@@ -191,7 +191,7 @@ export function ApprovalCard({
   autoFocus = true
 }: {
   approval: Approval;
-  decide: (id: string, d: string, lines?: string[]) => Promise<unknown>;
+  decide: (id: string, d: string, lines?: string[], digest?: string) => Promise<unknown>;
   queue?: boolean;
   queueKind?: 'conv' | 'task' | 'jobs' | 'memory';
   sessionTitle?: string;
@@ -230,7 +230,12 @@ export function ApprovalCard({
     setBusy(true);
     setError('');
     try {
-      await decide(a.id, 'never', ticked);
+      await decide(
+        a.id,
+        'never',
+        ticked.map(String),
+        typeof a.proposal_sha256 === 'string' ? a.proposal_sha256 : ''
+      );
       setChosen('never');
     } catch (e) {
       setError(toolError(e instanceof Error ? e.message : 'Could not record decision. Try again.'));
@@ -280,7 +285,7 @@ export function ApprovalCard({
     ? 'Read and act: open pages, and click, type and choose (with your OK each time)'
     : 'Read: only look at pages';
   const memoryLines = isMemory ? addedMemoryLines(a.preview) : [];
-  const [ticked, setTicked] = useState<string[]>(memoryLines);
+  const [ticked, setTicked] = useState<number[]>(memoryLines.map((_, index) => index));
   const jobFacts = isJob ? buildJobFacts(a) : [];
   const plainFactRows = !browserAction && !browserSite && !toolCard && !isMemory && !isJob
     ? buildPlainFacts(a, urlEntries.length > 0)
@@ -387,11 +392,13 @@ export function ApprovalCard({
         {a.preview && <pre class="diff">{a.preview}</pre>}
         {!settled && memoryLines.length > 0 && <fieldset class="stack">
           <legend>Tick the lines Atlas should never suggest</legend>
-          {memoryLines.map(line => <label key={line} class="row">
+          {memoryLines.map((line, index) => <label key={index} class="row">
             <input
               type="checkbox"
-              checked={ticked.includes(line)}
-              onChange={() => setTicked(old => old.includes(line) ? old.filter(item => item !== line) : [...old, line])}
+              checked={ticked.includes(index)}
+              onChange={() => setTicked(old => old.includes(index)
+                ? old.filter(item => item !== index)
+                : [...old, index])}
             />
             <span class="plain-text">{line}</span>
           </label>)}

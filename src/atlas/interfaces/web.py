@@ -31,7 +31,8 @@ class RunBody(BaseModel):
 
 class ApprovalBody(BaseModel):
     decision: str = "deny"  # allow | session | deny | never
-    lines: list[str] = []
+    lines: list[str] = []  # for "never": indexes of the suggestion's added lines
+    proposal_sha256: str = ""
 
 
 WEB_UI = Path(__file__).with_name("web_ui")
@@ -761,7 +762,8 @@ def build_app(
             from ..memory_maintenance import remember_and_deny
             from ..memory_never import NeverError
             try:
-                outcome = remember_and_deny(settings, approval_id, body.lines)
+                outcome = remember_and_deny(
+                    settings, approval_id, body.lines, body.proposal_sha256)
             except NeverError as exc:
                 raise HTTPException(400, str(exc)) from exc
             if outcome in {"missing", "wrong"}:

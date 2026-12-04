@@ -38,7 +38,7 @@ export function Approvals({
   sessions = []
 }: {
   queues: Queues;
-  decide: (id: string, d: string, lines?: string[]) => Promise<unknown>;
+  decide: (id: string, d: string, lines?: string[], digest?: string) => Promise<unknown>;
   subTab?: string;
   sessions?: Session[];
 }) {
@@ -158,8 +158,8 @@ export function Approvals({
           queueKind={tab}
           sessionTitle={sessionTitle}
           autoFocus={false}
-          decide={async (id, d, lines) => {
-            await decide(id, d, lines);
+          decide={async (id, d, lines, digest) => {
+            await decide(id, d, lines, digest);
             setSettled(old => ({
               ...old,
               [tab]: [...(old[tab] || []), {

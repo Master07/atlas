@@ -134,6 +134,30 @@ def proposal_diff(current: str, proposal: str) -> str:
     )
 
 
+def added_lines(diff: str) -> list[str]:
+    """The added lines a memory card lists, in the order the card shows them.
+
+    A line that starts with ``+`` (and not ``+++``) is an addition. A leading
+    bullet is removed, a heading is skipped, and a repeated line is listed
+    once. The card sends the index of a ticked line in this list. The text
+    is taken from the suggestion file, never from the masked preview. Must
+    never treat a heading as a line that can be ticked, and must never drop
+    a line that is not an addition.
+    """
+    found: list[str] = []
+    for raw in diff.split("\n"):
+        if not raw.startswith("+") or raw.startswith("+++"):
+            continue
+        text = raw[1:].strip()
+        if text[:1] in "-*•":
+            text = text[1:].strip()
+        if not text or text.startswith("#"):
+            continue
+        if text not in found:
+            found.append(text)
+    return found
+
+
 def proposal_path(settings: Settings) -> Path:
     return settings.workspace / PROPOSAL_FILENAME
 
@@ -227,22 +251,61 @@ def settle_proposal_approval(
 SUSPENDED_REFUSAL = "Atlas is suspended; resume it before allowing anything."
 
 
-def remember_and_deny(settings: Settings, approval_id: str, lines: list[str]) -> str:
-    """Save the lines and deny that memory proposal, or change neither.
+def remember_and_deny(settings: Settings, approval_id: str, lines: list[str], digest: str) -> str:
+    """Save the ticked lines and deny that memory proposal, or change neither.
+
+    ``lines`` are indexes into the suggestion's added lines, and ``digest``
+    is that suggestion's own digest. The text is read from the suggestion
+    file, never from the card. A digest that does not match the file, or a
+    line that is not one of those indexes, is refused and the approval stays
+    pending.
 
     The approval lock is held across the check and the decision. The list's
     own lock is held across its read and write. Refuses a line that is too
     long, a list that is already full, or a list file that cannot be read,
     and then leaves the approval pending.
 
-    Returns ``ok``, ``missing``, ``wrong`` or ``stale``. Must never save a
-    line when the decision does not stick, and must never deny the approval
-    when a line is refused.
+    Returns ``ok``, ``missing``, ``wrong`` or ``stale``. Must never store
+    text that arrived on the card, must never save a line when the decision
+    does not stick, and must never deny the approval when a line is refused.
     """
-    from .memory_never import add_lines
+    from .memory_never import NeverError, add_lines
 
-    def save() -> None:
-        add_lines(settings, lines)
+    def save(record: dict) -> None:
+        if not isinstance(digest, str) or not digest or digest != record.get("proposal_sha256"):
+            raise NeverError("That suggestion has changed. Look at it again.")
+        path = proposal_path(settings)
+        try:
+            proposal = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise NeverError("That suggestion is no longer available.") from exc
+        if _sha256(proposal) != digest:
+            raise NeverError("That suggestion has changed. Look at it again.")
+        try:
+            current, memory_sha = _read_current(settings)
+        except MemoryProposalError as exc:
+            raise NeverError("That suggestion is no longer available.") from exc
+        if memory_sha != record.get("memory_sha256"):
+            raise NeverError("That suggestion has changed. Look at it again.")
+        added = added_lines(proposal_diff(current, proposal))
+        chosen: list[str] = []
+        seen: set[int] = set()
+        if not lines:
+            raise NeverError("Choose a line from this suggestion.")
+        for raw in lines:
+            text = str(raw).strip()
+            if not text.isdigit():
+                raise NeverError("Choose a line from this suggestion.")
+            index = int(text)
+            if index in seen:
+                continue
+            if index >= len(added):
+                raise NeverError("Choose a line from this suggestion.")
+            seen.add(index)
+            chosen.append(added[index])
+        if not chosen:
+            raise NeverError("Choose a line from this suggestion.")
+        add_lines(settings, chosen)
 
     outcome = job_approvals.complete_pending(
         settings, approval_id, "deny", kind=MEMORY_PROPOSAL_KIND, before=save)

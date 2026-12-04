@@ -45,6 +45,7 @@ export interface Approval {
   reason?: string;
   question?: string;
   preview?: string;
+  proposal_sha256?: string;
   grantable?: boolean;
   created_at?: number;
   expires_at?: number;

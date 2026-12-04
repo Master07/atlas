@@ -41,6 +41,18 @@ def _note(settings: Settings, text: str) -> None:
     (folder / f"{date.today().isoformat()}.md").write_text(text, encoding="utf-8")
 
 
+def _never(settings, approval: str, indexes: list[int]) -> dict:
+    """A never decision that names lines by their place in the suggestion."""
+    from atlas.job_approvals import get
+
+    record = get(settings, approval) or {}
+    return {
+        "decision": "never",
+        "lines": [str(index) for index in indexes],
+        "proposal_sha256": record.get("proposal_sha256", ""),
+    }
+
+
 def _client(settings, monkeypatch):
     monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
     from atlas.interfaces.web import build_app
@@ -157,7 +169,7 @@ def test_never_and_remove_from_a_phone_change_nothing(tmp_path, monkeypatch):
 
     added = client.post(
         f"/api/approvals/{approval}", headers=auth,
-        json={"decision": "never", "lines": ["keep the window open"]})
+        json=_never(settings, approval, [0]))
     assert added.status_code == 200
     kept = entries(settings)
     assert [row["text"] for row in kept] == ["keep the window open"]
@@ -460,7 +472,7 @@ def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
     client, auth = _client(settings, monkeypatch)
     first = client.post(
         f"/api/approvals/{approval}", headers=auth,
-        json={"decision": "never", "lines": ["keep the window open"]})
+        json=_never(settings, approval, [0]))
     assert first.status_code == 200
     second = client.post(
         f"/api/approvals/{approval}", headers=auth,
@@ -468,3 +480,46 @@ def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
     assert second.status_code == 409
     assert [row["text"] for row in entries(settings)] == ["keep the window open"]
     assert get(settings, approval)["status"] == "deny"
+
+
+def test_a_ticked_line_is_saved_from_the_suggestion_not_the_card(tmp_path, monkeypatch):
+    """The card names a line by its place. The saved text comes from the suggestion file.
+
+    A line that holds an ordinary path is ticked, saved, and dropped from the
+    next suggestion. A digest that is not the suggestion's is refused, and
+    nothing is saved.
+    """
+    from atlas.job_approvals import get
+    from atlas.memory_never import entries
+
+    path = "/Users/ada/Documents/Q3-2024/report.txt"
+    line = f"Reports live at {path}"
+    settings = _settings(tmp_path)
+    settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
+    _note(settings, "a note")
+    proposal = HEADER + "\n- " + line + "\n- likes tea\n"
+    approval = propose_unattended(settings, prepare_proposal(proposal))
+    client, auth = _client(settings, monkeypatch)
+    record = get(settings, approval)
+    stale = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["0"], "proposal_sha256": "0" * 64})
+    assert stale.status_code == 400, stale.text
+    assert "_" not in stale.json()["detail"]
+    assert get(settings, approval)["status"] == "pending"
+    assert entries(settings) == []
+
+    saved = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["0"], "proposal_sha256": record["proposal_sha256"]})
+    assert saved.status_code == 200, saved.text
+    kept = entries(settings)
+    assert [row["text"] for row in kept] == [line]
+    assert path in kept[0]["text"]
+    assert "[redacted]" not in kept[0]["text"]
+
+    propose_unattended(settings, prepare_proposal(proposal))
+    stored = (settings.workspace / "MEMORY.proposed.md").read_text(encoding="utf-8")
+    assert line not in stored
+    assert path not in stored
+    assert "likes tea" in stored
