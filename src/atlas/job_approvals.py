@@ -182,7 +182,8 @@ def _load(path: Path) -> tuple[list[dict], bool]:
     """Read the queue and say whether it must be saved again.
 
     A missing file is an empty queue. An existing file that cannot be read
-    or parsed raises :data:`UNREADABLE`, and nothing is written. The error
+    or parsed, or that holds anything but records, raises :data:`UNREADABLE`,
+    and nothing is written. The error
     does not quote the file. Old records are masked or reduced here. A
     file that anyone else can read is saved again so it becomes owner-only,
     even when no card changes its answer. Must never replace a file that
@@ -205,8 +206,8 @@ def _load(path: Path) -> tuple[list[dict], bool]:
     changed = False
     for item in data:
         if not isinstance(item, dict):
-            records.append(item)
-            continue
+            # A record that is not an object means the file is damaged.
+            raise ValueError(UNREADABLE)
         updated = _normalize_record(item)
         if updated != item:
             changed = True

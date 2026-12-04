@@ -257,3 +257,49 @@ def test_a_change_still_refuses_and_leaves_the_file(tmp_path, kind) -> None:
         if kind == "unreadable" and path.exists():
             os.chmod(path, 0o600)
     _unchanged(path, original, kind)
+
+
+@pytest.mark.parametrize("content", ["[null]", "[17]", '["broken"]'])
+def test_a_list_with_a_broken_entry_counts_as_unreadable(tmp_path, monkeypatch, content) -> None:
+    from atlas.job_approvals import read_pending
+    settings = _settings(tmp_path)
+    path = settings.state_dir / "job_approvals.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o600)
+    rows, ok = read_pending(settings)
+    assert (rows, ok) == ([], False)
+    broker, live_id = _live_broker()
+    client, headers = _client(monkeypatch, settings, broker)
+    body = client.get("/api/approvals", headers=headers).json()
+    assert body["note"] == NOTE
+    assert [c["id"] for c in body["live"]] == [live_id]
+    assert client.post("/api/approvals/nosuchcard", headers=headers, json={"decision": "allow"}).status_code == 503
+    with pytest.raises(ValueError):
+        resolve(settings, "kept", "allow")
+    assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.parametrize("kind", ["damaged", "unreadable"])
+def test_telegram_says_the_queue_could_not_be_read(tmp_path, monkeypatch, kind) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from atlas.config import TelegramConfig
+    from atlas.interfaces import telegram
+    from test_memory_hardening import _command_callback
+
+    settings = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state",
+                        telegram=TelegramConfig(enabled=True, allow_users=[111]))
+    path = settings.state_dir / "job_approvals.json"
+    original = _damage(path, kind)
+    monkeypatch.setattr(telegram, "get_secret", lambda *a, **k: "dummy")
+    monkeypatch.setattr(telegram, "_build_agent", lambda s: SimpleNamespace(new_session=lambda: None))
+    app = telegram.build_application(settings)
+    for command, args in (("pending", []), ("approve", ["kept"]), ("deny", ["kept"])):
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(message=message, effective_message=message, effective_user=SimpleNamespace(id=111))
+        asyncio.run(_command_callback(app, command)(update, SimpleNamespace(args=args)))
+        assert message.reply_text.call_args.args[0] == NOTE
+    _unchanged(path, original, kind)

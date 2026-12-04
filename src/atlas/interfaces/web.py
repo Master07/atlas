@@ -724,10 +724,12 @@ def build_app(
         The sentence is the fixed one. Nothing from the file is returned.
         """
         from .. import job_approvals
-        _rows, ok = job_approvals.read_pending(settings)
-        if not ok:
-            raise HTTPException(503, job_approvals.UNREADABLE)
-        return job_approvals.get(settings, approval_id)
+        try:
+            return job_approvals.get(settings, approval_id)
+        except ValueError as exc:
+            if str(exc) != job_approvals.UNREADABLE:
+                raise
+            raise HTTPException(503, job_approvals.UNREADABLE) from None
 
     @app.get("/api/approvals")
     def approvals() -> dict:
