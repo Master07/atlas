@@ -69,14 +69,89 @@ def mask_location_text(text: str) -> str:
     location table (a path, a folder, or an address the card already shows).
     Every other string uses :func:`mask_everything`. A labelled password, a
     registered secret, a prefixed key and an unlabelled key shape are still
-    masked. An unlabelled run that contains a slash is left as written: that
-    run is the location itself, and this function does not guess which
-    slash-separated text is a path and which is a key. Must never leave a
-    password, a registered secret or a key shape in the clear.
+    masked.
+
+    A web address (it has a scheme, or it starts with ``//``) keeps its
+    scheme, host and path. A password in the user-info is masked, including
+    a schemeless ``user:pass@host`` and one that starts with ``//``.
+    Everything from the first ``?`` or ``#`` is masked with
+    :func:`mask_everything`, and a query parameter whose name is a
+    credential has its whole value masked.
+
+    A slash-split secret inside a file path, or inside the path of a web
+    address, is a known limit. A folder name and a secret cut by slashes
+    look the same, so this function does not guess. It must never leave a
+    password, a registered secret, a key shape that stands on its own, or
+    a query or fragment secret in the clear.
     """
     if not text:
         return text
-    return _mask_spans(text, _secret_spans(text, location=True) + displayed_secret_spans(text))
+    head, tail = _split_address(text)
+    spans = _secret_spans(head, location=True) + displayed_secret_spans(head)
+    userinfo = _BARE_USERINFO.match(head)
+    if userinfo:
+        spans.append((userinfo.start(2), userinfo.end(3)))
+    masked = _mask_spans(head, spans)
+    if tail:
+        masked += _mask_address_tail(tail)
+    return masked
+
+
+# A password before the host, with no scheme, or with only "//". A scheme
+# such as https:// is already covered by _USERINFO.
+_BARE_USERINFO = re.compile(r"^(//)?([^/\s@:]{1,256}):([^/\s@]{1,256})@")
+
+
+def _is_web_address(text: str) -> bool:
+    """True when the value is a web address: a scheme, or a leading //."""
+    if text.startswith("//"):
+        return True
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", text))
+
+
+def _split_address(text: str) -> tuple[str, str]:
+    """Split a web address into the part before the query and the rest.
+
+    A file path is returned whole. The rest starts at the first ? or #.
+    """
+    if not _is_web_address(text):
+        return text, ""
+    for index, char in enumerate(text):
+        if char in "?#":
+            return text[:index], text[index:]
+    return text, ""
+
+
+def _mask_address_tail(tail: str) -> str:
+    """Mask a query or a fragment, and a credential parameter's whole value."""
+    if tail.startswith("?"):
+        query, sep, frag = tail[1:].partition("#")
+        masked = "?" + _redact_query_values(query)
+        if sep:
+            masked += "#" + frag
+    elif tail.startswith("#"):
+        before, sep, query = tail[1:].partition("?")
+        masked = "#" + before + ("?" + _redact_query_values(query) if sep else "")
+    else:
+        masked = tail
+    return mask_everything(masked)
+
+
+def _redact_query_values(query: str) -> str:
+    """Replace the value of each credential parameter. The name stays."""
+    parts = []
+    for piece in query.split("&"):
+        name, sep, _value = piece.partition("=")
+        if sep and _query_name_is_credential(name):
+            parts.append(name + "=[redacted]")
+        else:
+            parts.append(piece)
+    return "&".join(parts)
+
+
+def _query_name_is_credential(name: str) -> bool:
+    bare = urllib.parse.unquote_plus(name).strip().strip("\"'")
+    return sensitive_field(bare) or sensitive_field(name)
 
 
 def report_unexpected(exc: BaseException, where: str) -> str:

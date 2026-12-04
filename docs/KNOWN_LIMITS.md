@@ -137,6 +137,10 @@ Last updated 2026-11-29.
 - **A job's approval names that job.** Approvals from Telegram and from background tasks don't name a job,
   because they aren't jobs.
 
+A secret split by slashes inside a file path, or inside the path of a web address, is kept. A folder name and a
+secret cut into short pieces look the same, so Atlas does not guess which is which. A password in the address,
+and anything after the first question mark or hash, is still hidden.
+
 ## Background tasks (P5a)
 - **Tasks run only while the cockpit runs** — `atlas web`, or the background service (`atlas service install`).
   After a restart, working tasks show "Stopped by restart" and wait for you to resume them.

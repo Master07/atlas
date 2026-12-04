@@ -1,0 +1,61 @@
+"""A web address kept as a location still hides the query, the fragment and a password."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from atlas.config import Settings
+from atlas.job_approvals import request
+from atlas.providers.errors import mask_location_text
+
+SIG = "https://api.example.com/v1/items?sig=AbCd1234/EfGh5678/IjKl9012"
+TOKENS = "https://api.example.com/v1/items?refresh_token=cranberry!&client_secret=cranberry!"
+BARE = "user:pass@example.com/path"
+RELATIVE = "//user:pass@example.com/path"
+ORDINARY = "https://example.com/a/b?page=2"
+
+
+def test_a_query_hides_a_slash_split_token() -> None:
+    masked = mask_location_text(SIG)
+    assert masked.startswith("https://api.example.com/v1/items?")
+    assert "AbCd1234" not in masked
+    assert "EfGh5678" not in masked
+    assert "IjKl9012" not in masked
+
+
+def test_a_query_hides_credential_parameters_whole() -> None:
+    masked = mask_location_text(TOKENS)
+    assert "cranberry" not in masked
+    assert "refresh_token=[redacted]" in masked
+    assert "client_secret=[redacted]" in masked
+
+
+def test_a_schemeless_password_and_a_protocol_relative_one_are_masked() -> None:
+    assert mask_location_text(BARE) == "[redacted]@example.com/path"
+    assert mask_location_text(RELATIVE) == "//[redacted]@example.com/path"
+
+
+def test_an_ordinary_address_is_kept() -> None:
+    assert mask_location_text(ORDINARY) == ORDINARY
+    assert mask_location_text("https://user:pass@example.com/path?page=2") == (
+        "https://[redacted]@example.com/path?page=2"
+    )
+
+
+def test_a_stored_web_fetch_address_hides_the_query_and_the_password(tmp_path: Path) -> None:
+    settings = Settings(workspace=tmp_path, state_dir=tmp_path / "state")
+    request(settings, "web_fetch", {"url": SIG}, "confirm", 30)
+    request(settings, "web_fetch", {"url": TOKENS}, "confirm", 30)
+    request(settings, "web_fetch", {"url": BARE}, "confirm", 30)
+    request(settings, "web_fetch", {"url": RELATIVE}, "confirm", 30)
+    request(settings, "web_fetch", {"url": ORDINARY}, "confirm", 30)
+    text = (settings.state_dir / "job_approvals.json").read_text(encoding="utf-8")
+    stored = [row["args"]["url"] for row in json.loads(text)]
+    assert stored[0].startswith("https://api.example.com/v1/items?")
+    assert "AbCd1234" not in text
+    assert "EfGh5678" not in text
+    assert "IjKl9012" not in text
+    assert "cranberry" not in text
+    assert "user:pass" not in text
+    assert "pass@" not in text
+    assert ORDINARY in stored
