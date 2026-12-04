@@ -272,46 +272,55 @@ export function MicButton(props: MicButtonProps) {
   if (state === 'waiting') {
     const waiting = 'Waiting for the microphone…';
     return (
-      <span class="voice">
-        <button
-          type="button"
-          class="btn danger"
-          aria-label={waiting}
-          title="Cancel the microphone request"
-          onClick={cancelPending}
-        >
-          <Icon name="stop" />
-          {waiting}
-        </button>
+      <>
+        <span class="voice">
+          <button
+            type="button"
+            class="btn danger"
+            aria-label={waiting}
+            title="Cancel the microphone request"
+            onClick={cancelPending}
+          >
+            <Icon name="stop" />
+            {waiting}
+          </button>
+        </span>
         {message && <span class="voice-note" role="status">{message}</span>}
-      </span>
+      </>
     );
   }
   if (state === 'recording') {
     return (
-      <span class="voice">
-        <button type="button" class="btn danger" aria-label={label} title={label} onClick={stop}>
-          <Icon name="stop" />
-          {`${formatTime(seconds)} of ${formatTime(LIMIT_SECONDS)}`}
-        </button>
+      <>
+        <span class="voice">
+          <button type="button" class="btn danger" aria-label={label} title={label} onClick={stop}>
+            <Icon name="stop" />
+            {`${formatTime(seconds)} of ${formatTime(LIMIT_SECONDS)}`}
+          </button>
+        </span>
         {message && <span class="voice-note" role="status">{message}</span>}
-      </span>
+      </>
     );
   }
+  // The note is a sibling of the button, not a child, so on a phone it can take its own
+  // full-width line below the composer row instead of widening the voice control and squeezing
+  // the message box (rule 9/10 phone layout).
   return (
-    <span class="voice">
-      <button
-        type="button"
-        class="btn icon"
-        disabled={props.disabled || state === 'transcribing'}
-        aria-label={label}
-        title={label}
-        onClick={() => void begin()}
-      >
-        <Icon name="mic" />
-      </button>
+    <>
+      <span class="voice">
+        <button
+          type="button"
+          class="btn icon"
+          disabled={props.disabled || state === 'transcribing'}
+          aria-label={label}
+          title={label}
+          onClick={() => void begin()}
+        >
+          <Icon name="mic" />
+        </button>
+      </span>
       {state === 'transcribing' && <span class="voice-note" role="status">Transcribing…</span>}
       {state === 'error' && message && <span class="voice-note" role="alert">{message}</span>}
-    </span>
+    </>
   );
 }

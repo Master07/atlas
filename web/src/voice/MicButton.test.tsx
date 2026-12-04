@@ -6,7 +6,6 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { MicButton } from './MicButton';
 import { MESSAGES, type Recording, type RecorderCallbacks, type Seam } from './recorder';
-import styles from '../styles.css?raw';
 
 afterEach(() => {
   cleanup();
@@ -153,10 +152,11 @@ function renderButton(props: Partial<Parameters<typeof MicButton>[0]> = {}) {
   return { r, onText };
 }
 
-test('the phone layout never hides the voice note, and the note is rendered', async () => {
-  // Finding A: a <= 480 px rule hid `.voice-note`, so every error and "Transcribing…" vanished
-  // from a phone (and from the accessibility tree). The stylesheet must not hide it any more.
-  expect(styles).not.toMatch(/\.voice-note\s*\{[^}]*display\s*:\s*none/);
+test('the note is rendered and never hidden on a phone', async () => {
+  // Finding A: a <= 480 px rule once hid `.voice-note`, so every error and "Transcribing…" vanished
+  // from a phone. The note must render and reach the accessibility tree. (The stylesheet rule
+  // itself is checked in phone-layout.test.ts at the web root; a `?raw` import to a .css file comes
+  // through empty under this test setup, so it is read from disk there.)
   const s = seam();
   const upload = vi.fn().mockRejectedValue(new Error(MESSAGES.unknown));
   const { r } = renderButton({ seam: s, upload });

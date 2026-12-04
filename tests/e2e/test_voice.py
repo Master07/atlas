@@ -62,3 +62,42 @@ def test_record_upload_and_read_the_text_unsent(page, cockpit, login, monkeypatc
     expect(box).to_have_value("a note first this came from my voice", timeout=10_000)
     expect(box).to_be_enabled()
     expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
+
+
+def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit, login, monkeypatch):
+    # Finding T (375 px): a long voice error line inside `.voice` used to widen the composer row and
+    # squeeze the message box, because the form did not wrap. The note now takes its own full-width
+    # line below the composer row, so the message box keeps its width and nothing overflows the page.
+    page.set_viewport_size({"width": 375, "height": 780})
+
+    def transcribe(argv, timeout):
+        from pathlib import Path
+        if argv[0] == "ffmpeg":
+            Path(argv[-1]).write_bytes(wav_seconds())
+            return "(no output)"
+        # Whisper "isn't installed": the longest fixed voice sentence is shown next to the button.
+        return "ERROR 'whisper' is not installed"
+
+    monkeypatch.setattr(web_voice, "run_cli", lambda argv, timeout=30, **_: transcribe(argv, timeout))
+
+    login(page)
+    new_session(page)
+    box = page.get_by_label("Message Atlas")
+    page.get_by_label("Record a voice message").click()
+    stop = page.get_by_role("button", name=re.compile(r"^Stop recording"))
+    expect(stop).to_be_visible(timeout=10_000)
+    page.wait_for_timeout(1_200)
+    stop.click()
+
+    # The long plain sentence is shown next to the button.
+    note = page.get_by_role("alert")
+    expect(note).to_be_visible(timeout=10_000)
+    expect(note).to_contain_text("Speech-to-text isn't set up")
+
+    # The message box keeps at least 150 px of width, and nothing overflows the page width.
+    width = box.bounding_box()["width"]
+    assert width >= 150, f"the message box is only {width}px wide at 375px"
+    overflow = page.evaluate(
+        "() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 0, f"the page overflows by {overflow}px at 375px"
+

@@ -1339,8 +1339,9 @@ mark {
   font-size: 12px;
 }
 
-/* Voice in the cockpit (phase 8): the microphone button and its one line of help. On a phone the
-   line wraps below the button rather than pushing the message box off the row. */
+/* Voice in the cockpit (phase 8): the microphone button and its one line of help. The note is a
+   sibling of the button in the composer form, so on a phone it can take its own full-width line
+   below the composer row rather than widening the row and squeezing the message box. */
 .voice {
   display: inline-flex;
   align-items: center;
@@ -1359,16 +1360,16 @@ mark {
 }
 
 @media (max-width: 480px) {
-  /* The note must stay visible on a phone: it carries every error and "Transcribing…". Let it
-     wrap onto its own line inside the voice control rather than hiding it or pushing the message
-     box off the row. */
-  .voice {
+  /* The note must stay visible on a phone: it carries every error and "Transcribing…". A long
+     error line must not widen `.voice` and squeeze the message box, so let the composer form wrap
+     and put the note on its own full-width row *after* the buttons (order last). */
+  .composer form {
     flex-wrap: wrap;
-    justify-content: flex-end;
   }
   .voice-note {
     flex-basis: 100%;
     max-width: 100%;
+    order: 1;
   }
 }
 
