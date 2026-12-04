@@ -482,6 +482,59 @@ def test_deciding_never_twice_keeps_only_the_first_lines(tmp_path, monkeypatch):
     assert get(settings, approval)["status"] == "deny"
 
 
+def test_ticking_the_line_that_masks_like_another_saves_only_that_line(tmp_path, monkeypatch):
+    """Two passwords that mask the same stay two lines, then an ordinary line.
+
+    The card is given each line's own number. Ticking the ordinary line saves
+    that line and nothing else.
+    """
+    from atlas.job_approvals import get
+    from atlas.memory_never import entries
+
+    settings = _settings(tmp_path)
+    settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
+    _note(settings, "a note")
+    proposal = HEADER + "\n- password=cranberry!\n- password=blueberry!\n- likes tea\n"
+    approval = propose_unattended(settings, prepare_proposal(proposal))
+    record = get(settings, approval)
+    numbered = record["memory_lines"]
+    assert [row["n"] for row in numbered] == [0, 1, 2]
+    assert numbered[0]["label"] == numbered[1]["label"]
+    assert "cranberry" not in numbered[0]["label"]
+    assert "blueberry" not in numbered[1]["label"]
+    assert numbered[2] == {"n": 2, "label": "likes tea"}
+    client, auth = _client(settings, monkeypatch)
+    saved = client.post(
+        f"/api/approvals/{approval}", headers=auth,
+        json={"decision": "never", "lines": ["2"], "proposal_sha256": record["proposal_sha256"]})
+    assert saved.status_code == 200, saved.text
+    assert [row["text"] for row in entries(settings)] == ["likes tea"]
+
+
+def test_a_superscript_digit_is_refused(tmp_path, monkeypatch):
+    """A line number has to be plain digits. A superscript is a bad request."""
+    from atlas.job_approvals import get
+    from atlas.memory_never import entries
+
+    settings = _settings(tmp_path)
+    settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
+    _note(settings, "a note")
+    approval = propose_unattended(settings, prepare_proposal(HEADER + "\n- likes tea\n"))
+    record = get(settings, approval)
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    from atlas.interfaces.web import build_app
+
+    app = build_app(settings)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", raise_server_exceptions=False)
+    response = client.post(
+        f"/api/approvals/{approval}",
+        headers={"Authorization": "Bearer " + app.state.auth.token},
+        json={"decision": "never", "lines": ["²"], "proposal_sha256": record["proposal_sha256"]})
+    assert response.status_code == 400
+    assert entries(settings) == []
+    assert get(settings, approval)["status"] == "pending"
+
+
 def test_a_ticked_line_is_saved_from_the_suggestion_not_the_card(tmp_path, monkeypatch):
     """The card names a line by its place. The saved text comes from the suggestion file.
 

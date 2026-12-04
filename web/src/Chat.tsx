@@ -163,14 +163,17 @@ function exactArg(value: unknown): string {
   }
 }
 
-function addedMemoryLines(preview: string | undefined): string[] {
-  if (!preview) return [];
-  const lines: string[] = [];
-  for (const raw of preview.split('\n')) {
-    if (!raw.startsWith('+') || raw.startsWith('+++')) continue;
-    const text = raw.slice(1).replace(/^\s*[-*•]\s*/, '').trim();
-    if (!text || text.startsWith('#')) continue;
-    if (!lines.includes(text)) lines.push(text);
+/** The server's line numbers and labels. Kept as sent: no dropping, no renumbering. */
+function numberedMemoryLines(approval: Approval): { n: number; label: string }[] {
+  const raw = approval.memory_lines;
+  if (!Array.isArray(raw)) return [];
+  const lines: { n: number; label: string }[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as { n?: unknown; label?: unknown };
+    if (typeof row.n !== 'number' || !Number.isInteger(row.n) || row.n < 0) continue;
+    if (typeof row.label !== 'string') continue;
+    lines.push({ n: row.n, label: row.label });
   }
   return lines;
 }
@@ -284,8 +287,8 @@ export function ApprovalCard({
   const siteLevel = a.args?.level === 'act'
     ? 'Read and act: open pages, and click, type and choose (with your OK each time)'
     : 'Read: only look at pages';
-  const memoryLines = isMemory ? addedMemoryLines(a.preview) : [];
-  const [ticked, setTicked] = useState<number[]>(memoryLines.map((_, index) => index));
+  const memoryLines = isMemory ? numberedMemoryLines(a) : [];
+  const [ticked, setTicked] = useState<number[]>(memoryLines.map(line => line.n));
   const jobFacts = isJob ? buildJobFacts(a) : [];
   const plainFactRows = !browserAction && !browserSite && !toolCard && !isMemory && !isJob
     ? buildPlainFacts(a, urlEntries.length > 0)
@@ -392,15 +395,15 @@ export function ApprovalCard({
         {a.preview && <pre class="diff">{a.preview}</pre>}
         {!settled && memoryLines.length > 0 && <fieldset class="stack">
           <legend>Tick the lines Atlas should never suggest</legend>
-          {memoryLines.map((line, index) => <label key={index} class="row">
+          {memoryLines.map(line => <label key={line.n} class="row">
             <input
               type="checkbox"
-              checked={ticked.includes(index)}
-              onChange={() => setTicked(old => old.includes(index)
-                ? old.filter(item => item !== index)
-                : [...old, index])}
+              checked={ticked.includes(line.n)}
+              onChange={() => setTicked(old => old.includes(line.n)
+                ? old.filter(item => item !== line.n)
+                : [...old, line.n])}
             />
-            <span class="plain-text">{line}</span>
+            <span class="plain-text">{line.label}</span>
           </label>)}
         </fieldset>}
       </>

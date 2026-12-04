@@ -9,6 +9,35 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+test('ticking the line that masks like another sends that line’s own number', async () => {
+  const decide = vi.fn(async () => undefined);
+  const masked = 'password=[redacted]';
+  const r = render(<ApprovalCard
+    approval={{
+      id: 'm3',
+      kind: 'memory_proposal',
+      tool: 'memory_apply',
+      proposal_sha256: 'digest-same',
+      preview: ['--- a', '+++ b', '@@', `+${masked}`, `+${masked}`, '+likes tea'].join('\n'),
+      memory_lines: [
+        { n: 0, label: masked },
+        { n: 1, label: masked },
+        { n: 2, label: 'likes tea' }
+      ]
+    } as never}
+    queue
+    queueKind="memory"
+    decide={decide}
+  />);
+  const boxes = r.container.querySelectorAll('input[type="checkbox"]');
+  expect(boxes).toHaveLength(3);
+  expect(r.getAllByText(masked)).toHaveLength(2);
+  fireEvent.click(boxes[0]);
+  fireEvent.click(boxes[1]);
+  fireEvent.click(r.getByRole('button', { name: 'Never suggest this' }));
+  await waitFor(() => expect(decide).toHaveBeenCalledWith('m3', 'never', ['2'], 'digest-same'));
+});
+
 test('Never suggest this sends the line number, not the text on the card', async () => {
   const decide = vi.fn(async () => undefined);
   const shown = 'Reports live at [redacted].txt';
@@ -18,7 +47,8 @@ test('Never suggest this sends the line number, not the text on the card', async
       kind: 'memory_proposal',
       tool: 'memory_apply',
       proposal_sha256: 'digest-path',
-      preview: `--- a\n+++ b\n@@\n+# MEMORY.md\n+${shown}\n`
+      preview: `--- a\n+++ b\n@@\n+# MEMORY.md\n+${shown}\n`,
+      memory_lines: [{ n: 0, label: shown }]
     } as never}
     queue
     queueKind="memory"
@@ -40,7 +70,8 @@ test('Never suggest this sends the ticked lines and not the heading', async () =
       kind: 'memory_proposal',
       tool: 'memory_apply',
       proposal_sha256: 'digest-1',
-      preview: '--- a\n+++ b\n@@\n+# MEMORY.md\n+- likes tea\n+a new fact\n'
+      preview: '--- a\n+++ b\n@@\n+# MEMORY.md\n+- likes tea\n+a new fact\n',
+      memory_lines: [{ n: 0, label: 'likes tea' }, { n: 1, label: 'a new fact' }]
     } as never}
     queue
     queueKind="memory"

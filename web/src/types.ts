@@ -46,6 +46,8 @@ export interface Approval {
   question?: string;
   preview?: string;
   proposal_sha256?: string;
+  /** Server numbers for "Never suggest this". The card keeps n as sent. */
+  memory_lines?: { n: number; label: string }[];
   grantable?: boolean;
   created_at?: number;
   expires_at?: number;

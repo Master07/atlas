@@ -138,11 +138,13 @@ def added_lines(diff: str) -> list[str]:
     """The added lines a memory card lists, in the order the card shows them.
 
     A line that starts with ``+`` (and not ``+++``) is an addition. A leading
-    bullet is removed, a heading is skipped, and a repeated line is listed
-    once. The card sends the index of a ticked line in this list. The text
-    is taken from the suggestion file, never from the masked preview. Must
-    never treat a heading as a line that can be ticked, and must never drop
-    a line that is not an addition.
+    bullet is removed, a heading is skipped, and a repeated original line is
+    listed once. The server numbers this list and sends each number with that
+    line's own masked label. The card keeps those numbers: it does not drop
+    a line because its label matches another, and it does not renumber.
+    The text is taken from the suggestion file, never from the masked label.
+    Must never treat a heading as a line that can be ticked, and must never
+    drop a line that is not an addition.
     """
     found: list[str] = []
     for raw in diff.split("\n"):
@@ -194,17 +196,26 @@ def propose_unattended(settings: Settings, proposal: str) -> str:
     path = proposal_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(proposal, encoding="utf-8", newline="")
+    diff = proposal_diff(current, proposal)
+    # Numbers come from the original added lines. Each label is masked on its
+    # own when the approval is stored, so two secrets that mask the same keep
+    # two numbers.
+    memory_lines = [
+        {"n": index, "label": text}
+        for index, text in enumerate(added_lines(diff))
+    ]
     return job_approvals.request(
         settings,
         MEMORY_APPLY_TOOL,
         {},
         "apply the proposed MEMORY.md update",
         settings.approval_timeout,
-        preview=proposal_diff(current, proposal),
+        preview=diff,
         extra={
             "kind": MEMORY_PROPOSAL_KIND,
             "proposal_sha256": _sha256(proposal),
             "memory_sha256": memory_sha,
+            "memory_lines": memory_lines,
         },
     )
 
@@ -294,7 +305,9 @@ def remember_and_deny(settings: Settings, approval_id: str, lines: list[str], di
             raise NeverError("Choose a line from this suggestion.")
         for raw in lines:
             text = str(raw).strip()
-            if not text.isdigit():
+            # Plain ASCII digits only. A superscript digit is a digit in
+            # Unicode and would raise when turned into a number.
+            if not text.isascii() or not text.isdigit():
                 raise NeverError("Choose a line from this suggestion.")
             index = int(text)
             if index in seen:
