@@ -76,15 +76,25 @@ def read(settings, limit=100, before=None, tool=None, verdict=None, kind=None, c
     return sorted(records, key=lambda r:r['ts'], reverse=True)[:max(0, min(limit, cap))]
 
 
-def _finite(row: dict) -> dict:
+def _finite(value):
     """A copy with non-finite numbers removed, so a damaged line can be sent as JSON.
 
-    A missing duration or timestamp is shown as not recorded. Must never raise
-    because a value is not a number the clock or JSON can hold.
+    Walks nested records and lists. A non-finite number is dropped: a key in
+    a record, or an item in a list. Must never raise because a value is not
+    a number JSON can hold.
     """
-    out = {}
-    for key, value in row.items():
-        if isinstance(value, float) and not math.isfinite(value):
-            continue
-        out[key] = value
-    return out
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, float) and not math.isfinite(item):
+                continue
+            out[key] = _finite(item)
+        return out
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            if isinstance(item, float) and not math.isfinite(item):
+                continue
+            out.append(_finite(item))
+        return out
+    return value

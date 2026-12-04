@@ -239,3 +239,25 @@ def test_an_oversized_json_integer_duration_is_not_recorded(tmp_path, monkeypatc
     durations = [row[-1] for row in parsed[1:]]
     assert "12 ms" in durations
     assert "not recorded" in durations
+
+
+def test_a_nested_non_finite_number_still_lists_the_activity(tmp_path, monkeypatch):
+    """A NaN or an infinity nested inside a record must not stop the activity list."""
+    settings = _settings(tmp_path)
+    log = settings.state_dir / "audit.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        '{"ts": 10, "tool": "fs_write", "verdict": "allow", "args": {"x": NaN, "n": 1.5},'
+        ' "bag": [1, NaN, {"y": Infinity}]}\n',
+        encoding="utf-8",
+    )
+    _app, client, auth = _client(settings, monkeypatch)
+    listed = client.get("/api/audit", headers=auth)
+    assert listed.status_code == 200, listed.text
+    assert "NaN" not in listed.text
+    assert "Infinity" not in listed.text
+    record = listed.json()["records"][0]
+    assert record["tool"] == "fs_write"
+    assert "x" not in record["args"]
+    assert record["args"]["n"] == 1.5
+    assert record["bag"] == [1, {}]
