@@ -258,6 +258,23 @@ Each entry: what happened, the lesson, and how to apply it next time.
   first. Anything that encodes a format another program reads (QR, signatures, file formats) is checked by an
   independent decoder in the tests, not only by golden values from the same code.
 
+### 1.25 One builder per clone: check by what the process is really called
+- **What happened:** in phase 8 the lead started the builder detached, then checked for it by its command line,
+  found nothing, and started it again as a tracked task. The coding agent renames its process, so the check missed
+  the first one, and for a few minutes two builders shared one clone. The second noticed the other's commits and
+  stood down without writing anything; nothing was lost.
+- **Apply:** start every agent run as a tracked background task, never detached (§1.10). Before starting another
+  run in the same clone, look for the agent by its real process name and for uncommitted changes there.
+
+### 1.26 A caged reviewer that can't run commands needs a read-only brief and the diff as a file
+- **What happened:** the third-family reviewer, in its cage, ended its first phase 8 run at once with no report: the
+  brief asked it to run git and the tests, and in the cage every command needs a permission nobody can give. Given
+  the diff and the commit list as files in its copy and told to read only, it produced the phase's most useful
+  review (14 findings, among them a phone stylesheet that hid every voice error).
+- **Apply:** for a reviewer that can't run commands, put the diff, the commit list and any report it must check into
+  its working copy, say plainly that any command ends the run, and expect a read-only review (§2.3d): the lead
+  retests its findings.
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
@@ -454,6 +471,16 @@ Each entry: what happened, the lesson, and how to apply it next time.
   phase, not after it, and run it before asking to merge. Read the outside service's refusal reason before
   guessing. Make every refusal from an outside service leave one plain log line (without secrets), so the next
   failure explains itself. After a manual probe, check what state it left behind.
+
+### 2.9 The sandbox decides where an uploaded file can live
+- **What happened:** the phase 8 task said to keep an uploaded recording in a temp folder inside the state folder.
+  A two-minute probe before the brief showed the helper sandbox hides the state folder from every program it runs:
+  ffmpeg inside it got "Operation not permitted". The recording went to an owner-only folder in the per-user temp
+  folder instead, and the sandbox stayed unchanged. The review rounds then found the second program's own output
+  folder (with the transcript in it) outside that folder, missed by the clean-up sweep.
+- **Apply:** before placing a file a sandboxed program must read, probe that the sandbox lets it. Keep every
+  temporary file of one job (input, intermediate, output) in one folder that one delete and one sweep cover, and
+  give the sweep a name prefix no other part of Atlas uses.
 
 ---
 
