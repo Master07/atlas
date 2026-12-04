@@ -46,6 +46,10 @@ export function MicButton(props: MicButtonProps) {
   const attempt = useRef(0);
   // The attempt whose microphone request is still pending, if any: only one at a time.
   const pending = useRef<number | null>(null);
+  // The state as the leave handler sees it: pagehide/beforeunload reset only a recording or a
+  // waiting request, never a transcription still in flight.
+  const stateRef = useRef<State>(state);
+  stateRef.current = state;
 
   const clearTimer = () => {
     if (timer.current !== null) {
@@ -81,26 +85,34 @@ export function MicButton(props: MicButtonProps) {
       fail(MESSAGES.tooBig);
       return;
     }
+    // Capture the conversation and the attempt *before* awaiting the upload. The upload can take a
+    // while; meanwhile the person may leave the page (pagehide/beforeunload resets a recording or
+    // waiting state), switch conversation, or start a new recording. The text still belongs to the
+    // conversation the recording started in, and the button's state is touched only while this
+    // attempt is still the current one (so a newer recording's Stop is never hidden or cancelled).
+    const target = origin.current;
+    const mine = attempt.current;
     setMessage('');
     setState('transcribing');
     try {
       const answer = await upload(blob);
+      const current = !gone.current && attempt.current === mine;
       if (!answer.text) {
-        if (!gone.current) {
+        if (current) {
           fail('');
           setMessage(MESSAGES.unknown);
         }
         return;
       }
       // Deliver to the starting conversation's draft even if the button has unmounted (the person
-      // left the chat view); only this component's own state is left alone when it is gone.
-      props.onText(origin.current, answer.text);
-      if (gone.current) {
-        return;
+      // left the chat view); only this component's own state is left alone when it is gone or a
+      // newer attempt has taken over.
+      props.onText(target, answer.text);
+      if (current) {
+        setState('idle');
       }
-      setState('idle');
     } catch (error) {
-      if (gone.current) return;
+      if (gone.current || attempt.current !== mine) return;
       fail(error instanceof Error && error.message ? error.message : MESSAGES.unknown);
     }
   };
@@ -226,9 +238,15 @@ export function MicButton(props: MicButtonProps) {
     }
   }, [props.sessionId, state]);
 
-  // Leaving the page throws the recording away and frees the microphone.
+  // Leaving the page throws a recording (or an open microphone request) away and frees the
+  // microphone. A transcription already in flight is left alone: its text still lands in the
+  // starting conversation's draft, and resetting here would return the button to idle and let a
+  // new recording start while the upload runs.
   useEffect(() => {
     const leave = () => {
+      if (stateRef.current !== 'recording' && stateRef.current !== 'waiting') {
+        return;
+      }
       discard();
       clearTimer();
       // Back to idle at once: a page restored from the back-forward cache must not show a dead Stop.

@@ -536,3 +536,77 @@ test('a second tap while the first microphone request is open starts no second r
   expect(tracks).toHaveLength(1);          // one recording, not two
   expect(r.getByLabelText('Stop recording (0:00 of 1:00)')).toBeTruthy();
 });
+
+// Rule 9/11: leaving the page during a transcription is not a reason to reset the button. The
+// upload is still in flight. If pagehide reset the button to idle a new recording could start, and
+// when the old upload settled it would deliver to that new conversation, hide the new recording's
+// Stop while its microphone ran, or cancel it. These are the three interleavings.
+
+test('leaving the page during a transcription keeps the text for the conversation it started in', async () => {
+  // Interleaving 1: a new recording starts after pagehide (so a new conversation becomes the
+  // origin), then the old upload settles. Its text must reach the conversation the old recording
+  // started in, never the new one.
+  const s = seam();
+  let finish!: (value: { text: string; seconds: number }) => void;
+  const upload = vi.fn().mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  await waitFor(() => expect(upload).toHaveBeenCalled());
+  // Leave the page mid-transcription, then switch conversation and tap to record again. On the
+  // old code that tap starts a new recording whose conversation becomes the origin.
+  await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+  r.rerender(<MicButton sessionId="b" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  await act(async () => { fireEvent.click(r.getByRole('button')); await Promise.resolve(); });
+  await act(async () => { finish({ text: 'spoken words', seconds: 3 }); });
+  expect(onText).toHaveBeenCalledTimes(1);
+  expect(onText).toHaveBeenCalledWith('a', 'spoken words');
+});
+
+test('leaving the page during a transcription does not reset the button to idle', async () => {
+  // Interleaving 2: pagehide must not reset a transcription in flight to idle. Reset to idle and a
+  // tap starts a new recording, whose Stop the settling upload would then hide.
+  const s = seam();
+  let finish!: (value: { text: string; seconds: number }) => void;
+  const upload = vi.fn().mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  await waitFor(() => expect(upload).toHaveBeenCalled());
+  await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+  await act(async () => { fireEvent.click(r.getByRole('button')); await Promise.resolve(); });
+  // Still transcribing: no microphone was asked for a second time, and no Stop is offered.
+  expect(s.calls).toHaveLength(1);
+  expect(r.queryByLabelText('Record a voice message')).toBeNull();
+  expect(r.container.textContent).toContain('Transcribing');
+  await act(async () => { finish({ text: 'spoken words', seconds: 3 }); });
+  // Once the upload has settled the button is idle again for a fresh recording.
+  expect(r.getByLabelText('Record a voice message')).toBeTruthy();
+  expect(onText).toHaveBeenCalledWith('a', 'spoken words');
+});
+
+test('a failed transcription after the page is left cannot cancel a later recording', async () => {
+  // Interleaving 3: the old upload fails after pagehide. On the old code pagehide first reset the
+  // button to idle, a new recording started, and this failure tore it down. It must not: no second
+  // microphone is ever asked for, and no track is left running.
+  const s = seam();
+  let reject!: (error: Error) => void;
+  const upload = vi.fn().mockImplementation(() => new Promise((_resolve, fail) => { reject = fail; }));
+  const onText = vi.fn();
+  const r = render(<MicButton sessionId="a" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  fireEvent.click(r.getByLabelText('Record a voice message'));
+  await waitFor(() => expect(s.calls).toHaveLength(1));
+  await act(async () => { s.heldList[0].onDone(blob(), 3); });
+  await waitFor(() => expect(upload).toHaveBeenCalled());
+  await act(async () => { window.dispatchEvent(new Event('pagehide')); });
+  r.rerender(<MicButton sessionId="b" suspended={false} disabled={false} onText={onText} seam={s} upload={upload} />);
+  await act(async () => { fireEvent.click(r.getByRole('button')); await Promise.resolve(); });
+  await act(async () => { reject(new Error('boom')); });
+  expect(s.calls).toHaveLength(1);            // no second recording started, so none was cancelled
+  expect(s.allStopped()).toBe(true);          // and no microphone was left running
+  expect(r.getByRole('alert').textContent).toBe('boom');   // this attempt's own sentence
+});
