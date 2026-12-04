@@ -1,13 +1,12 @@
 """atlas.speech.transcribe: ffmpeg's own arguments, Whisper through one runner, deletions,
-plain-English results (rules 4, 5, 6, 7, 10). No test runs real Whisper; one marked test may run
-real ffmpeg on a generated WebM and is skipped where ffmpeg isn't installed."""
+plain-English results (rules 4, 5, 6, 7, 10, 12). No test runs real Whisper; one marked test may
+run real ffmpeg on a generated WebM and is skipped where ffmpeg isn't installed."""
 from __future__ import annotations
 
 import importlib
 import os
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import wave
@@ -36,13 +35,18 @@ def ffmpeg_wav(seconds: float, rate: int = 16000) -> bytes:
 
 
 class Runs:
-    """A fake runner: records each argv, and answers per program. Writes a WAV when asked to decode."""
+    """A fake runner: records each argv, and answers per program.
 
-    def __init__(self, *, wav_seconds: float = 1.0, ffmpeg: str = "", whisper: str = "hello there",
-                 on_run=None) -> None:
+    ffmpeg writes a WAV; Whisper writes the transcript as the `.txt` file in the folder it was
+    given, so the text is only ever the file's own content. `whisper_fail` makes Whisper a failed
+    run instead, answering with the runner's own "ERROR …" result."""
+
+    def __init__(self, *, wav_seconds: float = 1.0, ffmpeg: str = "", whisper_text: str = "hello there",
+                 whisper_fail: str = "", on_run=None) -> None:
         self.argv: list[list[str]] = []
         self.timeouts: list[int] = []
-        self.wav_seconds, self.ffmpeg, self.whisper, self.on_run = wav_seconds, ffmpeg, whisper, on_run
+        self.wav_seconds, self.ffmpeg = wav_seconds, ffmpeg
+        self.whisper_text, self.whisper_fail, self.on_run = whisper_text, whisper_fail, on_run
 
     def __call__(self, argv: list[str], timeout: int) -> str:
         self.argv.append(list(argv))
@@ -54,23 +58,25 @@ class Runs:
                 return self.ffmpeg
             Path(argv[-1]).write_bytes(ffmpeg_wav(self.wav_seconds))
             return "(no output)"
-        return self.whisper
+        if self.whisper_fail:
+            return self.whisper_fail
+        out_dir = Path(argv[argv.index("--output_dir") + 1])
+        (out_dir / f"{Path(argv[1]).stem}.txt").write_text(self.whisper_text, encoding="utf-8")
+        return "done"
+
+    def whisper_argv(self) -> list[str] | None:
+        return next((argv for argv in self.argv if argv[0] == "whisper"), None)
 
 
 def transcribe_with(run, transcript: str | None, **kw):
-    calls: list[dict] = []
-
-    def whisper(audio, **kwargs):
-        calls.append({"audio": audio, **kwargs})
-        return run.whisper if transcript is None else transcript
-
+    if transcript is not None:
+        run.whisper_text = transcript
     if "root" in kw:
         kw["root"] = Path(kw["root"])
         kw["root"].mkdir(parents=True, exist_ok=True)
     kw.setdefault("limit", 60)
-    heard = transcribe.transcribe(b"recording", "webm", run, model="base",
-                                  transcribe_file=whisper, **kw)
-    return heard, calls
+    heard = transcribe.transcribe(b"recording", "webm", run, model="base", **kw)
+    return heard, run
 
 
 def inbox_of(root) -> list[Path]:
@@ -105,34 +111,56 @@ def test_a_recording_that_reaches_the_limit_is_accepted(tmp_path):
     # over the limit (container overhead). A decoded length is refused only past the limit plus a
     # second, so a person who records to the limit still gets their words.
     run = Runs(wav_seconds=60.4)
-    heard, calls = transcribe_with(run, "at the limit", root=tmp_path / "inbox", limit=60)
+    heard, run = transcribe_with(run, "at the limit", root=tmp_path / "inbox", limit=60)
     assert heard.ok and heard.text == "at the limit"
-    assert calls != []                       # Whisper ran on it
+    assert run.whisper_argv() is not None      # Whisper ran on it
     assert inbox_of(tmp_path / "inbox") == []
 
 
 def test_a_recording_past_the_grace_is_refused_and_whisper_does_not_run(tmp_path):
     run = Runs(wav_seconds=61.5)
-    heard, calls = transcribe_with(run, "should not be used", root=tmp_path / "inbox", limit=60)
+    heard, run = transcribe_with(run, "should not be used", root=tmp_path / "inbox", limit=60)
     assert not heard.ok and heard.reason == transcribe.TOO_LONG
-    assert calls == []
+    assert run.whisper_argv() is None
     assert inbox_of(tmp_path / "inbox") == []
 
 
 def test_a_wav_two_seconds_over_the_limit_is_refused_and_whisper_does_not_run(tmp_path):
     run = Runs(wav_seconds=62.0)
-    heard, calls = transcribe_with(run, "should not be used", root=tmp_path / "inbox", limit=60)
+    heard, run = transcribe_with(run, "should not be used", root=tmp_path / "inbox", limit=60)
     assert not heard.ok and heard.reason == transcribe.TOO_LONG
-    assert calls == []                     # Whisper never ran
+    assert run.whisper_argv() is None                     # Whisper never ran
     assert inbox_of(tmp_path / "inbox") == []  # nothing left
 
 
 def test_a_wav_within_the_limit_is_transcribed(tmp_path):
     run = Runs(wav_seconds=3.0)
-    heard, calls = transcribe_with(run, "  hello   there ", root=tmp_path / "inbox", limit=60)
+    heard, run = transcribe_with(run, "  hello   there ", root=tmp_path / "inbox", limit=60)
     assert heard.ok and heard.text == "hello there"   # the words, and whitespace tidied
-    assert calls and calls[0]["timeout"] == transcribe.WHISPER_TIMEOUT
-    assert calls[0]["run"] is run
+    whisper = run.whisper_argv()
+    assert whisper is not None and whisper[whisper.index("--model") + 1] == "base"
+    # Whisper ran through this step's own runner, with its own time limit.
+    assert run.timeouts[-1] == transcribe.WHISPER_TIMEOUT
+    assert inbox_of(tmp_path / "inbox") == []
+
+
+# --- rule 12: a transcript that reads like a failure is still the person's words -----------------
+
+
+def test_a_transcript_that_starts_with_the_word_error_is_still_the_text(tmp_path):
+    # Rule 12: the text never reaches a log. A person who says "ERROR: the deal is approved" gets
+    # that as the transcript; it must never be mistaken for a failed run and handed to the log.
+    from atlas.providers.errors import set_error_log
+
+    log = tmp_path / "errors.log"
+    set_error_log(log)
+    try:
+        heard, _ = transcribe_with(Runs(wav_seconds=1.0, whisper_text="ERROR: the deal is approved"),
+                                   None, root=tmp_path / "inbox", limit=60)
+    finally:
+        set_error_log(None)
+    assert heard.ok and heard.text == "ERROR: the deal is approved"
+    assert not log.exists() or "the deal is approved" not in log.read_text(encoding="utf-8")
     assert inbox_of(tmp_path / "inbox") == []
 
 
@@ -157,7 +185,7 @@ def sockets_refused(monkeypatch):
 
 def test_the_whole_step_runs_with_every_socket_refused(tmp_path, sockets_refused):
     run = Runs(wav_seconds=2.0)
-    heard, calls = transcribe_with(run, "local words", root=tmp_path / "inbox", limit=60)
+    heard, run = transcribe_with(run, "local words", root=tmp_path / "inbox", limit=60)
     assert heard.ok and heard.text == "local words"
 
 
@@ -189,11 +217,11 @@ def test_the_new_code_opens_no_connection_by_itself():
 ])
 def test_each_failure_is_one_plain_sentence_and_leaves_nothing(tmp_path, break_step, reason):
     step, output = break_step.split(":", 1)
-    run = Runs(ffmpeg=output) if step == "ffmpeg" else Runs(wav_seconds=1.0, whisper=output)
-    heard, calls = transcribe_with(run, None, root=tmp_path / "inbox", limit=60)
+    run = Runs(ffmpeg=output) if step == "ffmpeg" else Runs(wav_seconds=1.0, whisper_fail=output)
+    heard, run = transcribe_with(run, None, root=tmp_path / "inbox", limit=60)
     assert not heard.ok and heard.reason == reason
     if step == "ffmpeg":
-        assert calls == []          # Whisper is never reached when the decode fails
+        assert run.whisper_argv() is None   # Whisper is never reached when the decode fails
     assert inbox_of(tmp_path / "inbox") == []
 
 
@@ -207,8 +235,7 @@ def test_nothing_heard_is_a_plain_sentence(tmp_path, transcript):
 def test_an_empty_body_is_nothing_recorded(tmp_path):
     inbox_dir = tmp_path / "inbox"
     inbox_dir.mkdir()
-    heard = transcribe.transcribe(b"", "webm", Runs(), model="base", limit=60, root=inbox_dir,
-                                  transcribe_file=lambda *a, **k: "x")
+    heard = transcribe.transcribe(b"", "webm", Runs(), model="base", limit=60, root=inbox_dir)
     assert heard.reason == transcribe.NOTHING_RECORDED
     assert inbox_of(inbox_dir) == []            # no folder is even made for an empty body
 
@@ -222,8 +249,7 @@ def test_an_exception_inside_the_runner_still_deletes_the_folder(tmp_path):
     def explode(argv, timeout):
         raise RuntimeError("the program blew up")
     with pytest.raises(RuntimeError):
-        transcribe.transcribe(b"recording", "webm", explode, model="base", limit=60, root=inbox_dir,
-                              transcribe_file=lambda *a, **k: "x")
+        transcribe.transcribe(b"recording", "webm", explode, model="base", limit=60, root=inbox_dir)
     assert inbox_of(inbox_dir) == []
 
 
@@ -235,7 +261,7 @@ def test_a_secret_in_stderr_never_reaches_the_sentence(tmp_path):
     leaky = f"ERROR exit=1: path=/Users/someone/.ssh/id_ed25519 key={secret}"
     heard, _ = transcribe_with(Runs(ffmpeg=leaky), None, root=tmp_path / "inbox", limit=60)
     assert secret not in heard.reason and "/Users/someone" not in heard.reason
-    heard, _ = transcribe_with(Runs(wav_seconds=1.0, whisper=leaky), None, root=tmp_path / "inbox", limit=60)
+    heard, _ = transcribe_with(Runs(wav_seconds=1.0, whisper_fail=leaky), None, root=tmp_path / "inbox", limit=60)
     assert secret not in heard.reason and "/Users/someone" not in heard.reason
 
 
@@ -267,6 +293,8 @@ def test_the_folder_is_owner_only_while_it_holds_the_recording(tmp_path):
     seen: dict[str, int] = {}
 
     def look(argv):
+        if argv[0] != "ffmpeg":
+            return
         folder = Path(argv[-1]).parent
         seen["mode"] = folder.stat().st_mode & 0o777
         seen["file"] = Path(argv[argv.index("-i") + 1]).stat().st_mode & 0o777
@@ -307,10 +335,14 @@ def test_real_ffmpeg_turns_a_generated_webm_into_a_wav_of_about_three_seconds(tm
 
     def real(argv: list[str], timeout: int) -> str:
         from atlas.tools._cli import run_cli
+        if argv[0] == "whisper":
+            # Only the decode is real: this test must never run Whisper.
+            out = Path(argv[argv.index("--output_dir") + 1])
+            (out / f"{Path(argv[1]).stem}.txt").write_text("unused", encoding="utf-8")
+            return "done"
         return run_cli(argv, timeout=timeout, max_output=4000)
 
-    heard = transcribe.transcribe(data, "webm", real, model="base", limit=60, root=tmp_path,
-                                  transcribe_file=lambda *a, **k: "unused")
+    heard = transcribe.transcribe(data, "webm", real, model="base", limit=60, root=tmp_path)
     # ffmpeg decoded the WebM to a WAV of about three seconds; Whisper was a stand-in, not run.
     assert heard.ok and abs(heard.seconds - 3.0) < 0.2
     assert not any(p.name.startswith(inbox.PREFIX) for p in tmp_path.iterdir())   # nothing left behind

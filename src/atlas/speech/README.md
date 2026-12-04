@@ -18,13 +18,16 @@ note could use it too.
    folder.
 3. `transcribe.transcribe` runs **ffmpeg** to a 16 kHz mono WAV (a format Atlas names, only the
    `file` protocol, decoding stopped at the limit plus two seconds), checks the WAV's length, then
-   runs **Whisper** through `atlas.tools.voice.transcribe_file`.
+   runs **Whisper** through the same runner (its argv from `atlas.tools.voice.transcribe_argv`,
+   writing its `.txt` into the recording's own folder) and reads that file here. So a failure is
+   only ever the runner's own result and the transcript is only ever the file's content: a person
+   who says "ERROR: the deal is approved" gets that as the text, never a failed run.
 4. The folder is deleted in a `finally`, whatever happened.
 
 Both programs run through one injected runner (`run(argv, timeout)`), which in production is
 `atlas.tools._cli.run_cli`: they run in the helper sandbox with the cockpit's settings and a
-timeout. The folder's location, the clock the sweep uses, and the Whisper step are all seams too,
-so tests never touch a real program, a real temp folder, or the wall clock.
+timeout. The folder's location and the clock the sweep uses are seams too, so tests never touch a
+real program, a real temp folder, or the wall clock.
 
 ## Rules it keeps
 

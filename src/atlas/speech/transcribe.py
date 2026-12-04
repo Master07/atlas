@@ -164,22 +164,25 @@ def _failure_sentence(output: str, fallback: str) -> str:
 
 
 def transcribe(data: bytes, container: str, run: Runner, *, model: str, language: str | None = None,
-               limit: int, root=None, transcribe_file: Callable[..., str] | None = None) -> Heard:
+               limit: int, root=None) -> Heard:
     """Turn one upload into text, or into one plain sentence saying why it couldn't.
 
     Writes the recording into a fresh private folder (created inside `root` when given, else in
     the per-user temp folder), decodes it with ffmpeg, transcribes the WAV with Whisper, and
-    deletes the folder whatever happens. `run` is the program seam and `transcribe_file` the
-    existing Whisper step (both injected so no test runs a real program). `limit` is the longest
-    recording in seconds; a decoded recording is refused only past `limit + LIMIT_GRACE`, so one
-    that reaches the limit its browser stops at still works. Never sends the recording anywhere,
-    never keeps it after returning, and never writes the transcript anywhere. A program's own
-    output (which may hold a path or a secret) never reaches the returned sentence."""
+    deletes the folder whatever happens. `run` is the program seam, so no test runs a real
+    program. `limit` is the longest recording in seconds; a decoded recording is refused only
+    past `limit + LIMIT_GRACE`, so one that reaches the limit its browser stops at still works.
+
+    Whisper is run through `run` itself (its own argv, its output folder inside the recording's
+    folder) and the `.txt` is read here. So a failure is only ever the runner's own "ERROR …"
+    result, and the transcript is only ever the file's content: a person who says "ERROR: the
+    deal is approved" gets that as the text, never a failed run. Never sends the recording
+    anywhere, never keeps it after returning, and never writes the transcript anywhere. A
+    program's own output (which may hold a path or a secret) never reaches the returned sentence."""
     if not data:
         return Heard(reason=NOTHING_RECORDED)
-    from ..tools.voice import transcribe_file as default_transcribe
+    from ..tools.voice import transcribe_argv
 
-    whisper = transcribe_file or default_transcribe
     folder = inbox.make_folder(root)
     try:
         source = inbox.write_recording(folder, data)
@@ -195,12 +198,18 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
             return Heard(reason=TOO_LONG, seconds=seconds)
         # Whisper writes its `.txt` into the recording's own folder, so one delete and the sweep
         # cover the recording, the WAV and the transcript together (and a crash can't strand it).
-        text = whisper(str(wav), model=model, language=language, timeout=WHISPER_TIMEOUT, run=run,
-                       out_dir=str(folder))
-        if isinstance(text, str) and text.startswith("ERROR"):
-            _log_failure("whisper", text)
-            return Heard(reason=_failure_sentence(text, COULDNT), seconds=seconds)
-        cleaned = " ".join((text or "").split())
+        output = run(transcribe_argv(str(wav), model, language, str(folder)), WHISPER_TIMEOUT)
+        if output.startswith("ERROR"):
+            _log_failure("whisper", output)
+            return Heard(reason=_failure_sentence(output, COULDNT), seconds=seconds)
+        txt = folder / f"{wav.stem}.txt"
+        try:
+            text = txt.read_text(encoding="utf-8")
+        except OSError:
+            # No transcript file: the run itself said it worked but left nothing to read. Never
+            # the runner's output in the sentence; the folder is deleted either way.
+            return Heard(reason=COULDNT, seconds=seconds)
+        cleaned = " ".join(text.split())
         if not any(ch.isalnum() for ch in cleaned):
             return Heard(reason=NOT_HEARD, seconds=seconds)
         return Heard(text=cleaned, seconds=seconds)
