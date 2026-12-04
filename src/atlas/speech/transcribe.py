@@ -117,8 +117,12 @@ def _log_failure(where: str, output: str) -> None:
 
     Rule 10: the person sees only the fixed sentence; the program's own output (which may hold a
     path or a secret) goes to `errors.log` through the same masking as every other log line, cut to
-    a few hundred characters. Logging must never break the answer, so any failure here is ignored."""
+    a few hundred characters. The file is left owner-only (0o600), as the error-log helper does for
+    every other unexpected error: it can hold a path or a secret-shaped value. Logging must never
+    break the answer, so any failure here is ignored."""
     try:
+        import os
+
         from ..logs import append_log
         from ..providers.errors import get_error_log, sanitize
 
@@ -126,6 +130,10 @@ def _log_failure(where: str, output: str) -> None:
         path = get_error_log()
         if path is not None:
             append_log(path, line)
+            try:
+                os.chmod(path, 0o600)  # it holds masked program output: owner only
+            except OSError:
+                pass
         else:
             import logging
 

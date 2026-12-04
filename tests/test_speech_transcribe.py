@@ -289,6 +289,25 @@ def test_a_program_failure_logs_one_masked_cut_line_and_keeps_the_plain_sentence
 
 
 @posix
+def test_the_error_log_is_owner_only(tmp_path):
+    # The failure log holds masked program output; the error-log helper makes errors.log owner-only
+    # (0o600), as it does for every other unexpected error. This step writes through it and must
+    # leave the same permission: a fresh state folder's errors.log is 0o600 after a logged failure.
+    from atlas.providers.errors import set_error_log
+
+    state = tmp_path / "state"
+    state.mkdir()
+    log = state / "errors.log"
+    set_error_log(log)
+    try:
+        transcribe_with(Runs(ffmpeg="ERROR exit=1: boom"), None, root=tmp_path / "inbox", limit=60)
+    finally:
+        set_error_log(None)
+    assert log.exists()
+    assert (log.stat().st_mode & 0o777) == 0o600
+
+
+@posix
 def test_the_folder_is_owner_only_while_it_holds_the_recording(tmp_path):
     seen: dict[str, int] = {}
 
