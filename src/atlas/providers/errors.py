@@ -116,8 +116,15 @@ def _split_address(text: str) -> tuple[str, str]:
     """
     if not _is_web_address(text) and not _BARE_USERINFO.match(text):
         return text, ""
-    for index, char in enumerate(text):
-        if char in "?#":
+    # A ? or # inside a password (user:p?ss@host) is not the start of the
+    # query. Scan from the end of the user part, when there is one.
+    scheme = re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//", text)
+    start = scheme.end() if scheme else 0
+    userinfo = re.match(r"[^/\\\s@]*@", text[start:])
+    if userinfo:
+        start += userinfo.end()
+    for index in range(start, len(text)):
+        if text[index] in "?#":
             return text[:index], text[index:]
     return text, ""
 
@@ -128,13 +135,18 @@ def _mask_address_tail(tail: str) -> str:
         query, sep, frag = tail[1:].partition("#")
         masked = "?" + _redact_query_values(query)
         if sep:
-            masked += "#" + _redact_query_values(frag)
+            masked += "#" + _redact_fragment(frag)
     elif tail.startswith("#"):
-        before, sep, query = tail[1:].partition("?")
-        masked = "#" + _redact_query_values(before) + ("?" + _redact_query_values(query) if sep else "")
+        masked = "#" + _redact_fragment(tail[1:])
     else:
         masked = tail
     return mask_everything(masked)
+
+
+def _redact_fragment(frag: str) -> str:
+    """A fragment may hold parameters itself, or a route and then ?parameters."""
+    before, sep, query = frag.partition("?")
+    return _redact_query_values(before) + ("?" + _redact_query_values(query) if sep else "")
 
 
 def _redact_query_values(query: str) -> str:

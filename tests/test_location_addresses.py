@@ -86,3 +86,16 @@ def test_a_schemeless_address_with_a_password_hides_its_query() -> None:
     assert masked.startswith("[redacted]@example.com/path?")
     assert "AbCd1234" not in masked and "cranberry" not in masked
     assert "cranberry" not in mask_location_text("user:pass@example.com/p#refreshToken=cranberry!")
+
+
+def test_a_question_mark_or_hash_inside_a_password_is_still_masked() -> None:
+    for url in ("user:p?ss@example.com/path", "user:p#ss@example.com/path", "//user:p?ss@example.com/path"):
+        masked = mask_location_text(url)
+        assert "p?ss" not in masked and "p#ss" not in masked
+        assert masked.endswith("[redacted]@example.com/path")
+
+
+def test_a_route_query_inside_the_fragment_after_a_query_is_masked() -> None:
+    masked = mask_location_text("https://app.example.com/?lang=en#/cb?refreshToken=cranberry!")
+    assert "cranberry" not in masked
+    assert masked.startswith("https://app.example.com/?lang=en#/cb?refreshToken=")
