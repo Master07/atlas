@@ -109,7 +109,7 @@ def _work(settings, body: bytes, container: str, program, lock, caller: str):
 
         with using_settings(settings):
             heard = speech.transcribe(body, container, program, model=settings.voice.stt_model,
-                                      limit=speech.MAX_SECONDS)
+                                      limit=speech.MAX_SECONDS, hint=settings.voice.stt_hint)
         # The audit line is written here, in the worker, not in the route: if the client goes away
         # the route's coroutine is cancelled, but this thread keeps running and must still record
         # the transcription. It holds who, how long, and whether it worked; never the text.

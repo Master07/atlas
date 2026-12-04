@@ -17,6 +17,11 @@ The **first** transcription downloads the speech model named by `voice.stt_model
 about 140 MB) from the model's publisher into the Whisper cache. Only the model comes in; no audio
 goes out. After that it works offline.
 
+**Names it should hear right:** `voice.stt_hint` (default `"Atlas"`) tells Whisper which words to
+expect. Without it, the `base` model heard "Hey Atlas" as "Hey, at least". Add other names you say
+often, separated by commas, for example `stt_hint = "Atlas, Navneet, Juno"` under `[voice]` in your
+settings. It is used by the cockpit's microphone and by `atlas voice`.
+
 If either program is missing, the button says so in one sentence:
 "Speech-to-text isn't set up on this computer. Install Whisper and ffmpeg, then try again."
 

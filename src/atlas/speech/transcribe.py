@@ -172,7 +172,7 @@ def _failure_sentence(output: str, fallback: str) -> str:
 
 
 def transcribe(data: bytes, container: str, run: Runner, *, model: str, language: str | None = None,
-               limit: int, root=None) -> Heard:
+               limit: int, root=None, hint: str = "") -> Heard:
     """Turn one upload into text, or into one plain sentence saying why it couldn't.
 
     Writes the recording into a fresh private folder (created inside `root` when given, else in
@@ -186,7 +186,8 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
     result, and the transcript is only ever the file's content: a person who says "ERROR: the
     deal is approved" gets that as the text, never a failed run. Never sends the recording
     anywhere, never keeps it after returning, and never writes the transcript anywhere. A
-    program's own output (which may hold a path or a secret) never reaches the returned sentence."""
+    program's own output (which may hold a path or a secret) never reaches the returned sentence.
+    `hint` (voice.stt_hint) tells Whisper which words to expect, such as "Atlas"."""
     if not data:
         return Heard(reason=NOTHING_RECORDED)
     from ..tools.voice import transcribe_argv
@@ -206,7 +207,7 @@ def transcribe(data: bytes, container: str, run: Runner, *, model: str, language
             return Heard(reason=TOO_LONG, seconds=seconds)
         # Whisper writes its `.txt` into the recording's own folder, so one delete and the sweep
         # cover the recording, the WAV and the transcript together (and a crash can't strand it).
-        output = run(transcribe_argv(str(wav), model, language, str(folder)), WHISPER_TIMEOUT)
+        output = run(transcribe_argv(str(wav), model, language, str(folder), hint), WHISPER_TIMEOUT)
         if output.startswith("ERROR"):
             _log_failure("whisper", output)
             return Heard(reason=_failure_sentence(output, COULDNT), seconds=seconds)

@@ -689,3 +689,19 @@ def test_a_timeout_is_the_plain_took_too_long_sentence(tmp_path, monkeypatch):
     r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
     assert r.status_code == 422
     assert r.json()["detail"] == "That took too long. Try again with a shorter recording."
+
+
+def test_the_cockpit_gives_whisper_the_configured_hint(tmp_path, monkeypatch):
+    seen = []
+    inner = Programs()
+
+    def programs(argv, timeout):
+        seen.append(list(argv))
+        return inner(argv, timeout)
+
+    app, s = make_app(tmp_path, monkeypatch, programs=programs)
+    s.voice.stt_hint = "Atlas, Navneet"
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 200
+    whisper = [a for a in seen if a[0] == "whisper"][0]
+    assert whisper[whisper.index("--initial_prompt") + 1] == "Atlas, Navneet"

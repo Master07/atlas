@@ -8,7 +8,9 @@ from ._cli import run_cli
 from .base import tool
 
 
-def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) -> list[str]:
+def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str, hint: str = "") -> list[str]:
+    """Whisper's argv. `hint` (voice.stt_hint) is passed as the initial prompt, so names such as
+    "Atlas" are heard right; a hint starting with "-" gets a leading space, so it is never an option."""
     argv = [
         "whisper",
         audio,
@@ -23,6 +25,9 @@ def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) 
     ]
     if language:
         argv += ["--language", language]
+    hint = (hint or "").strip()
+    if hint:
+        argv += ["--initial_prompt", " " + hint if hint.startswith("-") else hint]
     return argv
 
 
@@ -54,6 +59,7 @@ def transcribe_file(
     timeout: int = 600,
     run=None,
     out_dir: str | None = None,
+    hint: str = "",
 ) -> str:
     """Transcribe a local audio file to text with Whisper; "ERROR …" when it couldn't.
 
@@ -69,7 +75,7 @@ def transcribe_file(
     owned = out_dir is None
     work = tempfile.mkdtemp(prefix="atlas-stt-") if owned else str(out_dir)
     try:
-        result = run_program(transcribe_argv(audio, model, language, work), timeout)
+        result = run_program(transcribe_argv(audio, model, language, work, hint), timeout)
         if result.startswith("ERROR"):
             return result
         txt = Path(work) / f"{Path(audio).stem}.txt"

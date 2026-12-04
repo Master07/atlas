@@ -154,6 +154,8 @@ class VoiceConfig(BaseModel):
     noise_db: int = -35  # silence threshold for ffmpeg silencedetect
     wake_word: str = ""  # optional; transcripts without it are ignored
     stt_model: str = "base"  # whisper model name
+    # Words Whisper should expect (names especially); without it "Hey Atlas" was heard as "Hey, at least".
+    stt_hint: str = "Atlas"
     tts_backend: str = "say"  # say | sag
     tts_voice: str = ""
 
