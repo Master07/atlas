@@ -1460,7 +1460,12 @@ def _resolve_job_approval(approval_id: str, decision: str) -> None:
     if refusal is not None:
         console.print(f"[red]not applied: {escape(refusal)}[/red]")
         raise typer.Exit(1)
-    record = get(settings, approval_id) or {}
+    try:
+        record = get(settings, approval_id) or {}
+    except ValueError as exc:
+        if str(exc) != UNREADABLE:
+            raise
+        record = {}  # decided already; only the wording below needs the record
     if record.get("kind") == "memory_proposal":
         detail = "MEMORY.md updated" if decision == "allow" else "proposal discarded"
         console.print(

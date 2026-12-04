@@ -309,3 +309,35 @@ def test_telegram_says_the_queue_could_not_be_read(tmp_path, monkeypatch, kind) 
         asyncio.run(_command_callback(app, command)(update, SimpleNamespace(args=args)))
         assert message.reply_text.call_args.args[0] == NOTE
     _unchanged(path, original, kind)
+
+
+def test_the_list_breaking_between_reads_gives_503_not_500(tmp_path, monkeypatch) -> None:
+    from atlas import job_approvals
+    settings = _settings(tmp_path)
+    broker, _live = _live_broker()
+    client, headers = _client(monkeypatch, settings, broker)
+
+    def broken(*_a, **_k):
+        raise ValueError(NOTE)
+
+    monkeypatch.setattr(job_approvals, "get", lambda *_a, **_k: {"id": "job1", "kind": "job", "tool": "fs_write"})
+    monkeypatch.setattr(job_approvals, "resolve", broken)
+    answer = client.post("/api/approvals/job1", headers=headers, json={"decision": "deny"})
+    assert answer.status_code == 503, answer.text
+    assert answer.json()["detail"] == NOTE
+
+
+def test_the_command_finishes_when_the_list_breaks_after_deciding(tmp_path, monkeypatch) -> None:
+    from atlas import cli, job_approvals, memory_maintenance
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(memory_maintenance, "resolve_proposal_approval", lambda *_a, **_k: (True, None))
+
+    def broken(*_a, **_k):
+        raise ValueError(NOTE)
+
+    monkeypatch.setattr(job_approvals, "get", broken)
+    result = CliRunner().invoke(cli.app, ["approvals", "deny", "job1"])
+    assert result.exit_code == 0, result.output
+    assert "Traceback" not in result.output
+    assert "Denied" in result.output

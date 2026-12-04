@@ -821,12 +821,17 @@ def build_app(
             from ..lifecycle.suspension import is_suspended
             if decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
                 raise HTTPException(423, memory_maintenance.SUSPENDED_REFUSAL)
-            if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
-                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
-                if refusal or not resolved:
-                    raise HTTPException(409, refusal or "approval stale")
-            elif not job_approvals.resolve(settings, approval_id, decision):
-                raise HTTPException(409, "approval stale")
+            try:
+                if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
+                    resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
+                else:
+                    resolved, refusal = job_approvals.resolve(settings, approval_id, decision), None
+            except ValueError as exc:
+                if str(exc) != job_approvals.UNREADABLE:
+                    raise
+                raise HTTPException(503, job_approvals.UNREADABLE) from None
+            if refusal or not resolved:
+                raise HTTPException(409, refusal or "approval stale")
         return {"ok": True}
 
     @app.get("/api/memory/never")
