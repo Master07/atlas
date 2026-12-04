@@ -55,6 +55,7 @@ function setupApp() {
     budget: { budget_usd: 10, spend_usd: 0, complete: true, warn: false, reached: false }
   });
   vi.spyOn(api, 'tasks').mockResolvedValue({ tasks: [], max_running: 4 });
+  vi.spyOn(api, 'voice').mockResolvedValue({ on: true });
   vi.spyOn(api, 'session').mockResolvedValue({ id: 'chat-a', messages: [] });
   const run = vi.spyOn(api, 'run');
   return { run };
@@ -69,7 +70,7 @@ test('the text is added after what was typed, unsent, and /run is never called',
   await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
   const box = r.getByLabelText('Message Atlas') as HTMLTextAreaElement;
   fireEvent.input(box, { target: { value: 'Here is my note' } });
-  fireEvent.click(r.getByLabelText('Record a voice message'));
+  fireEvent.click(await r.findByLabelText('Record a voice message'));
   await waitFor(() => expect(held).toHaveLength(1));
   await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 4); });
   await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
@@ -92,7 +93,7 @@ test('switching conversation mid-transcription does not focus the other conversa
   vi.spyOn(api, 'transcribe').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   const r = render(<App />);
   await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
-  fireEvent.click(r.getByLabelText('Record a voice message'));
+  fireEvent.click(await r.findByLabelText('Record a voice message'));
   await waitFor(() => expect(held).toHaveLength(1));
   await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 3); });
   await act(async () => {
@@ -116,7 +117,7 @@ test('leaving the chat view mid-transcription still delivers the text to the sta
   const r = render(<App />);
   await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
   fireEvent.input(r.getByLabelText('Message Atlas'), { target: { value: 'first note' } });
-  fireEvent.click(r.getByLabelText('Record a voice message'));
+  fireEvent.click(await r.findByLabelText('Record a voice message'));
   await waitFor(() => expect(held).toHaveLength(1));
   await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 3); });
   // Leave the chat view entirely, which unmounts the microphone button.
@@ -144,7 +145,7 @@ test('switching conversation during transcription puts the text in the first one
   const r = render(<App />);
   await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
   fireEvent.input(r.getByLabelText('Message Atlas'), { target: { value: 'first note' } });
-  fireEvent.click(r.getByLabelText('Record a voice message'));
+  fireEvent.click(await r.findByLabelText('Record a voice message'));
   await waitFor(() => expect(held).toHaveLength(1));
   await act(async () => { held[0].onDone(new Blob(['x'], { type: 'audio/webm' }), 3); });
   // Switch to another conversation while the transcription is still running.
@@ -160,4 +161,18 @@ test('switching conversation during transcription puts the text in the first one
   });
   await waitFor(() => expect((r.getByLabelText('Message Atlas') as HTMLTextAreaElement).value)
     .toBe('first note spoken words'));
+});
+
+test('when the computer says voice is off, the button explains why and nothing is recorded', async () => {
+  setupApp();
+  vi.spyOn(api, 'voice').mockResolvedValue({ on: false });
+  const { seam, held } = stubSeam();
+  activeSeam.current = seam;
+  const upload = vi.spyOn(api, 'transcribe');
+  const r = render(<App />);
+  await waitFor(() => expect(r.getByLabelText('Message Atlas')).toBeTruthy());
+  fireEvent.click(await r.findByLabelText('Voice messages are switched off'));
+  await waitFor(() => expect(r.getByRole('alert').textContent).toContain('switched off'));
+  expect(held).toHaveLength(0);
+  expect(upload).not.toHaveBeenCalled();
 });

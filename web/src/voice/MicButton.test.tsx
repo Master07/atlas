@@ -610,3 +610,15 @@ test('a failed transcription after the page is left cannot cancel a later record
   expect(s.allStopped()).toBe(true);          // and no microphone was left running
   expect(r.getByRole('alert').textContent).toBe('boom');   // this attempt's own sentence
 });
+
+test('while voice is switched off, a tap explains why and never opens the microphone or uploads', async () => {
+  const s = seam();
+  const upload = vi.fn();
+  const { r } = renderButton({ seam: s, upload, available: false });
+  const button = r.getByLabelText('Voice messages are switched off');
+  fireEvent.click(button);
+  const note = await waitFor(() => r.getByRole('alert'));
+  expect(note.textContent).toBe(MESSAGES.off);
+  expect(s.calls).toHaveLength(0);
+  expect(upload).not.toHaveBeenCalled();
+});

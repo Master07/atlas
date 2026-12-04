@@ -18,6 +18,9 @@ export interface MicButtonProps {
   sessionId: string;
   suspended: boolean;
   disabled: boolean;
+  // Whether voice in the cockpit is switched on (the computer's setting). While off, a tap only
+  // explains why; the microphone is never opened. Left out (tests), it counts as on.
+  available?: boolean;
   // Add `text` to that conversation's draft (old text + a space + the new text), and focus the box.
   onText: (sessionId: string, text: string) => void;
   // For tests: the microphone seam and the upload, so neither is real.
@@ -134,6 +137,11 @@ export function MicButton(props: MicButtonProps) {
     // A second tap while the first microphone request is still open must not start a second
     // recording: the seam asks once per tap, and these two taps are one attempt.
     if (pending.current !== null) {
+      return;
+    }
+    if (props.available === false) {
+      setMessage(MESSAGES.off);
+      setState('error');
       return;
     }
     if (props.suspended) {
@@ -267,7 +275,9 @@ export function MicButton(props: MicButtonProps) {
       ? `Stop recording (${formatTime(seconds)} of ${formatTime(LIMIT_SECONDS)})`
       : state === 'transcribing'
         ? 'Transcribing…'
-        : 'Record a voice message';
+        : props.available === false
+          ? 'Voice messages are switched off'
+          : 'Record a voice message';
 
   if (state === 'waiting') {
     const waiting = 'Waiting for the microphone…';

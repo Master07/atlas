@@ -46,6 +46,7 @@ def test_record_upload_and_read_the_text_unsent(page, cockpit, login, monkeypatc
     # real ffmpeg or Whisper runs.
     monkeypatch.setattr(web_voice, "run_cli", lambda argv, timeout=30, **_: transcribe(argv, timeout))
 
+    cockpit.settings.voice.cockpit = True  # voice ships switched off; this test switches it on
     login(page)
     new_session(page)
     box = page.get_by_label("Message Atlas")
@@ -81,6 +82,7 @@ def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit,
     # The upload is refused on purpose (422, the plain "not set up" sentence).
     expected_http_errors.add((cockpit.base + "/api/voice/transcribe", 422))
 
+    cockpit.settings.voice.cockpit = True  # voice ships switched off; this test switches it on
     login(page)
     new_session(page)
     # Phone width once the conversation is open (the shared helper uses the wide layout's side menu).
@@ -104,3 +106,14 @@ def test_a_long_voice_error_keeps_the_message_box_wide_on_a_phone(page, cockpit,
         "() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
     assert overflow <= 0, f"the page overflows by {overflow}px at 375px"
 
+
+
+def test_voice_is_switched_off_by_default_and_says_why(page, cockpit, login, monkeypatch):
+    # Shipped switched off: the button is there, a tap explains why in plain words, and nothing runs.
+    ran = []
+    monkeypatch.setattr(web_voice, "run_cli", lambda argv, timeout=30, **_: ran.append(argv) or "")
+    login(page)
+    new_session(page)
+    page.get_by_label("Voice messages are switched off").click()
+    expect(page.get_by_role("alert")).to_contain_text("switched off for now")
+    assert ran == []

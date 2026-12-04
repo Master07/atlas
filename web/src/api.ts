@@ -81,6 +81,7 @@ export const api = {
   }),
   reset: () => request('reset', 'POST'),
   lifecycle: () => request<LifecycleState>('lifecycle'),
+  voice: () => request<{ on: boolean }>('voice'),
   suspendAtlas: (reason: string) => request<LifecycleState>('lifecycle/suspend', 'POST', { reason }),
   resumeAtlas: (reason: string) => request<LifecycleState>('lifecycle/resume', 'POST', { reason }),
   tasks: () => request<{ tasks: Task[]; max_running: number }>('tasks'),

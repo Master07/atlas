@@ -174,6 +174,8 @@ function Cockpit({
   const [live, dispatch] = useReducer(reduce, initial);
   const [dismissedTask, setDismissedTask] = useState<Record<string, boolean>>({});
   const [lifecycleAtLoad, setLifecycleAtLoad] = useState<LifecycleState | null>(null);
+  // Voice in the cockpit ships switched off; the computer's setting decides. Off until it answers.
+  const [voiceOn, setVoiceOn] = useState(false);
   const [suspendOpen, setSuspendOpen] = useState(false);
   const [epoch, setEpoch] = useState(0);
   const [settled, setSettled] = useState<Approval[]>([]);
@@ -339,6 +341,7 @@ function Cockpit({
     read(api.policy(), p => setPolicy(p ?? {}), () => setPolicyLoading(false));
     // The banner is extra: if the browser's state can't be read, there's simply no banner.
     void api.browserState().then(state => { if (active) setBrowserAtLoad(state); }).catch(() => {});
+    void api.voice().then(state => { if (active) setVoiceOn(Boolean(state?.on)); }).catch(() => {});
     // Suspend (L1): a trigger, a terminal or Telegram can change it from elsewhere, so check every few seconds.
     const readLifecycle = () => api.lifecycle().then(state => { if (active) setLifecycleAtLoad(state); })
       .catch(() => {});
@@ -787,6 +790,7 @@ function Cockpit({
               <MicButton
                 sessionId={sid}
                 suspended={suspended}
+                available={voiceOn}
                 disabled={Boolean(sending[sid] || running)}
                 onText={(target, value) => {
                   setDrafts(old => ({ ...old, [target]: (old[target] || '') + (old[target] ? ' ' : '') + value }));

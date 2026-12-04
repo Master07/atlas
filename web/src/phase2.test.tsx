@@ -67,13 +67,12 @@ test('Home shows floating face, workspace fallback, hidden recents when empty, a
   expect(r.container.querySelector('.recents')).toBeNull();
   expect(r.container.querySelectorAll('.starter')).toHaveLength(4);
 
-  // The microphone button is live (phase 8), and asks for nothing until it is tapped. This test's
-  // browser has no recording API, so tapping it shows the plain "can't record" sentence.
-  const mic = r.getByLabelText('Record a voice message') as HTMLButtonElement;
+  // The microphone button (phase 8) ships switched off: until the computer says voice is on, a tap
+  // only explains why, in plain words, and asks the browser for nothing.
+  const mic = r.getByLabelText('Voice messages are switched off') as HTMLButtonElement;
   expect(mic.disabled).toBe(false);
   fireEvent.click(mic);
-  await waitFor(() => expect(r.getByRole('alert').textContent)
-    .toBe("This browser can't record. Try a current Chrome, Edge, Firefox or Safari."));
+  await waitFor(() => expect(r.getByRole('alert').textContent).toContain('switched off for now'));
 
   // Clicking a suggestion fills the message box.
   fireEvent.click(r.getByText('Summarise my files'));

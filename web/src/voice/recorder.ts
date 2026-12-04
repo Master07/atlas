@@ -41,7 +41,10 @@ export const MESSAGES = {
   missing: 'This computer has no microphone Atlas can use. Plug one in, then try again.',
   unsupported: "This browser can't record. Try a current Chrome, Edge, Firefox or Safari.",
   tooBig: 'That recording is too big. Record a shorter one, then try again.',
-  unknown: "Atlas couldn't use the microphone. Try again."
+  unknown: "Atlas couldn't use the microphone. Try again.",
+  // Matches the computer's own refusal (web_voice.OFF).
+  off: "Voice messages are switched off for now, because speech recognition isn't accurate enough yet. " +
+    'The voice guide explains how to switch them on.'
 };
 
 function supported(mime: string): boolean {
