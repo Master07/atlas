@@ -337,6 +337,21 @@ each employee serves its own cockpit; it will be updated so the board goes throu
    review), and placing the Recruiting Coordinator last for legal and bias review. The final order is for the owner to
    decide.
 
+### The owner's answers (4 December 2026)
+1. **Pilot:** the software engineer (Juno), on a practice repository, then one real repository, on macOS.
+2. **Screen-needing roles** run on a **dedicated machine**, not a virtual machine on the owner's Mac.
+3. **GitHub identity:** a GitHub App, installed on named repositories, with one-hour tokens lent per task.
+4. **Hiring and offboarding:** the owner only, for now.
+5. **The signing key:** in the owner's account from E3; a phone passkey may be added later as a second way to sign.
+6. **Probation:** at least 20 real tasks on probation with no suspension before the first widening; each widening
+   lasts 30 days, then drops back to probation unless the owner signs again.
+7. **The L2 decisions:** delete only what Atlas created and list everything else; the records folder lives in
+   `atlas-work` on the external drive, and each record is kept for one year. The owner's model key never enters an
+   employee's account (A2: the broker makes model calls), so offboarding stops the broker lending and there is no
+   key to revoke.
+8. **Order after the pilot:** as proposed, Juno → Wren → Sage → Rhea → Kestrel → Iris → Hazel → Finch, then Osprey
+   (bug bounty) ninth.
+
 ## Risks and limits
 - **Desktop control is the riskiest new ability** (it acts in other programs' windows), and on this Mac it isn't
   working yet (`P4F_PROBES.md`). It gets its own phase and runs only on a role's own machine.

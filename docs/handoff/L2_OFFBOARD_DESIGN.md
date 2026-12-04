@@ -277,3 +277,8 @@ Each part goes through the same loop as L1:
 3. **Retention:** how long to keep the audit logs and the certificate (1 year by default)?
 4. **Where the records folder lives:** `~/AtlasRecords/` by default, or somewhere you choose (an external disk,
    say)?
+
+**The owner's answers (4 December 2026):** (1) delete only what Atlas created, keep and list everything else;
+(2) settled by the employee plan's A2: model calls go through the owner's broker, so no model key is ever in the
+employee's account and offboarding stops the lending; (3) keep records for one year; (4) the records folder lives in
+`atlas-work` on the external drive. Recorded in `EMPLOYEE_IMPLEMENTATION_PLAN.md`.

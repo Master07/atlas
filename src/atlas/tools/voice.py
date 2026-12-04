@@ -8,7 +8,9 @@ from ._cli import run_cli
 from .base import tool
 
 
-def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) -> list[str]:
+def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str, hint: str = "") -> list[str]:
+    """Whisper's argv. `hint` (voice.stt_hint) is passed as the initial prompt, so names such as
+    "Atlas" are heard right; a hint starting with "-" gets a leading space, so it is never an option."""
     argv = [
         "whisper",
         audio,
@@ -23,6 +25,9 @@ def transcribe_argv(audio: str, model: str, language: str | None, out_dir: str) 
     ]
     if language:
         argv += ["--language", language]
+    hint = (hint or "").strip()
+    if hint:
+        argv += ["--initial_prompt", " " + hint if hint.startswith("-") else hint]
     return argv
 
 
@@ -46,22 +51,40 @@ def speak_argv(text: str, backend: str = "say", voice: str | None = None) -> lis
     return argv
 
 
-def transcribe_file(audio: str, model: str = "base", language: str | None = None) -> str:
+def transcribe_file(
+    audio: str,
+    model: str = "base",
+    language: str | None = None,
+    *,
+    timeout: int = 600,
+    run=None,
+    out_dir: str | None = None,
+    hint: str = "",
+) -> str:
+    """Transcribe a local audio file to text with Whisper; "ERROR …" when it couldn't.
+
+    `timeout` and `run` are seams for the cockpit's voice step: it gives Whisper a shorter limit
+    and passes its own sandboxed runner (a program run as `run(argv, timeout)`). `out_dir` lets a
+    caller give Whisper's output folder, so the cockpit can keep the transcript inside the
+    recording's own folder (one delete and one sweep cover both); without it a fresh folder is
+    made and removed here, exactly as `atlas voice` has always done."""
     if not Path(audio).exists():
         return f"ERROR no such audio file: {audio}"
-    out_dir = tempfile.mkdtemp(prefix="atlas-stt-")
+    run_program = run if run is not None else lambda argv, seconds: run_cli(
+        argv, timeout=seconds, max_output=4000)
+    owned = out_dir is None
+    work = tempfile.mkdtemp(prefix="atlas-stt-") if owned else str(out_dir)
     try:
-        result = run_cli(
-            transcribe_argv(audio, model, language, out_dir), timeout=600, max_output=4000
-        )
+        result = run_program(transcribe_argv(audio, model, language, work, hint), timeout)
         if result.startswith("ERROR"):
             return result
-        txt = Path(out_dir) / f"{Path(audio).stem}.txt"
+        txt = Path(work) / f"{Path(audio).stem}.txt"
         if not txt.exists():
             return f"ERROR transcription produced no output ({result[:200]})"
         return txt.read_text(encoding="utf-8").strip()
     finally:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        if owned:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def speak_text(text: str, backend: str = "say", voice: str | None = None) -> str:

@@ -18,7 +18,13 @@ SHAREABLE_REASONS = frozenset(
 )
 
 
+#: Reasons Atlas writes itself from a fixed list (never from an argument), kept as they are.
+_FIXED_REASONS = frozenset({'voice: transcribed', 'voice: refused'})
+
+
 def safe_reason(reason, args):
+    if reason in _FIXED_REASONS:
+        return reason
     # Policy messages can interpolate fragments of an argument, not just its
     # whole value. Only fixed categories are shareable; UI approvals retain
     # the full reason. Never persist exception messages here.

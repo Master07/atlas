@@ -165,7 +165,7 @@ def run_voice(settings: Settings) -> None:
                 wav.unlink(missing_ok=True)
                 print(message(settings))
                 continue
-            text = transcribe_file(str(wav), settings.voice.stt_model)
+            text = transcribe_file(str(wav), settings.voice.stt_model, hint=settings.voice.stt_hint)
             if text.startswith("ERROR"):
                 print(text)
                 continue

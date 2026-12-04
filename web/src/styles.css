@@ -1356,6 +1356,40 @@ mark {
   font-size: 12px;
 }
 
+/* Voice in the cockpit (phase 8): the microphone button and its one line of help. The note is a
+   sibling of the button in the composer form, so on a phone it can take its own full-width line
+   below the composer row rather than widening the row and squeezing the message box. */
+.voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-note {
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.2;
+  max-width: 40ch;
+}
+
+.voice .btn.danger {
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  /* The note must stay visible on a phone: it carries every error and "Transcribing…". A long
+     error line must not widen `.voice` and squeeze the message box, so let the composer form wrap
+     and put the note on its own full-width row *after* the buttons (order last). */
+  .composer form {
+    flex-wrap: wrap;
+  }
+  .voice-note {
+    flex-basis: 100%;
+    max-width: 100%;
+    order: 1;
+  }
+}
+
 /* Home: floating suggestion cards in side columns when wide (container query), list when narrow */
 .welcome {
   container-type: inline-size;

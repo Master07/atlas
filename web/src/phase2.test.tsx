@@ -67,9 +67,12 @@ test('Home shows floating face, workspace fallback, hidden recents when empty, a
   expect(r.container.querySelector('.recents')).toBeNull();
   expect(r.container.querySelectorAll('.starter')).toHaveLength(4);
 
-  // Microphone is greyed out with the planned label.
-  const mic = r.getByLabelText('Voice in the cockpit comes later') as HTMLButtonElement;
-  expect(mic.disabled).toBe(true);
+  // The microphone button (phase 8) ships switched off: until the computer says voice is on, a tap
+  // only explains why, in plain words, and asks the browser for nothing.
+  const mic = r.getByLabelText('Voice messages are switched off') as HTMLButtonElement;
+  expect(mic.disabled).toBe(false);
+  fireEvent.click(mic);
+  await waitFor(() => expect(r.getByRole('alert').textContent).toContain('switched off for now'));
 
   // Clicking a suggestion fills the message box.
   fireEvent.click(r.getByText('Summarise my files'));

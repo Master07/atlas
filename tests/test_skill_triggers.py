@@ -360,7 +360,7 @@ def test_voice_loop_speaks_the_triggered_reply(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(
         voice, "record_until_silence", lambda path, *a: Path(path).write_bytes(b"wav")
     )
-    monkeypatch.setattr(voice, "transcribe_file", lambda path, model: "standup")
+    monkeypatch.setattr(voice, "transcribe_file", lambda path, model, **_: "standup")
     spoken: list[str] = []
     monkeypatch.setattr(voice, "speak_text", lambda text, *a, **k: spoken.append(text))
     inputs = iter(["", EOFError()])
