@@ -275,6 +275,22 @@ Each entry: what happened, the lesson, and how to apply it next time.
   its working copy, say plainly that any command ends the run, and expect a read-only review (§2.3d): the lead
   retests its findings.
 
+### 1.27 A feature that works but isn't good enough yet ships switched off, not held back
+- **What happened:** phase 8's voice passed every review and the gate, then the owner's real check found the local
+  speech model mishearing everyday words. Holding the branch back would have let it drift from main (phase 6 was
+  changing the same screen). Instead it shipped behind a setting that defaults to off: the button only explains
+  why, and the route refuses before reading anything, so nothing half-good reaches a user.
+- **Apply:** when the real check fails on quality rather than safety, offer the owner "switched off by default"
+  with its own failing-first tests (off by default, off refuses before any work, the screen says why in plain
+  words). Record the closing condition in KNOWN_LIMITS: what has to change before the default turns on.
+
+### 1.28 Any change after a green gate needs the whole gate again, however small
+- **What happened:** a one-keyword change (passing a name hint to the speech model) went in after phase 8's green
+  gate, with only its own tests run. The next full gate failed in an unrelated file: a test for the command-line
+  voice loop stood in a fake speech function that didn't accept the new keyword.
+- **Apply:** a change to a function's signature breaks every stand-in for it, wherever it lives. Search the tests
+  for stand-ins of the changed function, and rerun the full gate before calling the branch ready.
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
