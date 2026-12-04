@@ -522,6 +522,23 @@ def test_the_audit_has_one_voice_line_and_no_part_of_the_text(tmp_path, monkeypa
     assert voice[0]["reason"] == "voice: transcribed"
 
 
+def test_a_failed_transcription_audit_line_says_voice_refused(tmp_path, monkeypatch):
+    # Rule 12: one audit line per transcription, and its reason says what happened. A failed
+    # transcription is refused, so its reason is the fixed "voice: refused" — never the catch-all
+    # "policy decision", and never the text.
+    app, s = make_app(tmp_path, monkeypatch,
+                      programs=Programs(fail="ERROR exit=1: boom sk-live-123456789 path=/x"))
+    r = bearer(app).post("/api/voice/transcribe", content=WEBM, headers={"Content-Type": "audio/webm"})
+    assert r.status_code == 422
+    audit = (s.state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in audit.splitlines()]
+    voice = [row for row in rows if row.get("tool") == "atlas_voice"]
+    assert len(voice) == 1
+    assert voice[0]["verdict"] == "refused"
+    assert voice[0]["reason"] == "voice: refused"
+    assert "sk-live" not in audit and "/x" not in audit
+
+
 def test_no_part_of_the_text_reaches_the_service_log_or_a_conversation(tmp_path, monkeypatch):
     from atlas.providers.errors import set_error_log
 
