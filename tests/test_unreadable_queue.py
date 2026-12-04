@@ -44,8 +44,14 @@ def _damage(path: Path, kind: str) -> bytes:
     os.chmod(path, 0o600)
     if kind == "unreadable":
         os.chmod(path, 0o000)
-        with pytest.raises(OSError):
+        try:
             path.read_bytes()
+        except OSError:
+            return raw
+        # Running as root (the Linux check runs in a container as root), a
+        # mode of 000 does not stop a read. The damaged case covers the same paths.
+        os.chmod(path, 0o600)
+        pytest.skip("this account can read a file with no read permission")
     return raw
 
 
