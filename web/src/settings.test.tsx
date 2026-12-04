@@ -137,7 +137,9 @@ test('a path keeps repeated spaces and still breaks at a slash', () => {
   const code = r.container.querySelector('code.path') as HTMLElement;
   expect(code.textContent).toBe(value);
   expect(code.textContent).toContain('my  file');
-  expect(code.style.whiteSpace).toBe('pre-wrap');
+  // The spacing rule lives in the stylesheet (code.path), never inline: the cockpit's CSP forbids style
+  // attributes (tests/e2e/test_safety.py). The browser test checks the computed style.
+  expect(code.hasAttribute('style')).toBe(false);
   expect(code.querySelectorAll('wbr')).toHaveLength(value.split('/').length - 1);
   r.unmount();
   const tabbed = render(<PathText value={'/work/my\tfile.txt'} />);

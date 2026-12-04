@@ -76,3 +76,13 @@ def test_settings_show_all_opens_exact_paths(page, cockpit, login):
     expect(page.locator(".content")).to_contain_text("places")
     page.get_by_role("button", name="Show all").first.click()
     expect(page.locator(".content")).to_contain_text("~/.ssh")
+
+
+def test_paths_keep_their_spaces_in_the_browser(page, cockpit, login):
+    """Rule 3 / review R6: a path's repeated spaces survive on screen, from the stylesheet, not an inline style."""
+    login(page)
+    page.goto(cockpit.base + "/#settings")
+    path = page.locator("code.path").first
+    path.wait_for()
+    assert path.evaluate("el => getComputedStyle(el).whiteSpace") == "pre-wrap"
+    assert path.evaluate("el => el.hasAttribute('style')") is False

@@ -37,7 +37,7 @@ there do not look the same.
 */
 export function PathText({ value }: { value: string }) {
   const parts = value.split('/');
-  return <code class="path" style={{ whiteSpace: 'pre-wrap' }}>{parts.map((part, i) => <Fragment key={i}>
+  return <code class="path">{parts.map((part, i) => <Fragment key={i}>
     {i > 0 && <>/<wbr /></>}{part}
   </Fragment>)}</code>;
 }
