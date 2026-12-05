@@ -115,6 +115,32 @@ def known_secret_names(settings) -> list[str]:
     return _known_secret_names(settings)
 
 
+KEY_NAMES_FILENAME = "key-names.json"
+
+
+def key_name_index_path(settings) -> "Path":
+    from pathlib import Path
+
+    return Path(settings.state_dir) / KEY_NAMES_FILENAME
+
+
+def read_key_name_index(settings) -> list[str]:
+    """Read the recorded secret *names* (never values) from ``state/key-names.json``."""
+    import json
+
+    p = key_name_index_path(settings)
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        names = data.get("names") if isinstance(data, dict) else None
+        if isinstance(names, list):
+            return [str(n) for n in names if isinstance(n, str) and n.strip()]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
+
+
 def register_known_secrets(settings) -> None:
     """Load (and so register) every secret Atlas knows about, whether or not this process
     uses it: `atlas run` never reads the web token, but must still mask it if a reply or

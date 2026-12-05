@@ -194,6 +194,12 @@ def _protected_paths(settings: Settings) -> list[Path]:
         state / "lifecycle-blocked.json",  # the blocked-actions count (L1 trigger B)
         # Lines the person said never to suggest again. Only they can change it.
         state / "memory-never.json",
+        # Offboarding & lifecycle tracking records (L2a/L2b): never writable by tools.
+        state / "install.json",
+        state / "file-record.jsonl",
+        state / "key-names.json",
+        state / "startup-record.jsonl",
+        state / "offboarding-pointer.json",
     ]
 
 
@@ -2523,7 +2529,36 @@ _PROTECTED_SUBSTRINGS = (
     "skills.json",
     "job_approvals.json",
     "audit.jsonl",
+    "suspension.json",
+    "lifecycle-blocked.json",
+    "install.json",
+    "file-record.jsonl",
+    "key-names.json",
+    "startup-record.jsonl",
+    "offboarding.json",
+    "offboarding-pointer.json",
+    "offboarded-ids.jsonl",
+    "purge-ledger.jsonl",
 )
+
+#: Atlas lifecycle subcommands that a tool-run command may never invoke (L2a zero-trust).
+_FORBIDDEN_ATLAS_SUBCOMMANDS = frozenset({"offboard", "resume", "emp", "records"})
+_ATLAS_CLI_RE = re.compile(
+    r"(?:^|[;&|\n\r(`'\"\s])"
+    r"(?:(?:[^\s;&|'\"`]*[/\\])?atlas(?:\.exe)?|python[0-9.]*(?:\.exe)?\s+-m\s+atlas)"
+    r"\s+(offboard|resume|emp|records)(?=$|[\s;&|)'\"`])",
+    re.IGNORECASE,
+)
+
+
+def _forbidden_atlas_lifecycle_command(command: str) -> str | None:
+    """Return a refusal label if ``command`` invokes a forbidden Atlas lifecycle CLI command."""
+    match = _ATLAS_CLI_RE.search(command)
+    if match:
+        sub = match.group(1).lower()
+        if sub in _FORBIDDEN_ATLAS_SUBCOMMANDS:
+            return f"atlas {sub}"
+    return None
 
 
 def _protected_substring(command: str, fold_case: bool) -> str | None:
@@ -2943,6 +2978,9 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
         label = platform.dangerous_shell_match(command)
         if label:
             return "deny", f"blocked dangerous command: {label}"
+        lifecycle_cmd = _forbidden_atlas_lifecycle_command(command)
+        if lifecycle_cmd:
+            return "deny", f"blocked protected lifecycle command: {lifecycle_cmd}"
         rm = _dangerous_rm(command)
         if rm:
             return "deny", f"blocked dangerous command: {rm}"

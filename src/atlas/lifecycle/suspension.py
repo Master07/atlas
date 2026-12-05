@@ -67,7 +67,7 @@ def on_change(callback) -> None:
     _listeners.append(callback)
 
 
-def status(settings) -> Suspension:
+def status(settings, *, missing_means_suspended: bool = False) -> Suspension:
     p = path(settings)
     key = str(p)
     try:
@@ -75,6 +75,14 @@ def status(settings) -> Suspension:
     except FileNotFoundError:
         with _lock:
             _cache.pop(key, None)
+        if missing_means_suspended:
+            return Suspension(
+                suspended=True,
+                since=time.time(),
+                reason="The suspension record is missing",
+                by="trigger",
+                trigger="missing-record",
+            )
         return Suspension()
     # Change time, size and file identity together: a rewrite within one timestamp tick still shows (it's a new
     # file, put in place with a rename).
@@ -178,12 +186,30 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
     return record
 
 
-def resume(settings, reason: str, *, by: str) -> Suspension:
+def resume(
+    settings,
+    reason: str,
+    *,
+    by: str,
+    employee_id: str | None = None,
+    tombstones_path: Path | None = None,
+    registry_path: Path | None = None,
+) -> Suspension:
     """Resume Atlas: only a person at this computer, with a reason."""
     if by not in RESUME_FROM:
         raise SuspensionError("Atlas can only be resumed at this computer: in the cockpit, or with atlas resume in a terminal")
     if os.environ.get("ATLAS_RUNNING_COMMAND"):
         raise SuspensionError("A command Atlas runs can't resume it; a person resumes Atlas")
+    from .offboard_plan import offboarding_block_reason
+
+    blocked = offboarding_block_reason(
+        settings,
+        employee_id=employee_id,
+        tombstones_path=tombstones_path,
+        registry_path=registry_path,
+    )
+    if blocked is not None:
+        raise SuspensionError(blocked)
     reason = _clean(reason)
     with _lock_file(settings):
         current = status(settings)

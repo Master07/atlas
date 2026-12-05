@@ -87,7 +87,13 @@ def blocked_places(settings) -> tuple[list[str], list[str]]:
 
     mode = settings.policy.shell_sandbox
     secret_files, settings_files = _config_files()
-    unreadable = [settings.state_dir, settings.browser_dir, *_own_folders(), *secret_files]
+    unreadable = [
+        settings.state_dir,
+        settings.browser_dir,
+        settings.records_root,
+        *_own_folders(),
+        *secret_files,
+    ]
     unreadable += settings.deny_roots() if mode == "strict" else []
     unwritable = [*_protected_paths(settings), *settings_files]
 
