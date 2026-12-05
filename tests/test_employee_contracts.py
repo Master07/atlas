@@ -261,3 +261,53 @@ def test_reply_nested_containers_are_copied_and_deeply_immutable() -> None:
         c_reply.payload["branch"] = "main"  # type: ignore[index]
     with pytest.raises(TypeError):
         c_reply.payload["meta"]["ok"] = False  # type: ignore[index]
+
+
+def test_reply_and_frame_reject_mutable_objects_and_copy_byte_views() -> None:
+    backing_a = bytearray(b"secret")
+    backing_b = bytearray(b"chunk")
+    backing_frame = bytearray(b"frame")
+
+    c_reply = BrokerConnectorReply(
+        ok=True,
+        status="ok",
+        payload={"raw": memoryview(backing_a), "items": [backing_b]},
+    )
+    m_reply = BrokerModelReply(
+        text="ok",
+        tool_calls=({"name": "blob", "data": memoryview(backing_a)},),
+        usage={"bytes": memoryview(backing_b)},
+    )
+    frame = DisplayFrame(
+        width=2,
+        height=2,
+        media_type="image/png",
+        data=memoryview(backing_frame),  # type: ignore[arg-type]
+    )
+
+    backing_a[:] = b"XXXXXX"
+    backing_b[:] = b"YYYYY"
+    backing_frame[:] = b"ZZZZZ"
+
+    assert c_reply.payload["raw"] == b"secret"
+    assert c_reply.payload["items"] == (b"chunk",)
+    assert m_reply.tool_calls[0]["data"] == b"secret"
+    assert m_reply.usage is not None
+    assert m_reply.usage["bytes"] == b"chunk"
+    assert frame.data == b"frame"
+    assert type(frame.data) is bytes
+
+    class _CustomBox:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    with pytest.raises(TypeError):
+        BrokerConnectorReply(ok=True, status="ok", payload={"obj": _CustomBox("x")})
+    with pytest.raises(TypeError):
+        BrokerModelReply(text="ok", tool_calls=({"box": _CustomBox("x")},))
+    with pytest.raises(TypeError):
+        BrokerModelReply(text="ok", usage={"box": _CustomBox("x")})
+    with pytest.raises(TypeError):
+        BrokerConnectorReply(ok=True, status="ok", payload={("bad", "key"): 1})  # type: ignore[dict-item]
+    with pytest.raises(TypeError):
+        DisplayFrame(width=1, height=1, media_type="image/png", data="not-bytes")  # type: ignore[arg-type]

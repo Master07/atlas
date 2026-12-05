@@ -8,17 +8,29 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
 
+_IMMUTABLE_SCALARS = (type(None), bool, int, float, str, bytes)
+
+
 def _freeze(value: Any) -> Any:
-    """Recursively copy and freeze nested containers into read-only structures."""
+    """Recursively copy and freeze supported nested containers into read-only structures."""
+    if type(value) in _IMMUTABLE_SCALARS:
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
     if isinstance(value, Mapping):
-        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+        frozen: dict[Any, Any] = {}
+        for k, v in value.items():
+            if type(k) not in _IMMUTABLE_SCALARS:
+                raise TypeError(
+                    f"Unsupported mapping key type for immutable contract payload: {type(k).__name__}"
+                )
+            frozen[k] = _freeze(v)
+        return MappingProxyType(frozen)
     if isinstance(value, (list, tuple)):
         return tuple(_freeze(item) for item in value)
     if isinstance(value, (set, frozenset)):
         return frozenset(_freeze(item) for item in value)
-    if isinstance(value, bytearray):
-        return bytes(value)
-    return value
+    raise TypeError(f"Unsupported value type for immutable contract payload: {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -170,6 +182,10 @@ class BrokerModelReply:
     def __post_init__(self) -> None:
         object.__setattr__(self, "tool_calls", _freeze(tuple(self.tool_calls)))
         if self.usage is not None:
+            if not isinstance(self.usage, Mapping):
+                raise TypeError(
+                    f"BrokerModelReply.usage must be a mapping or None, got {type(self.usage).__name__}"
+                )
             object.__setattr__(self, "usage", _freeze(self.usage))
 
 
@@ -186,6 +202,10 @@ class BrokerConnectorReply:
     payload: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
+        if not isinstance(self.payload, Mapping):
+            raise TypeError(
+                f"BrokerConnectorReply.payload must be a mapping, got {type(self.payload).__name__}"
+            )
         object.__setattr__(self, "payload", _freeze(self.payload))
 
 
@@ -241,7 +261,11 @@ class DisplayFrame:
     data: bytes
 
     def __post_init__(self) -> None:
-        if not isinstance(self.data, bytes):
+        if not isinstance(self.data, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"DisplayFrame.data must be bytes-like, got {type(self.data).__name__}"
+            )
+        if type(self.data) is not bytes:
             object.__setattr__(self, "data", bytes(self.data))
 
 
