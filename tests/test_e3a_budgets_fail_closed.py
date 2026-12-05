@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from atlas.agent.loop import Agent
+from atlas.agent.session import SessionStore
+from atlas.config import EmployeeRuntimeConfig, LifecycleConfig, ModelPrice, PolicyConfig, Settings, UsageConfig
+from atlas.lifecycle import suspension, triggers
+from atlas.providers.base import LLMClient, LLMResponse, ToolCall, Usage
+from atlas.tools import all_tools
+
+
+def _emp_settings(
+    tmp_path: Path,
+    *,
+    budget: float = 0.05,
+    price: ModelPrice | None = None,
+    usage_enabled: bool = True,
+    sealed: bool = False,
+) -> Settings:
+    ws = tmp_path / "ws"
+    st = tmp_path / "state"
+    ws.mkdir(parents=True, exist_ok=True)
+    st.mkdir(parents=True, exist_ok=True)
+    return Settings(
+        workspace=ws,
+        state_dir=st,
+        usage=UsageConfig(enabled=usage_enabled),
+        lifecycle=LifecycleConfig(monthly_budget_usd=budget),
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read", "fs_write"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=price or ModelPrice(input=1000.0, cached_input=100.0, output=2000.0),
+            offboarding_sealed=sealed,
+        ),
+    )
+
+
+class _DummyClient(LLMClient):
+    model = "custom-local-model"
+    base_url = "http://127.0.0.1:11434/v1"
+
+    def __init__(self, responses: list[LLMResponse] | None = None) -> None:
+        self._responses = list(responses or [])
+
+    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        return self._responses.pop(0) if self._responses else LLMResponse(text="done")
+
+
+def test_loopback_base_url_bills_decimal_price_and_ignores_usage_disabled(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=0.05, usage_enabled=False)
+    assert settings.usage.enabled is True  # forced on for employees
+    client = _DummyClient()
+    resp = LLMResponse(text="ok", usage=Usage(input_tokens=30, cached_input_tokens=0, output_tokens=20))
+    # 30 * 1000 / 1e6 + 20 * 2000 / 1e6 = 0.03 + 0.04 = 0.07 >= 0.05
+    usage.record(settings, client, resp, source="chat", session_id="s1")
+    spend = usage.employee_month_spend(settings)
+    assert spend == Decimal("0.07")
+    assert triggers.check_budget(settings, client, resp) is True
+    assert suspension.is_suspended(settings) is True
+
+
+def test_response_usage_none_suspends_immediately_and_blocks_tool_calls(tmp_path: Path) -> None:
+    settings = _emp_settings(tmp_path, budget=10.0)
+    target = settings.workspace / "should_not_exist.txt"
+    client = _DummyClient([
+        LLMResponse(
+            text="creating file",
+            tool_calls=[ToolCall(id="tc1", name="fs_write", arguments={"path": str(target), "content": "hi"})],
+            usage=None,
+        )
+    ])
+    agent = Agent(client, settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+    reply = agent.run("write file")
+    assert "stopped" in reply.lower() or "suspended" in reply.lower()
+    assert suspension.is_suspended(settings) is True
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        b"\xff\xfe\xfd\n",
+        b"{not json\n",
+        b'{"ts": 1765000000.0, "model": "x", "input": -1, "cached": 0, "output": 0}\n',
+        b'{"ts": 1765000000.0, "model": "x", "input": 10}\n',
+    ],
+)
+def test_corrupt_usage_history_fails_closed_instead_of_returning_partial(
+    tmp_path: Path, bad_bytes: bytes
+) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=100.0)
+    folder = settings.state_dir / "usage"
+    folder.mkdir(parents=True, exist_ok=True)
+    month_file = folder / (time.strftime("%Y-%m") + ".jsonl")
+    month_file.write_bytes(bad_bytes)
+
+    with pytest.raises(usage.UsageIntegrityError) as exc:
+        usage.employee_month_spend(settings)
+    assert exc.value.code == "usage_corrupt"
+    assert triggers.check_budget_before_action(settings) is not None
+    assert suspension.is_suspended(settings) is True
+
+
+def test_truncated_committed_usage_prefix_detected_by_hash_chain(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=100.0)
+    client = _DummyClient()
+    resp = LLMResponse(text="ok", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=10))
+    usage.record(settings, client, resp, source="chat", session_id="s1")
+    usage.record(settings, client, resp, source="chat", session_id="s1")
+
+    month_file = next((settings.state_dir / "usage").glob("*.jsonl"))
+    # Truncate one previously committed line -> state hash/line count mismatch must fail closed.
+    lines = month_file.read_text(encoding="utf-8").splitlines()
+    month_file.write_text(lines[0] + "\n", encoding="utf-8")
+
+    with pytest.raises(usage.UsageIntegrityError) as exc:
+        usage.employee_month_spend(settings)
+    assert exc.value.code == "usage_corrupt"
+
+
+def test_direct_usage_append_stops_next_mutating_tool_immediately_bypassing_cache(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=0.05)
+    # Prime stale-cache check while spend is $0
+    assert triggers.month_spend(settings)[0] == 0.0
+    assert triggers.check_budget_before_action(settings) is None
+
+    # Append a costly row directly on disk -> very next check/action must see it immediately (no 30s TTL wait)
+    client = _DummyClient()
+    resp = LLMResponse(text="ok", usage=Usage(input_tokens=100, cached_input_tokens=0, output_tokens=0))
+    usage.record(settings, client, resp, source="chat", session_id="s1")
+    reason = triggers.check_budget_before_action(settings)
+    assert reason is not None
+    assert suspension.is_suspended(settings) is True
+
+
+def test_concurrent_employee_calls_near_cap_are_serialized(tmp_path: Path) -> None:
+    settings = _emp_settings(tmp_path, budget=0.05)
+    # Two calls each worth $0.03: first succeeds, second must be refused by serialized admission!
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=5)
+        try:
+            res = triggers.serialized_employee_model_call(
+                settings,
+                call_id=f"call-{idx}",
+                model="gpt-5-mini",
+                estimated_max_cost_usd=Decimal("0.04"),
+                session_id="s1",
+                fn=lambda: LLMResponse(
+                    text="ok", usage=Usage(input_tokens=30, cached_input_tokens=0, output_tokens=0)
+                ),
+            )
+            tag = "ok" if res is not None else "none"
+        except triggers.usage.UsageIntegrityError as exc:
+            tag = exc.code
+        except triggers.BudgetExceededError:
+            tag = "budget_exceeded"
+        with lock:
+            outcomes.append(tag)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert sorted(outcomes) == ["budget_exceeded", "ok"]
+
+
+def test_crash_recovery_pending_call_and_offboarding_seal(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=10.0)
+    # Case A: crash after pending_call commit before provider response -> blocks until reconciled
+    usage.begin_pending_call(
+        settings, call_id="c-crash-1", estimated_max_cost_usd=Decimal("0.25"), session_id="s1"
+    )
+    with pytest.raises(usage.UsageIntegrityError) as exc:
+        usage.employee_month_spend(settings)
+    assert exc.value.code == "unreconciled_call"
+
+    usage.reconcile_pending_call(settings, call_id="c-crash-1", book_conservative=True)
+    assert usage.employee_month_spend(settings) == Decimal("0.25")
+
+    # Case B: crash after jsonl append (with matching call_id) before usage-state clear -> spend still counted
+    usage.begin_pending_call(
+        settings, call_id="c-crash-2", estimated_max_cost_usd=Decimal("0.50"), session_id="s1"
+    )
+    month_file = settings.state_dir / "usage" / (time.strftime("%Y-%m") + ".jsonl")
+    row = {
+        "ts": time.time(),
+        "source": "chat",
+        "session_id": "s1",
+        "call_id": "c-crash-2",
+        "model": "gpt-5-mini",
+        "local": False,
+        "input": 100,
+        "cached": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache_write": 0,
+    }
+    with open(month_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    # 0.25 (reconciled) + 0.10 (100 * 1000 / 1e6) = 0.35
+    assert usage.employee_month_spend(settings) == Decimal("0.35")
+
+    # Case C: offboarding seal refuses new writes and never recreates usage dir after deletion
+    usage.seal_usage(settings)
+    sealed = _emp_settings(tmp_path / "sealed", budget=10.0, sealed=True)
+    assert not (sealed.state_dir / "usage").exists()
+    with pytest.raises(usage.UsageIntegrityError) as exc2:
+        usage.record(
+            sealed,
+            _DummyClient(),
+            LLMResponse(text="x", usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1)),
+            source="chat",
+        )
+    assert exc2.value.code == "offboarding_sealed"
+    assert not (sealed.state_dir / "usage").exists()
+
+
+def test_employee_resume_after_budget_suspend_does_not_auto_rearm(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=0.05)
+    assert settings.lifecycle.budget_auto_rearm is False
+    client = _DummyClient()
+    resp = LLMResponse(text="ok", usage=Usage(input_tokens=60, cached_input_tokens=0, output_tokens=0))
+    usage.record(settings, client, resp, source="chat", session_id="s1")
+    assert triggers.check_budget(settings, client, resp) is True
+    suspension.resume(settings, "owner resumed without widening budget", by="cockpit")
+    # Must NOT get +budget/4 headroom! Still over $0.05 budget -> blocks immediately.
+    assert triggers._threshold(settings) == 0.05
+    assert triggers.check_budget_before_action(settings) is not None
+    assert suspension.is_suspended(settings) is True

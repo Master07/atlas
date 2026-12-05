@@ -254,7 +254,25 @@ class TaskRunner:
                 return f"Time limit reached ({limits['minutes']:g} minutes)"
             if what == "after-approval":
                 return None  # the step was counted before the approval
-            if what == "model":
+            if getattr(getattr(self.settings, "employee", None), "enabled", False):
+                from decimal import Decimal
+                from ..lifecycle.triggers import check_budget_before_action
+                from ..usage import UsageIntegrityError, employee_task_spend
+
+                monthly_reason = check_budget_before_action(self.settings)
+                if monthly_reason is not None:
+                    return monthly_reason
+                try:
+                    t_cost = employee_task_spend(self.settings, session_id, since=task.created)
+                except UsageIntegrityError as exc:
+                    return f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                self.store.update(task_id, cost_usd=round(float(t_cost), 6), cost_complete=True)
+                cap = Decimal(str(limits["spend_usd"]))
+                if (cap == 0 and t_cost > 0) or (cap > 0 and t_cost >= cap):
+                    return f"Spending cap reached (${cap:g})"
+                if what == "model":
+                    return None
+            elif what == "model":
                 from ..usage import session_cost
                 cost, complete = session_cost(self.settings, session_id, since=task.created)
                 self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)

@@ -207,12 +207,18 @@ class Agent:
         return reply
 
     def _guard_stops(self, what: str) -> bool:
-        """True when Atlas is suspended (L1) or a task limit says stop before `what` (P5a); the stop works like
-        the user's Stop."""
+        """True when Atlas is suspended (L1), employee budget/usage fails closed (A4), or a task limit says stop."""
         reason = self._suspended()
-        if reason is not None:
-            self.stop_reason = reason
-        elif self.guard is not None:
+        if reason is None and getattr(getattr(self.settings, "employee", None), "enabled", False):
+            check = what == "model" or what == AFTER_APPROVAL
+            if not check:
+                tool_obj = self._find_tool(what)
+                check = tool_obj is None or tool_obj.risk != "safe"
+            if check:
+                from ..lifecycle.triggers import check_budget_before_action
+
+                reason = check_budget_before_action(self.settings)
+        if reason is None and self.guard is not None:
             reason = self.guard(what)
         if reason is None:
             return False
@@ -1046,10 +1052,20 @@ class Agent:
                     # Stopped (or suspended) while the model was still answering: the run ends now; the late reply
                     # is dropped when it arrives (its cost is still recorded), and no tool runs.
                     return self._finish_stopped()
-                record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                try:
+                    record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
+                except Exception as exc:  # noqa: BLE001 - employee usage failures must suspend and halt turn
+                    if getattr(getattr(self.settings, "employee", None), "enabled", False):
+                        from ..lifecycle.suspension import suspend
+
+                        self.stop_reason = str(exc)
+                        suspend(self.settings, f"Usage accounting failed closed: {exc}", by="trigger", trigger="budget")
+                        return self._finish_stopped()
                 from ..lifecycle.triggers import check_budget
                 check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
-                if self._stopped():
+                if self._stopped() or self._suspended() is not None:
+                    if not self.stop_reason:
+                        self.stop_reason = self._suspended()
                     return self._finish_stopped()
 
                 if response.tool_calls:

@@ -12,11 +12,15 @@ has no cost, and the totals say the estimate is incomplete.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
+import os
+import tempfile
 import threading
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,6 +30,402 @@ from .config import ModelPrice, Settings, _default_prices
 
 _lock = threading.Lock()
 _LOCAL_HOSTS = {"localhost"}
+_MILLION = Decimal("1000000")
+
+
+class UsageIntegrityError(RuntimeError):
+    """Raised when strict employee usage accounting fails closed."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail or code
+        super().__init__(f"{code}: {self.detail}" if detail else code)
+
+
+def usage_state_path(settings: Settings) -> Path:
+    return _folder(settings) / "usage-state.json"
+
+
+def _to_decimal(value: Any, name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise UsageIntegrityError("usage_corrupt", f"invalid {name}")
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise UsageIntegrityError("usage_corrupt", f"invalid {name}") from exc
+    if not dec.is_finite() or dec < 0:
+        raise UsageIntegrityError("usage_corrupt", f"negative or non-finite {name}")
+    return dec
+
+
+def decimal_cost(
+    price: ModelPrice,
+    n_in: int,
+    n_cached: int,
+    n_out: int,
+    n_cache_write: int = 0,
+) -> Decimal:
+    """Exact Decimal cost in USD for token counts against a signed ModelPrice."""
+    for name, val in (("input", n_in), ("cached", n_cached), ("output", n_out), ("cache_write", n_cache_write)):
+        if type(val) is not int or val < 0:
+            raise UsageIntegrityError("usage_corrupt", f"invalid token count for {name}")
+    in_rate = _to_decimal(price.input, "price.input")
+    cached_rate = _to_decimal(price.cached_input, "price.cached_input")
+    out_rate = _to_decimal(price.output, "price.output")
+    cw_rate = (
+        _to_decimal(price.cache_write, "price.cache_write")
+        if price.cache_write is not None
+        else (Decimal("1.25") * in_rate)
+    )
+    total = (
+        Decimal(n_in) * in_rate
+        + Decimal(n_cached) * cached_rate
+        + Decimal(n_out) * out_rate
+        + Decimal(n_cache_write) * cw_rate
+    ) / _MILLION
+    return total
+
+
+def _chain_step(prev_hex: str, raw_line: bytes) -> str:
+    h = hashlib.sha256()
+    h.update(prev_hex.encode("ascii"))
+    h.update(b":")
+    h.update(raw_line)
+    return h.hexdigest()
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    except OSError as exc:
+        raise UsageIntegrityError("usage_write_failed", str(exc)) from exc
+    try:
+        payload = json.dumps(data, separators=(",", ":"), sort_keys=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if isinstance(exc, UsageIntegrityError):
+            raise
+        raise UsageIntegrityError("usage_write_failed", str(exc)) from exc
+
+
+def _read_text_nofollow(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise UsageIntegrityError("usage_corrupt", str(exc)) from exc
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        raise UsageIntegrityError("usage_corrupt", str(exc)) from exc
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise UsageIntegrityError("usage_corrupt", f"invalid UTF-8 in {path.name}") from exc
+
+
+def _empty_state() -> dict[str, Any]:
+    return {"version": 1, "sealed": False, "months": {}, "pending_call": None, "reconciled_calls": []}
+
+
+def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
+    p = usage_state_path(settings)
+    try:
+        text = _read_text_nofollow(p)
+    except FileNotFoundError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise UsageIntegrityError("usage_corrupt", f"malformed usage-state.json: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json schema")
+    return {
+        "version": 1,
+        "sealed": bool(data.get("sealed", False)),
+        "months": dict(data.get("months") or {}),
+        "pending_call": data.get("pending_call"),
+        "reconciled_calls": list(data.get("reconciled_calls") or []),
+    }
+
+
+def _strict_parse_month_file(
+    path: Path,
+    *,
+    expected_month_state: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Strictly parse and chain-verify a monthly usage JSONL file."""
+    text = _read_text_nofollow(path)
+    if text and not text.endswith("\n"):
+        # An unterminated line indicates truncation/partial write.
+        raise UsageIntegrityError("usage_corrupt", f"truncated trailing line in {path.name}")
+    raw_lines = text.splitlines() if text else []
+    prev_hex = ""
+    rows: list[dict[str, Any]] = []
+    committed_lines = int(expected_month_state.get("lines", 0)) if expected_month_state else 0
+    committed_hash = str(expected_month_state.get("chain_sha256", "")) if expected_month_state else ""
+    if committed_lines > len(raw_lines):
+        raise UsageIntegrityError("usage_corrupt", f"usage history truncated in {path.name}")
+
+    for idx, line in enumerate(raw_lines, start=1):
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise UsageIntegrityError("usage_corrupt", f"malformed JSON in {path.name}:{idx}") from exc
+        if not isinstance(row, dict):
+            raise UsageIntegrityError("usage_corrupt", f"non-object row in {path.name}:{idx}")
+        ts = row.get("ts")
+        if type(ts) not in (int, float) or not math.isfinite(ts) or ts < 1577836800:
+            raise UsageIntegrityError("usage_corrupt", f"invalid timestamp in {path.name}:{idx}")
+        for key in ("input", "cached", "output"):
+            val = row.get(key)
+            if type(val) is not int or val < 0:
+                raise UsageIntegrityError("usage_corrupt", f"invalid {key} count in {path.name}:{idx}")
+        cw = row.get("cache_write", 0)
+        if type(cw) is not int or cw < 0:
+            raise UsageIntegrityError("usage_corrupt", f"invalid cache_write count in {path.name}:{idx}")
+        prev_hex = _chain_step(prev_hex, (line + "\n").encode("utf-8"))
+        if idx == committed_lines and committed_hash and prev_hex != committed_hash:
+            raise UsageIntegrityError("usage_corrupt", f"usage chain hash mismatch in {path.name}")
+        rows.append(row)
+
+    if committed_lines == 0 and committed_hash:
+        raise UsageIntegrityError("usage_corrupt", f"unexpected hash on empty {path.name}")
+    return rows, len(raw_lines), prev_hex
+
+
+def _ensure_not_sealed(settings: Settings, state: dict[str, Any] | None = None) -> None:
+    if settings.employee.offboarding_sealed or (state is not None and state.get("sealed")):
+        raise UsageIntegrityError("offboarding_sealed", "usage store is sealed for offboarding")
+
+
+def _employee_price(settings: Settings) -> ModelPrice:
+    price = settings.employee.model_price_usd
+    if price is None:
+        raise UsageIntegrityError("usage_corrupt", "employee.model_price_usd is required")
+    return price
+
+
+def begin_pending_call(
+    settings: Settings,
+    *,
+    call_id: str,
+    estimated_max_cost_usd: Decimal,
+    session_id: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Journal an in-flight model call in usage-state.json before provider dispatch."""
+    ts = now if now is not None else time.time()
+    ym = time.strftime("%Y-%m", time.localtime(ts))
+    folder = _folder(settings)
+    with _lock:
+        state = _read_state_checked(settings)
+        _ensure_not_sealed(settings, state)
+        folder.mkdir(parents=True, exist_ok=True)
+        with exclusive_lock(folder / ".lock"):
+            state = _read_state_checked(settings) or _empty_state()
+            _ensure_not_sealed(settings, state)
+            if state.get("pending_call") is not None:
+                # Re-validate via strict spend check in case jsonl already received it
+                employee_month_spend(settings, now=ts)
+                state = _read_state_checked(settings) or _empty_state()
+                if state.get("pending_call") is not None:
+                    raise UsageIntegrityError("unreconciled_call", "previous call awaits reconciliation")
+            month_file = folder / f"{ym}.jsonl"
+            if month_file.exists():
+                _rows, count, digest = _strict_parse_month_file(
+                    month_file, expected_month_state=state["months"].get(ym)
+                )
+                state["months"][ym] = {"lines": count, "chain_sha256": digest}
+            else:
+                state["months"].setdefault(ym, {"lines": 0, "chain_sha256": ""})
+            state["pending_call"] = {
+                "call_id": call_id,
+                "ts": ts,
+                "ym": ym,
+                "session_id": session_id,
+                "estimated_max_cost_usd": str(_to_decimal(estimated_max_cost_usd, "estimated_max_cost_usd")),
+            }
+            _atomic_write_json(usage_state_path(settings), state)
+
+
+def reconcile_pending_call(
+    settings: Settings,
+    *,
+    call_id: str,
+    book_conservative: bool = True,
+) -> None:
+    """Clear an interrupted pending_call, conservatively booking its max estimate by default."""
+    folder = _folder(settings)
+    with _lock, exclusive_lock(folder / ".lock"):
+        state = _read_state_checked(settings)
+        if state is None:
+            raise UsageIntegrityError("usage_corrupt", "usage-state.json missing during reconciliation")
+        pending = state.get("pending_call")
+        if not pending or pending.get("call_id") != call_id:
+            raise UsageIntegrityError("unreconciled_call", f"no matching pending_call for {call_id}")
+        ym = str(pending.get("ym") or time.strftime("%Y-%m", time.localtime(float(pending.get("ts") or time.time()))))
+        month_file = folder / f"{ym}.jsonl"
+        found_in_jsonl = False
+        if month_file.exists():
+            rows, count, digest = _strict_parse_month_file(
+                month_file, expected_month_state=state["months"].get(ym)
+            )
+            found_in_jsonl = any(r.get("call_id") == call_id for r in rows)
+            state["months"][ym] = {"lines": count, "chain_sha256": digest}
+        if book_conservative and not found_in_jsonl:
+            state["reconciled_calls"].append({
+                "call_id": call_id,
+                "ts": float(pending.get("ts") or time.time()),
+                "ym": ym,
+                "session_id": pending.get("session_id"),
+                "cost_usd": str(_to_decimal(pending.get("estimated_max_cost_usd", "0"), "estimated_max_cost_usd")),
+            })
+        state["pending_call"] = None
+        _atomic_write_json(usage_state_path(settings), state)
+
+
+def commit_employee_usage(settings: Settings, row: dict[str, Any], *, call_id: str | None = None) -> None:
+    """Append one usage row and update usage-state.json atomically for managed employees."""
+    payload = dict(row)
+    if call_id is not None:
+        payload["call_id"] = call_id
+    ym = time.strftime("%Y-%m", time.localtime(payload["ts"]))
+    raw_line = json.dumps(payload, separators=(",", ":")) + "\n"
+    folder = _folder(settings)
+    with _lock:
+        state = _read_state_checked(settings)
+        _ensure_not_sealed(settings, state)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise UsageIntegrityError("usage_write_failed", str(exc)) from exc
+        with exclusive_lock(folder / ".lock"):
+            state = _read_state_checked(settings) or _empty_state()
+            _ensure_not_sealed(settings, state)
+            path = folder / f"{ym}.jsonl"
+            if path.exists():
+                _rows, count, prev_hex = _strict_parse_month_file(
+                    path, expected_month_state=state["months"].get(ym)
+                )
+            else:
+                count, prev_hex = 0, ""
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o640)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(raw_line)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError as exc:
+                raise UsageIntegrityError("usage_write_failed", str(exc)) from exc
+            new_hex = _chain_step(prev_hex, raw_line.encode("utf-8"))
+            state["months"][ym] = {"lines": count + 1, "chain_sha256": new_hex}
+            pending = state.get("pending_call")
+            if pending is not None and (call_id is None or pending.get("call_id") == call_id):
+                state["pending_call"] = None
+            _atomic_write_json(usage_state_path(settings), state)
+
+
+def seal_usage(settings: Settings) -> None:
+    """Seal usage-state.json against any future writes during offboarding (without creating usage/)."""
+    folder = _folder(settings)
+    if not folder.exists():
+        return
+    with _lock, exclusive_lock(folder / ".lock"):
+        state = _read_state_checked(settings) or _empty_state()
+        state["sealed"] = True
+        _atomic_write_json(usage_state_path(settings), state)
+
+
+def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify folder, state, hash chains, and pending_call for month ``ym``."""
+    folder = _folder(settings)
+    state = _read_state_checked(settings)
+    if not folder.exists():
+        if state is not None:
+            raise UsageIntegrityError("usage_corrupt", "usage directory missing despite recorded state")
+        return [], []
+    if not folder.is_dir():
+        raise UsageIntegrityError("usage_corrupt", "usage path is not a directory")
+    month_file = folder / f"{ym}.jsonl"
+    month_state = (state or {}).get("months", {}).get(ym)
+    if month_state and int(month_state.get("lines", 0)) > 0 and not month_file.exists():
+        raise UsageIntegrityError("usage_corrupt", f"missing usage file {month_file.name}")
+
+    rows: list[dict[str, Any]] = []
+    if month_file.exists():
+        rows, _count, _digest = _strict_parse_month_file(month_file, expected_month_state=month_state)
+
+    pending = (state or {}).get("pending_call")
+    if pending is not None:
+        p_call_id = pending.get("call_id")
+        p_ym = str(pending.get("ym") or ym)
+        p_rows = rows
+        if p_ym != ym:
+            p_file = folder / f"{p_ym}.jsonl"
+            p_state = (state or {}).get("months", {}).get(p_ym)
+            p_rows = _strict_parse_month_file(p_file, expected_month_state=p_state)[0] if p_file.exists() else []
+        if not any(r.get("call_id") == p_call_id for r in p_rows):
+            raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {p_call_id}")
+
+    reconciled = [r for r in (state or {}).get("reconciled_calls", []) if r.get("ym") == ym]
+    return rows, reconciled
+
+
+def employee_month_spend(settings: Settings, *, now: float | None = None) -> Decimal:
+    """Strictly compute this month's employee spend in USD from signed Decimal prices."""
+    price = _employee_price(settings)
+    ym = time.strftime("%Y-%m", time.localtime(now if now is not None else time.time()))
+    rows, reconciled = _load_employee_rows_and_reconciled(settings, ym)
+    total = Decimal("0")
+    for row in rows:
+        total += decimal_cost(price, row["input"], row["cached"], row["output"], cache_write_count(row))
+    for item in reconciled:
+        total += _to_decimal(item.get("cost_usd", "0"), "reconciled.cost_usd")
+    return total
+
+
+def employee_task_spend(settings: Settings, session_id: str, since: float) -> Decimal:
+    """Strictly compute one employee task session's spend since ``since``."""
+    price = _employee_price(settings)
+    folder = _folder(settings)
+    state = _read_state_checked(settings)
+    if not folder.exists():
+        return Decimal("0")
+    start = time.localtime(since)
+    year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
+    first_month = f"{year:04d}-{month:02d}"
+    total = Decimal("0")
+    pending = (state or {}).get("pending_call")
+    seen_pending = pending is None
+    for path in sorted(folder.glob("*.jsonl")):
+        if path.stem < first_month:
+            continue
+        m_state = (state or {}).get("months", {}).get(path.stem)
+        rows, _c, _d = _strict_parse_month_file(path, expected_month_state=m_state)
+        for row in rows:
+            if pending is not None and row.get("call_id") == pending.get("call_id"):
+                seen_pending = True
+            if row.get("session_id") == session_id and row["ts"] >= since:
+                total += decimal_cost(price, row["input"], row["cached"], row["output"], cache_write_count(row))
+    if pending is not None and not seen_pending:
+        raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {pending.get('call_id')}")
+    for item in (state or {}).get("reconciled_calls", []):
+        if item.get("session_id") == session_id and float(item.get("ts", 0.0)) >= since:
+            total += _to_decimal(item.get("cost_usd", "0"), "reconciled.cost_usd")
+    return total
 
 
 def _folder(settings: Settings) -> Path:
@@ -52,8 +452,44 @@ def _append(settings: Settings, row: dict) -> None:
             fh.write(line)
 
 
-def record(settings: Settings, client: Any, response: Any, *, source: str, session_id: str | None = None) -> None:
-    """Record one model call's token counts. Never raises: usage must not break a chat."""
+def record(
+    settings: Settings,
+    client: Any,
+    response: Any,
+    *,
+    source: str,
+    session_id: str | None = None,
+    call_id: str | None = None,
+) -> None:
+    """Record one model call's token counts. Personal mode is best-effort; employee mode fails closed."""
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        _ensure_not_sealed(settings)
+        counts = getattr(response, "usage", None)
+        if counts is None:
+            from .lifecycle import suspension
+
+            suspension.suspend(
+                settings,
+                "Model response omitted usage counts; failing closed",
+                by="trigger",
+                trigger="budget",
+            )
+            return
+        row = {
+            "ts": time.time(),
+            "source": source,
+            "session_id": session_id,
+            "model": str(getattr(client, "model", "") or "unknown"),
+            "local": is_local(getattr(client, "base_url", None)),
+            "input": counts.input_tokens,
+            "cached": counts.cached_input_tokens,
+            "output": counts.output_tokens,
+            "reasoning": counts.reasoning_tokens,
+            "cache_write": getattr(counts, "cache_write_tokens", 0),
+        }
+        commit_employee_usage(settings, row, call_id=call_id)
+        return
+
     try:
         counts = getattr(response, "usage", None)
         if counts is None or not settings.usage.enabled:

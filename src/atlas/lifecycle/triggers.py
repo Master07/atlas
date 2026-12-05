@@ -11,18 +11,37 @@ Canary and evaluation triggers come later (L4, L6).
 """
 from __future__ import annotations
 
+from decimal import Decimal
 import threading
 import time
 from pathlib import Path
+from typing import Any, Callable
 
+from .. import usage
 from . import suspension
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a serialized employee model call is refused because budget would be exceeded."""
+
 
 _lock = threading.Lock()
 # Trigger B's own lock. Never `_lock`: a resume holds the suspension lock and then takes `_lock` (for the
 # month's spend), while trigger B holds its lock and then suspends; sharing one lock could deadlock the two.
 _blocked_lock = threading.Lock()
+_call_locks_guard = threading.Lock()
+_call_locks: dict[str, threading.Lock] = {}
 _spend_cache: dict[str, tuple[float, float, bool]] = {}  # folder → (checked at, spend, complete)
 SPEND_TTL = 30.0
+
+
+def _call_serial_lock(settings) -> threading.Lock:
+    key = _folder(settings)
+    with _call_locks_guard:
+        lock = _call_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _call_locks[key] = lock
+        return lock
 
 
 def _folder(settings) -> str:
@@ -35,8 +54,11 @@ def _month_start(now: float | None = None) -> float:
 
 
 def month_spend(settings, *, fresh: bool = False) -> tuple[float, bool]:
-    """This month's estimated spend, cached for 30 seconds: (dollars, complete)."""
-    from ..usage import _cost, _rows, cache_write_count, price_for
+    """This month's estimated spend: strict uncached Decimal for employees, cached 30s for personal."""
+    from ..usage import _cost, _rows, cache_write_count, employee_month_spend, price_for
+
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        return float(employee_month_spend(settings)), True
 
     key = _folder(settings)
     with _lock:
@@ -68,8 +90,10 @@ def budget_status(settings) -> dict:
 
 
 def _threshold(settings) -> float:
-    """Where A fires: the budget, or after a resume past it, a quarter of the budget more than the spend then."""
+    """Where A fires: the budget, or after a personal resume past it, a quarter of the budget more than the spend then."""
     budget = float(settings.lifecycle.monthly_budget_usd)
+    if not getattr(settings.lifecycle, "budget_auto_rearm", True):
+        return budget
     record = suspension.status(settings)
     rearm = [h for h in record.history if h.get("action") == "resume" and h.get("after") == "budget"
              and h.get("at", 0) >= _month_start() and isinstance(h.get("spend_usd"), (int, float))]
@@ -96,9 +120,81 @@ def add_call(settings, client, response) -> None:
             _spend_cache[key] = (cached[0], cached[1] + (cost or 0.0), cached[2] and cost is not None)
 
 
+def check_budget_before_action(settings) -> str | None:
+    """Fail-closed fresh pre-action budget and usage-integrity check for employees."""
+    if not getattr(getattr(settings, "employee", None), "enabled", False):
+        return None
+    if suspension.is_suspended(settings):
+        return suspension.message(settings)
+    try:
+        spend = usage.employee_month_spend(settings)
+    except usage.UsageIntegrityError as exc:
+        reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+        suspension.suspend(settings, reason, by="trigger", trigger="budget")
+        return reason
+    budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+    if budget > 0 and spend >= budget:
+        reason = f"This month's spend reached ${spend:.4f}, past the ${budget:g} budget"
+        suspension.suspend(settings, reason, by="trigger", trigger="budget")
+        return reason
+    return None
+
+
+def serialized_employee_model_call(
+    settings,
+    *,
+    call_id: str,
+    model: str,
+    estimated_max_cost_usd: Decimal,
+    fn: Callable[[], Any],
+    session_id: str | None = None,
+    source: str = "chat",
+    local: bool = False,
+) -> Any:
+    """Serialize admission, pending_call journaling, provider execution, and commit for employee calls."""
+    with _call_serial_lock(settings):
+        reason = check_budget_before_action(settings)
+        if reason is not None:
+            raise BudgetExceededError(reason)
+        budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+        current = usage.employee_month_spend(settings)
+        est = Decimal(str(estimated_max_cost_usd))
+        if budget > 0 and current + est > budget:
+            msg = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
+            suspension.suspend(settings, msg, by="trigger", trigger="budget")
+            raise BudgetExceededError(msg)
+        usage.begin_pending_call(
+            settings,
+            call_id=call_id,
+            estimated_max_cost_usd=est,
+            session_id=session_id,
+        )
+        reply = fn()
+        class _ClientStub:
+            pass
+        stub = _ClientStub()
+        stub.model = model
+        stub.base_url = "http://127.0.0.1" if local else None
+        usage.record(settings, stub, reply, source=source, session_id=session_id, call_id=call_id)
+        check_budget(settings, stub, reply)
+        return reply
+
+
 def check_budget(settings, client=None, response=None) -> bool:
     """Trigger A, after a model call. True when it suspended Atlas."""
     budget = float(settings.lifecycle.monthly_budget_usd)
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        if suspension.is_suspended(settings):
+            return False
+        if response is not None and getattr(response, "usage", None) is None:
+            suspension.suspend(
+                settings,
+                "Model response omitted usage counts; failing closed",
+                by="trigger",
+                trigger="budget",
+            )
+            return True
+        return check_budget_before_action(settings) is not None
     if budget <= 0 or suspension.is_suspended(settings):
         return False
     if response is not None:
