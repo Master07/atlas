@@ -5,6 +5,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -104,8 +105,9 @@ def test_a3_macos_sandbox_blocks_network_keychain_and_in_task_secrets_with_negat
     subprocess.check_call(["/usr/bin/security", "unlock-keychain", "-p", "pw123", str(kc_path)], env=init_env)
     subprocess.check_call(["/usr/bin/security", "add-generic-password", "-a", "acct", "-s", "svc", "-w", "kc_secret", str(kc_path)], env=init_env)
 
-    # Real local listeners (Unix socket + TCP loopback)
-    sock_path = tmp_path / "ctl.sock"
+    # Real local listeners (Unix socket in short /tmp path under 104-byte limit + TCP loopback)
+    sock_dir = Path(tempfile.mkdtemp(prefix="atlas-sock-", dir="/tmp"))
+    sock_path = sock_dir / "c.sock"
     srv_unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv_unix.bind(str(sock_path))
     srv_unix.listen(1)
@@ -227,6 +229,7 @@ def test_a3_macos_sandbox_blocks_network_keychain_and_in_task_secrets_with_negat
     finally:
         srv_unix.close()
         srv_tcp.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def test_employee_fs_read_and_fs_write_containment(tmp_path: Path) -> None:

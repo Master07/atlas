@@ -94,14 +94,15 @@ def hardened_git_argv(repo_dir: Path | str, *args: str) -> list[str]:
 
 
 def _run_git(repo_dir: Path, *args: str, text: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        hardened_git_argv(repo_dir, *args),
-        env=clean_git_env(),
-        capture_output=True,
-        text=text,
-        close_fds=True,
-        timeout=30,
-    )
+    kwargs: dict[str, object] = {
+        "env": clean_git_env(),
+        "capture_output": True,
+        "close_fds": True,
+        "timeout": 30,
+    }
+    if text:
+        kwargs.update(text=True, encoding="utf-8", errors="replace")
+    return subprocess.run(hardened_git_argv(repo_dir, *args), **kwargs)
 
 
 def create_outbound_bundle(
@@ -128,6 +129,8 @@ def create_outbound_bundle(
         env={**clean_git_env(), "HOME": str(outbound_dir)},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         close_fds=True,
         timeout=30,
     )
