@@ -75,6 +75,33 @@ def _expand(p: str | Path) -> Path:
     return _normalizer_fs(Path(os.path.expanduser(str(p))).resolve)
 
 
+def _is_under_user_or_volume(path: Path) -> bool:
+    """True when the raw or resolved path lies inside /Users or /Volumes (employee boundary)."""
+    raw = os.path.abspath(os.path.expanduser(str(path)))
+    resolved = os.path.realpath(raw)
+    blocked = ("/Users", "/Volumes", "/System/Volumes/Data/Users", "/System/Volumes/Data/Volumes")
+    for candidate in (raw, resolved):
+        for prefix in blocked:
+            if candidate == prefix or candidate.startswith(prefix + "/"):
+                return True
+    return False
+
+
+class EmployeeRuntimeConfig(BaseModel):
+    """Fail-closed configuration slice for managed Atlas employees (E3a)."""
+
+    enabled: bool = False
+    employee_id: str = ""
+    name: str = ""
+    model_price_usd: ModelPrice | None = None
+    task_dir: Path | None = None
+    tmp_dir: Path | None = None
+    runtime_dir: Path | None = None
+    allowed_exec_paths: list[str] = Field(default_factory=list)
+    canary_paths: list[Path] = Field(default_factory=list)
+    offboarding_sealed: bool = False
+
+
 class PolicyConfig(BaseModel):
     mode: Literal["normal", "readonly", "full-auto"] = "normal"
     allow_roots: list[Path] = Field(default_factory=list)
@@ -86,15 +113,19 @@ class PolicyConfig(BaseModel):
     # Per-folder override for path tools: "auto" (no confirm), "ask" (confirm), "deny" (block).
     paths: dict[str, Literal["auto", "ask", "deny"]] = Field(default_factory=dict)
     include_cwd: bool = True  # also allow the directory Atlas is launched from
+    # Optional default-deny per-tool allowlist (mandatory non-None in employee mode; None = all enabled tools).
+    tool_allowlist: list[str] | None = None
     shell_allowlist: list[str] = Field(default_factory=list)  # empty = allow any (still confirmed)
     allow_browser: bool = True  # network tools (browser_*, web_*); set false to disable them
     security_enabled: bool = False  # security_* tools; off until you opt in + set a scope file
-    browser_allowlist: list[str] = Field(default_factory=list)  # domains for web_fetch; empty = any. Atlas's own browser uses site grants (P4e)
+    browser_allowlist: list[str] = Field(default_factory=list)  # domains for web_fetch/web_search; empty = any unless host_allowlist_default_deny is set
+    host_allowlist_default_deny: bool = False  # True -> empty browser_allowlist denies all web_fetch/web_search hosts
     app_allowlist: list[str] = Field(default_factory=list)  # binaries for app/scanner/voice tools; empty = any
     # The operating system's sandbox around shell commands (atlas/tools/shell_sandbox.py):
     # standard = Atlas's own config/state unreadable and protected files unwritable; strict = the
-    # whole deny list too (git push over SSH, gh and aws then fail when Atlas runs them); off = none.
-    shell_sandbox: Literal["standard", "strict", "off"] = "standard"
+    # whole deny list too (git push over SSH, gh and aws then fail when Atlas runs them);
+    # employee = A3 deny-by-default profile; off = none.
+    shell_sandbox: Literal["standard", "strict", "employee", "off"] = "standard"
 
     def effective_deny_paths(self) -> list[Path]:
         """The platform deny pack ∪ user deny_paths (or just the user list if replacing)."""
@@ -243,6 +274,7 @@ class LifecycleConfig(BaseModel):
     """Suspend (lifecycle L1): the automatic triggers."""
     monthly_budget_usd: float = 20.0   # trigger A: this month's estimated spend; 0 turns it off
     budget_warn_at: float = 0.8        # a warning at this share of the budget
+    budget_auto_rearm: bool = True     # False in employee mode: resuming past cap never adds +budget/4
     blocked_limit: int = 5             # trigger B: refusals by the policy or the shell sandbox…
     blocked_window: float = 600.0      # …within this many seconds; 0 turns it off
     task_denial_limit: int = 5         # trigger C: your Don't allows for one background task…
@@ -299,7 +331,28 @@ class Settings(BaseModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     persona: PersonaConfig = Field(default_factory=PersonaConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    employee: EmployeeRuntimeConfig = Field(default_factory=EmployeeRuntimeConfig)
     approval_timeout: float = 300.0
+
+    @model_validator(mode="after")
+    def _enforce_employee_invariants(self):
+        """Force fail-closed security invariants whenever managed employee mode is active."""
+        if not self.employee.enabled:
+            return self
+        if self.policy.shell_sandbox != "employee":
+            raise ValueError("employee mode requires policy.shell_sandbox = 'employee'")
+        if self.policy.tool_allowlist is None:
+            raise ValueError("employee mode requires policy.tool_allowlist to be set")
+        if self.employee.model_price_usd is None:
+            raise ValueError("employee mode requires employee.model_price_usd to be pinned")
+        if self.employee.runtime_dir is not None and _is_under_user_or_volume(self.employee.runtime_dir):
+            raise ValueError("employee.runtime_dir cannot live under /Users or /Volumes")
+        self.policy.host_allowlist_default_deny = True
+        self.usage.enabled = True
+        self.lifecycle.budget_auto_rearm = False
+        self.memory_autolog = False
+        self.memory.note_days = 0
+        return self
 
     @model_validator(mode="before")
     @classmethod

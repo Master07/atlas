@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 
 import httpx
 
@@ -77,16 +77,31 @@ def _html_to_text(markup: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def _allowed(url: str, allow: list[str]) -> bool:
-    return not allow or in_scope(url, allow)
+def _active_settings():
+    """Return the bound agent settings if present, else fall back to global config."""
+    from ..browser.actions import _settings
+
+    bound = _settings.get()
+    return bound if bound is not None else load_settings()
+
+
+def _allowed(url: str, allow: list[str], *, default_deny: bool = False) -> bool:
+    if not allow:
+        return not default_deny
+    return in_scope(url, allow)
 
 
 def _fetch(url: str):
-    """GET, following redirects manually so each hop is checked against the allow-list."""
+    """GET, checking the initial host and each redirect hop against the active settings' allowlist."""
     from .paths import http_url_error
+
     if error := http_url_error(url):
         return None, error
-    allow = load_settings().policy.browser_allowlist
+    policy = _active_settings().policy
+    allow = policy.browser_allowlist
+    default_deny = bool(getattr(policy, "host_allowlist_default_deny", False))
+    if not _allowed(url, allow, default_deny=default_deny):
+        return None, f"ERROR host blocked by browser_allowlist: {url}"
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         resp = _http_get(
@@ -95,7 +110,9 @@ def _fetch(url: str):
         location = resp.headers.get("location")
         if resp.is_redirect and location:
             nxt = urljoin(current, location)
-            if not _allowed(nxt, allow):
+            if error := http_url_error(nxt):
+                return None, f"ERROR redirect blocked: {error}"
+            if not _allowed(nxt, allow, default_deny=default_deny):
                 return None, f"ERROR redirect blocked by browser_allowlist: {nxt}"
             current = nxt
             continue
@@ -137,13 +154,10 @@ def web_fetch(url: str, max_chars: int = MAX_CHARS) -> str:
     risk="confirm",
 )
 def web_search(query: str, max_results: int = 8) -> str:
-    resp = httpx.get(
-        "https://html.duckduckgo.com/html/",
-        params={"q": query},
-        headers={"User-Agent": UA},
-        follow_redirects=True,
-        timeout=20.0,
-    )
+    url = f"https://html.duckduckgo.com/html/?{urlencode({'q': query})}"
+    resp, error = _fetch(url)
+    if error:
+        return error
     resp.raise_for_status()
     parser = _ResultParser()
     parser.feed(resp.text)

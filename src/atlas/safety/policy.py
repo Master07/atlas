@@ -2862,7 +2862,23 @@ def decide(
             stats.update(frame.stats)
 
 
+def tool_allowed(name: str, settings: Settings) -> bool:
+    """True unless ``settings.policy.tool_allowlist`` is set and omits ``name``."""
+    allowlist = getattr(settings.policy, "tool_allowlist", None)
+    return allowlist is None or name in allowlist
+
+
+def _host_allowed(url: str, settings: Settings) -> bool:
+    """Whether ``url``'s host is permitted by ``browser_allowlist`` and default-deny settings."""
+    allow = settings.policy.browser_allowlist
+    if not allow:
+        return not getattr(settings.policy, "host_allowlist_default_deny", False)
+    return in_scope(url, allow)
+
+
 def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision, str]:
+    if not tool_allowed(tool.name, settings):
+        return "deny", f"tool not in tool_allowlist: {tool.name}"
     mode = settings.policy.mode
     platform = current()
     try:
@@ -2896,11 +2912,14 @@ def _decide_inner(tool: Tool, args: dict, settings: Settings) -> tuple[Decision,
     if (tool.name.startswith("browser_") or tool.name.startswith("web_")) and not settings.policy.allow_browser:
         return "deny", "network tools are disabled by policy"
 
-    # Atlas's own browser uses site grants (P4e); browser_allowlist still limits web_fetch.
-    if settings.policy.browser_allowlist and tool.name == "web_fetch":
+    # Atlas's own browser uses site grants (P4e); browser_allowlist limits web_fetch and web_search.
+    if tool.name == "web_fetch":
         url = str(args.get("url", ""))
-        if url and not url.lower().startswith("file:") and not in_scope(url, settings.policy.browser_allowlist):
+        if url and not url.lower().startswith("file:") and not _host_allowed(url, settings):
             return "deny", f"URL not in browser_allowlist: {url}"
+    if tool.name == "web_search":
+        if not _host_allowed("https://html.duckduckgo.com/html/", settings):
+            return "deny", "web_search host (html.duckduckgo.com) not in browser_allowlist"
 
     if settings.policy.app_allowlist:
         binary = _app_binary(tool.name, args)

@@ -301,6 +301,7 @@ class Agent:
         return next((t for t in self._current_tools() if t.name == name), None)
 
     def _current_tools(self) -> list[Tool]:
+        from ..safety.policy import tool_allowed
         from ..skills.registration import enabled_tools
         tools = [t for t in self.tools if not t.name.startswith("learned_")] + enabled_tools(self.settings)
         if self.task_id is not None or not self.interactive:
@@ -309,12 +310,23 @@ class Agent:
         if self.task_id is not None:
             # Teaching Atlas routines or tools happens in a conversation with you, not in a background task.
             tools = [t for t in tools if t.name not in TASK_FORBIDDEN]
+        tools = [t for t in tools if tool_allowed(t.name, self.settings)]
         return tools
 
     def _group_allowed(self, group: str) -> bool:
-        """Whether a group may be loaded: not switched off in settings (T1 rule 2 guard)."""
+        """Whether a group may be loaded: enabled and permitted by tool_allowlist (T1 rule 2 / A4)."""
+        from ..safety.policy import tool_allowed
+        from ..tools.groups import GROUPS
+
         if group == "security" and not self.settings.policy.security_enabled:
             return False
+        if self.settings.policy.tool_allowlist is not None:
+            _label, prefixes, exact = GROUPS[group]
+            return any(
+                tool_allowed(name, self.settings)
+                and (name in exact or any(name.startswith(p) for p in prefixes))
+                for name in self.settings.policy.tool_allowlist
+            )
         return True
 
     def _load_group(self, group: str) -> str:
@@ -347,7 +359,13 @@ class Agent:
             ]
         hidden = set(hidden_groups(self.settings)) - self._loaded_groups
         if hidden:
-            tools = [t for t in tools if group_for_tool(t.name) not in hidden or t.name == "tools_more"]
+            from ..safety.policy import tool_allowed
+
+            allow_more = tool_allowed("tools_more", self.settings)
+            tools = [
+                t for t in tools
+                if group_for_tool(t.name) not in hidden or (t.name == "tools_more" and allow_more)
+            ]
         return tools
 
     def _execute(self, name: str, args: Any, call_id: str | None = None) -> str:
@@ -412,6 +430,16 @@ class Agent:
         return result
 
     def _execute_guarded(self, name: str, args: Any, call_id: str | None = None) -> str:
+        from ..safety.policy import tool_allowed
+
+        if not tool_allowed(name, self.settings):
+            from ..lifecycle.triggers import note_blocked
+
+            reason = f"tool not in tool_allowlist: {name}"
+            self._audit_stack[-1].update(verdict="deny", reason=reason)
+            note_blocked(self.settings, name)  # trigger B (L1 / A4 §8.1)
+            return f"DENIED by policy: {reason}"
+
         tool_obj = self._find_tool(name)
         if tool_obj is None:
             return f"ERROR unknown tool: {name}"

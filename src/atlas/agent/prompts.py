@@ -143,10 +143,14 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
         note_chars=settings.memory.note_chars,
         note_days=settings.memory.note_days,
     )
+    from ..safety.policy import tool_allowed
     from ..tools.groups import is_hidden
 
     # Tools offered on request aren't named here: the model reaches them through tools_more.
-    needs_ok = ", ".join(t.name for t in tools if t.risk != "safe" and not is_hidden(t.name, settings))
+    needs_ok = ", ".join(
+        t.name for t in tools
+        if t.risk != "safe" and not is_hidden(t.name, settings) and tool_allowed(t.name, settings)
+    )
     env = (
         f"cwd: {Path.cwd()}\n"
         f"platform: {platform.system()} {platform.release()}\n"

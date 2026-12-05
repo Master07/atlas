@@ -118,6 +118,8 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     from .shell_sandbox import NO_SANDBOX_STRICT, refuses_without_sandbox, sandboxed
 
     settings = current_settings()
+    if settings.employee.enabled and settings.policy.shell_sandbox != "employee":
+        return "ERROR employee mode requires policy.shell_sandbox = 'employee'"
     argv, sandbox = sandboxed(current().shell_argv(command), settings)
     if stream is not None:
         stream.sandbox = sandbox  # recorded in the audit log with the call
