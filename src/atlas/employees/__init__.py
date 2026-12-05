@@ -16,13 +16,35 @@ from .contracts import (
     SigningVerifier,
     VerificationResult,
 )
+from .git_safety import (
+    BundleInspectionResult,
+    BundleRejectionError,
+    clean_git_env,
+    cleanup_temp_ref,
+    create_outbound_bundle,
+    hardened_git_argv,
+    inspect_and_unbundle,
+    stage_and_verify_bundle,
+)
+from .sandbox import (
+    A3SandboxConfig,
+    build_a3_config_from_settings,
+    build_a3_sbpl_profile,
+    employee_child_env,
+    employee_shell_argv,
+    is_forbidden_in_task_path,
+    validate_a3_paths,
+)
 
 __all__ = [
+    "A3SandboxConfig",
     "AccountHook",
     "BrokerClient",
     "BrokerConnectorReply",
     "BrokerHook",
     "BrokerModelReply",
+    "BundleInspectionResult",
+    "BundleRejectionError",
     "DisplayFrame",
     "DisplaySession",
     "OffboardHookResult",
@@ -31,4 +53,16 @@ __all__ = [
     "SigningHook",
     "SigningVerifier",
     "VerificationResult",
+    "build_a3_config_from_settings",
+    "build_a3_sbpl_profile",
+    "clean_git_env",
+    "cleanup_temp_ref",
+    "create_outbound_bundle",
+    "employee_child_env",
+    "employee_shell_argv",
+    "hardened_git_argv",
+    "inspect_and_unbundle",
+    "is_forbidden_in_task_path",
+    "stage_and_verify_bundle",
+    "validate_a3_paths",
 ]

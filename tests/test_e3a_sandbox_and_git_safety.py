@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from atlas.browser.actions import using_settings
+from atlas.config import EmployeeRuntimeConfig, ModelPrice, PolicyConfig, Settings
+from atlas.employees.git_safety import (
+    BundleRejectionError,
+    cleanup_temp_ref,
+    create_outbound_bundle,
+    inspect_and_unbundle,
+    stage_and_verify_bundle,
+)
+from atlas.employees.sandbox import (
+    A3SandboxConfig,
+    build_a3_sbpl_profile,
+    employee_child_env,
+    employee_shell_argv,
+    validate_a3_paths,
+)
+from atlas.tools.files import fs_read, fs_write
+from atlas.tools.shell import shell_run
+from atlas.tools.shell_sandbox import sandboxed
+
+
+def _emp_settings(
+    root: Path,
+    *,
+    task_dir: Path,
+    tmp_dir: Path,
+    canary_paths: list[Path] | None = None,
+) -> Settings:
+    ws = root / "ws"
+    st = root / "state"
+    ws.mkdir(parents=True, exist_ok=True)
+    st.mkdir(parents=True, exist_ok=True)
+    return Settings(
+        workspace=ws,
+        state_dir=st,
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read", "fs_write", "shell_run"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=ModelPrice(input=1.0, cached_input=0.1, output=2.0),
+            task_dir=task_dir,
+            tmp_dir=tmp_dir,
+            canary_paths=canary_paths or [],
+        ),
+    )
+
+
+def test_validate_a3_paths_rejects_users_and_volumes(tmp_path: Path) -> None:
+    for bad in (Path("/Users/alice/task"), Path("/Volumes/External_SSD/task")):
+        with pytest.raises(ValueError, match="/Users or /Volumes"):
+            validate_a3_paths(A3SandboxConfig(task_dir=bad, tmp_dir=tmp_path))
+        with pytest.raises(ValueError, match="/Users or /Volumes"):
+            validate_a3_paths(A3SandboxConfig(task_dir=tmp_path, tmp_dir=tmp_path, runtime_dir=bad))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="A3 Seatbelt sandbox runs on macOS")
+def test_a3_macos_sandbox_blocks_network_keychain_and_in_task_secrets_with_negative_controls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    task_dir = (tmp_path / "task" / "café").resolve()
+    tmp_dir = (tmp_path / "tmp").resolve()
+    canary = task_dir / "planted_canary.txt"
+    task_dir.mkdir(parents=True)
+    tmp_dir.mkdir(parents=True)
+
+    (task_dir / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    secrets = (
+        ".env",
+        ".env.local",
+        "id_ed25519",
+        "server.key",
+        "cert.pem",
+        "AuthKey.p8",
+        "release.jks",
+        "app.keystore",
+        ".atlas-canary-1",
+        "planted_canary.txt",
+    )
+    for name in secrets:
+        (task_dir / name).write_text("TOP_SECRET_VALUE_999\n", encoding="utf-8")
+
+    init_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_dir), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    subprocess.check_call(["/usr/bin/git", "init", "-q"], cwd=task_dir, env=init_env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "juno@example.test"], cwd=task_dir, env=init_env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Juno"], cwd=task_dir, env=init_env)
+    subprocess.check_call(["/usr/bin/git", "add", "app.py"], cwd=task_dir, env=init_env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "init"], cwd=task_dir, env=init_env)
+
+    # Disposable unlocked keychain accessible to this user
+    kc_path = tmp_dir / "disposable.keychain-db"
+    subprocess.check_call(["/usr/bin/security", "create-keychain", "-p", "pw123", str(kc_path)], env=init_env)
+    subprocess.check_call(["/usr/bin/security", "unlock-keychain", "-p", "pw123", str(kc_path)], env=init_env)
+    subprocess.check_call(["/usr/bin/security", "add-generic-password", "-a", "acct", "-s", "svc", "-w", "kc_secret", str(kc_path)], env=init_env)
+
+    # Real local listeners (Unix socket + TCP loopback)
+    sock_path = tmp_path / "ctl.sock"
+    srv_unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv_unix.bind(str(sock_path))
+    srv_unix.listen(1)
+
+    srv_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_tcp.bind(("127.0.0.1", 0))
+    srv_tcp.listen(1)
+    tcp_port = srv_tcp.getsockname()[1]
+
+    # Inherited secret variable in host process env must NOT reach child
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
+    # Also ensure ~/.zshenv under mocked HOME is ignored (-f --no-globalrcs)
+    (tmp_path / "fake_home").mkdir()
+    (tmp_path / "fake_home" / ".zshenv").write_text("export INJECTED_ZSHENV=evil\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+    emp = _emp_settings(tmp_path / "emp_meta", task_dir=task_dir, tmp_dir=tmp_dir, canary_paths=[canary])
+
+    try:
+        with using_settings(emp):
+            # Positive controls inside A3 sandbox
+            ok_read = shell_run("cat app.py", cwd=str(task_dir))
+            assert "exit=0" in ok_read and "def add" in ok_read
+
+            ok_git = shell_run(
+                "echo '# ok' >> app.py && git status --short && git add app.py && "
+                "git -c user.name=Juno -c user.email=juno@example.test commit -q -m 'work'",
+                cwd=str(task_dir),
+            )
+            assert "exit=0" in ok_git
+
+            ok_env = shell_run("env", cwd=str(task_dir))
+            assert "exit=0" in ok_env
+            assert "OPENAI_API_KEY" not in ok_env
+            assert "INJECTED_ZSHENV" not in ok_env
+
+            # Inherited extra FD must be closed via close_fds=True & denied by /dev/fd/[012]
+            rfd, wfd = os.pipe()
+            try:
+                os.write(wfd, b"SECRET_PIPE_FD")
+                os.close(wfd)
+                out_fd = shell_run(f"cat /dev/fd/{rfd}", cwd=str(task_dir))
+                assert "SECRET_PIPE_FD" not in out_fd
+            finally:
+                os.close(rfd)
+
+            # Network & Unix socket blocked at OS boundary
+            out_tcp = shell_run(
+                f"python3 -c \"import socket; socket.create_connection(('127.0.0.1', {tcp_port}), 2)\"",
+                cwd=str(task_dir),
+            )
+            assert "Operation not permitted" in out_tcp
+
+            out_unix = shell_run(
+                f"python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect({str(sock_path)!r})\"",
+                cwd=str(task_dir),
+            )
+            assert "Operation not permitted" in out_unix
+
+            # Disposable accessible keychain blocked inside A3
+            out_kc = shell_run(
+                f"/usr/bin/security find-generic-password -a acct -s svc -w '{kc_path}'",
+                cwd=str(task_dir),
+            )
+            assert "kc_secret" not in out_kc and "exit=0" not in out_kc
+
+            # Home / external volumes / process-info* blocked
+            assert "operation not permitted" in shell_run("ls /Users", cwd=str(task_dir)).lower()
+            assert "operation not permitted" in shell_run("ls /Volumes", cwd=str(task_dir)).lower()
+            assert "operation not permitted" in shell_run(f"echo hi > '{tmp_path / 'escape.txt'}'", cwd=str(task_dir)).lower()
+
+            # Every in-task secret, key, keystore, canary, and git hook/config denied with EPERM
+            for secret_name in (*secrets, ".ENV"):
+                res = shell_run(f"cat '{secret_name}'", cwd=str(task_dir))
+                assert "operation not permitted" in res.lower(), f"{secret_name} was not denied: {res}"
+                assert "TOP_SECRET_VALUE_999" not in res
+
+            assert "operation not permitted" in shell_run(
+                "echo '#!/bin/sh' > .git/hooks/pre-commit", cwd=str(task_dir)
+            ).lower()
+            assert "operation not permitted" in shell_run(
+                "echo '[core]' >> .git/config", cwd=str(task_dir)
+            ).lower()
+
+        # Isolated negative controls (proving attacks work when protections are bypassed)
+        assert (
+            subprocess.run(
+                ["python3", "-c", f"import socket; socket.create_connection(('127.0.0.1', {tcp_port}), 2); print('OK')"],
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
+        assert (
+            subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-a", "acct", "-s", "svc", "-w", str(kc_path)],
+                capture_output=True,
+                text=True,
+                env=init_env,
+            ).stdout.strip()
+            == "kc_secret"
+        )
+
+        # Removing late-ordered in-task denies allows secret/p8/jks/keystore/canary reads (proving OS rule works)
+        cfg = A3SandboxConfig(task_dir=task_dir, tmp_dir=tmp_dir, canary_paths=(canary,))
+        prof_no_secret_denies = build_a3_sbpl_profile(cfg, include_in_task_denies=False)
+        for sample in (".env", "AuthKey.p8", "release.jks", "app.keystore", "planted_canary.txt"):
+            r = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-p", prof_no_secret_denies, *employee_shell_argv(f"cat '{sample}'")],
+                cwd=task_dir,
+                env=employee_child_env(cfg),
+                capture_output=True,
+                text=True,
+            )
+            assert r.returncode == 0 and "TOP_SECRET_VALUE_999" in r.stdout
+
+        # Non-darwin / disabled sandbox refused by sandboxed() for employee mode
+        _argv, label = sandboxed(["echo", "hi"], emp, platform_name="linux", has_bwrap=False)
+        assert label.startswith("unavailable")
+    finally:
+        srv_unix.close()
+        srv_tcp.close()
+
+
+def test_employee_fs_read_and_fs_write_containment(tmp_path: Path) -> None:
+    task_dir = (tmp_path / "task").resolve()
+    outside = (tmp_path / "outside").resolve()
+    canary = task_dir / "canary.txt"
+    task_dir.mkdir()
+    outside.mkdir()
+    (task_dir / "ok.txt").write_text("hello", encoding="utf-8")
+    (task_dir / ".env").write_text("SECRET=1", encoding="utf-8")
+    (task_dir / "AuthKey.p8").write_text("KEY", encoding="utf-8")
+    (task_dir / "release.jks").write_text("JKS", encoding="utf-8")
+    (task_dir / "app.keystore").write_text("KS", encoding="utf-8")
+    canary.write_text("CANARY", encoding="utf-8")
+
+    escape_link = task_dir / "escape_link.txt"
+    escape_link.symlink_to(outside / "pwned.txt")
+
+    emp = _emp_settings(tmp_path / "emp_meta", task_dir=task_dir, tmp_dir=tmp_path / "tmp", canary_paths=[canary])
+    with using_settings(emp):
+        assert fs_read(str(task_dir / "ok.txt")) == "hello"
+        for secret in (".env", "AuthKey.p8", "release.jks", "app.keystore", "canary.txt"):
+            assert fs_read(str(task_dir / secret)).startswith("DENIED")
+        assert fs_write(str(escape_link), "bad", overwrite=True).startswith("DENIED")
+        assert not (outside / "pwned.txt").exists()
+        assert fs_write(str(task_dir / ".git" / "config"), "[core]", overwrite=True).startswith("DENIED")
+        assert fs_write(str(task_dir / ".git" / "hooks" / "post-checkout"), "id", overwrite=True).startswith("DENIED")
+
+
+def test_git_bundle_staging_toctou_and_full_history_scan(tmp_path: Path) -> None:
+    origin_bare = tmp_path / "origin.git"
+    mirror = tmp_path / "mirror"
+    task_work = tmp_path / "task_work"
+    staging = tmp_path / "staging"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+    subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(origin_bare)], env=env)
+    subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "o@example.test"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Owner"], cwd=mirror, env=env)
+    (mirror / "README.md").write_text("# Repo\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "README.md"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "push", "-q", "origin", "HEAD:main"], cwd=mirror, env=env)
+    base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=mirror, text=True, env=env).strip()
+
+    shutil.copytree(mirror, task_work)
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/42"], cwd=task_work, env=env)
+    (task_work / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (task_work / "fix.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "pyproject.toml", "fix.py"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "fix 42"], cwd=task_work, env=env)
+
+    bundle_path, sha = create_outbound_bundle(
+        task_work, task_id="42", base_sha=base_sha, branch="atlas/juno/42"
+    )
+    staged = stage_and_verify_bundle(
+        bundle_path=bundle_path,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c1",
+        expected_sha256=sha,
+    )
+    res = inspect_and_unbundle(
+        mirror_dir=mirror,
+        staged_bundle=staged,
+        employee_name="juno",
+        expected_branch="atlas/juno/42",
+        base_sha=base_sha,
+        call_id="c1",
+        canary_values=("CANARY_TOKEN_XYZ",),
+    )
+    assert res.commit_count == 1
+    assert "pyproject.toml" in res.flagged_files
+    cleanup_temp_ref(mirror, res.temp_ref)
+
+    # SHA mismatch rejected
+    with pytest.raises(BundleRejectionError) as exc:
+        stage_and_verify_bundle(
+            bundle_path=bundle_path,
+            allowed_outbound_dir=task_work / ".outbound",
+            staging_dir=staging,
+            call_id="c2",
+            expected_sha256="0" * 64,
+        )
+    assert exc.value.code == "bundle_sha256_mismatch"
+
+    # Symlink in .outbound rejected
+    sym_bundle = task_work / ".outbound" / "evil.bundle"
+    sym_bundle.symlink_to(outside / "evil.bundle")
+    with pytest.raises(BundleRejectionError) as exc_sym:
+        stage_and_verify_bundle(
+            bundle_path=sym_bundle,
+            allowed_outbound_dir=task_work / ".outbound",
+            staging_dir=staging,
+            call_id="c3",
+            expected_sha256=sha,
+        )
+    assert exc_sym.value.code in ("symlink_or_access_denied", "invalid_bundle_path")
+
+    # Intermediate commit adding a canary/secret and deleting it in HEAD must STILL be caught!
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/43", base_sha], cwd=task_work, env=env)
+    (task_work / "leak.txt").write_text("CANARY_TOKEN_XYZ", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "leak.txt"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "add leak"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "rm", "-q", "leak.txt"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "delete leak"], cwd=task_work, env=env)
+    b43, s43 = create_outbound_bundle(task_work, task_id="43", base_sha=base_sha, branch="atlas/juno/43")
+    st43 = stage_and_verify_bundle(
+        bundle_path=b43,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c4",
+        expected_sha256=s43,
+    )
+    with pytest.raises(BundleRejectionError) as exc_hist:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st43,
+            employee_name="juno",
+            expected_branch="atlas/juno/43",
+            base_sha=base_sha,
+            call_id="c4",
+            canary_values=("CANARY_TOKEN_XYZ",),
+        )
+    assert exc_hist.value.code == "canary_detected"
+
+    # Workflow modification & repo-escaping symlink rejected
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/44", base_sha], cwd=task_work, env=env)
+    wf = task_work / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    (wf / "ci.yml").write_text("name: evil\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", ".github/workflows/ci.yml"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "wf"], cwd=task_work, env=env)
+    b44, s44 = create_outbound_bundle(task_work, task_id="44", base_sha=base_sha, branch="atlas/juno/44")
+    st44 = stage_and_verify_bundle(
+        bundle_path=b44,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c5",
+        expected_sha256=s44,
+    )
+    with pytest.raises(BundleRejectionError) as exc_wf:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st44,
+            employee_name="juno",
+            expected_branch="atlas/juno/44",
+            base_sha=base_sha,
+            call_id="c5",
+        )
+    assert exc_wf.value.code == "forbidden_path"
+
+    # Repo-escaping symlink committed inside bundle rejected
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/45", base_sha], cwd=task_work, env=env)
+    (task_work / "sub").mkdir(exist_ok=True)
+    (task_work / "sub" / "escape").symlink_to("../../etc/passwd")
+    subprocess.check_call(["/usr/bin/git", "add", "sub/escape"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "sym"], cwd=task_work, env=env)
+    b45, s45 = create_outbound_bundle(task_work, task_id="45", base_sha=base_sha, branch="atlas/juno/45")
+    st45 = stage_and_verify_bundle(
+        bundle_path=b45,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c6",
+        expected_sha256=s45,
+    )
+    with pytest.raises(BundleRejectionError) as exc_link:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st45,
+            employee_name="juno",
+            expected_branch="atlas/juno/45",
+            base_sha=base_sha,
+            call_id="c6",
+        )
+    assert exc_link.value.code == "symlink_escape"
+
+    # Non-matching branch ref rejected
+    with pytest.raises(BundleRejectionError) as exc_ref:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st45,
+            employee_name="juno",
+            expected_branch="atlas/juno/other",
+            base_sha=base_sha,
+            call_id="c7",
+        )
+    assert exc_ref.value.code == "unexpected_refs"

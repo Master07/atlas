@@ -40,6 +40,27 @@ def fs_list(path: str = ".") -> str:
     return f"{d}:\n{body}"
 
 
+def _employee_file_guard(path: Path, *, write: bool) -> str | None:
+    """Enforce employee in-task secret/canary/git denies and symlink containment."""
+    from ..browser.actions import _settings
+
+    settings = _settings.get()
+    if settings is None or not getattr(getattr(settings, "employee", None), "enabled", False):
+        return None
+    from ..employees.sandbox import is_forbidden_in_task_path
+
+    emp = settings.employee
+    reason = is_forbidden_in_task_path(path, canary_paths=emp.canary_paths, write=write)
+    if reason:
+        return f"DENIED by employee boundary: {reason}"
+    if write:
+        task_root = Path(os.path.realpath(emp.task_dir or settings.workspace))
+        candidate = path.resolve() if (path.is_symlink() or path.parent.is_symlink()) else Path(os.path.realpath(path.parent)) / path.name
+        if candidate != task_root and task_root not in candidate.parents:
+            return f"DENIED by employee boundary: resolved write target {candidate} escapes task folder {task_root}"
+    return None
+
+
 @tool(
     "fs_read",
     "Read a text file and return its contents.",
@@ -51,6 +72,8 @@ def fs_list(path: str = ".") -> str:
 )
 def fs_read(path: str) -> str:
     f = _p(path)
+    if err := _employee_file_guard(f, write=False):
+        return err
     if not f.exists():
         return f"ERROR no such file: {f}"
     if f.is_dir():
@@ -81,6 +104,8 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
     from ..tasks.locks import PathBusy, Stopped, writing
 
     f = _p(path)
+    if err := _employee_file_guard(f, write=True):
+        return err
     try:
         with writing(f):
             if f.exists() and not overwrite:

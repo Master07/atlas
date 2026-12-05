@@ -31,6 +31,7 @@ CANT_START = ("The shell sandbox couldn't start (Atlas may already be running in
               "unsandboxed.")
 NO_SANDBOX_STRICT = ("This system has no shell sandbox Atlas can use, and policy.shell_sandbox is \"strict\", so "
                      "commands don't run. Install bubblewrap (Linux), or set policy.shell_sandbox to \"standard\".")
+NO_SANDBOX_EMPLOYEE = "This system has no supported A3 macOS shell sandbox, so employee commands cannot run."
 #: bubblewrap is only trusted from the system's own folders, never from PATH (a command could plant one there).
 _BWRAP = ("/usr/bin/bwrap", "/bin/bwrap")
 _DATA_VOLUME = "/System/Volumes/Data"
@@ -243,7 +244,19 @@ def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | 
 def sandboxed(argv: list[str], settings, platform_name: str | None = None,
               has_sandbox_exec: bool | None = None, has_bwrap: bool | None = None) -> tuple[list[str], str]:
     """The command wrapped in the sandbox for this mode, and a few words for the audit log."""
+    emp = getattr(settings, "employee", None)
     mode = settings.policy.shell_sandbox
+    if getattr(emp, "enabled", False) or mode == "employee":
+        if getattr(emp, "enabled", False) and mode != "employee":
+            return argv, "unavailable: employee mode refuses non-employee sandbox"
+        name, has_exec, _ = _detect(platform_name, has_sandbox_exec, has_bwrap)
+        if name != "darwin" or not has_exec:
+            return argv, "unavailable: A3 employee sandbox requires macOS sandbox-exec"
+        from ..employees.sandbox import build_a3_config_from_settings, build_a3_sbpl_profile
+
+        cfg = build_a3_config_from_settings(settings)
+        profile = build_a3_sbpl_profile(cfg, strict_host_boundary=True)
+        return ["/usr/bin/sandbox-exec", "-p", profile, *argv], "employee: macOS A3 sandbox"
     if mode == "off":
         return argv, "off"
     name, has_exec, has_wrap = _detect(platform_name, has_sandbox_exec, has_bwrap)
@@ -260,7 +273,11 @@ def sandboxed(argv: list[str], settings, platform_name: str | None = None,
 
 
 def refuses_without_sandbox(settings, label: str) -> bool:
-    """Strict mode never runs a command without the sandbox."""
+    """Strict and employee modes never run a command without the required sandbox."""
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        return label.startswith("unavailable") or label != "employee: macOS A3 sandbox"
+    if settings.policy.shell_sandbox == "employee":
+        return label.startswith("unavailable")
     return settings.policy.shell_sandbox == "strict" and label.startswith("unavailable")
 
 

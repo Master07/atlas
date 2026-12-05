@@ -109,22 +109,32 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     # The current call's stream, read here in the calling thread: the reader threads
     # below don't inherit context variables.
     stream = streaming.current()
-    env = _child_env()
-    # Python programs hold their output until exit when it goes to a pipe; ask them
-    # not to, so it arrives as it's printed. A value the user set is kept.
-    env.setdefault("PYTHONUNBUFFERED", "1")
     started = time.monotonic()
     from ..browser.actions import current_settings
-    from .shell_sandbox import NO_SANDBOX_STRICT, refuses_without_sandbox, sandboxed
+    from .shell_sandbox import NO_SANDBOX_EMPLOYEE, NO_SANDBOX_STRICT, refuses_without_sandbox, sandboxed
 
     settings = current_settings()
-    if settings.employee.enabled and settings.policy.shell_sandbox != "employee":
+    emp_mode = bool(getattr(getattr(settings, "employee", None), "enabled", False)) or settings.policy.shell_sandbox == "employee"
+    if getattr(getattr(settings, "employee", None), "enabled", False) and settings.policy.shell_sandbox != "employee":
         return "ERROR employee mode requires policy.shell_sandbox = 'employee'"
-    argv, sandbox = sandboxed(current().shell_argv(command), settings)
+    if emp_mode:
+        from ..employees.sandbox import build_a3_config_from_settings, employee_child_env, employee_shell_argv
+
+        cfg = build_a3_config_from_settings(settings, cwd=cwd)
+        env = employee_child_env(cfg)
+        raw_argv = employee_shell_argv(command)
+    else:
+        env = _child_env()
+        # Python programs hold their output until exit when it goes to a pipe; ask them
+        # not to, so it arrives as it's printed. A value the user set is kept.
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        raw_argv = current().shell_argv(command)
+
+    argv, sandbox = sandboxed(raw_argv, settings)
     if stream is not None:
         stream.sandbox = sandbox  # recorded in the audit log with the call
     if refuses_without_sandbox(settings, sandbox):
-        return "ERROR " + NO_SANDBOX_STRICT
+        return "ERROR " + (NO_SANDBOX_EMPLOYEE if emp_mode else NO_SANDBOX_STRICT)
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
@@ -136,6 +146,7 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
         text=True,
         encoding="utf-8",
         errors="replace",
+        close_fds=True,
         **_own_group(),
     )
     with _running_lock:

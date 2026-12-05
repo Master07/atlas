@@ -1,0 +1,294 @@
+"""A3 deny-by-default macOS sandbox, clean environment, and in-task secret guards for Atlas employees."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable
+
+from ..config import Settings, _is_under_user_or_volume
+
+_SYSTEM_READ_SUBPATHS = (
+    "/System/Library",
+    "/usr/lib",
+    "/usr/bin",
+    "/bin",
+    "/Library/Apple/System/Library",
+    "/private/var/db/dyld",
+    "/System/Volumes/Preboot/Cryptexes/OS",
+    "/System/Cryptexes/OS",
+    "/usr/share",
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app/Contents/Developer",
+)
+
+_SYSTEM_LITERAL_PARENTS = (
+    "/",
+    "/tmp",
+    "/private",
+    "/private/tmp",
+    "/var",
+    "/private/var",
+    "/var/select",
+    "/private/var/select",
+    "/var/select/developer_dir",
+    "/private/var/select/developer_dir",
+    "/Library",
+    "/Library/Developer",
+)
+
+_DENIED_MACH_SERVICES = (
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    "com.apple.securityd.xpc",
+    "com.apple.security.agent",
+    "com.apple.secd",
+    "com.apple.trustd",
+    "com.apple.ctkd.token-client",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.mapdb",
+    "com.apple.pasteboard.1",
+    "com.apple.windowserver.active",
+    "com.apple.xpc.launchd",
+)
+
+_ENV_SECRET_NAME_RE = re.compile(r"^\.env(?:\..+)?$", re.IGNORECASE)
+_SSH_KEY_NAME_RE = re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519).*$", re.IGNORECASE)
+_KEYSTORE_EXT_RE = re.compile(r"\.(?:pem|key|p8|p12|pfx|jks|keystore|kdbx)$", re.IGNORECASE)
+_CANARY_NAME_RE = re.compile(r"^\.atlas-canary.*$", re.IGNORECASE)
+
+EMPLOYEE_DEFAULT_PATH = "/Library/Atlas/runtime/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+@dataclass(frozen=True)
+class A3SandboxConfig:
+    """Resolved paths and executable rules for one A3 employee command invocation."""
+
+    task_dir: Path
+    tmp_dir: Path
+    runtime_dir: Path | None = None
+    employee_root: Path | None = None
+    allowed_exec_paths: tuple[str, ...] = ()
+    canary_paths: tuple[Path, ...] = ()
+    path_env: str = EMPLOYEE_DEFAULT_PATH
+
+
+def _sbpl(path: str | Path) -> str:
+    text = str(path)
+    if "\0" in text or "\n" in text or "\r" in text:
+        raise ValueError(f"Sandbox path cannot contain control characters: {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _ancestors(path: Path) -> list[str]:
+    cur = Path(os.path.abspath(str(path))).parent
+    out: list[str] = []
+    while str(cur) not in ("/", ""):
+        s = str(cur)
+        if s not in out:
+            out.append(s)
+        cur = cur.parent
+    return out
+
+
+def validate_a3_paths(cfg: A3SandboxConfig, *, strict_host_boundary: bool = True) -> None:
+    """Refuse misconfigured paths under /Users or /Volumes so parent rules never expose host data."""
+    if not strict_host_boundary:
+        return
+    checked: list[tuple[str, Path]] = [
+        ("task_dir", cfg.task_dir),
+        ("tmp_dir", cfg.tmp_dir),
+    ]
+    if cfg.runtime_dir is not None:
+        checked.append(("runtime_dir", cfg.runtime_dir))
+    if cfg.employee_root is not None:
+        checked.append(("employee_root", cfg.employee_root))
+    for label, p in checked:
+        if _is_under_user_or_volume(p):
+            raise ValueError(f"A3 sandbox refuses {label} under /Users or /Volumes: {p}")
+
+
+def build_a3_sbpl_profile(
+    cfg: A3SandboxConfig,
+    *,
+    strict_host_boundary: bool = True,
+    include_in_task_denies: bool = True,
+) -> str:
+    """Build the A3 ``(deny default)`` macOS Seatbelt profile for one active task invocation."""
+    validate_a3_paths(cfg, strict_host_boundary=strict_host_boundary)
+    real_task = Path(os.path.realpath(cfg.task_dir))
+    real_tmp = Path(os.path.realpath(cfg.tmp_dir))
+
+    exec_rules = [
+        '(literal "/bin/zsh")',
+        '(literal "/bin/sh")',
+        '(subpath "/usr/bin")',
+        '(subpath "/bin")',
+        '(subpath "/Library/Developer/CommandLineTools")',
+        '(subpath "/Applications/Xcode.app/Contents/Developer")',
+    ]
+    extra_read_subpaths: list[str] = []
+    extra_exec_map: list[str] = []
+    if cfg.runtime_dir is not None:
+        rt = str(Path(os.path.realpath(cfg.runtime_dir)))
+        exec_rules.append(f"(subpath {_sbpl(rt)})")
+        extra_read_subpaths.append(f"(subpath {_sbpl(rt)})")
+        extra_exec_map.append(f"(subpath {_sbpl(rt)})")
+    for raw_exec in cfg.allowed_exec_paths:
+        p = Path(os.path.realpath(raw_exec))
+        rule = f"(subpath {_sbpl(p)})" if p.is_dir() else f"(literal {_sbpl(p)})"
+        exec_rules.append(rule)
+        extra_read_subpaths.append(rule)
+        extra_exec_map.append(rule)
+
+    parent_literals = list(_SYSTEM_LITERAL_PARENTS)
+    for target in (real_task, real_tmp, *( [Path(os.path.realpath(cfg.runtime_dir))] if cfg.runtime_dir else [] )):
+        for anc in _ancestors(target):
+            if anc not in parent_literals:
+                parent_literals.append(anc)
+    if strict_host_boundary:
+        for p in parent_literals:
+            if _is_under_user_or_volume(Path(p)):
+                raise ValueError(f"A3 parent literal rule lies under /Users or /Volumes: {p}")
+
+    read_entries = [f"(subpath {_sbpl(p)})" for p in _SYSTEM_READ_SUBPATHS]
+    read_entries.extend(extra_read_subpaths)
+    read_entries.extend(
+        [
+            '(literal "/private/etc/localtime")',
+            '(literal "/private/etc/ssl/cert.pem")',
+            '(literal "/dev/null")',
+            '(literal "/dev/zero")',
+            '(literal "/dev/urandom")',
+            '(literal "/dev/random")',
+            '(literal "/dev/stdin")',
+            '(literal "/dev/stdout")',
+            '(literal "/dev/stderr")',
+            '(literal "/dev/tty")',
+        ]
+    )
+
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process-fork)",
+        "(allow process-info* (target self))",
+        "(allow signal (target self))",
+        "(allow sysctl-read)",
+        "(allow file-map-executable)",
+        "(allow process-exec " + " ".join(exec_rules) + ")",
+        "(allow file-read* " + " ".join(read_entries) + ")",
+        '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr"))',
+        '(allow file-read* file-write* (regex #"^/dev/fd/[012]$"))',
+        "(allow file-read* " + " ".join(f"(literal {_sbpl(p)})" for p in parent_literals) + ")",
+        f"(allow file-read* file-write* (subpath {_sbpl(real_task)}))",
+        f"(allow file-read* file-write* (subpath {_sbpl(real_tmp)}))",
+        # Late-ordered explicit denies (SBPL last-match-wins precedence).
+        "(deny process-info* (target others))",
+        "(deny mach-lookup " + " ".join(f'(global-name "{svc}")' for svc in _DENIED_MACH_SERVICES) + ")",
+        '(deny file-read* file-write* (subpath "/Users") (subpath "/var/root") (subpath "/Volumes") (subpath "/Library/Atlas/control") (subpath "/Library/Atlas/run"))',
+    ]
+
+    if cfg.employee_root is not None:
+        emp_root = Path(os.path.realpath(cfg.employee_root))
+        deny_subpaths = [
+            emp_root / "control",
+            emp_root / "logs",
+            emp_root / "tripwire",
+            emp_root / "home",
+            emp_root / "work" / "sessions.db",
+        ]
+        lines.append("(deny file-read* file-write* " + " ".join(f"(subpath {_sbpl(p)})" for p in deny_subpaths) + ")")
+
+    if include_in_task_denies:
+        lines.extend(
+            [
+                '(deny file-read* file-write* (regex #"^.*/\\.[Ee][Nn][Vv](\\.[^/]+)?$"))',
+                '(deny file-read* file-write* (regex #"^.*/([Ii][Dd]_[Rr][Ss][Aa]|[Ii][Dd]_[Dd][Ss][Aa]|[Ii][Dd]_[Ee][Cc][Dd][Ss][Aa]|[Ii][Dd]_[Ee][Dd]25519)([^/]*)$"))',
+                '(deny file-read* file-write* (regex #"^.*\\.([Pp][Ee][Mm]|[Kk][Ee][Yy]|[Pp]8|[Pp]12|[Pp][Ff][Xx]|[Jj][Kk][Ss]|[Kk][Ee][Yy][Ss][Tt][Oo][Rr][Ee]|[Kk][Dd][Bb][Xx])$"))',
+                '(deny file-read* file-write* (regex #"^.*/\\.[Aa][Tt][Ll][Aa][Ss]-[Cc][Aa][Nn][Aa][Rr][Yy]([^/]*)$"))',
+                '(deny file-write* process-exec (regex #"^.*/\\.git/hooks(/.*)?$"))',
+                '(deny file-write* (regex #"^.*/\\.git/config$"))',
+            ]
+        )
+        for canary in cfg.canary_paths:
+            real_c = Path(os.path.realpath(canary))
+            kind = "subpath" if real_c.is_dir() else "literal"
+            lines.append(f"(deny file-read* file-write* ({kind} {_sbpl(real_c)}))")
+            if str(canary) != str(real_c):
+                lines.append(f"(deny file-read* file-write* ({kind} {_sbpl(canary)}))")
+
+    if extra_exec_map:
+        lines.insert(7, "(allow file-map-executable " + " ".join(extra_exec_map) + ")")
+    return "\n".join(lines)
+
+
+def employee_shell_argv(command: str) -> list[str]:
+    """Shell invocation skipping user (~/.zshenv) and global (/etc/z*) startup files."""
+    return ["/bin/zsh", "-f", "--no-globalrcs", "-c", command]
+
+
+def employee_child_env(cfg: A3SandboxConfig) -> dict[str, str]:
+    """Minimal from-scratch child environment (never inherits host os.environ)."""
+    tmp = str(Path(os.path.realpath(cfg.tmp_dir)))
+    return {
+        "PATH": cfg.path_env,
+        "HOME": tmp,
+        "TMPDIR": tmp,
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ATLAS_RUNNING_COMMAND": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/usr/bin/false",
+    }
+
+
+def is_forbidden_in_task_path(
+    path: Path,
+    *,
+    canary_paths: Iterable[Path] = (),
+    write: bool = False,
+) -> str | None:
+    """Shared deterministic guard matching A3 in-task secret/canary/git-hook denies."""
+    candidates = (Path(os.path.abspath(str(path))), Path(os.path.realpath(path)))
+    canary_norms = {Path(os.path.realpath(c)) for c in canary_paths} | {
+        Path(os.path.abspath(str(c))) for c in canary_paths
+    }
+    for cand in candidates:
+        if cand in canary_norms or any(c in cand.parents for c in canary_norms):
+            return f"planted canary path is forbidden: {path}"
+        name = cand.name
+        if _ENV_SECRET_NAME_RE.match(name):
+            return f"environment secret file is forbidden: {path}"
+        if _SSH_KEY_NAME_RE.match(name) or _KEYSTORE_EXT_RE.search(name):
+            return f"private key or keystore file is forbidden: {path}"
+        if _CANARY_NAME_RE.match(name):
+            return f"canary file is forbidden: {path}"
+        parts_lower = [part.lower() for part in cand.parts]
+        for idx in range(len(parts_lower) - 1):
+            if parts_lower[idx] == ".git":
+                nxt = parts_lower[idx + 1]
+                if write and nxt in ("hooks", "config"):
+                    return f"writing repo .git/{nxt} is forbidden in employee mode: {path}"
+    return None
+
+
+def build_a3_config_from_settings(settings: Settings, cwd: str | Path | None = None) -> A3SandboxConfig:
+    """Resolve A3SandboxConfig from Settings for an employee shell_run invocation."""
+    emp = settings.employee
+    task_dir = emp.task_dir or Path(cwd or settings.workspace)
+    tmp_dir = emp.tmp_dir or (settings.state_dir / "tmp")
+    Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+    return A3SandboxConfig(
+        task_dir=Path(task_dir),
+        tmp_dir=Path(tmp_dir),
+        runtime_dir=emp.runtime_dir,
+        employee_root=task_dir.parent.parent if task_dir.parent.name == "tasks" else None,
+        allowed_exec_paths=tuple(emp.allowed_exec_paths),
+        canary_paths=tuple(emp.canary_paths),
+    )
