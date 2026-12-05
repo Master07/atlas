@@ -291,6 +291,18 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** a change to a function's signature breaks every stand-in for it, wherever it lives. Search the tests
   for stand-ins of the changed function, and rerun the full gate before calling the branch ready.
 
+### 1.29 An outside writer for design documents, with two reviewers, converges in three rounds
+- **What happened:** for E0 (three design documents, no code) the owner asked for an outside builder to write, to
+  save the lead's tokens. The builder ran inside the contained wrapper with no shell, one brief per document and
+  one fix brief per review round; two reviewers from different model families reviewed read-only. Round 1 found
+  27 and 36 items, round 2 found 10 and 12 new ones, round 3 one to three; every round found real gaps (a broker
+  lending to an unapproved task, budgets failing open on damaged records, negative controls that couldn't fail on
+  their own). A headless reviewer started in the background hung on "reading additional input from stdin".
+- **Apply:** give the writer a section list and the files to cite, and require "to confirm" instead of guesses;
+  pass each round's findings as files, with a fix report pairing every finding with what was done; stop when one
+  reviewer says ready and the other's last items are checked by the lead. Start headless reviewers with
+  `< /dev/null`. A design that rests on platform behaviour is only provisional until its probes run (§1.8).
+
 ## 2. Security engineering
 
 ### 2.1 The biggest lesson: retrofitting output redaction becomes whack-a-mole
