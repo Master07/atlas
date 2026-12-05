@@ -172,6 +172,8 @@ def _protected_paths(settings: Settings) -> list[Path]:
         # The staged memory proposal: only the approval path may apply it,
         # otherwise the model could write one and get it approved.
         workspace / "MEMORY.proposed.md",
+        # Daily memory notes dir: readable when enabled via fs_read, never writable by fs_*/shell.
+        workspace / "memory",
         # The heartbeat's standing instructions: scheduled runs read and follow it.
         workspace / "HEARTBEAT.md",
         workspace / "skills",

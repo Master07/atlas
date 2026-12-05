@@ -53,6 +53,7 @@ class Task:
     reason: str = ""
     last_step: str = ""
     outside: bool = False  # proposed with text from a page, file or command output
+    outside_source: str | None = None  # e.g. "github_issue", "github_pr"
     origin_session: str | None = None
     cleared: bool = False
     extra: dict = field(default_factory=dict)
@@ -243,13 +244,13 @@ class TaskStore:
         return [t for t in tasks if include_cleared or not (t.cleared or t.state == "discarded")]
 
     def propose(self, title: str, goal: str, *, folders: list[str] | None = None, limits: dict | None = None,
-                outside: bool = False, origin_session: str | None = None,
-                extra: dict | None = None) -> Task:
+                outside: bool = False, outside_source: str | None = None,
+                origin_session: str | None = None, extra: dict | None = None) -> Task:
         task = Task(
             id=uuid.uuid4().hex[:12], title=clean_text(title, TITLE_MAX, "title"),
             goal=clean_text(goal, GOAL_MAX, "goal"), folders=check_folders(self.settings, folders),
             limits=check_limits(self.settings, limits), created=time.time(), outside=bool(outside),
-            origin_session=origin_session, extra=dict(extra or {}),
+            outside_source=outside_source, origin_session=origin_session, extra=dict(extra or {}),
         )
         return self._save(task)
 

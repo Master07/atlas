@@ -137,11 +137,12 @@ def _skills_section(settings: Settings) -> str:
 def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) -> dict[str, str]:
     """Named parts of the fixed prompt, for `atlas doctor` and the size test (T1 S1)."""
     persona = load_persona(settings.workspace, max_chars=settings.persona.max_chars)
+    note_days = 0 if getattr(getattr(settings, "employee", None), "enabled", False) else settings.memory.note_days
     memory = load_memory(
         settings.workspace,
         max_chars=settings.memory.max_chars,
         note_chars=settings.memory.note_chars,
-        note_days=settings.memory.note_days,
+        note_days=note_days,
     )
     from ..safety.policy import tool_allowed
     from ..tools.groups import is_hidden
