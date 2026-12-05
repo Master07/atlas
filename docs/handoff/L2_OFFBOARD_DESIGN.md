@@ -14,13 +14,15 @@ remaining points are folded in below), and updated on 4 December 2026 in E0 for 
 > - employee offboarding runs only from the owner's control process (`atlas emp <name> offboard`), never from the
 >   employee's account;
 > - step 2 stops and unloads the employee's launch daemon (`/Library/LaunchDaemons/dev.atlas.emp.<name>.plist`), closes
->   its local socket, **closes broker admission and bumps `lifecycle_gen` under the broker's short state lock (never
->   waiting on blocked provider reads), cancels and drains any in-flight broker model or connector calls**, and seals
->   the employee's usage writer so late replies cannot recreate wiped folders;
-> - step 3 tells the owner's key broker to stop connector execution and revokes every installation-token lease
->   (tokens are minted and held strictly inside `<owner>`'s broker, never in `_atlas_<name>`, and persisted in
->   `atlas-broker-lease` until revoked) with a mandatory HTTP 401 test (waiting for expiry is never a pass); there is no
->   model key or GitHub token in the employee's account to revoke;
+>   its local socket, **and invokes `broker_hook.quiesce_and_seal` (closes broker admission and bumps `lifecycle_gen`
+>   under the short state lock without waiting on blocked provider reads, cancels and drains any in-flight broker model or
+>   connector calls, settles final usage, and seals the employee's usage writer)** so late replies cannot recreate wiped
+>   folders;
+> - step 3 tells the owner's key broker (`broker_hook.revoke_all_leases`) to stop connector execution and revoke every
+>   installation-token lease (tokens are minted and held strictly inside `<owner>`'s broker and persisted AES-256-GCM
+>   encrypted in `/Library/Atlas/control/broker-leases.enc` via `broker-lease-kek` until revoked) with a mandatory HTTP
+>   401 test (waiting for expiry is never a pass); there is no model key or GitHub token in the employee's account to
+>   revoke;
 > - steps 4–6 prepare administrator commands to stage `_atlas_<name>`'s `work/` and `home/` (covering `0700` folders
 >   and `0600` `fs_write` files) for export, remove the root-parented `/Library/Atlas/employees/<name>/` and
 >   `/Library/Atlas/run/<name>/` trees after owner cleanup, and delete `_atlas_<name>` and its groups — then verify
@@ -76,7 +78,7 @@ stays accurate about (locks, rotated logs, database sidecars, quarantined files)
 | Kind | Where | Offboarding |
 |---|---|---|
 | Settings & control records | Single-install: `config.toml`, `scope.txt` (state). Employee (A1): `control/` (`hire.json`, `decisions.jsonl`, `config.toml`, `role-pack/`, `private-docs/`, `suspension.json`, `lifecycle-blocked.json`, `task-starts.db`), and sibling `tripwire/` (`events.jsonl`) | exported (clear `UF_APPEND` on `tripwire/events.jsonl` as owner), owner empties files and administrator removes the root-parented directories |
-| Keys | Single-install: keychain (service `atlas`) and `.env` files. Employee (A2): **no model key, GitHub installation token or long-lived secret lives in the employee account**; short-lived installation tokens stay strictly inside `<owner>`'s key broker (`atlas-broker-lease` keychain until verified revoked) | Single-install: revoked and tested (step 3), then deleted; **never exported**. Employee: broker closes admission under its short state lock (without blocking on provider reads), cancels and drains in-flight model/connector calls, and revokes every installation-token lease (including crash-recovered leases) with a mandatory 401 test (steps 2–3); **never exported** |
+| Keys | Single-install: keychain (service `atlas`) and `.env` files. Employee (A2): **no model key, GitHub installation token or long-lived secret lives in the employee account**; short-lived installation tokens stay strictly inside `<owner>`'s key broker (`broker-leases.enc` encrypted via `broker-lease-kek` until verified revoked) | Single-install: revoked and tested (step 3), then deleted; **never exported**. Employee: `broker_hook.quiesce_and_seal` closes admission under its short state lock (without blocking on provider reads), cancels and drains in-flight model/connector calls, settles usage, and seals `offboarding_sealed`, then `broker_hook.revoke_all_leases` revokes every lease (including crash-recovered leases) with a mandatory 401 test (steps 2–3); **never exported** |
 | Owner-owned clean git mirrors (A2) | `/Library/Atlas/control/git-mirrors/<name>/` (owned by `<owner>`, `0700`, zero employee access) | deleted by `<owner>` (step 6; deliverables come from `work/tasks/`, no secrets stored) |
 | Memory, persona, scope | `MEMORY.md`, `MEMORY.proposed.md`, `memory/`, `IDENTITY.md`, `SOUL.md`, `USER.md`, `HEARTBEAT.md`, `scope.txt` (workspace in single-install; owner-owned `control/persona/` for employees) | exported, then deleted |
 | Skills and learned tools | `workspace/skills/` (with its `.history/` of saved versions) and `skills.json` (state; owner-owned `control/persona/` for employees) | exported, then deleted |
@@ -147,9 +149,11 @@ or a deleted settings file can't make a re-run check the wrong places. Then Atla
 the local socket).
 - **Missing or damaged means stopped / refused (A1):** for a managed employee, a missing, unreadable or unsigned
   `suspension.json` always counts as suspended — removing the file during wipe or by fault can never bring an employee
-  back as running. Likewise, if `offboarding.json` is unreadable or damaged, or missing after `registry.json` or the
-  pointer marks offboarding started, or the records volume fails its ownership/UUID check, `resume` stays **refused**
-  on every surface.
+  back as running. Likewise, if `registry.json` marks `offboarding_started: true` or `offboarded-ids.jsonl` contains
+  `employee_id`, `resume` stays unconditionally refused on every surface regardless of whether `/Volumes/External_SSD`
+  is mounted; and if `offboarding.json` is unreadable or damaged, or missing after `registry.json` or the pointer marks
+  offboarding started, or the records volume fails its ownership/UUID check, offboarding refuses to report done and
+  `resume` stays **refused** on every surface.
 - `resume` is refused while **this install or `employee_id`** has an offboarding **in progress** or **complete**, **from
   every surface** (the owner's control process, the cockpit, the phone link, the local socket and the terminal alike),
   and says why. Both `resume` and `hire` consult completed signed `offboard` certificates in the records folder
@@ -162,18 +166,14 @@ the local socket).
 
 **2. Stop everything that runs — and drain the broker.** Suspension stops work, not programs. This step:
 - **Managed employee (A2, via `service_hook` and `broker_hook`):**
-  1. Acquires **only the broker's short `state_lock`** (never the `call_serial_lock` held across provider reads),
-     atomically closes broker admission for this `employee_id`, bumps `lifecycle_gen`, and snapshots all in-flight
-     cancellation handles — so no new `model_call` or `connector_call` can start and a stalled provider cannot block
-     cancellation;
+  1. Invokes `broker_hook.quiesce_and_seal(employee_id, frozen_plan)` (idempotent): acquires **only the broker's short
+     `state_lock`** (never `call_serial_lock`), atomically closes broker admission for this `employee_id`, bumps
+     `lifecycle_gen`, snapshots all in-flight cancellation handles, closes open provider HTTP connections and aborts
+     any in-flight `git push` / connector subprocess, drains in-flight calls and settles final or conservative
+     interrupted usage before step 5's export, and sets `offboarding_sealed = True` so no late callback can recreate
+     `control/usage/` after step 6's wipe (if `quiesce_and_seal` fails, L2 stops before revocation or export);
   2. Sends `suspend` over the local socket and closes `/Library/Atlas/run/<name>/control.sock`;
-  3. **Cancels and drains every in-flight owner-side model and connector call** inside the broker (immediately closing
-     open provider HTTP connections and aborting any in-flight `git push` / connector subprocess, invalidating pending
-     replies so none are returned, waiting for in-flight calls to settle and commit their final usage — or conservative
-     interrupted-call charge for any unfinished `pending_call` — before step 5's export, then re-acquiring `state_lock`
-     to seal the employee's usage writer as `offboarding_sealed` so no late callback can recreate `control/usage/` via
-     `mkdir` after step 6's wipe);
-  4. Stops and unloads the employee's launch daemon (`/Library/LaunchDaemons/dev.atlas.emp.<name>.plist`, via
+  3. Stops and unloads the employee's launch daemon (`/Library/LaunchDaemons/dev.atlas.emp.<name>.plist`, via
      administrator-run `sudo launchctl bootout system/dev.atlas.emp.<name>` and `sudo rm`), and verifies zero processes
      remain under `_atlas_<name>`'s UID and zero in-flight broker calls remain;
 - **Single-install:** unloads Atlas's per-user start-up entries first (launch agents, systemd user units, Task
@@ -187,13 +187,14 @@ the local socket).
   1. Confirm broker admission is closed, connector execution is disabled, zero in-flight model or connector calls remain
      and the usage writer is sealed (completed in step 2 — `Build_Learnings.md` §2.7).
   2. **Revoke every active installation-token lease — including after a broker crash/restart:** load all unrevoked
-     leases from `broker-leases.jsonl` and retrieve their live token values from `<owner>`'s login keychain
-     (`atlas-broker-lease`; installation tokens stay strictly inside `<owner>` and never enter `_atlas_<name>`). Call
-     `DELETE /installation/token` on each, then immediately run the **mandatory HTTP 401 test**
-     (`GET /installation/repositories` with that token) and require raw HTTP status **401** (403, a timeout or a
-     network error is **not** proof and fails the step; **waiting until `expires_at` is never a pass**). Delete each
-     temporary keychain item only after `verified_401: true` is persisted. If an unrevoked lease has no recoverable
-     token in the keychain, step 3 fails closed and names that lease.
+     leases from `broker-leases.jsonl` and decrypt their live token values from `/Library/Atlas/control/broker-leases.enc`
+     using `broker-lease-kek` (`service="atlas-broker"` in `<owner>`'s login keychain; installation tokens stay strictly
+     inside `<owner>` and never enter `_atlas_<name>`). Call `DELETE /installation/token` on each, then immediately run
+     the **mandatory HTTP 401 test** (`GET /installation/repositories` with that token) and require raw HTTP status
+     **401** (403, a timeout or a network error is **not** proof and fails the step; **waiting until `expires_at` is
+     never a pass**). Delete each encrypted lease entry from `broker-leases.enc` only after `verified_401: true` is
+     durably persisted in `broker-leases.jsonl`. If an unrevoked lease is missing from `broker-leases.enc`, fails
+     AES-GCM decryption/authentication, or `broker-lease-kek` is unavailable, step 3 fails closed and names that lease.
   3. **No model key or GitHub token to revoke in the employee's account:** model calls and GitHub pushes both execute
      inside `<owner>`'s broker (A2), so neither the model provider key nor any GitHub installation token ever entered
      `_atlas_<name>`. Closing broker admission cuts off access at once.
@@ -285,12 +286,12 @@ doesn't recreate the state folder it just deleted.
   `/Library/Atlas/control/git-mirrors/<name>/`, `/Library/Atlas/control/suspensions/<employee_id>.json`, or the export staging folder); none of the files Atlas created remains;
   `control/usage/` did not reappear from any late callback.
 - **Keys & broker:** for a managed employee, the broker confirms the `employee_id` is marked offboarded, admission is
-  closed, zero in-flight model or connector calls remain, the usage writer is sealed, zero active leases or
-  `atlas-broker-lease` keychain items remain, every installation token's raw HTTP 401 test result is recorded in the
-  plan (never passed merely by waiting for expiry), and no key or token existed in the employee account. For
-  single-install: no keychain item from the key list; no key in Atlas's `.env` files, your shell start-up files
-  (`.zshrc`, `.zprofile`, `.bashrc`, `.profile` and their Windows equivalents) or a fresh login shell, apart from keys
-  marked "kept", and each key's revocation test result is in the plan.
+  closed, zero in-flight model or connector calls remain, the usage writer is sealed, zero unrevoked entries remain in
+  `/Library/Atlas/control/broker-leases.enc` and `broker-leases.jsonl`, every installation token's raw HTTP 401 test
+  result is recorded in the plan (never passed merely by waiting for expiry), and no key or token existed in the
+  employee account. For single-install: no keychain item from the key list; no key in Atlas's `.env` files, your shell
+  start-up files (`.zshrc`, `.zprofile`, `.bashrc`, `.profile` and their Windows equivalents) or a fresh login shell,
+  apart from keys marked "kept", and each key's revocation test result is in the plan.
 - **Processes & services:** nothing running from Atlas's executable, folders, recorded process IDs or (for a managed
   employee) `_atlas_<name>`'s UID; the launch daemon `/Library/LaunchDaemons/dev.atlas.emp.<name>.plist` is unloaded
   and removed (single-install: the recorded cockpit port is closed).
@@ -427,8 +428,9 @@ records and the A3 sandbox (E3).
     `lifecycle_gen` bumps and the provider HTTP connection cancels immediately without waiting for the provider to
     return, any late reply is ignored, usage drains and accounts before export, and `control/usage/` is never recreated
     after wipe;
-  - a broker crash/restart with an active lease recovers the token from `atlas-broker-lease`, revokes it and verifies
-    HTTP 401 (and fails closed if the token is missing — waiting for `expires_at` never passes);
+  - a broker crash/restart with an active lease recovers and decrypts the token from `broker-leases.enc` using
+    `broker-lease-kek`, revokes it and verifies HTTP 401 (and fails closed if ciphertext is missing/corrupt or the KEK is
+    unavailable — waiting for `expires_at` never passes);
   - actual `fs_write` (`0600` `mkstemp`) output, `0700` `home/` files and deliberately restrictive (`0600`/`000`) files
     are staged, exported (in manifest and checksum) and wiped cleanly;
   - a file of yours that Atlas changed survives, and so does a link pointing outside;

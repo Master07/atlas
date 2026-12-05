@@ -95,23 +95,71 @@ class _StubDisplaySession:
         pass
 
 
-def test_single_install_offboard_hooks_satisfy_protocols() -> None:
-    hooks = OffboardHooks.single_install_defaults()
+class _OrderedBrokerHook:
+    """Test double verifying quiesce/drain/seal ordering and fail-closed stopping."""
+
+    def __init__(self, *, fail_quiesce: bool = False) -> None:
+        self.fail_quiesce = fail_quiesce
+        self.in_flight = 1
+        self.sealed = False
+        self.events: list[str] = []
+
+    def quiesce_and_seal(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        self.events.append("quiesce_start")
+        if self.fail_quiesce:
+            return OffboardHookResult(ok=False, detail="in-flight call failed to drain")
+        self.in_flight = 0
+        self.sealed = True
+        self.events.append("sealed")
+        return OffboardHookResult(ok=True, detail="drained and sealed")
+
+    def revoke_all_leases(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        assert self.sealed is True
+        self.events.append("revoked")
+        return OffboardHookResult(ok=True)
+
+    def remove_mirrors(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        assert self.sealed is True
+        self.events.append("mirrors_removed")
+        return OffboardHookResult(ok=True)
+
+
+def test_noop_offboard_hooks_satisfy_protocols() -> None:
+    hooks = OffboardHooks.noop()
     assert isinstance(hooks.service_hook, ServiceHook)
     assert isinstance(hooks.broker_hook, BrokerHook)
     assert isinstance(hooks.signing_hook, SigningHook)
     assert isinstance(hooks.account_hook, AccountHook)
 
     plan = {"employee": "juno"}
-    assert hooks.service_hook.stop_and_unload(plan) == OffboardHookResult(
-        ok=True, detail="single-install no-op"
-    )
+    assert hooks.service_hook.stop_and_unload(plan) == OffboardHookResult(ok=True, detail="noop")
     assert hooks.service_hook.verify_removed(plan).ok is True
+    assert hooks.broker_hook.quiesce_and_seal("emp_1", plan).ok is True
     assert hooks.broker_hook.revoke_all_leases("emp_1", plan).ok is True
     assert hooks.broker_hook.remove_mirrors("emp_1", plan).ok is True
     assert hooks.signing_hook.sign_offboard_certificate("emp_1", {"seq": 1}).ok is True
     assert hooks.account_hook.prepare_removal_commands(plan) == ()
     assert hooks.account_hook.verify_removed(plan).ok is True
+
+
+def test_broker_hook_quiesce_and_seal_ordering_and_fail_closed() -> None:
+    hook = _OrderedBrokerHook()
+    assert isinstance(hook, BrokerHook)
+    plan = {"employee_id": "emp_1"}
+
+    assert hook.quiesce_and_seal("emp_1", plan).ok is True
+    assert hook.in_flight == 0
+    assert hook.sealed is True
+    assert hook.revoke_all_leases("emp_1", plan).ok is True
+    assert hook.remove_mirrors("emp_1", plan).ok is True
+    assert hook.events == ["quiesce_start", "sealed", "revoked", "mirrors_removed"]
+
+    failing = _OrderedBrokerHook(fail_quiesce=True)
+    res = failing.quiesce_and_seal("emp_1", plan)
+    assert res.ok is False
+    assert failing.sealed is False
+    with pytest.raises(AssertionError):
+        failing.revoke_all_leases("emp_1", plan)
 
 
 def test_runtime_checkable_protocols_accept_stub_implementations() -> None:
@@ -164,13 +212,52 @@ def test_contract_dataclasses_are_frozen_and_have_clean_defaults() -> None:
     with pytest.raises(FrozenInstanceError):
         m_reply.text = "bye"  # type: ignore[misc]
 
-    c_reply = BrokerConnectorReply(ok=True, status="ok")
-    assert c_reply.lease_id == ""
-    assert c_reply.verified_401 is False
-    assert c_reply.payload == {}
+    c_reply1 = BrokerConnectorReply(ok=True, status="ok")
+    c_reply2 = BrokerConnectorReply(ok=True, status="ok")
+    assert c_reply1.lease_id == ""
+    assert c_reply1.verified_401 is False
+    assert c_reply1.payload == {}
+    assert c_reply1.payload is not c_reply2.payload
     with pytest.raises(FrozenInstanceError):
-        c_reply.ok = False  # type: ignore[misc]
+        c_reply1.ok = False  # type: ignore[misc]
 
-    frame = DisplayFrame(width=1, height=1, media_type="image/png", data=b"")
+    frame = DisplayFrame(width=1, height=1, media_type="image/png", data=bytearray(b"ab"))
+    assert frame.data == b"ab"
+    assert isinstance(frame.data, bytes)
     with pytest.raises(FrozenInstanceError):
         frame.width = 2  # type: ignore[misc]
+
+
+def test_reply_nested_containers_are_copied_and_deeply_immutable() -> None:
+    raw_tool_calls = [{"name": "fs_read", "arguments": {"path": "a.py", "lines": [1, 2]}}]
+    raw_usage = {"input_tokens": 10, "details": {"cached": 4}}
+    raw_payload = {"branch": "atlas/juno/1", "files": ["a.py"], "meta": {"ok": True}}
+
+    m_reply = BrokerModelReply(text="done", tool_calls=raw_tool_calls, usage=raw_usage)  # type: ignore[arg-type]
+    c_reply = BrokerConnectorReply(ok=True, status="pushed", payload=raw_payload)
+
+    # Mutate caller-retained aliases after construction.
+    raw_tool_calls[0]["arguments"]["path"] = "evil.py"  # type: ignore[index]
+    raw_tool_calls[0]["arguments"]["lines"].append(99)  # type: ignore[index]
+    raw_usage["details"]["cached"] = 999  # type: ignore[index]
+    raw_payload["files"].append("evil.py")  # type: ignore[attr-defined]
+    raw_payload["meta"]["ok"] = False  # type: ignore[index]
+
+    assert m_reply.tool_calls[0]["arguments"]["path"] == "a.py"
+    assert m_reply.tool_calls[0]["arguments"]["lines"] == (1, 2)
+    assert m_reply.usage is not None
+    assert m_reply.usage["details"]["cached"] == 4
+    assert c_reply.payload["files"] == ("a.py",)
+    assert c_reply.payload["meta"]["ok"] is True
+
+    # Mutating nested mappings directly on the reply must fail.
+    with pytest.raises(TypeError):
+        m_reply.tool_calls[0]["arguments"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        m_reply.tool_calls[0]["arguments"]["path"] = "x"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        m_reply.usage["details"]["cached"] = 0  # type: ignore[index]
+    with pytest.raises(TypeError):
+        c_reply.payload["branch"] = "main"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        c_reply.payload["meta"]["ok"] = False  # type: ignore[index]

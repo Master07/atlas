@@ -1,9 +1,24 @@
 """Shared cross-builder protocols and immutable reply types for Atlas employees."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
+
+
+def _freeze(value: Any) -> Any:
+    """Recursively copy and freeze nested containers into read-only structures."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -26,7 +41,18 @@ class ServiceHook(Protocol):
 
 @runtime_checkable
 class BrokerHook(Protocol):
-    """Revoke broker-held leases and clean up owner-owned repository mirrors."""
+    """Quiesce, seal, revoke leases, and clean up owner-owned mirrors for offboarding."""
+
+    def quiesce_and_seal(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        """Idempotently prepare the broker for Step 5 export and Step 6 wipe.
+
+        Must run before ``revoke_all_leases`` and before Step 5 export. Implementations must:
+        1. acquire only the short ``state_lock`` to close broker admission and bump ``lifecycle_gen``;
+        2. cancel and drain all in-flight model and connector calls without blocking on network I/O;
+        3. settle final or conservative interrupted usage before export; and
+        4. set ``offboarding_sealed = True`` so late callbacks can never recreate ``control/usage/``.
+        """
+        ...
 
     def revoke_all_leases(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult: ...
 
@@ -53,25 +79,28 @@ class AccountHook(Protocol):
 
 class _NoopServiceHook:
     def stop_and_unload(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
     def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
 
 class _NoopBrokerHook:
+    def quiesce_and_seal(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        return OffboardHookResult(ok=True, detail="noop")
+
     def revoke_all_leases(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
     def remove_mirrors(self, employee_id: str, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
 
 class _NoopSigningHook:
     def sign_offboard_certificate(
         self, employee_id: str, certificate: dict[str, Any]
     ) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
 
 class _NoopAccountHook:
@@ -79,7 +108,7 @@ class _NoopAccountHook:
         return ()
 
     def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        return OffboardHookResult(ok=True, detail="single-install no-op")
+        return OffboardHookResult(ok=True, detail="noop")
 
 
 @dataclass(frozen=True)
@@ -92,8 +121,11 @@ class OffboardHooks:
     account_hook: AccountHook
 
     @classmethod
-    def single_install_defaults(cls) -> OffboardHooks:
-        """Return explicit no-op hooks for single-install offboarding."""
+    def noop(cls) -> OffboardHooks:
+        """Return explicit no-op hooks for tests and stubs.
+
+        Real single-install E1 offboarding must wire ``service_hook`` to ``atlas.service``.
+        """
         return cls(
             service_hook=_NoopServiceHook(),
             broker_hook=_NoopBrokerHook(),
@@ -129,16 +161,21 @@ class SigningVerifier(Protocol):
 
 @dataclass(frozen=True)
 class BrokerModelReply:
-    """Normalized model reply returned across the owner broker boundary."""
+    """Normalized, deeply immutable model reply returned across the owner broker boundary."""
 
     text: str
-    tool_calls: tuple[dict[str, Any], ...] = ()
-    usage: dict[str, Any] | None = None
+    tool_calls: tuple[Mapping[str, Any], ...] = ()
+    usage: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tool_calls", _freeze(tuple(self.tool_calls)))
+        if self.usage is not None:
+            object.__setattr__(self, "usage", _freeze(self.usage))
 
 
 @dataclass(frozen=True)
 class BrokerConnectorReply:
-    """Normalized connector execution reply returned across the owner broker boundary."""
+    """Normalized, deeply immutable connector execution reply returned across the owner broker boundary."""
 
     ok: bool
     status: str
@@ -146,7 +183,10 @@ class BrokerConnectorReply:
     ref: str = ""
     url: str = ""
     verified_401: bool = False
-    payload: dict[str, Any] = field(default_factory=dict)
+    payload: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "payload", _freeze(self.payload))
 
 
 @runtime_checkable
@@ -199,6 +239,10 @@ class DisplayFrame:
     height: int
     media_type: str
     data: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes):
+            object.__setattr__(self, "data", bytes(self.data))
 
 
 @runtime_checkable

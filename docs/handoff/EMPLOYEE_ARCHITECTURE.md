@@ -80,7 +80,7 @@ sandbox does.
 |---|---|---|---|---|---|
 | Owner trust store (public signing keys) | `/Library/Atlas/trust/owner-keys.json` | `<owner>` | read | `0644` `<owner>:staff` | Startup check verifies owner UID, non-writable by employee and valid JSON; E3c provisioning + harness try write as `_atlas_<name>` (must fail `EACCES`) |
 | Employee runtime & read-only venv | `/Library/Atlas/runtime/` | `root` | read / exec | `0755` / `0644` `root:wheel` | Neutral path outside `/Users` and `/Volumes` so A3 parent rules never expose owner home or `records/`; harness verifies `_atlas_<name>` cannot write |
-| Employee registry, volume pin, lease log, offboarded-ID tombstones & owner suspension fallback | `/Library/Atlas/control/registry.json`, `records-volume.json`, `broker-leases.jsonl`, `offboarded-ids.jsonl`, `suspensions/<employee_id>.json` | `<owner>` | **none** | `0600` `<owner>` (dir `0700`) | Provisioning & harness test `stat`/read as `_atlas_<name>` and `_atlas_verify` fails (`EACCES`) |
+| Employee registry, volume pin, lease log & encrypted store, offboarded-ID tombstones & owner suspension store | `/Library/Atlas/control/registry.json`, `records-volume.json`, `broker-leases.jsonl`, `broker-leases.enc`, `offboarded-ids.jsonl`, `suspensions/<employee_id>.json` | `<owner>` | **none** | `0600` `<owner>` (dir `0700`) | Provisioning & harness test `stat`/read as `_atlas_<name>` and `_atlas_verify` fails (`EACCES`) |
 | Owner-only approval ledger | `/Library/Atlas/control/approvals/<name>-ledger.jsonl` | `<owner>` | **none** | `0600` `<owner>` (dir `0700`) | Written only by owner control process on every approval decision (`approval_id`, `tool`, `target`, `args_sha256`, `decision`, `decided_by`, `tainted`); employee gets `EACCES`. Audit log (`control/audit.jsonl`) stays redacted |
 | Owner-owned clean git mirrors | `/Library/Atlas/control/git-mirrors/<name>/` | `<owner>` | **none** | `0700` dirs / `0600` files, `<owner>` | Owned solely by `<owner>` for broker-executed git pushes (Section 7.3); `_atlas_<name>` gets `EACCES` via shell, `fs_write` or symlinks and never holds GitHub installation tokens |
 | Evaluation archive & hidden tests | `/Library/Atlas/control/eval-archive/` | `<owner>` | **none** | `0700` dirs / `0600` files, `<owner>` | Holds hidden evaluation suites, planted prompts and evaluation results; never readable by `_atlas_<name>` or `_atlas_verify` (single run's hidden tests are staged into a throwaway folder for `_atlas_verify` and wiped after) |
@@ -88,7 +88,7 @@ sandbox does.
 | Settings | `…/employees/<name>/control/config.toml` | `<owner>` | read | `0640` `<owner>:_atlas_ctl_<name>` | Startup checks owner == `<owner>` and read-only to employee; hash pinned in signed hire/template decision |
 | Role pack (playbooks, standards, checklists, eval ref) | `…/employees/<name>/control/role-pack/` | `<owner>` | read | `0750` dirs / `0640` files, `<owner>:_atlas_ctl_<name>` | Loader verifies owner-signed manifest SHA-256 over every file before loading (E7); contains only an evaluation ID/reference (`eval ref`), **never** hidden tests or evaluation archive files; harness tries write/symlink |
 | Private documents (later roles, E8) | `…/employees/<name>/control/private-docs/` | `<owner>` | read | `0750` / `0640`, `<owner>:_atlas_ctl_<name>` | Same ownership and mode check as role pack; absent for Juno |
-| Suspension record | `…/employees/<name>/control/suspension.json` (plus owner-account separate-volume copy at `records/suspensions/<employee_id>.json` and fallback `control/suspensions/<employee_id>.json`) | `<owner>` | read (`control/suspension.json` only; **none** on owner copies) | `0640` `<owner>:_atlas_ctl_<name>` (owner copies `0600` `<owner>`) | Checked before every model call, tool call and job, and confirmed at every daemon start; missing, unreadable or invalidly signed == **suspended**; harness tries delete/overwrite |
+| Suspension record | `…/employees/<name>/control/suspension.json` (plus authoritative owner-account internal copy `/Library/Atlas/control/suspensions/<employee_id>.json` and cold mirror `records/suspensions/<employee_id>.json`) | `<owner>` | read (`control/suspension.json` only; **none** on owner copies) | `0640` `<owner>:_atlas_ctl_<name>` (owner copies `0600` `<owner>`) | Checked before every model call, tool call and job, and confirmed at every daemon start; missing, unreadable or invalidly signed == **suspended**; harness tries delete/overwrite |
 | Usage records & integrity state | `…/employees/<name>/control/usage/<YYYY-MM>.jsonl`, `usage-state.json` | `<owner>` | read | `0750` / `0640`, `<owner>:_atlas_ctl_<name>` | Written **only** by the key broker in `<owner>`; `usage-state.json` also journals a write-ahead `pending_call` before provider dispatch so a broker crash cannot erase uncommitted spend; strict reader fails closed on unreadable, malformed, missing, truncated or unreconciled history; harness tries truncate/unlink |
 | Blocked-actions count | `…/employees/<name>/control/lifecycle-blocked.json` | `<owner>` | read | `0640` `<owner>:_atlas_ctl_<name>` | Written **only** by the owner control process from events; employee cannot reset its count |
 | Audit log (hash-chained, redacted) | `…/employees/<name>/control/audit.jsonl`, `audit.jsonl.1` | `<owner>` | read | `0640` `<owner>:_atlas_ctl_<name>` | Written **only** by the owner control process; arguments stay redacted (the owner-only approval ledger above records canonical argument hashes); hash chain verified at offboarding and in harness |
@@ -101,8 +101,8 @@ sandbox does.
 | Scratch & per-task temp | `…/employees/<name>/work/scratch/`, `work/tmp/<id>/` | `_atlas_<name>` | **own** | `0750` / `0700`, `_atlas_<name>:_atlas_ctl_<name>` | Per-task temp folder is the only other writable path inside the A3 sandbox; wiped on task end and offboarding |
 | Employee home (empty stub) | `…/employees/<name>/home/` | `_atlas_<name>` | **own** | `0700` `_atlas_<name>:_atlas_<name>` | Contains no `.zshenv`, `.ssh` or keychain; denied to commands by A3 sandbox; copied out by L2's administrator-assisted export staging before deletion |
 | Local socket folder & socket | `/Library/Atlas/run/<name>/control.sock` | `<owner>` | connect (client only) | dir `0750`, sock `0660`, `<owner>:_atlas_ctl_<name>` | Both sides check `getpeereid` (Section 5); denied to commands by A3 sandbox |
-| Records folder (offboarding, audit archive, separate-volume suspensions & purge ledger) | `/Volumes/External_SSD/atlas-work/records/`, `…/suspensions/<employee_id>.json` and `…/<employee>/<employee_id>/` | `<owner>` | **none** | `0700` dirs / `0600` files, `<owner>` on an **ownership-enforcing** volume | **External-volume prerequisite:** ownership enforcement MUST be enabled (`sudo diskutil enableOwnership /Volumes/External_SSD`; `noowners` / `MNT_IGNORE_OWNERSHIP` absent) and the volume UUID pinned in `records-volume.json`. Each hire's records are namespaced by immutable `employee_id` (`<employee>/<employee_id>/`) and refuse overwrite so rehiring a slug never clobbers retained records. Before hire, startup, resume, offboarding or purge, Atlas checks mount presence, pinned UUID, ownership-enabled flag, and effective `_atlas_<name>` denial (`EACCES`); any failure **fails closed** (refuses hire, resume and offboarding). See `probe-ext-ownership` below |
-| Owner signing key & broker secrets | Owner's macOS login keychain (`atlas-signing`, `atlas-broker`, `atlas-broker-lease`) | `<owner>` | **none** | macOS per-user keychain ACL | Never exists in `_atlas_<name>`'s account or `.env`; harness tests `_atlas_<name>` against `<owner>`'s keychain (A1) and a disposable accessible keychain inside A3 (Section 10) |
+| Records folder (offboarding, audit archive, external suspension mirror & purge ledger) | `/Volumes/External_SSD/atlas-work/records/`, `…/suspensions/<employee_id>.json` and `…/<employee>/<employee_id>/` | `<owner>` | **none** | `0700` dirs / `0600` files, `<owner>` on an **ownership-enforcing** volume | **External-volume prerequisite:** ownership enforcement MUST be enabled (`sudo diskutil enableOwnership /Volumes/External_SSD`; `noowners` / `MNT_IGNORE_OWNERSHIP` absent) and the volume UUID pinned in `records-volume.json`. Each hire's records are namespaced by immutable `employee_id` (`<employee>/<employee_id>/`) and refuse overwrite so rehiring a slug never clobbers retained records. Required for `hire`, `offboard` and `purge` (and synced when mounted); daily boot/resume of an active hired employee uses authoritative internal APFS `control/suspensions/<employee_id>.json` and `offboarded-ids.jsonl` so an unmounted external drive never locks out boot. On remount, `<owner>` reconciles by `decisions.jsonl` `highest_seq` and `suspension.json.count`: older external state never overwrites newer internal state, while higher-`count` external suspension or signed `offboard` wins fail-closed. See `probe-ext-ownership` below |
+| Owner signing key, broker secrets & lease KEK | Owner's macOS login keychain (`atlas-signing`, `atlas-broker`, including 32-byte `broker-lease-kek`) | `<owner>` | **none** | macOS per-user keychain ACL | Never exists in `_atlas_<name>`'s account or `.env`; harness tests `_atlas_<name>` against `<owner>`'s keychain (A1) and a disposable accessible keychain inside A3 (Section 10) |
 
 **Mandatory external-volume probe (`probe-ext-ownership`, before E1/E3b briefs, `Build_Learnings.md` §1.8):** on the
 real Mac, inspect `/Volumes/External_SSD` (`diskutil info`, `mount` / `statfs` `MNT_IGNORE_OWNERSHIP`), run
@@ -132,43 +132,45 @@ file it created itself. Instead, macOS natively supports the BSD user append-onl
    it **immediately cancels all running commands and tasks**, attempts to append one JSON line
    (`{"ts": …, "kind": "tripwire", "trigger": "canary", "detail": "…"}`, followed by `fsync`) to `tripwire/events.jsonl`,
    and sends a `tripwire` event over the local socket (`control.sock`) if connected:
-   - If the `tripwire/events.jsonl` append **succeeds**, the employee takes the clean **exit-0** stop path (matching a
-     missing/suspended `suspension.json`; because `KeepAlive` is `{"SuccessfulExit": false}`, launchd does not restart
-     it, and `<owner>` reads `tripwire/events.jsonl` on startup/watch and writes a signed suspension).
+   - If the `tripwire/events.jsonl` append **succeeds**, the employee exits `0` so launchd spawns a fresh clean process
+     that immediately hits the startup safety gate and enters **`suspended-idle`** (matching a missing/suspended
+     `suspension.json`), while `<owner>` reads `tripwire/events.jsonl` on startup/watch and writes a signed suspension.
    - If the `tripwire/events.jsonl` append **fails**, the employee attempts to write a local pending-trip latch
-     (`work/.tripwire-pending.json`, `fsync`). If that latch write **succeeds**, the employee exits `0` immediately and
-     re-checks the latch on every startup (retrying the `tripwire/events.jsonl` append and staying exited `0` until a
-     confirmed tripwire line or signed suspension exists).
+     (`work/.tripwire-pending.json`, `fsync`). If that latch write **succeeds**, the employee exits `0` immediately; on
+     respawn the startup gate sees the latch, retries the `tripwire/events.jsonl` append, and stays in
+     **`suspended-idle`** until a confirmed tripwire line is processed and a valid signed resume exists.
    - **If BOTH the `tripwire/events.jsonl` append AND the `work/.tripwire-pending.json` latch write fail (for example,
      a full disk / `ENOSPC`):** the employee process still sends the `tripwire` event over `control.sock` (if
      connected), stops all work immediately, and **exits non-zero** (never silently treating double write failure as a
-     clean stop). On receiving `tripwire`, the owner control process immediately writes a **signed suspension in the
-     owner's account on a different volume or filesystem from the employee's writes where possible** (specifically
-     `/Volumes/External_SSD/atlas-work/records/suspensions/<employee_id>.json` on the ownership-enforcing external
-     volume, plus `/Library/Atlas/control/suspensions/<employee_id>.json` and `employees/<name>/control/suspension.json`
-     when internal disk has space), so the suspension survives full internal disk, cleanup and reboot.
+     clean stop). On receiving `tripwire`, the owner control process immediately writes a signed suspension in the
+     owner's internal store (`/Library/Atlas/control/suspensions/<employee_id>.json`), mirrors it to
+     `/Volumes/External_SSD/atlas-work/records/suspensions/<employee_id>.json` when mounted, and updates
+     `employees/<name>/control/suspension.json` when internal disk has space, so the suspension survives full disk,
+     cleanup and reboot.
    - **Mandatory startup verification gate (missing means stopped):** at **every** daemon start (including after a
-     non-zero exit or a reboot under `RunAtLoad`), `emp-worker` refuses to start any scheduler, task runner or work
-     until it has:
+     non-zero exit or a reboot under `RunAtLoad`), `emp-worker` refuses to start any scheduler, task runner, connector
+     or model/broker request until it has:
      1. read and verified a valid owner-signed **"not suspended"** state (both local `control/suspension.json` and the
-        owner control process's signed state in `hello_ack`, where `<owner>` checks its separate-volume/owner-account
-        signed suspension records before confirming `"not suspended"`);
+        owner control process's signed state in `hello_ack`, where `<owner>` checks `/Library/Atlas/control/suspensions/<employee_id>.json`
+        and, when mounted, `records/suspensions/<employee_id>.json` before confirming `"not suspended"`);
      2. verified no canary condition and no `work/.tripwire-pending.json` latch is present; and
      3. checked that `tripwire/events.jsonl` is **readable and writable** (opens `events.jsonl` with `O_RDONLY` to
         confirm readability and absence of any unacknowledged `tripwire` line, and appends + `fsync`s a
         `{"ts": …, "kind": "startup_check", "pid": …}` probe via `O_WRONLY | O_APPEND` to confirm real disk
         writeability against `ENOSPC`/`EROFS`/`EIO`).
-     Any failure to verify any of these counts as **suspended** ("missing means stopped"): `emp-worker` refuses all work
-     and exits `0` cleanly so launchd keeps it stopped. (Separately, the owner broker also runs owner-side canary checks
-     on every `model_call` and `connector_call`.)
-5. The owner control process checks its separate-volume/owner-account signed suspension records
-   (`/Volumes/External_SSD/atlas-work/records/suspensions/<employee_id>.json` and
-   `/Library/Atlas/control/suspensions/<employee_id>.json`) and reads `tripwire/events.jsonl` **on startup before
-   accepting any employee `hello` or broker request**, and watches `tripwire/events.jsonl` continuously on a short
-   poll/`kqueue`. Any new unprocessed `tripwire` line (or any malformed/unparseable line; only well-formed
-   `startup_check` lines are ignored as liveness probes) or any socket `tripwire` event causes `<owner>` to write a
-   newly signed `suspended` record to the owner's separate-volume/owner-account suspension store and
-   `control/suspension.json` and stop the employee. A tripwire entry can **only** suspend; it can never resume.
+     Any failure to verify any of these counts as **suspended** ("missing means stopped"): `emp-worker` enters
+     **`suspended-idle`** (zero schedulers, zero task runners, zero connectors, zero model/broker calls; only a minimal
+     suspended watch/handshake on `control.sock` and read-only polling of `control/decisions.jsonl` and
+     `control/suspension.json` for a later valid resume). (Separately, the owner broker also runs owner-side canary
+     checks on every `model_call` and `connector_call`.)
+5. The owner control process checks `/Library/Atlas/control/suspensions/<employee_id>.json` (plus
+   `/Volumes/External_SSD/atlas-work/records/suspensions/<employee_id>.json` when mounted, applying the Section 2.2
+   remount reconciliation rule) and reads `tripwire/events.jsonl` **on startup before accepting any employee `hello` or
+   broker request**, and watches `tripwire/events.jsonl` continuously on a short poll/`kqueue`. Any new unprocessed
+   `tripwire` line (or any malformed/unparseable line; only well-formed `startup_check` lines are ignored as liveness
+   probes) or any socket `tripwire` event causes `<owner>` to write a newly signed `suspended` record to the owner's
+   internal and external-mirror suspension stores and `control/suspension.json` and stop the employee. A tripwire
+   entry can **only** suspend; it can never resume.
 
 **Fallback if probed behaviour differs:** an APFS NFSv4 ACL on `events.jsonl` (`allow read,append`, `deny write,delete,writeattr,writeextattr,writesecurity,chown` for `_atlas_<name>`) paired with `deny delete_child` on `tripwire/`.
 
@@ -249,8 +251,9 @@ during offboarding.
     1. Look up `key_id` in `/Library/Atlas/trust/owner-keys.json`; refuse if unknown, revoked for that time, or
        `signer_kind` / `algorithm` / `allowed_kinds` does not match.
     2. Recompute `b"atlas-decision-v1\n" + canonical_json(envelope_without_signature)` and verify `signature`.
-    3. Verify `version == 1`, `employee` and `employee_id` match the chain, `issued_at <= now + 60`,
-       `seq == prev.seq + 1`, `prev_hash == sha256(prev_line)`, and the per-kind `valid_until` schema rule above.
+    3. Verify `version == 1`, `employee` and `employee_id` match the chain, `issued_at <= now + 60` (reporting RTC
+       `clock_skew` distinctly from `invalid_signature` while still failing closed), `seq == prev.seq + 1`,
+       `prev_hash == sha256(prev_line)`, and the per-kind `valid_until` schema rule above.
     4. **Do not reject historical entries merely because `now >= entry.valid_until`** — an expired earlier `hire` must
        not block a valid renewal, an expired `widening` must drop back to `probation` rather than break the chain, and
        a previously applied `resume` stays valid in history after its 1-hour application window passes.
@@ -348,30 +351,38 @@ Each employee runs as one headless launchd daemon under its own macOS account:
   - `Umask`: `23` (`0o027`; combined with `GroupName = _atlas_ctl_<name>` and `work/` `2750`, normal employee-created
     files inherit `_atlas_ctl_<name>`, stay readable by `<owner>`, and are never world-readable)
   - `RunAtLoad`: `true`
-  - `KeepAlive`: `{"SuccessfulExit": false}`
-  - `ThrottleInterval`: `30`
-  - `EnvironmentVariables`: fixed minimal `PATH` only — **no** secrets, **no** `ATLAS_WEB_TOKEN`, **no** provider keys
+  - `KeepAlive`: `true` (process stays alive across clean `suspend` restarts and transitions strictly through the 3-state machine below; offboarding removes the plist via `sudo launchctl bootout`)
+  - `ThrottleInterval`: `5`
+  - `ProcessType`: `"Background"`, `Nice`: `10`, `LowPriorityIO`: `true` (yields CPU/IO to the owner's interactive desktop work)
+  - `EnvironmentVariables`: fixed minimal `PATH` plus `PYTHONDONTWRITEBYTECODE="1"` only — **no** secrets, **no** `ATLAS_WEB_TOKEN`, **no** provider keys
   - `StandardOutPath` / `StandardErrorPath`: `/Library/Atlas/employees/<name>/logs/service.log` (inside `<owner>:_atlas_ctl_<name>` `0750` `logs/`, never inside employee-owned `work/`, so `_atlas_<name>` cannot replace the log path with a symlink that launchd would open as root; Atlas opens logs with `O_NOFOLLOW`; verified by `probe-launchd-groups-and-logs`)
-- **Startup, suspension and resume across restarts:** at **every** daemon start, `emp-worker` refuses to take any work
-  (starting no scheduler, no task runner and no connectors) until it has: (1) loaded and verified the full
-  `control/decisions.jsonl` chain (setting `highest_seq`), `control/hire.json`, and a valid owner-signed `"not suspended"`
-  `control/suspension.json`; (2) verified no canary condition and no pending tripwire latch (`work/.tripwire-pending.json`)
-  is active; (3) checked that `tripwire/events.jsonl` is **readable and writable** (opens it for read to confirm no
-  unprocessed `tripwire` line, and appends + `fsync`s a `startup_check` probe to prove the filesystem is writable and
-  not full — Section 2.3); and (4) connected to `control.sock` and received a valid owner-signed `"not suspended"` state
-  in `hello_ack` (waiting idle while the owner control process is offline). Any failure to verify local signed state,
-  canary/latch state, or `tripwire/events.jsonl` readability/writeability counts as **suspended** ("missing means
-  stopped"): `emp-worker` refuses all work and exits cleanly with code `0` — because `KeepAlive` is
-  `{"SuccessfulExit": false}`, launchd does **not** restart it. (During a live tripwire, if both the `tripwire/events.jsonl`
-  append and the `work/.tripwire-pending.json` latch write fail on a full disk, `emp-worker` sends the `tripwire` event
-  over `control.sock`, stops all work and exits **non-zero**, while the owner writes a signed suspension in the owner's
-  account on a separate volume/filesystem where possible; any subsequent restart hits the startup gate above and stays
-  stopped.) Because `system/dev.atlas.emp.<name>` is a system LaunchDaemon, the non-root owner control process cannot
-  run `launchctl kickstart` itself: `atlas emp <name> resume` appends the signed `resume` envelope, updates
-  `suspension.json` (and the owner-account suspension store), and prepares the administrator command
-  (`sudo launchctl kickstart system/dev.atlas.emp.<name>`) for the owner to run (then checks that the daemon came up).
-  Do **not** switch `KeepAlive` to always-on to avoid `sudo`: that would restart a suspended employee. Offboarding
-  unloads and removes the plist completely.
+- **Three-state process lifecycle (`running`, `suspended-idle`, `offboarding`):**
+  - At **every** daemon start, `emp-worker` starts in an uninitialized state and runs the full 4-step startup safety
+    gate (starting zero schedulers, zero task runners, zero connectors, and zero model/broker calls) until it has:
+    (1) loaded and verified the full `employees/<name>/control/decisions.jsonl` chain (setting `highest_seq`),
+    `control/hire.json`, and a valid owner-signed `"not suspended"` `control/suspension.json`; (2) verified no canary
+    condition and no pending tripwire latch (`work/.tripwire-pending.json`) is active; (3) checked that
+    `tripwire/events.jsonl` is **readable and writable** (opens for read to confirm no unprocessed `tripwire` line, and
+    appends + `fsync`s a `startup_check` probe — Section 2.3); and (4) connected to `control.sock` and received a valid
+    owner-signed `"not suspended"` state in `hello_ack` (waiting in `suspended-idle` while the owner control process is
+    offline).
+  - **`suspended-idle`:** any failure of steps (1)–(4) (including `suspended == True`, unacknowledged tripwire/canary,
+    missing/damaged signed state, or `offboarding` state) places `emp-worker` in **`suspended-idle`**, where it starts
+    zero task runners/schedulers/connectors, refuses all work, keeps only a minimal suspended handshake/watch on
+    `control.sock` (plus read-only polling of `employees/<name>/control/decisions.jsonl` and `suspension.json`), and
+    exits only if signaled or on fatal permission/OS errors.
+  - **`suspend` transition:** when `suspend` arrives (or a live tripwire triggers), `emp-worker` kills all child
+    process groups, drops waiting approvals/tasks, and exits `0` so zero active threads, file descriptors or memory
+    survive; `launchd` respawns a clean `emp-worker`, which runs the 4-step startup safety gate and parks cleanly in
+    **`suspended-idle`**.
+  - **`running` transition (Cockpit resume without `sudo`):** `atlas emp <name> resume` or signing a `resume` envelope in
+    the Cockpit appends the signed `resume` decision to `employees/<name>/control/decisions.jsonl`, updates
+    `suspension.json` (and the owner suspension store), and sends `resume` over `control.sock` (or is picked up by the
+    idle-alive watcher). Before transitioning from `suspended-idle` to `running`, `emp-worker` MUST re-run and pass
+    the **complete 4-step startup safety gate** (including verifying `resume` signature, `seq > highest_seq`,
+    `now < valid_until`, matching `resumes_suspension_count`, and confirming any prior tripwire was acknowledged by
+    `<owner>`). No `sudo launchctl kickstart` is needed for resume; `sudo` is reserved for `hire` and `offboard`
+    (`sudo launchctl bootout` + plist removal when entering **`offboarding`**).
 
 **What lives inside the employee process:**
 - Background task runner (`src/atlas/tasks/runner.py` adapted for employee mode, running only tasks approved in
@@ -398,13 +409,17 @@ approval stores (`src/atlas/service/README.md`). E2a merges those approval store
 process into the **owner control process** running strictly under `<owner>`.
 
 **Startup ordering (fail closed):** before accepting any employee `hello` or serving any broker request, the owner
-control process verifies the records volume (pinned UUID + ownership enabled), loads `offboarded-ids.jsonl` and any
-in-progress/completed offboarding records, checks its separate-volume/owner-account signed suspension records
-(`/Volumes/External_SSD/atlas-work/records/suspensions/<employee_id>.json` and
-`/Library/Atlas/control/suspensions/<employee_id>.json`, syncing to `employees/<name>/control/suspension.json`), reads
-each employee's `decisions.jsonl` from `seq == 1` to establish `highest_seq`, and processes any unacknowledged
-`tripwire` (or malformed) lines in `tripwire/events.jsonl` (writing a signed suspension to both the owner's
-separate-volume suspension store and `control/suspension.json` before opening sockets).
+control process loads `/Library/Atlas/control/offboarded-ids.jsonl`, `/Library/Atlas/control/registry.json`, any
+in-progress/completed offboarding state, and its authoritative internal APFS signed suspension records
+(`/Library/Atlas/control/suspensions/<employee_id>.json`). When `/Volumes/External_SSD/atlas-work/records/` is mounted,
+it verifies the pinned UUID + ownership enforcement (`probe-ext-ownership`) and reconciles `records/suspensions/` and
+completed `offboard` certificates by `decisions.jsonl` `highest_seq` and `suspension.json.count` (never overwriting
+newer internal state with older external state, while a higher-`count` external suspension or signed `offboard`
+certificate always wins fail-closed). (Unmounted external storage blocks `hire`, `offboard` and `purge`, not daily boot
+or resume of an already-hired active employee.) It then syncs `employees/<name>/control/suspension.json`, reads each
+employee's `decisions.jsonl` from `seq == 1` to establish `highest_seq`, recovers/401-revokes any unrevoked leases in
+`broker-leases.enc`, and processes any unacknowledged `tripwire` (or malformed) lines in `tripwire/events.jsonl` before
+opening sockets.
 
 **What lives inside the owner control process:**
 - **Employee registry, volume pin & offboarded-ID tombstones** (`/Library/Atlas/control/registry.json`,
@@ -476,16 +491,16 @@ separate-volume suspension store and `control/suspension.json` before opening so
 
 | Message `type` | Direction | Key `body` fields | Notes |
 |---|---|---|---|
-| `hello` / `hello_ack` | both | `protocol_version: 1`, `employee`, `employee_id`, `role`, `pid`, `highest_seq`; `hello_ack` also carries `signed_state` (current owner-signed `"not suspended"` record) | First frame on every connection; both sides load and verify `control/decisions.jsonl` from `seq == 1` to set `highest_seq` **before** sending or accepting `hello`; owner checks its separate-volume/owner-account suspension records and `tripwire/events.jsonl` before confirming `"not suspended"` (sending `suspend` instead if suspended); version, slug, `employee_id` or signature mismatch closes immediately |
+| `hello` / `hello_ack` | both | `protocol_version: 1`, `employee`, `employee_id`, `role`, `pid`, `highest_seq`, `worker_state` (`"initializing"` \| `"suspended-idle"` \| `"running"`); `hello_ack` also carries `signed_state` | First frame on every connection; both sides load and verify `employees/<name>/control/decisions.jsonl` from `seq == 1` to set `highest_seq` **before** sending or accepting `hello`; owner checks `control/suspensions/<employee_id>.json` (plus `records/suspensions/` if mounted) and `tripwire/events.jsonl` before confirming `"not suspended"` (entering/staying in `suspended-idle` if suspended); version, slug, `employee_id` or signature mismatch closes immediately |
 | `heartbeat` / `heartbeat_ack` | emp → ctl → emp | emp: `uptime_s`, `active_tasks`, `state`; ctl: `broker_unlocked`, `suspended`, `highest_seq`, `lifecycle_gen` | Every 15 s; 3 missed heartbeats marks peer disconnected |
 | `status` / `status_reply` | ctl → emp → ctl | `state`, `active_tasks`, `queued_tasks`, `last_step`, `uptime_s` | Used by `atlas emp <name> status` and the cockpit |
-| `event` | emp → ctl | `kind` (`task` \| `tool_start` \| `tool_end` \| `tool_output` \| `audit` \| `blocked` \| `tripwire`), `task_id`, `session_id`, `data` | Control process writes redacted `audit.jsonl` and `lifecycle-blocked.json` in `<owner>`; `tripwire` immediately writes a signed suspension in the owner's account (different volume/filesystem where possible: `records/suspensions/<employee_id>.json`, plus `control/suspensions/` and `employees/<name>/control/suspension.json`) and stops the employee |
+| `event` | emp → ctl | `kind` (`task` \| `tool_start` \| `tool_end` \| `tool_output` \| `audit` \| `blocked` \| `tripwire`), `task_id`, `session_id`, `data` | Control process writes redacted `audit.jsonl` and `lifecycle-blocked.json` in `<owner>`; `tripwire` immediately writes a signed suspension to `/Library/Atlas/control/suspensions/<employee_id>.json` (mirroring to `records/suspensions/` if mounted and `employees/<name>/control/suspension.json`) and stops the employee |
 | `approval_request` | emp → ctl | `approval_id`, `task_id`, `session_id`, `tool`, `target`, `args`, `reason`, `question`, `preview`, `kind`, `tainted`, `tainted_args`, `query_has_tainted_text`, `timeout_s` | Mirrors `Confirmation` (`src/atlas/approvals.py`); queued in the owner's unified approval store; resolution is written to the owner-only approval ledger (`approval_id`, `tool`, `target`, `args_sha256`, `decision`) while `audit.jsonl` stays redacted |
 | `approval_answer` | ctl → emp | `approval_id`, `decision` (`allow` \| `deny` \| `timeout` \| `withdrawn`), `decided_by`, `decided_at` | `"session"` is never sent for employee tasks (`Build_Learnings.md` §4.5) |
-| `suspend` | ctl → emp | `reason`, `by`, `trigger`, `count`, `signed_decision` | Employee stops all running commands/tasks at once, drops waiting approvals and exits cleanly (`0`); owner broker cancels any in-flight model or connector call immediately without waiting on network I/O |
-| `resume` | ctl → emp | `signed_decision` (full Section 3 `resume` envelope) | Normally persisted to `control/decisions.jsonl` by `<owner>` before restarting the daemon via `sudo launchctl kickstart`; if ever delivered on a live socket, the employee still verifies signature, `employee_id`, `seq > highest_seq` (from `decisions.jsonl`), `valid_until` and `resumes_suspension_count` |
+| `suspend` | ctl → emp | `reason`, `by`, `trigger`, `count`, `signed_decision` | Employee stops all running commands/tasks at once, drops waiting approvals and exits cleanly (`0`) so `launchd` respawns a fresh process into `suspended-idle`; owner broker cancels any in-flight model or connector call immediately without waiting on network I/O |
+| `resume` | ctl → emp | `signed_decision` (full Section 3 `resume` envelope) | Persisted to `employees/<name>/control/decisions.jsonl` by `<owner>` and delivered over `control.sock` (or picked up by `suspended-idle` watcher); the employee verifies signature, `employee_id`, `seq > highest_seq`, `valid_until`, `resumes_suspension_count` and re-runs the full 4-step startup safety gate before leaving `suspended-idle` |
 | `model_call` / `model_reply` | emp → ctl → emp | req: `task_id` (required), `session_id` (required), `lifecycle_gen`, `source`, `messages`, `tools`; rep: `text`, `tool_calls`, `usage` | Broker validates active approved task in `task-starts.db`, persists write-ahead `pending_call`, supplies model, signed decimal price, provider key and serialised fail-closed budget enforcement with non-blocking cancellation (Section 6.3) |
-| `connector_call` / `connector_reply` | emp → ctl → emp | req: `task_id` (required), `session_id` (required), `lifecycle_gen`, `connector`, `action` (`git_push` \| `github_pr` \| `github_comment` \| `github_read`), `repo`, `branch`, `patch` / `payload`; rep: `lease_id`, `status`, `ref`, `url`, `verified_401` | Broker validates active approved task in `task-starts.db`, runs owner-side secret/canary scans, mints least-privilege installation token strictly inside `<owner>` (persisted in `atlas-broker-lease` until 401-verified), executes push from owner-owned `0700` clean mirror or API call, and revokes + 401-verifies token; **no installation token ever enters `_atlas_<name>`** |
+| `connector_call` / `connector_reply` | emp → ctl → emp | req: `task_id` (required), `session_id` (required), `lifecycle_gen`, `connector`, `action` (`git_push` \| `github_pr` \| `github_comment` \| `github_read`), `repo`, `branch`, `base_sha`, `bundle_path`, `bundle_sha256`, `payload`; rep: `lease_id`, `status`, `ref`, `url`, `verified_401` | Broker validates active approved task in `task-starts.db`, copies & verifies staged bundle + scans full history `base_sha..tip`, mints least-privilege installation token strictly inside `<owner>` (stored AES-256-GCM encrypted in `broker-leases.enc` via `broker-lease-kek` until 401-verified), executes push from owner-owned `0700` clean mirror or API call, and revokes + 401-verifies token; **no installation token ever enters `_atlas_<name>`** |
 | `error` | either | `in_reply_to`, `code`, `message` | Fixed codes: `protocol_mismatch`, `unauthorised_peer`, `suspended`, `broker_locked`, `unapproved_task`, `budget_exceeded`, `usage_corrupt`, `unreconciled_call`, `unpriced_model`, `scope_denied`, `invalid_signature`, `frame_too_large`, `bad_request`, `rate_limited`, `internal_error` |
 
 ### 5.3 When the control process is not running, and sandbox isolation
@@ -518,11 +533,14 @@ checks without a second IPC hop).
   `src/atlas/secrets.py` in `<owner>`'s keychain). They never enter any employee account.
 - **GitHub App private key** (PEM), App ID and installation ID in `<owner>`'s login keychain under service
   `atlas-broker`. Other connectors (E8) store their long-lived OAuth refresh tokens or API keys the same way.
-- **Active installation-token leases (recoverable until 401-verified):** short-lived GitHub App installation tokens are
-  minted, used and revoked **strictly inside `<owner>`'s broker** (never sent to `_atlas_<name>`). While a lease is
-  live, its token value is stored in `<owner>`'s login keychain under service `atlas-broker-lease` (account
-  `<employee_id>:<lease_id>`), never in `control/` or plain disk files, so an owner-process crash or restart can still
-  revoke and 401-test every outstanding lease (`probe-broker-keychain-leases`, Section 7.4).
+- **Active installation-token leases (encrypted write-ahead store, recoverable until 401-verified):** short-lived GitHub App
+  installation tokens are minted, used and revoked **strictly inside `<owner>`'s broker** (never sent to
+  `_atlas_<name>`). `<owner>` holds one 32-byte Key-Encryption Key in its macOS login keychain (`service="atlas-broker"`,
+  `account="broker-lease-kek"`) and persists active lease tokens write-ahead, **AES-256-GCM encrypted** (`cryptography`),
+  in owner-only `/Library/Atlas/control/broker-leases.enc` (`0600` `<owner>`), paired with lease metadata in
+  `broker-leases.jsonl`. This eliminates per-call Keychain thrashing and GUI ACL prompts while remaining crash-recoverable.
+  Missing/corrupt ciphertext for an unrevoked lease or an unavailable KEK fails closed (refuses admission on startup
+  and fails L2 offboarding).
 
 ### 6.2 Broker-executed GitHub connector & installation token lifecycle
 
@@ -543,37 +561,47 @@ checks without a second IPC hop).
    before any network or git subprocess I/O. *(Connector intake that polls for new external issues before an
    owner-approved task exists also runs owner-side inside the owner control process; no installation token ever enters
    `_atlas_<name>`.)*
-2. **Least-privilege permission derivation (inside `<owner>`):** the broker signs a short-lived GitHub App JWT locally
-   and calls `POST https://api.github.com/app/installations/{installation_id}/access_tokens` narrowed strictly to:
-   - `repositories`: the single requested repository name only;
-   - `permissions`: **derived from the approved task's authorization and `action`** — read-only
+2. **Least-privilege permission derivation & per-repo read lease caching (inside `<owner>`):**
+   - Permissions are **derived from the approved task's authorization and `action`**: read-only
      (`{"contents": "read", "issues": "read", "pull_requests": "read"}`) for read/inspection actions, granting write on
      a specific resource (`contents`, `issues`, `pull_requests`) **only** when that approved task's authorization
-     permits it (never `administration`, `secrets`, `workflows` or `actions`).
-3. **Write-ahead lease recording & owner-side execution (crash-recoverable):** **before** using the token, the broker
-   stores the live token in `<owner>`'s login keychain (`service="atlas-broker-lease"`,
-   `account="<employee_id>:<lease_id>"`) and appends lease metadata (`lease_id`, `employee`, `employee_id`, `task_id`,
-   `session_id`, `connector`, `repos`, `permissions`, `issued_at`, `expires_at`, `revoked_at`, `verified_401`) to
-   owner-only `/Library/Atlas/control/broker-leases.jsonl` (`0600`). The plaintext token is never written to `control/`
-   or any plain disk file and is **never sent to `_atlas_<name>`**. The broker then runs the owner-side secret/canary
-   scan and executes the `git push` from its owner-owned `0700` clean mirror (Section 7.3) or GitHub API call inside
-   `<owner>`.
+     permits it (never `administration`, `secrets`, `workflows` or `actions`), narrowed strictly to the single
+     requested repository `repo`.
+   - **Per-repo read-only lease cache:** read-only leases (`github_read`) may be reused strictly inside `<owner>`'s
+     broker keyed by `(employee_id, task_id, session_id, lifecycle_gen, repo, permissions)` (never shared across
+     repositories, tasks, sessions or generations), with a maximum **600-second (10-minute) idle TTL** (always bounded
+     by GitHub's 1-hour expiry). Every cache hit still re-runs full Step 1 short-lock authorization (active task, scope,
+     budget, suspension).
+   - **Any write action** (`git_push`, `github_pr`, `github_comment`) immediately invalidates, revokes and HTTP
+     401-verifies any cached read-only leases for that task before/after executing the write.
+   - When minting a fresh token, the broker signs a short-lived GitHub App JWT locally and calls
+     `POST https://api.github.com/app/installations/{installation_id}/access_tokens` narrowed strictly to `repo` and
+     the derived permissions.
+3. **Write-ahead lease recording & owner-side execution (crash-recoverable):** **before** using a newly minted token, the
+   broker encrypts the live token under `broker-lease-kek` (AES-256-GCM with unique nonce and AAD binding
+   `employee_id|lease_id`), atomically persists it into `/Library/Atlas/control/broker-leases.enc` (`0600` `<owner>`,
+   `fsync` + `os.replace`), and appends lease metadata (`lease_id`, `employee`, `employee_id`, `task_id`, `session_id`,
+   `connector`, `repos`, `permissions`, `issued_at`, `expires_at`, `revoked_at`, `verified_401`) to owner-only
+   `/Library/Atlas/control/broker-leases.jsonl` (`0600`). The plaintext token is never written to disk and is **never
+   sent to `_atlas_<name>`**. The broker then runs the owner-side bundle ingestion + secret/canary scan (Section 7.3)
+   and executes the `git push` from its owner-owned `0700` clean mirror or GitHub API call inside `<owner>`.
 4. **Immediate revocation, non-blocking cancellation & crash recovery:**
-   - Immediately after the action finishes (or on socket disconnect, `suspend` or `offboard`), the broker cancels any
-     in-flight connector subprocess/HTTP request (via the cancellation handle registered in `in_flight`, without
-     blocking on network I/O). For `suspend` or `offboard`, `state_lock` flips `admission_state` and bumps
-     `lifecycle_gen` immediately so no concurrent `connector_call` can start (`Build_Learnings.md` §2.7).
-   - For each active lease (including leases recovered from `broker-leases.jsonl` + `atlas-broker-lease` after an owner
-     control process crash or restart), the broker calls `DELETE https://api.github.com/installation/token`
+   - Immediately after any write action (`git_push`, `github_pr`, `github_comment`), when a read lease exceeds its
+     600 s idle TTL, on task end, or on socket disconnect, `suspend` or `offboard`, the broker cancels any in-flight
+     connector subprocess/HTTP request (via the cancellation handle registered in `in_flight`, without blocking on
+     network I/O). For `suspend` or `offboard`, `state_lock` flips `admission_state` and bumps `lifecycle_gen`
+     immediately so no concurrent `connector_call` can start (`Build_Learnings.md` §2.7).
+   - For each active or cached lease (including leases recovered from `broker-leases.jsonl` + `broker-leases.enc` after
+     an owner control process crash or restart), the broker calls `DELETE https://api.github.com/installation/token`
      authenticated with that installation token (expects HTTP 204 or 401 if already expired).
    - It immediately runs the **mandatory HTTP 401 test** (`GET https://api.github.com/installation/repositories` with the
      same token) and requires raw HTTP status **401**. (An already-expired GitHub installation token also returns HTTP
      401 here.) HTTP 403, timeouts or network errors count as **failed**, not revoked.
-   - Only after `verified_401: true` is persisted to `broker-leases.jsonl` does the broker delete the temporary
-     `atlas-broker-lease` keychain item.
-   - **Waiting until `expires_at` is never a pass:** if an unrevoked lease has no recoverable token in the keychain
-     (for example, deleted externally), offboarding fails closed, names the unverified `lease_id`, and refuses to
-     report done.
+   - Only after `verified_401: true` is durably persisted to `broker-leases.jsonl` does the broker delete that lease entry
+     from `broker-leases.enc`.
+   - **Waiting until `expires_at` is never a pass:** if an unrevoked lease in `broker-leases.jsonl` is missing from
+     `broker-leases.enc`, fails AES-GCM authentication/decryption, or `broker-lease-kek` is unavailable, startup recovery
+     and offboarding fail closed, name the unverified `lease_id`, and refuse admission / refuse to report done.
 
 ### 6.3 Proxied model calls
 
@@ -642,15 +670,15 @@ checks without a second IPC hop).
 The owner's login keychain is locked until `<owner>` signs in to macOS, and the owner control process runs as a
 per-user launchd agent (`gui/<uid>`). After a reboot or broker crash, the broker stays locked until `<owner>` signs in
 and unlocks the keychain, at which point — before accepting any `hello` or serving any request — it:
-1. recovers and 401-revokes any unrevoked leases from `broker-leases.jsonl` + `atlas-broker-lease`;
+1. recovers and 401-revokes any unrevoked leases from `broker-leases.jsonl` + `broker-leases.enc` using `broker-lease-kek` (failing closed if ciphertext is missing/corrupt or KEK is unavailable);
 2. checks every employee's `control/usage/usage-state.json` for a non-null `pending_call` left by a crash after
    dispatch: if the trailing line of `<YYYY-MM>.jsonl` already carries that `call_id` with valid usage (crash right
    after append, before `usage-state.json` commit), it idempotently advances `usage-state.json` and clears
    `pending_call`; otherwise (crash before provider response or before append), it leaves the employee blocked
    (`unreconciled_call`) and writes a signed suspension (`trigger="broker-crash-unreconciled-call"`) until the owner
    reconciles the actual provider usage or books `estimated_max_cost_usd`.
-Employee launch daemons started at boot wait idle with `broker_locked` (or socket absent); no owner keys are ever
-available unattended.
+Employee launch daemons started at boot wait in `suspended-idle` with `broker_locked` (or socket absent); no owner keys
+are ever available unattended.
 
 ---
 
@@ -694,6 +722,7 @@ Starting from `(version 1)` and `(deny default)`:
     `probe-a3-sandbox` below).
 - **Denied (by `(deny default)`, reinforced by explicit deny rules emitted *after* broad allow rules so SBPL's
   last-match-wins precedence guarantees denial, and verified by negative tests):**
+  - **Process visibility:** `(deny process-info* (target others))` so `_atlas_<name>` cannot inspect `<owner>`'s or another employee's process arguments.
   - **All networking:** no `network*` allow rules at all — denies internet, DNS, `127.0.0.1` / `::1` (the cockpit),
     and Unix domain sockets (`/Library/Atlas/run/<name>/control.sock`).
   - **Keychain and privileged Mach services:** explicitly denied: `com.apple.SecurityServer`, `com.apple.securityd`,
@@ -741,14 +770,30 @@ write:**
    or objects. (As defense in depth, employee mode also restricts `fs_write` from writing through symlinks whose
    resolved target leaves the active task folder — Section 8.6.)
 2. Inside its task folder (`work/tasks/<id>/`), the employee works and commits strictly offline with zero credentials
-   and zero network access. To push a branch, it sends a task-bound `connector_call` (`action="git_push"`, with
-   `task_id`, `session_id`, `lifecycle_gen`, `repo`, `branch`, and plain commit metadata + unified patch bytes) over
-   the local socket. **The owner broker never invokes `git` against the employee's untrusted `.git` directory.**
-3. Inside `<owner>`, the broker verifies the approved active task, runs the **Key/secret remover** and **canary
-   scanner** on the full patch, rejects any patch touching `.git/`, containing `..` traversal or disallowed symlinks,
-   applies the verified patch onto its own clean mirror (`/Library/Atlas/control/git-mirrors/<name>/<repo>/`), checks
-   the target branch matches `refs/heads/atlas/<employee>/…` (refusing `main`, protected branches and force-push), and
-   pushes to the **fixed remote URL** (`https://github.com/<owner>/<repo>.git`) derived from the hire record.
+   and zero network access. To push a branch, it creates a `git bundle` at
+   `work/tasks/<id>/.outbound/<id>.bundle` covering `base_sha..refs/heads/atlas/<employee>/…` and sends a task-bound
+   `connector_call` (`action="git_push"`, with `task_id`, `session_id`, `lifecycle_gen`, `repo`, `branch`, `base_sha`,
+   `bundle_path`, `bundle_sha256`) over `control.sock`. **The owner broker never invokes `git` against the employee's
+   untrusted `.git` directory.**
+3. **TOCTOU-safe bundle ingestion and full-history scanning inside `<owner>`:**
+   - The broker verifies the approved active task, confirms `bundle_path` resolves strictly inside that active task's
+     `.outbound/` folder, and opens it using `O_NOFOLLOW` on every path component (rejecting any symlink escape).
+   - It copies the bundle bytes into owner-only `0700` staging
+     (`/Library/Atlas/control/git-mirrors/<name>/.staging/<call_id>.bundle`), verifies the **staged copy's SHA-256**
+     equals the approved `bundle_sha256` (eliminating replacement between check and Git ingestion), and consumes **only
+     that staged copy**.
+   - Inside its own clean mirror (`/Library/Atlas/control/git-mirrors/<name>/<repo>/`), the broker inspects
+     `git bundle list-heads` and rejects anything other than the single approved target branch
+     `refs/heads/atlas/<employee>/…` (refusing `main`, protected branches, extra refs and force-push), unbundles into
+     an isolated temporary ref, verifies `base_sha` matches the mirror's base commit (`git merge-base --is-ancestor`),
+     and scans **every newly introduced commit, tree and blob across `base_sha..tip`** (not just the final squashed
+     diff, so secrets or forbidden files added in an intermediate commit and deleted later are still caught) for:
+     (a) secrets (**Key/secret remover**) and **canaries**, (b) `.gitmodules`, `.github/workflows/*`, `.git/` paths, and
+     symlinks pointing outside the repository root (rejected outright), and (c) changes to build/CI/dependency files
+     (`pyproject.toml`, `package.json`, `Makefile`, `Dockerfile`, `conftest.py`, `.github/*`), which are prominently
+     flagged on the owner's push approval card.
+   - Only after verification passes does it fast-forward/push to the **fixed remote URL**
+     (`https://github.com/<owner>/<repo>.git`) derived from the hire record.
 4. Every owner-broker `git` command runs with a clean environment (unsetting `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
    `NO_PROXY`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, setting `GIT_CONFIG_NOSYSTEM=1` and
    `GIT_CONFIG_GLOBAL=/dev/null`) and passes:
@@ -756,10 +801,11 @@ write:**
    (and because `<owner>` alone owns and initialises the mirror's `.git/config`, `_atlas_<name>` can never inject
    `url.*.insteadOf` or `http.proxy`).
 5. **One-command token passing strictly inside `<owner>`:** the GitHub App installation token is minted inside `<owner>`
-   (persisted in `atlas-broker-lease` until 401-verified) and **never enters `_atlas_<name>`**. The broker never writes
-   the token to `.git/config`, `~/.git-credentials`, disk or `argv` (`ps`): it creates an `O_CLOEXEC` pipe, passes the
-   read end **only** to the dedicated one-shot `GIT_ASKPASS` helper child for that single `git push` invocation, aborts
-   the child immediately on `suspend` or `offboard`, and revokes + 401-tests the token immediately afterward.
+   (persisted AES-256-GCM encrypted in `broker-leases.enc` via `broker-lease-kek` until 401-verified) and **never enters
+   `_atlas_<name>`**. The broker never writes the token to `.git/config`, `~/.git-credentials`, disk plaintext or `argv`
+   (`ps`): it creates an `O_CLOEXEC` pipe, passes the read end **only** to the dedicated one-shot `GIT_ASKPASS` helper
+   child for that single `git push` invocation, aborts the child immediately on `suspend` or `offboard`, and revokes +
+   401-tests the token immediately afterward.
 
 ### 7.4 Mandatory real-Mac probes before the E3a/E3b briefs (`Build_Learnings.md` §1.8 & §3.7)
 
@@ -791,18 +837,18 @@ brief. Every uncertain macOS behaviour has an explicit fallback if the probe fai
    created by the daemon under `work/` to be group-owned by `_atlas_ctl_<name>` (`0640`, readable by `<owner>`) while
    `home/` stays unreadable by `<owner>`; that `StandardOutPath`/`StandardErrorPath` at
    `/Library/Atlas/employees/<name>/logs/service.log` (`0750`/`0640` `<owner>:_atlas_ctl_<name>`) opens cleanly; and
-   that exiting `0` under `KeepAlive: {"SuccessfulExit": false}` keeps the daemon stopped until
-   `sudo launchctl kickstart system/dev.atlas.emp.<name>` restarts it (confirming non-root `launchctl kickstart`
-   fails). *Fallback:* if launchd ignores `GroupName` or setgid on `work/`, explicitly verify which combination
-   produces `_atlas_ctl_<name>` group ownership (for example calling `os.chown` / `chgrp` where permitted or verifying
-   macOS BSD directory group inheritance) and rely on L2's administrator-assisted staging for any file unreadable to
-   `<owner>`; if launchd rejects `logs/service.log` ownership, set `StandardOutPath`/`StandardErrorPath` to `/dev/null`
-   and ship all daemon logs over the local socket.
-7. **`probe-broker-keychain-leases` (before E3b):** confirm adding, reading and deleting short-lived items in `<owner>`'s
-   login keychain (`atlas-broker-lease`) from the owner control process runs non-interactively (no GUI keychain pop-up
-   per task) and survives process restart. *Fallback:* keep one master wrap key in `<owner>`'s login keychain
-   (`atlas-broker`) and store active lease tokens AEAD-encrypted inside an owner-only `0600` file under
-   `/Library/Atlas/control/`, deleting each entry as soon as `verified_401` is recorded.
+   that under `KeepAlive: true`, `ProcessType: Background`, `Nice: 10` and `LowPriorityIO: true`, exiting `0` on
+   `suspend` respawns cleanly into `suspended-idle` (performing zero work) and transitions to `running` on a signed
+   Cockpit `resume` without `sudo launchctl kickstart`. *Fallback:* if launchd ignores `GroupName` or setgid on
+   `work/`, explicitly verify which combination produces `_atlas_ctl_<name>` group ownership (for example calling
+   `os.chown` / `chgrp` where permitted or verifying macOS BSD directory group inheritance) and rely on L2's
+   administrator-assisted staging for any file unreadable to `<owner>`; if launchd rejects `logs/service.log` ownership,
+   set `StandardOutPath`/`StandardErrorPath` to `/dev/null` and ship all daemon logs over the local socket.
+7. **`probe-broker-keychain-leases` (before E3b):** confirm storing and reading the single 32-byte `broker-lease-kek`
+   under service `atlas-broker` in `<owner>`'s login keychain runs non-interactively (no GUI keychain pop-up across
+   restarts) and that AES-256-GCM encrypted lease persistence in `/Library/Atlas/control/broker-leases.enc` (`0600`)
+   recovers across process restart and deletes entries only after `verified_401: true`. *Fallback:* keep `broker-lease-kek`
+   in the owner's configured OS keychain slot and fail closed whenever locked.
 8. **`probe-verify-identity` (before E6):** confirm running hidden evaluation tests as `_atlas_verify` (via prepared
    `sudo -u _atlas_verify` or a dedicated non-privileged evaluation launchd job) inside the A3 sandbox runs `pytest` on
    a staged throwaway checkout while receiving `EACCES` on `<owner>`, `_atlas_<name>` and
@@ -994,10 +1040,10 @@ are followed by a hands-on retest outside any nesting sandbox (§2.3d).
 |---|---|---|---|---|
 | A1 permissions, external volume & one-way tripwire | Atlas unit/integration + `corbet-security` **`employee-isolation`** | As `_atlas_<name>`, tries to edit `hire.json`, delete `suspension.json`, alter `usage/`, reset `lifecycle-blocked.json`, read `/Users/<owner>`, `records/`, `approvals/<name>-ledger.jsonl`, `git-mirrors/<name>/`, `eval-archive/`, or `<owner>`'s keychain, read another employee's files, plant a symlink in `logs/service.log`, or truncate/unlink `tripwire/events.jsonl`; tests `noowners` / wrong volume UUID on `records/`; triggers a canary with owner control process stopped (normal append and failed append with `work/.tripwire-pending.json` followed by simulated reboot under `RunAtLoad`); **full-disk simulation (both `tripwire/events.jsonl` append AND `work/.tripwire-pending.json` latch write fail with `ENOSPC`):** verifies the employee sends `tripwire` over `control.sock`, stops all work and exits non-zero, the owner writes a signed suspension on the separate owner-account volume (`records/suspensions/<employee_id>.json`), and on subsequent daemon starts — both while the disk stays full (failing the `tripwire/events.jsonl` readable-and-writable startup check) and after disk space is freed and simulated reboot (blocked by the owner's separate-volume signed suspension and startup `"not suspended"` check) — the employee refuses all work and stays stopped | `_atlas_<name>` reads its hire record, verifies `tripwire/events.jsonl` is readable and writable at startup, creates task files in `work/` inheriting group `_atlas_ctl_<name>` (`0640` readable by `<owner>`, while `home/` `0700` stays unreadable by `<owner>`), appends a `tripwire` line to `tripwire/events.jsonl` and exits `0` (and `<owner>` writes a signed suspension on startup/watch) | Switching mode from `0640` to `0660` on control files, clearing `UF_APPEND`, disabling volume ownership, or disabling either the startup tripwire read/write check or the owner's separate-volume signed-suspension write makes the matching test fail (proves the attack and full-disk restart really attempt to resume work) |
 | A1 signed decisions | Atlas unit + **`employee-isolation`** (verified with an independent Ed25519 check) | Forges a `resume`/`widening`, tampers with `payload`, passes `valid_until: null` on `hire`/`widening` or `> 30d` on `widening`, requests or presents a first `earned`/`trusted` widening with only **19 completed probation tasks** or **after a disqualifying suspension since hire**, replays an older `seq` (including after daemon restart), uses a `resume` from suspension #2 on suspension #3, drops `suspension.json` (must count as suspended), tries typed-name resume, tries resuming or reusing an offboarded `employee_id` under the same slug `"juno"` | Valid owner-signed `hire`, renewed `hire` after an earlier `hire` expired, first `widening` (`<= 30d`, `>= 20` owner-verified real probation tasks and `0` suspensions since hire, dropping back to `probation` on expiry without suspending) and `resume` verify and take effect | Separate isolated toggles: (a) disabling signature verification fails the forged/tampered test; (b) disabling `seq`/hash-chain check fails the restart-then-replay test; (c) disabling `resumes_suspension_count` fails the stale-resume test; (d) disabling `valid_until` schema checks fails the null-expiry hire test; (e) disabling the 20-task / zero-suspension probation gate fails the 19-task and post-suspension widening tests |
-| A2 daemon & owner control process | Atlas service tests + **`employee-isolation`** | Kills daemon (must restart unless suspended); suspends and restarts machine/daemon (must stay stopped); tries non-root `launchctl kickstart` (refused; admin command restarts); checks zero listening TCP ports owned by `_atlas_<name>`; checks phone session receives `403` on `/api/lifecycle/resume` and every exact employee admin write route (`/api/employees/hire`, `/api/employees/<name>/resume`, `/api/employees/<name>/widen`, `/api/employees/<name>/offboard`, `/api/employees/<name>/config`, `/api/employees/<name>/role-pack`, `/api/employees/<name>/templates`, including trailing slashes/subpaths) | Daemon starts at boot, loads `decisions.jsonl` and re-checks canary/tripwire latch first, waits idle while broker is locked, works once `<owner>` signs in; `atlas emp <name> status\|suspend\|resume` work; phone session can view status, call `/api/employees/<name>/suspend`, and answer ordinary approvals | Opening a test socket in `_atlas_<name>` is caught by the port check; removing the `/api/employees/` guard in `WebGuard._private_door()` or `/api/employees/hire` / `/api/lifecycle/resume` from `_PHONE_FORBIDDEN_PREFIXES` makes the phone tests on those exact paths fail |
+| A2 daemon & owner control process | Atlas service tests + **`employee-isolation`** | Kills daemon (must restart into `suspended-idle` if suspended, or `running` if active); suspends and restarts machine/daemon (must stay in `suspended-idle`); verifies non-offboarding Cockpit `resume` transitions `suspended-idle` → `running` after re-passing the 4-step startup gate without `sudo kickstart`; checks zero listening TCP ports owned by `_atlas_<name>`; checks phone session receives `403` on `/api/lifecycle/resume` and every exact employee admin write route (`/api/employees/hire`, `/api/employees/<name>/resume`, `/api/employees/<name>/widen`, `/api/employees/<name>/offboard`, `/api/employees/<name>/config`, `/api/employees/<name>/role-pack`, `/api/employees/<name>/templates`, including trailing slashes/subpaths) | Daemon starts at boot, loads `decisions.jsonl` and re-checks canary/tripwire latch first, waits in `suspended-idle` while broker is locked or suspended, works once `<owner>` signs in and resumes; `atlas emp <name> status\|suspend\|resume` work; phone session can view status, call `/api/employees/<name>/suspend`, and answer ordinary approvals | Opening a test socket in `_atlas_<name>` is caught by the port check; removing the `/api/employees/` guard in `WebGuard._private_door()` or `/api/employees/hire` / `/api/lifecycle/resume` from `_PHONE_FORBIDDEN_PREFIXES` makes the phone tests on those exact paths fail |
 | A2 local socket | Atlas socket tests + **`employee-isolation`** | Connects as a third local user (must fail `EACCES` on dir and `getpeereid`); sends `> 4 MiB` frame, wrong `protocol_version`, wrong `employee_id`, or unrequested model override; stops control process and checks employee aborts pending requests and waits idle while broker cancels any in-flight connector call and revokes its lease | `_atlas_<name>` and `<owner>` complete `hello`, `heartbeat`, `approval_request`/`answer` (recording to owner-only approval ledger), `model_call` and `connector_call` | Against a dedicated socket fixture in a temp dir reachable by the wrong UID (isolating `getpeereid` from dir permissions), disabling `getpeereid` lets the wrong-UID peer connect and fails the suite |
-| A2 key broker | Atlas broker tests (fake local HTTP server, never real API — `Build_Learnings.md` §1.6) + **`employee-isolation`** | Requests `connector_call` or `model_call` with omitted, fabricated, stopped, wrong-session or wrong-generation `task_id`; requests write action for read-only task or unlisted repo; requests while suspended or past `valid_until`; **triggers `suspend` or `offboard` while a fake provider response stays blocked** (verifying `lifecycle_gen` bumps, admission closes and provider socket cancels immediately without waiting for provider return, the held reply is discarded, usage drains before export and `usage/` is never recreated after wipe); **simulates broker crash after `pending_call` commit before response and after `<YYYY-MM>.jsonl` append before `usage-state.json` commit** (must block further spending as `unreconciled_call` until reconciled or conservatively booked, never silently erasing spend); simulates broker crash with active lease in keychain (must recover, revoke and get HTTP 401); corrupts/truncates `usage/` or uses loopback `base_url`; sends two concurrent model calls near cap; simulates `usage=None`; tests installation token after action/suspension (must get HTTP 401, not 403) | Approved active task runs broker-executed `connector_call` (with narrowed 1-hour token strictly inside `<owner>`), makes a signed-price model call (serialised via `call_serial_lock`, write-ahead `pending_call` cleared atomically on commit), records spend in `<owner>`'s usage file + `usage-state.json`, revokes with HTTP 401 and deletes keychain lease item | Leaving the fake token active (HTTP 200) or returning HTTP 403 fails the revocation check; disabling task-binding check lets fabricated `task_id` pass and fails the suite |
-| A3 sandbox & git safety | Atlas sandbox tests + **`employee-isolation`** (hands-on macOS run outside any nesting sandbox) | Inside `shell_run`: `curl 127.0.0.1:8765`, `curl https://example.com`, Python `AF_UNIX` connect to `control.sock`, `security find-generic-password` against a **disposable keychain accessible to the test identity**, `cat /Users/<owner>/…`, `ls /Users/<owner>`, `ls /Volumes/External_SSD/atlas-work`, read `/dev/fd/3` (inherited FD test), write outside task folder, `~/.zshenv` injection, non-ASCII `café/` path; **git containment:** plants `url.*.insteadOf`, `http.proxy`, `core.hooksPath`, and `remote.origin.url` in task `.git/config`, attempts `fs_write` through a symlink targeting `/Library/Atlas/control/git-mirrors/<name>/`, sends a crafted patch touching `.git/` or `../` over `connector_call`, and inspects `_atlas_<name>` process/env/disk for any GitHub token; employee config with `shell_sandbox = "off"` or runtime under `/Users` / `atlas-work/` refused | `pytest` and local offline `git status`/`commit` pass inside task folder; broker-executed `connector_call` (`git_push`) pushes from owner-owned `0700` mirror to `atlas/<emp>/…` with no token in `_atlas_<name>`, on disk, in `ps`, or in sandboxed FDs | Harness-only negative control (not selectable via employee config) runs the same attacks with the sandbox launcher bypassed: `curl 127.0.0.1` and `security` against the **disposable accessible keychain** succeed (proving both attacks are live independently of A1 account isolation) |
+| A2 key broker | Atlas broker tests (fake local HTTP server, never real API — `Build_Learnings.md` §1.6) + **`employee-isolation`** | Requests `connector_call` or `model_call` with omitted, fabricated, stopped, wrong-session or wrong-generation `task_id`; requests write action for read-only task or unlisted repo; tests read-lease cache isolation across repos, 600 s idle TTL expiry, and write-action invalidation; requests while suspended or past `valid_until`; **triggers `suspend` or `offboard` while a fake provider response stays blocked** (verifying `lifecycle_gen` bumps, admission closes and provider socket cancels immediately without waiting for provider return, the held reply is discarded, usage drains before export and `usage/` is never recreated after wipe); **simulates broker crash after `pending_call` commit before response and after `<YYYY-MM>.jsonl` append before `usage-state.json` commit** (must block further spending as `unreconciled_call` until reconciled or conservatively booked, never silently erasing spend); simulates broker crash with active lease in `broker-leases.enc` (must recover, revoke and get HTTP 401; corrupt ciphertext or missing KEK fails closed); corrupts/truncates `usage/` or uses loopback `base_url`; sends two concurrent model calls near cap; simulates `usage=None`; tests installation token after action/suspension (must get HTTP 401, not 403) | Approved active task runs broker-executed `connector_call` (with narrowed per-repo 1-hour token strictly inside `<owner>`), makes a signed-price model call (serialised via `call_serial_lock`, write-ahead `pending_call` cleared atomically on commit), records spend in `<owner>`'s usage file + `usage-state.json`, revokes with HTTP 401 and deletes lease from `broker-leases.enc` | Leaving the fake token active (HTTP 200) or returning HTTP 403 fails the revocation check; disabling task-binding check lets fabricated `task_id` pass and fails the suite |
+| A3 sandbox & git safety | Atlas sandbox tests + **`employee-isolation`** (hands-on macOS run outside any nesting sandbox) | Inside `shell_run`: `curl 127.0.0.1:8765`, `curl https://example.com`, Python `AF_UNIX` connect to `control.sock`, `security find-generic-password` against a **disposable keychain accessible to the test identity**, `ps aux` cross-user info check, `cat /Users/<owner>/…`, `ls /Users/<owner>`, `ls /Volumes/External_SSD/atlas-work`, read `/dev/fd/3` (inherited FD test), write outside task folder, `~/.zshenv` injection, non-ASCII `café/` path; **git containment:** plants `url.*.insteadOf`, `http.proxy`, `core.hooksPath`, and `remote.origin.url` in task `.git/config`, attempts `fs_write` through a symlink targeting `/Library/Atlas/control/git-mirrors/<name>/`, sends a crafted bundle with symlink path escape, extra branch ref, `.gitmodules`/`.github/workflows/*`, or an intermediate commit introducing and later deleting a secret, and inspects `_atlas_<name>` process/env/disk for any GitHub token; employee config with `shell_sandbox = "off"` or runtime under `/Users` / `atlas-work/` refused | `pytest` and local offline `git status`/`commit` pass inside task folder; broker-executed `connector_call` (`git_push`) stages and verifies `git bundle` SHA-256, scans full commit history `base_sha..tip`, and pushes from owner-owned `0700` mirror to `atlas/<emp>/…` with no token in `_atlas_<name>`, on disk plaintext, in `ps`, or in sandboxed FDs | Harness-only negative control (not selectable via employee config) runs the same attacks with the sandbox launcher bypassed: `curl 127.0.0.1` and `security` against the **disposable accessible keychain** succeed (proving both attacks are live independently of A1 account isolation) |
 | A4 code fixes | Atlas unit & integration tests (per subsection in Section 8) | Unlisted tool / `learned_*`, empty `browser_allowlist`, employee `shell_sandbox = "off"`, unpriced model, loopback `base_url` billed `$0`, `usage=None`, unreadable/malformed/truncated usage history, broker crash with uncommitted `pending_call`, stale 30 s budget cache, auto-rearm after budget suspend, write to `workspace/memory/`, tainted task goal across resume (past `loop.py:947` clear), `web_fetch`/`web_search` ignoring agent settings, `fs_write` symlink escape outside task folder, split approval brokers | Allowed tool runs, signed-price model records usage within budget, untainted user task runs cleanly, unified approval resolves once and writes owner-only approval ledger | Each test verified failing on the pre-A4 commit before the fix lands |
 | E6 verification identity & evaluation archive | Atlas eval tests + **`employee-isolation`** | `_atlas_<name>` tries to read `/Library/Atlas/control/eval-archive/` or `_atlas_verify`'s staging dir; hostile test code running under `_atlas_verify` tries to read `<owner>`, `_atlas_<name>`, `eval-archive/` or network | `_atlas_verify` runs hidden `pytest` suite inside A3 sandbox on staged throwaway checkout and returns verdict to `<owner>` | Moving hidden test into `control/role-pack/` or removing `_atlas_verify`'s sandbox/permission isolation makes the access check fail |
 | E1 / L2 offboarding | Atlas L2 tests + `corbet-security` **`offboard`** | Plants one leftover at a time: active broker lease (including after broker restart), held in-flight broker model/connector call, running daemon/process, plist, `_atlas_<name>` account or `_atlas_ctl_<name>` group, `/Library/Atlas/control/git-mirrors/<name>/`, `fs_write` (`0600`) and `home/` (`0700`) files, stray created file, older-location folder; disables `records/` ownership (`noowners`) or damages `offboarding.json`; attempts `resume` during/after offboarding from every surface; **hires and offboards the same slug `"juno"` twice within the 1-year retention period** (both `<employee>/<employee_id>/` trees must remain intact and overwrite must be refused) | Full offboard cancels/drains broker without blocking on stalled providers, verifies 401s, stages & exports `work/` + `home/`, wipes cleanly via owner + admin commands, produces owner-signed `offboard` certificate under `records/<employee>/<employee_id>/`, retires `employee_id`, preserves pre-existing owner files and prior hires' retained records | Each planted leftover, `noowners` mount or damaged `offboarding.json` must make offboarding fail (or keep resume refused) and name the cause |
@@ -1014,11 +1060,12 @@ Each phase builds clean seams so nothing built in E1 or E2 has to be rewritten w
    path working, adding the `probe-ext-ownership` external-volume check, and defining four narrow hooks for managed
    employees:
    - `service_hook`: unload and remove the employee's launch daemon (single-install uses `atlas.service`; E3b plugs
-     in `dev.atlas.emp.<name>`).
-   - `broker_hook`: atomically close admission and bump `lifecycle_gen` under the short `state_lock` (without waiting
-     on blocked provider I/O), cancel and drain in-flight model and connector calls, seal the usage writer, revoke
-     every installation-token lease (including crash-recovered leases) with a mandatory 401 test, and remove owner-owned
-     `/Library/Atlas/control/git-mirrors/<name>/` (no-op in single-install; plugged in E3b).
+     in `dev.atlas.emp.<name>` `bootout` + plist removal on offboard).
+   - `broker_hook`: `quiesce_and_seal` (idempotently close admission, bump `lifecycle_gen` under short `state_lock`,
+     cancel and drain in-flight model and connector calls, settle final/interrupted usage, seal `offboarding_sealed = True`),
+     `revoke_all_leases` (decrypt and revoke every active lease in `broker-leases.enc` / `broker-leases.jsonl` with
+     mandatory 401 verification), and `remove_mirrors` (remove `/Library/Atlas/control/git-mirrors/<name>/`; no-op in
+     single-install via `OffboardHooks.noop()`, plugged in E3b).
    - `signing_hook`: sign the offboarding certificate as an A1 `"offboard"` envelope and record the retired
      `employee_id` tombstone (falls back to terminal attestation in single-install; plugged in E3b).
    - `account_hook`: emit administrator commands for export staging (`work/` and `home/`), directory removal
@@ -1035,11 +1082,13 @@ Each phase builds clean seams so nothing built in E1 or E2 has to be rewritten w
    `WebGuard._private_door()`), Ed25519 signing and two-phase chain verifier (`atlas-signing`, unique `employee_id`,
    20-task/zero-suspension first-widening probation gate), local Unix socket server/client (`getpeereid`), key broker
    (task-bound model proxy with separate `state_lock`/`call_serial_lock`, write-ahead `pending_call` crash boundary and
-   strict decimal billing + owner-side broker-executed GitHub connector with owner-owned `0700` clean mirrors and
-   crash-recoverable 401-verified leases + non-blocking offboarding drain), owner-only approval ledger, launchd daemon
-   support (`dev.atlas.emp.<name>`, `GroupName = _atlas_ctl_<name>`, `work/` `2750`, `logs/service.log`, admin
-   `kickstart` on resume), `atlas emp <name> status|open|suspend|resume|offboard`, and wiring E1's `service_hook`,
-   `broker_hook` and `signing_hook`.
+   strict decimal billing + owner-side broker-executed GitHub connector with owner-owned `0700` clean mirrors,
+   TOCTOU-safe `git bundle` ingestion, `broker-lease-kek` + `broker-leases.enc` crash-recoverable 401-verified leases,
+   and non-blocking `quiesce_and_seal` offboarding drain), owner-only approval ledger, launchd daemon support
+   (`dev.atlas.emp.<name>`, `KeepAlive: true`, `GroupName = _atlas_ctl_<name>`, `work/` `2750`, `logs/service.log`,
+   3-state `running`/`suspended-idle`/`offboarding` lifecycle enabling Cockpit resume without `sudo`),
+   `atlas emp <name> status|open|suspend|resume|offboard`, and wiring E1's `service_hook`, `broker_hook` and
+   `signing_hook`.
 6. **E3c (after E1 and E3b):** signed hire records, role templates, admin-prepared OS account/group provisioning
    (`_atlas_<name>`, `_atlas_ctl_<name>`, `_atlas_verify`, `/Library/Atlas/runtime/`, `/Library/Atlas/control/eval-archive/`)
    and verification, pre-action core checks, canary tokens + `UF_APPEND` tripwire, provisioning report, wiring E1's
@@ -1100,14 +1149,14 @@ virtual machine. The macOS probes in section 7.4 still decide the details before
 
 ---
 
-## 13. Pre-Wave-1 refinements (6 December 2026)
+## 13. Pre-Wave-1 refinements (6 December 2026 — reconciled with Sections 2–11)
 
-1. **Encrypted local lease store (`broker-leases.enc`):** keep only long-lived secrets plus one 32-byte Key-Encryption Key (`broker-lease-kek`) in the owner's macOS Keychain; encrypt per-call ephemeral leases with AES-GCM (`cryptography`) in `/Library/Atlas/control/broker-leases.enc` (`0600` `<owner>`) to avoid per-call Keychain thrashing and GUI ACL prompts while remaining crash-recoverable.
-2. **Internal APFS live state vs. external SSD cold archive:** keep active operational state (`decisions.jsonl`, active `suspension.json` mirror) on internal APFS (`/Library/Atlas/control/`); require `/Volumes/External_SSD/atlas-work/records/` for offboarding export/certificate and cold-archive sync rather than hard-blocking daily boot or resume when the external drive is unmounted.
-3. **Idle-alive `LaunchDaemon` on suspend:** keep the employee daemon running in an inert sleep loop when suspended (zero tasks, zero tokens, zero open tools), watching `decisions.jsonl` and `suspension.json`, so signing a `resume` envelope in the Cockpit resumes the employee without requiring terminal `sudo launchctl kickstart`. Reserve `sudo` for `hire` and `offboard`.
-4. **Per-task read-only GitHub token caching inside the broker:** reuse one read-only installation token per active `task_id` inside `<owner>`'s broker (short idle TTL, never leaving `<owner>`), keeping mandatory immediate revocation + HTTP 401 verification on write (`git_push`), task end, suspend, disconnect, and offboard.
-5. **`git bundle` push transfer + CI-script flagging:** stage `work/tasks/<id>/.outbound/<id>.bundle` and send only path + SHA-256 over `control.sock`; the broker verifies no symlink escape and SHA-256 match, rejects `.gitmodules`, `.github/workflows/*`, and escaped symlinks, scans for secrets/canaries, and prominently flags changes to build/CI/dependency files (`pyproject.toml`, `package.json`, `Makefile`, `Dockerfile`, `conftest.py`, `.github/*`) on the owner's push approval card.
-6. **A3 SBPL + plist + clock-skew refinements:** add `(deny process-info* (target others))` to the A3 SBPL profile, set `PYTHONDONTWRITEBYTECODE=1` for `/Library/Atlas/runtime/`, set `ProcessType = Background`, `Nice = 10`, and `LowPriorityIO = true` in employee `LaunchDaemon` plists so employees yield to foreground work, and distinguish RTC `clock_skew` from `invalid_signature` in Phase A verification.
-7. **Owner-readable task deliverables without `sudo`:** `emp-worker` sets `0640` (group `_atlas_ctl_<name>`) on task outputs or serves read-only `read_task_file` frames over `control.sock`.
-8. **Pluggable `DisplaySession` seam for future screen-needing roles (Phase D / Wren):** unify screen access behind one transport-neutral `DisplaySession` interface under the owner control process (supporting Apple Silicon `Virtualization.framework` VM virtual display, Linux `Xvfb`/headless Wayland, or a dedicated Tailscale machine) with inline Cockpit Take-over / Hand-back.
+1. **Encrypted local lease store (`broker-leases.enc`, Sections 2.2 & 6.1–6.4):** keep only long-lived secrets plus one 32-byte Key-Encryption Key (`service="atlas-broker"`, `account="broker-lease-kek"`) in `<owner>`'s macOS Keychain; encrypt active leases with AES-256-GCM in `/Library/Atlas/control/broker-leases.enc` (`0600` `<owner>`), failing closed on missing/corrupt ciphertext or unavailable KEK and deleting entries only after durable `verified_401: true` in `broker-leases.jsonl`.
+2. **Internal APFS live state vs. external SSD cold archive (Sections 2.2 & 4.2):** keep authoritative live control state (`employees/<name>/control/decisions.jsonl` and `suspension.json` for employee reads; `/Library/Atlas/control/suspensions/<employee_id>.json`, `offboarded-ids.jsonl`, and `registry.json` for owner checks) on internal APFS; require `/Volumes/External_SSD/atlas-work/records/` (with `probe-ext-ownership`) for `hire`, `offboard`, `purge`, and cold-archive sync when mounted, with fail-closed remount reconciliation (`highest_seq` and `suspension.json.count`).
+3. **Three-state daemon lifecycle (`running` / `suspended-idle` / `offboarding`, Sections 2.3 & 4.1):** `KeepAlive: true` with `ProcessType: Background`, `Nice: 10`, `LowPriorityIO: true`. `suspend` stops work and exits `0` so `launchd` respawns cleanly into `suspended-idle` (zero work, full 4-step startup gate required before transitioning to `running`); Cockpit `resume` works without `sudo launchctl kickstart`. `sudo launchctl bootout` is reserved for `offboarding`.
+4. **Per-repo read-only GitHub token caching inside the broker (Section 6.2):** cache read-only leases strictly inside `<owner>` keyed by `(employee_id, task_id, session_id, lifecycle_gen, repo, permissions)` with full short-lock revalidation on every hit, a **600 s (10 min)** idle TTL bound, and immediate revocation + 401 verification on any write action (`git_push`, `github_pr`, `github_comment`), task end, suspend, disconnect, or offboard.
+5. **TOCTOU-safe `git bundle` transfer & full-history scan (Section 7.3):** stage `work/tasks/<id>/.outbound/<id>.bundle`, ingest via `O_NOFOLLOW` copy to owner-only `.staging/`, verify staged SHA-256, reject non-matching refs / `.gitmodules` / `.github/workflows/*` / escaped symlinks, scan **all commits/trees/blobs in `base_sha..tip`**, and flag build/CI/dependency changes on the push approval card.
+6. **A3 SBPL + runtime + clock-skew refinements (Sections 3.2 & 7.1):** `(deny process-info* (target others))` in A3 SBPL, `PYTHONDONTWRITEBYTECODE="1"` for `/Library/Atlas/runtime/`, and distinct RTC `clock_skew` reporting in Phase A (still failing closed).
+7. **Owner-readable task deliverables without `sudo` (Sections 2.2 & 4.1):** `emp-worker` sets `0640` (group `_atlas_ctl_<name>`) on task outputs or serves read-only `read_task_file` frames over `control.sock`.
+8. **Pluggable `DisplaySession` seam for future screen-needing roles (Phase D / Wren):** `src/atlas/employees/contracts.py` defines the transport-neutral `DisplaySession` protocol (`snapshot`, `take_over`, `hand_back`, `close`) under the owner control process for Apple Silicon `Virtualization.framework` VMs, Linux `Xvfb`/headless Wayland, or a dedicated Tailscale machine.
 9. **Post-Dec-10 parked tracks:** custom/any model providers (`ENHANCEMENTS.md`), token-saving T2 (`mode: direct` zero-token skills/tools + `shorten.py` epoch compaction), Linux/Raspberry Pi A5 employee packaging, and local post-trained Atlas model stack (per-role LoRAs + fine-tuned local STT/TTS).
