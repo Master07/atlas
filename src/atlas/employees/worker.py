@@ -644,7 +644,8 @@ class EmployeeWorker:
                 except Exception:  # noqa: BLE001
                     pass
 
-            cli = self.client
+            with self._lock:
+                cli = self.client
 
             def _sock_notify(ev: dict[str, Any]) -> None:
                 if cli is not None:
@@ -730,9 +731,15 @@ class EmployeeWorker:
                     if (now_m - last_hb) >= heartbeat_interval_s:
                         try:
                             with self._lock:
-                                act = 1 if self.work_active else 0
-                                st_name = self.state
-                            cli.request("heartbeat", {"state": st_name, "active_tasks": act}, timeout=5.0)
+                                if self._trip_in_progress or self.exit_code is not None or self.state != "running":
+                                    hb_cli = None
+                                else:
+                                    act = 1 if self.work_active else 0
+                                    st_name = self.state
+                                    hb_cli = cli
+                            if hb_cli is None:
+                                continue
+                            hb_cli.request("heartbeat", {"state": st_name, "active_tasks": act}, timeout=5.0)
                             last_hb = now_m
                         except Exception as exc:  # noqa: BLE001
                             self._park_suspended(f"Heartbeat failed: {exc}")
@@ -780,4 +787,6 @@ class EmployeeWorker:
         finally:
             self._kill_tracked_children()
             self._close_client()
-        return self.exit_code if self.exit_code is not None else 0
+        with self._lock:
+            final_code = self.exit_code
+        return int(final_code) if final_code is not None else 0

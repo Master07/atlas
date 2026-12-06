@@ -778,3 +778,56 @@ def test_tripwire_round3_regressions(tmp_path: Path) -> None:
         expected_suspension_count=2,
     )
     assert res_rev.ok is False and res_rev.code == "revoked_key"
+
+    # Round-7 regressions:
+    # 1. Mounted corrupt/bad-mode external suspension mirror fails closed instead of falling back to internal
+    ext_dir = tmp_path / "r7" / "ext"
+    ext_dir.mkdir(parents=True)
+    store_r7 = EmployeeSuspensionStore(
+        owner_suspensions_dir=tmp_path / "r7" / "owner",
+        owner_keys_path=keys_r4,
+        key_store=ks_r4,
+        key_id=rec_r4.key_id,
+        external_suspensions_dir=ext_dir,
+        expected_owner_uid=os.geteuid(),
+    )
+    loaded_r4[rec_r4.key_id] = orig_r4
+    save_owner_keys(keys_r4, loaded_r4)
+    emp_susp_r7 = tmp_path / "r7" / "emp" / "suspension.json"
+    store_r7.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_r7,
+        suspended=False,
+        reason="ok",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=1,
+    )
+    os.chmod(ext_dir / "emp_1.json", 0o644)
+    try:
+        bad_mode_rec = store_r7.read_authoritative(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_r7,
+        )
+        assert bad_mode_rec.fail_closed is True and bad_mode_rec.suspended is True
+    finally:
+        os.chmod(ext_dir / "emp_1.json", 0o600)
+
+    # 2. startup_tripwire_check returns latch_unreadable on non-ENOENT lstat OSError
+    from atlas.employees.tripwire import startup_tripwire_check
+
+    not_a_dir = tmp_path / "r7" / "work_file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    res_lstat = startup_tripwire_check(
+        tripwire_dir=tmp_path / "r7" / "tw",
+        work_dir=not_a_dir,
+        owner_keys_path=keys_r4,
+        expected_owner_uid=os.geteuid(),
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+    )
+    assert res_lstat.ok is False and res_lstat.code == "latch_unreadable"

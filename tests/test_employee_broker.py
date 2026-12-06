@@ -1745,3 +1745,146 @@ def test_broker_round5_regressions(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_broker_round7_regressions(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_000_000.0]
+
+        # 1. quiesce_and_seal returns ok=False and leaves offboarding_sealed=False on UsageIntegrityError
+        brk, ctx, _ts, _ls, _ss, _kek = _build_env(tmp_path / "e_q", clock_box=clock_box, api_base=api_base)
+        usage.begin_pending_call(
+            ctx.settings,
+            call_id="c-corrupt",
+            estimated_max_cost_usd=Decimal("0.50"),
+            session_id="s1",
+            now=clock_box[0],
+        )
+        ym = time.strftime("%Y-%m", time.localtime(clock_box[0]))
+        mfile = ctx.settings.state_dir / "usage" / f"{ym}.jsonl"
+        mfile.write_text("{truncated-bad-json\n", encoding="utf-8")
+        res_q = brk.quiesce_and_seal("emp_1", {})
+        assert res_q.ok is False and brk._get_state("emp_1").offboarding_sealed is False
+
+        # 2. Failed record_minted_lease immediately revokes minted GitHub token on read, write, and push_bundle
+        brk_r, ctx_r, ts_r, ls_r, _ss_r, _kek_r = _build_env(tmp_path / "e_rev", clock_box=clock_box, api_base=api_base)
+        ts_r.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        orig_rec = ls_r.record_minted_lease
+        ls_r.record_minted_lease = lambda **_kw: (_ for _ in ()).throw(RuntimeError("kek failure"))  # type: ignore[method-assign]
+
+        srv.state["revoked"].clear()
+        with pytest.raises(BrokerError, match="emergency_revoked_401=True"):
+            brk_r.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert len(srv.state["revoked"]) == 1
+
+        with pytest.raises(BrokerError, match="emergency_revoked_401=True"):
+            brk_r.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_comment",
+                repo="owner/repo-a",
+                payload={"issue_number": 1, "body": "hi"},
+            )
+        assert len(srv.state["revoked"]) == 2
+        ls_r.record_minted_lease = orig_rec  # type: ignore[method-assign]
+
+        # 3. connector_call and push_bundle enforce §6.2(e) unresolved pending_call and monthly budget cap
+        brk_b, ctx_b, ts_b, _ls_b, _ss_b, _kek_b = _build_env(tmp_path / "e_b", budget=1.0, clock_box=clock_box, api_base=api_base)
+        ts_b.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        # Orphaning a pending call blocks push_bundle with unreconciled_call & suspends
+        usage.begin_pending_call(
+            ctx_b.settings,
+            call_id="c-orphan",
+            estimated_max_cost_usd=Decimal("0.10"),
+            session_id="s1",
+            now=clock_box[0],
+        )
+        usage.unregister_active_call(ctx_b.settings, "c-orphan")
+        with pytest.raises(BrokerError, match="pending_call|unreconciled") as exc_p:
+            brk_b.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/b1",
+                bundle_path=tmp_path / "e_b" / "none.bundle",
+                bundle_sha256="0" * 64,
+            )
+        assert exc_p.value.code == "unreconciled_call"
+        assert brk_b._get_state("emp_1").admission_state == "suspended"
+
+        # Exceeded budget blocks push_bundle even without pending calls
+        brk_cap, ctx_cap, ts_cap, _ls_cap, _ss_cap, _kek_cap = _build_env(
+            tmp_path / "e_cap", budget=1.0, clock_box=clock_box, api_base=api_base
+        )
+        ts_cap.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        usage.begin_pending_call(
+            ctx_cap.settings,
+            call_id="c-full",
+            estimated_max_cost_usd=Decimal("1.00"),
+            session_id="s1",
+            now=clock_box[0],
+        )
+        usage.commit_employee_usage(
+            ctx_cap.settings,
+            {
+                "ts": clock_box[0],
+                "source": "chat",
+                "session_id": "s1",
+                "call_id": "c-full",
+                "model": "signed-model",
+                "local": False,
+                "input": 1000,
+                "cached": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache_write": 0,
+            },
+            call_id="c-full",
+        )
+        with pytest.raises(BrokerError, match="budget") as exc_cap:
+            brk_cap.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/b2",
+                bundle_path=tmp_path / "e_cap" / "none.bundle",
+                bundle_sha256="0" * 64,
+            )
+        assert exc_cap.value.code == "budget_exceeded"
+    finally:
+        srv.shutdown()
+        srv.server_close()

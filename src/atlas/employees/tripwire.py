@@ -560,6 +560,10 @@ def startup_tripwire_check(
         )
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        return VerificationResult(
+            ok=False, code="latch_unreadable", detail=f"Cannot stat tripwire latch {latch}: {exc}"
+        )
 
     tok_res = verify_tripwire_token(
         tripwire_dir / "armed",

@@ -516,8 +516,10 @@ def reconcile_external_suspension(
         )
     if internal.fail_closed:
         return internal
-    if external is None or external.fail_closed:
+    if external is None:
         return internal
+    if external.fail_closed:
+        return external
     if decisions_highest_seq is not None and external.decision_seq > int(decisions_highest_seq):
         return _make_fail_closed_record(
             employee=internal.employee,
@@ -597,7 +599,7 @@ class EmployeeSuspensionStore:
         ext_path = self.external_path(employee_id)
         external = None
         if ext_path is not None and self.external_suspensions_dir is not None and self.external_suspensions_dir.parent.exists():
-            if ext_path.exists():
+            if ext_path.exists() or ext_path.is_symlink():
                 external = read_verified_suspension(
                     ext_path,
                     owner_keys_path=self.owner_keys_path,

@@ -1166,6 +1166,82 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("internal_error", f"GitHub API HTTP {status}")
         return data if isinstance(data, dict) else {"items": data}
 
+    def _check_connector_budget_and_pending_unlocked(
+        self,
+        eff: EffectiveDecisionState,
+        eff_settings: Settings,
+        budget_cap: Decimal,
+        st: _EmployeeSyncState,
+    ) -> tuple[str, str, str, list[Callable[[], None]]] | None:
+        if eff.budget_widening_required:
+            raise BrokerError(
+                "budget_exceeded",
+                "Post-budget suspension resume requires a widening raising monthly_budget_usd or a new month",
+            )
+        try:
+            u_state = usage.read_usage_state_checked(eff_settings)
+            pending_est = Decimal("0")
+            for cid, entry in ((u_state or {}).get("pending_calls") or {}).items():
+                if usage.active_call_cost(eff_settings, cid) is None:
+                    return (
+                        "unreconciled_call",
+                        f"Unresolved pending_call {cid} blocks connector action",
+                        "budget",
+                        self._mark_suspended_unlocked(st),
+                    )
+                pending_est += Decimal(str((entry or {}).get("estimated_max_cost_usd") or "0"))
+            month_spend = usage.employee_month_spend(eff_settings, now=self.clock())
+        except usage.UsageIntegrityError as exc:
+            return (exc.code, exc.detail, "budget", self._mark_suspended_unlocked(st))
+        if (month_spend + pending_est) >= budget_cap:
+            raise BrokerError("budget_exceeded", "Monthly budget exhausted")
+        return None
+
+    def _record_minted_lease_or_revoke(
+        self,
+        *,
+        rev_client: RevocationHttpClient,
+        token: str,
+        lease_id: str,
+        ctx: EmployeeBrokerContext,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        connector: str,
+        repos: list[str],
+        permissions: dict[str, str],
+        issued_at: float,
+        expires_at: float,
+        cache_read_only: bool,
+    ) -> None:
+        try:
+            self.lease_store.record_minted_lease(
+                lease_id=lease_id,
+                employee=ctx.employee,
+                employee_id=ctx.employee_id,
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                connector=connector,
+                repos=repos,
+                permissions=permissions,
+                token=token,
+                issued_at=issued_at,
+                expires_at=expires_at,
+                cache_read_only=cache_read_only,
+            )
+        except Exception as exc:  # noqa: BLE001
+            verified_401 = False
+            try:
+                rev_client.revoke_installation_token(token)
+                verified_401 = rev_client.verify_revoked_401(token) == 401
+            except Exception:  # noqa: BLE001
+                pass
+            raise BrokerError(
+                "internal_error",
+                f"Failed recording minted lease {lease_id} (emergency_revoked_401={verified_401}): {exc}",
+            ) from exc
+
     def connector_call(
         self,
         *,
@@ -1225,13 +1301,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 )
             except UnapprovedTaskError as exc:
                 raise BrokerError(exc.code, str(exc)) from exc
-            try:
-                month_spend = usage.employee_month_spend(eff_settings, now=self.clock())
-            except usage.UsageIntegrityError as exc:
-                conn_susp_info = (exc.code, exc.detail, "budget", self._mark_suspended_unlocked(st))
-            else:
-                if month_spend >= budget_cap:
-                    raise BrokerError("budget_exceeded", "Monthly budget exhausted")
+            conn_susp_info = self._check_connector_budget_and_pending_unlocked(eff, eff_settings, budget_cap, st)
+            if conn_susp_info is None:
                 call_gen = st.lifecycle_gen
                 st.in_flight[call_id] = _cancel_conn
 
@@ -1272,17 +1343,17 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     token, exp = self._mint_installation_token(
                         ctx, repo=repo, permissions=perms, close_holder=client_close_holder, cancel_ev=cancel_ev
                     )
-                    self.lease_store.record_minted_lease(
+                    self._record_minted_lease_or_revoke(
+                        rev_client=rev_client,
+                        token=token,
                         lease_id=lease_id,
-                        employee=ctx.employee,
-                        employee_id=ctx.employee_id,
+                        ctx=ctx,
                         task_id=task_id,
                         session_id=session_id,
                         lifecycle_gen=call_gen,
                         connector=connector,
                         repos=[repo],
                         permissions=perms,
-                        token=token,
                         issued_at=self.clock(),
                         expires_at=exp,
                         cache_read_only=True,
@@ -1324,17 +1395,17 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             token, exp = self._mint_installation_token(
                 ctx, repo=repo, permissions=perms, close_holder=client_close_holder, cancel_ev=cancel_ev
             )
-            self.lease_store.record_minted_lease(
+            self._record_minted_lease_or_revoke(
+                rev_client=rev_client,
+                token=token,
                 lease_id=lease_id,
-                employee=ctx.employee,
-                employee_id=ctx.employee_id,
+                ctx=ctx,
                 task_id=task_id,
                 session_id=session_id,
                 lifecycle_gen=call_gen,
                 connector=connector,
                 repos=[repo],
                 permissions=perms,
-                token=token,
                 issued_at=self.clock(),
                 expires_at=exp,
                 cache_read_only=False,
@@ -1443,8 +1514,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     except Exception:  # noqa: BLE001
                         pass
 
+        push_susp_info: tuple[str, str, str, list[Callable[[], None]]] | None = None
         with st.state_lock:
-            eff, _eff_settings, _budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+            eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} not in signed hire targets")
@@ -1460,8 +1532,20 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 )
             except UnapprovedTaskError as exc:
                 raise BrokerError(exc.code, str(exc)) from exc
-            call_gen = st.lifecycle_gen
-            st.in_flight[call_id] = _cancel_push
+            push_susp_info = self._check_connector_budget_and_pending_unlocked(eff, eff_settings, budget_cap, st)
+            if push_susp_info is None:
+                call_gen = st.lifecycle_gen
+                st.in_flight[call_id] = _cancel_push
+
+        if push_susp_info is not None:
+            err_code, susp_reason, susp_trigger, handles = push_susp_info
+            for fn in handles:
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._persist_suspension(ctx, st, reason=susp_reason, trigger=susp_trigger)
+            raise BrokerError(err_code, susp_reason)
 
         mirror_dir = ctx.git_mirror_dir or (self.mirrors_root / ctx.employee)
         staging_dir = self.control_dir / "staging" / ctx.employee
@@ -1529,17 +1613,17 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             token, exp = self._mint_installation_token(
                 ctx, repo=repo, permissions=perms, close_holder=client_close_holder, cancel_ev=cancel_ev
             )
-            self.lease_store.record_minted_lease(
+            self._record_minted_lease_or_revoke(
+                rev_client=rev_client,
+                token=token,
                 lease_id=lease_id,
-                employee=ctx.employee,
-                employee_id=ctx.employee_id,
+                ctx=ctx,
                 task_id=task_id,
                 session_id=session_id,
                 lifecycle_gen=call_gen,
                 connector="github",
                 repos=[repo],
                 permissions=perms,
-                token=token,
                 issued_at=self.clock(),
                 expires_at=exp,
                 cache_read_only=False,
@@ -1676,15 +1760,18 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     )
                 st.drain_cond.wait(timeout=rem)
 
-            # Settle any remaining pending_call conservatively before L2 Step 5 export
-            u_state = usage.read_usage_state_checked(ctx.settings)
-            if u_state is not None:
-                for cid in list((u_state.get("pending_calls") or {}).keys()):
-                    try:
+            # Settle any remaining pending_call conservatively before L2 Step 5 export (fail closed on integrity error)
+            try:
+                u_state = usage.read_usage_state_checked(ctx.settings)
+                if u_state is not None:
+                    for cid in list((u_state.get("pending_calls") or {}).keys()):
                         usage.reconcile_pending_call(ctx.settings, call_id=cid, book_conservative=True)
-                    except usage.UsageIntegrityError:
-                        pass
-            usage.seal_usage(ctx.settings)
+                usage.seal_usage(ctx.settings)
+            except (usage.UsageIntegrityError, OSError) as exc:
+                return OffboardHookResult(
+                    ok=False,
+                    detail=f"Failed settling or sealing usage before offboard export: {exc}",
+                )
             st.offboarding_sealed = True
             st.admission_state = "offboarded"
         return OffboardHookResult(ok=True, detail="broker quiesced, drained, settled, and usage sealed")
