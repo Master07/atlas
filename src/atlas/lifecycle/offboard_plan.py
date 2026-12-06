@@ -127,7 +127,6 @@ def is_id_offboarded(tombstones_path: Path, target_id: str) -> bool:
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except OSError:
-        # Fail closed when tombstones file exists but cannot be read.
         return True
     for line in lines:
         line = line.strip()
@@ -142,6 +141,67 @@ def is_id_offboarded(tombstones_path: Path, target_id: str) -> bool:
     return False
 
 
+def find_existing_in_progress_plan(
+    settings,
+    *,
+    records_root: Path | None = None,
+    employee_id: str | None = None,
+) -> tuple[dict[str, Any], Path] | None:
+    """Recover an existing in-progress frozen plan via durable pointers (survives state_dir wipe)."""
+    resolved_state = str(Path(settings.state_dir).resolve(strict=False))
+    roots_to_check: list[Path] = []
+    for cand in (records_root, settings.records_root):
+        if cand is not None:
+            p = Path(cand)
+            if p not in roots_to_check:
+                roots_to_check.append(p)
+
+    for root in roots_to_check:
+        if not root.is_dir():
+            continue
+        for ptr in sorted(root.glob(f"{POINTER_PREFIX}*")):
+            if not ptr.is_file():
+                continue
+            try:
+                pdata = json.loads(ptr.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(pdata, dict):
+                continue
+            if employee_id:
+                if pdata.get("target_id") != employee_id:
+                    continue
+            else:
+                if pdata.get("state_dir") != resolved_state:
+                    continue
+            plan_path = Path(str(pdata.get("plan_path", "")))
+            if not plan_path.is_file():
+                continue
+            try:
+                plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(plan_data, dict) and plan_data.get("status") == "in progress":
+                return plan_data, plan_path
+    return None
+
+
+def _key_roles_for(settings) -> dict[str, str]:
+    """Map configured secret env names to their logical verification role."""
+    from ..providers import PROVIDERS
+
+    roles: dict[str, str] = {}
+    for pname, spec in PROVIDERS.items():
+        env = spec.get("api_key_env")
+        if env:
+            roles[env] = pname
+    if settings.web.token_env:
+        roles[settings.web.token_env] = "web"
+    if settings.telegram.token_env:
+        roles[settings.telegram.token_env] = "telegram"
+    return roles
+
+
 def _discover_key_names(settings) -> list[str]:
     """Return every key *name* Atlas knows about (never values)."""
     from ..secrets import known_secret_names, read_key_name_index
@@ -150,7 +210,6 @@ def _discover_key_names(settings) -> list[str]:
     for n in [*known_secret_names(settings), *read_key_name_index(settings)]:
         if n and n not in names:
             names.append(n)
-    # Also scan .env files in candidate config locations for KEY= names only (never values)
     locs = candidate_config_and_state_locations(settings)
     env_files = [Path(p) for p in locs["extra_files"] if Path(p).name == ".env"]
     for cdir in locs["config_dirs"]:
@@ -173,11 +232,49 @@ def _discover_key_names(settings) -> list[str]:
     return names
 
 
-def _classify_workspace_files(settings, first_started_at: float) -> dict[str, list[str]]:
-    """Classify files in workspace/allowed roots using the L2b file record (if present)."""
+def _classify_workspace_files(settings, first_started_at: float) -> dict[str, Any]:
+    """Classify files in workspace/allowed roots using the L2b file record."""
     from .file_record import classify_tracked_files
 
     return classify_tracked_files(settings, first_started_at=first_started_at)
+
+
+def _path_is_within(child: Path, parent: Path) -> bool:
+    c = Path(os.path.normcase(str(child.resolve(strict=False))))
+    p = Path(os.path.normcase(str(parent.resolve(strict=False))))
+    return c == p or p in c.parents
+
+
+def _validate_destinations_outside_wipe(
+    records_dir: Path,
+    export_dir: Path,
+    *,
+    state_dir: Path,
+    browser_dir: Path,
+    workspace: Path,
+    locations: dict[str, list[str]],
+    managed: dict[str, Any],
+) -> None:
+    """Refuse records_dir or export_dir if either sits inside a folder that Step 6 will wipe."""
+    wipe_dirs: list[Path] = [
+        state_dir,
+        browser_dir,
+        workspace / "memory",
+        workspace / "skills",
+        workspace / "tasks",
+    ]
+    for group in ("config_dirs", "state_dirs", "legacy_dirs"):
+        for d in locations.get(group) or []:
+            wipe_dirs.append(Path(d))
+    for d in managed.get("owner_dirs") or []:
+        wipe_dirs.append(Path(d))
+
+    for label, dest in (("records_dir", records_dir), ("export_dir", export_dir)):
+        for wdir in wipe_dirs:
+            if _path_is_within(dest, wdir):
+                raise OffboardError(
+                    f"{label} ({dest}) is inside wipe target {wdir}; choose a folder outside Atlas's wiped paths."
+                )
 
 
 def build_plan(
@@ -203,6 +300,12 @@ def build_plan(
         probe_fn=probe_fn,
     )
 
+    # If an in-progress frozen plan already exists for this install/employee (e.g. retry after state_dir wipe),
+    # return that frozen plan rather than inventing a new install_id and new records folder!
+    recovered = find_existing_in_progress_plan(settings, records_root=root, employee_id=employee_id)
+    if recovered is not None:
+        return recovered[0]
+
     managed = bool(employee_id)
     ident = read_install_identity(settings)
     if not managed:
@@ -219,16 +322,56 @@ def build_plan(
         employee=employee,
         employee_id=employee_id,
     )
+    resolved_export = Path(export_dir).resolve(strict=False) if export_dir else rec_dir
 
     locations = candidate_config_and_state_locations(settings)
+    # Keep only existing config/legacy dirs in wipe targets (always keep active state_dir)
+    if not managed:
+        locations = {
+            "config_dirs": [d for d in locations["config_dirs"] if os.path.lexists(d)],
+            "state_dirs": [d for d in locations["state_dirs"] if os.path.lexists(d) or d == str(Path(settings.state_dir).resolve(strict=False))],
+            "legacy_dirs": [d for d in locations["legacy_dirs"] if os.path.lexists(d)],
+            "extra_files": [f for f in locations["extra_files"] if os.path.lexists(f)],
+        }
+    else:
+        locations = {"config_dirs": [], "state_dirs": [], "legacy_dirs": [], "extra_files": []}
+
+    _validate_destinations_outside_wipe(
+        rec_dir,
+        resolved_export,
+        state_dir=Path(settings.state_dir),
+        browser_dir=Path(settings.browser_dir),
+        workspace=Path(settings.workspace),
+        locations=locations,
+        managed=dict(managed_paths or {}),
+    )
+
     key_names = _discover_key_names(settings) if not managed else []
+    key_roles = _key_roles_for(settings) if not managed else {}
     kept = [k for k in (keep_keys or []) if k]
 
-    # Classify workspace files without mutating anything.
     try:
         ws_files = _classify_workspace_files(settings, first_started_at)
     except Exception:  # noqa: BLE001
-        ws_files = {"atlas_created": [], "changed_by_atlas": [], "changed_while_atlas_worked": [], "not_atlas": []}
+        ws_files = {
+            "atlas_created": [],
+            "atlas_created_dirs": [],
+            "atlas_created_identities": {},
+            "changed_by_atlas": [],
+            "changed_while_atlas_worked": [],
+            "not_atlas": [],
+        }
+
+    # Capture audit chain anchor for Step 7 verification before certifying.
+    from .. import audit as audit_mod
+    chain_ok, chain_detail, chain_count, first_h, last_h = audit_mod.verify_chain(settings)
+    audit_anchor = {
+        "ok": chain_ok,
+        "detail": chain_detail,
+        "count": chain_count,
+        "first_hash": first_h,
+        "last_hash": last_h,
+    }
 
     days = retention_days if retention_days is not None else settings.lifecycle.retention_days
     now = time.time()
@@ -246,7 +389,7 @@ def build_plan(
         "target_id": target_id,
         "records_root": str(root),
         "records_dir": str(rec_dir),
-        "export_dir": str(Path(export_dir).resolve(strict=False)) if export_dir else str(rec_dir),
+        "export_dir": str(resolved_export),
         "retention_days": days,
         "delete_by": delete_by,
         "workspace": str(Path(settings.workspace).resolve(strict=False)),
@@ -257,6 +400,7 @@ def build_plan(
         "cockpit_port": settings.web.port,
         "locations": locations,
         "key_names": key_names,
+        "key_roles": key_roles,
         "kept_keys": kept,
         "workspace_files": ws_files,
         "managed": dict(managed_paths or {}),
@@ -264,7 +408,9 @@ def build_plan(
         "key_results": {},
         "broker_leases": [],
         "archive": {},
+        "audit_anchor": audit_anchor,
         "audit_checksums": {},
+        "skipped_replaced_files": [],
         "human_checklist": [
             "Review and revoke macOS privacy permissions if granted (Accessibility, Automation, Screen Recording, Full Disk Access, Microphone).",
             "Empty any files Atlas previously moved to the Trash if you no longer want them.",
@@ -298,7 +444,20 @@ def freeze_plan(
     )
 
     managed = plan.get("mode") == "managed-employee"
-    plan = json.loads(json.dumps(plan))  # deep copy so caller dict is never mutated in place
+
+    # First check if an in-progress frozen plan already exists (survives state_dir wipe AND post-Step-6 ID retirement).
+    recovered = find_existing_in_progress_plan(
+        settings,
+        records_root=records_root,
+        employee_id=plan.get("employee_id") if managed else None,
+    )
+    if recovered is not None:
+        existing, existing_path = recovered
+        if not suspension.is_suspended(settings):
+            suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
+        return existing, existing_path
+
+    plan = json.loads(json.dumps(plan))
 
     if not managed:
         ident = ensure_install_identity(settings)
@@ -306,8 +465,9 @@ def freeze_plan(
         plan["first_started_at"] = ident.first_started_at
         plan["target_id"] = ident.install_id
         rec_dir = record_dir_for(records_root, install_id=ident.install_id)
+        old_rec_dir = plan.get("records_dir", "")
         plan["records_dir"] = str(rec_dir)
-        if not plan.get("export_dir") or plan["export_dir"].endswith("pending-" + str(os.getpid())):
+        if not plan.get("export_dir") or plan["export_dir"] == old_rec_dir:
             plan["export_dir"] = str(rec_dir)
     else:
         rec_dir = record_dir_for(
@@ -317,15 +477,22 @@ def freeze_plan(
         )
         plan["records_dir"] = str(rec_dir)
 
+    _validate_destinations_outside_wipe(
+        Path(plan["records_dir"]),
+        Path(plan["export_dir"]),
+        state_dir=Path(plan["state_dir"]),
+        browser_dir=Path(plan["browser_dir"]),
+        workspace=Path(plan["workspace"]),
+        locations=plan.get("locations") or {},
+        managed=plan.get("managed") or {},
+    )
+
     target_id = plan["target_id"]
-
-    if tombstones_path is not None and is_id_offboarded(tombstones_path, target_id):
-        raise OffboardError(f"ID {target_id!r} is already permanently offboarded.")
-
     ensure_records_dir(records_root)
     plan_path = rec_dir / OFFBOARDING_FILENAME
 
-    # Refuse overwrite of existing/completed records; only allow resuming an in-progress plan for the exact same ID.
+    # Check existing plan_path BEFORE checking tombstones so an in-progress managed offboarding
+    # that already retired its ID in Step 6 can finish Steps 7 & 8 cleanly!
     if plan_path.exists():
         try:
             existing = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -348,12 +515,14 @@ def freeze_plan(
             raise OffboardError(
                 f"Unexpected offboarding status {existing.get('status')!r} at {plan_path}; refusing to overwrite."
             )
-        # Ensure L1 remains suspended on resume.
         if not suspension.is_suspended(settings):
             suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
         return existing, plan_path
 
-    # Refuse if directory already exists with files (e.g. archived prior hire collision).
+    # Brand-new offboarding: refuse if this ID is already retired in offboarded-ids.jsonl.
+    if tombstones_path is not None and is_id_offboarded(tombstones_path, target_id):
+        raise OffboardError(f"ID {target_id!r} is already permanently offboarded.")
+
     if rec_dir.exists() and any(rec_dir.iterdir()):
         raise OffboardError(
             f"Records folder {rec_dir} already exists and is non-empty; refusing to overwrite."
@@ -371,9 +540,6 @@ def freeze_plan(
     plan["stages"]["freeze_plan"] = {"status": "done", "at": plan["frozen_at"]}
     _atomic_write_json(plan_path, plan)
 
-    # Write per-ID pointer in default records root when using a custom records root,
-    # plus a small marker in state_dir so single-install resume() always detects active offboarding
-    # even before settings/state are wiped or if offboarding.json is later deleted.
     ptr_payload = {
         "target_id": target_id,
         "plan_path": str(plan_path),
@@ -388,9 +554,8 @@ def freeze_plan(
             _atomic_write_json(ptr, ptr_payload)
         except OSError:
             pass
-    else:
-        ptr = pointer_path_for(records_root, target_id)
-        _atomic_write_json(ptr, ptr_payload)
+    ptr_in_root = pointer_path_for(records_root, target_id)
+    _atomic_write_json(ptr_in_root, ptr_payload)
 
     if not managed:
         _atomic_write_json(state_marker_path(settings), {
@@ -403,7 +568,6 @@ def freeze_plan(
     if managed and registry_path is not None and Path(registry_path).exists():
         _mark_registry_offboarding_started(Path(registry_path), target_id)
 
-    # Suspend Atlas for good with reason "offboarding".
     suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
     return plan, plan_path
 
@@ -446,16 +610,7 @@ def offboarding_block_reason(
     tombstones_path: Path | None = None,
     registry_path: Path | None = None,
 ) -> str | None:
-    """Return a plain-English reason why ``resume`` must be refused, or None if not offboarding.
-
-    Fails closed when:
-    - ``employee_id`` is in ``offboarded-ids.jsonl``;
-    - ``registry.json`` marks ``offboarding_started: true`` for ``employee_id``;
-    - a state marker or pointer indicates offboarding started, even if ``offboarding.json``
-      is missing or damaged;
-    - ``offboarding.json`` exists for this install/employee with status ``in progress`` or
-      ``complete``, or is unreadable/corrupt.
-    """
+    """Return a plain-English reason why ``resume`` must be refused, or None if not offboarding."""
     if tombstones_path is not None and employee_id and is_id_offboarded(tombstones_path, employee_id):
         return "This employee has been permanently offboarded and cannot be resumed."
 
@@ -507,8 +662,6 @@ def offboarding_block_reason(
         if direct.exists() and direct not in candidate_plans:
             candidate_plans.append(direct)
 
-    # After Step 6 wipes state_dir (including install.json), match any pointer in records_root
-    # created for this state_dir so resume stays refused even if Step 7 failed after wipe.
     if rec_root.is_dir():
         for ptr in sorted(rec_root.glob(f"{POINTER_PREFIX}*")):
             if not ptr.is_file():

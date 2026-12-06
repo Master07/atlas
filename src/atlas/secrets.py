@@ -64,6 +64,40 @@ def set_secret(name: str, value: str, *, settings=None) -> None:
     record_key_name(name, settings=settings)
 
 
+def probe_keyring_secret(name: str) -> tuple[bool, str | None, str]:
+    """Check ``name`` in the OS keyring, distinguishing absence from backend failure.
+
+    Returns ``(ok, value_or_none, error_detail)``. ``ok=False`` means the keyring
+    is unavailable, locked, or errored and callers must fail closed.
+    """
+    backend = _keyring()
+    if backend is None:
+        return False, None, "keyring backend unavailable"
+    try:
+        val = backend.get_password(SERVICE, name)
+        return True, (val or None), ""
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"keyring lookup failed for {name}: {type(exc).__name__}: {exc}"
+
+
+def delete_secret_strict(name: str) -> tuple[bool, str]:
+    """Delete ``name`` from the OS keyring, returning ``(ok, error_detail)``."""
+    backend = _keyring()
+    if backend is None:
+        return False, "keyring backend unavailable"
+    try:
+        existing = backend.get_password(SERVICE, name)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"keyring lookup failed for {name}: {exc}"
+    if not existing:
+        return True, "not present"
+    try:
+        backend.delete_password(SERVICE, name)
+        return True, "deleted"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"keyring delete failed for {name}: {exc}"
+
+
 def delete_secret(name: str) -> bool:
     backend = _keyring()
     if backend is None:
@@ -136,6 +170,12 @@ def record_key_name(name: str, *, settings=None) -> None:
         return
     clean = name.strip()
     try:
+        if settings is None:
+            try:
+                from .browser.actions import active_settings
+                settings = active_settings()
+            except Exception:  # noqa: BLE001
+                settings = None
         if settings is not None:
             state_dir = Path(settings.state_dir)
         else:

@@ -10,7 +10,6 @@ import shutil
 import signal
 import socket
 import sqlite3
-import subprocess
 import tarfile
 import tempfile
 import time
@@ -21,8 +20,8 @@ from typing import Any, Callable
 from .._filelock import exclusive_lock
 from ..employees.contracts import OffboardHookResult, OffboardHooks
 from ..providers.errors import redact_secrets
+from .file_record import matches_recorded_identity
 from .offboard_plan import (
-    OFFBOARDED_IDS_FILENAME,
     OFFBOARDING_FILENAME,
     PURGE_LEDGER_FILENAME,
     is_id_offboarded,
@@ -30,6 +29,7 @@ from .offboard_plan import (
     save_frozen_plan,
 )
 from .records_volume import VolumeProbeInfo, check_records_volume
+from .startup_record import default_scheduler_reader
 
 # PII scrub patterns used when exporting HR / hiring roles (L2_OFFBOARD_DESIGN.md)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -37,6 +37,24 @@ _PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 
 _TEMP_PREFIXES = ("atlas-tool-", "atlas-voice-", "atlas-stt-")
+_ATLAS_RUNTIME_SUBCOMMANDS = frozenset({
+    "chat", "run", "web", "telegram", "schedule", "voice", "service",
+    "teach", "triage", "maintain-memory", "skills", "approvals", "phone",
+})
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """True for POSIX/Windows symbolic links AND Windows NTFS junctions (never descend!)."""
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def _log_offboard_error(plan: dict[str, Any], message: str) -> None:
@@ -75,8 +93,35 @@ def _default_port_open(host: str, port: int) -> bool:
         return False
 
 
+def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
+    """Match Atlas runtime processes from argv (excluding offboard/records commands)."""
+    if not cmdline:
+        return False
+    joined = " ".join(cmdline)
+    if browser_dir and browser_dir in joined:
+        return True
+
+    # Find executable / module invocation in argv
+    for i, arg in enumerate(cmdline):
+        base = os.path.basename(arg).lower()
+        if base in ("atlas", "atlas.exe"):
+            sub = cmdline[i + 1].lower() if i + 1 < len(cmdline) else ""
+            if sub in ("offboard", "records"):
+                return False
+            if sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub:
+                return True
+        if arg == "-m" and i + 1 < len(cmdline):
+            mod = cmdline[i + 1].lower()
+            if mod == "atlas" or mod.startswith("atlas."):
+                sub = cmdline[i + 2].lower() if i + 2 < len(cmdline) else ""
+                if sub in ("offboard", "records"):
+                    return False
+                return True
+    return False
+
+
 def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
-    """Find running Atlas processes (excluding current PID and its ancestors)."""
+    """Find running Atlas processes and their descendants (excluding current PID and ancestors)."""
     try:
         import psutil
     except ImportError:
@@ -94,25 +139,33 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
     browser_dir = str(plan.get("browser_dir", ""))
     employee = plan.get("employee", "")
     matched: list[int] = []
+    seen: set[int] = set()
+
+    def _add_with_children(proc) -> None:
+        if proc.pid in skip_pids or proc.pid in seen:
+            return
+        seen.add(proc.pid)
+        matched.append(proc.pid)
+        try:
+            for child in proc.children(recursive=True):
+                if child.pid not in skip_pids and child.pid not in seen:
+                    seen.add(child.pid)
+                    matched.append(child.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
     for proc in psutil.process_iter(["pid", "cmdline", "username"]):
         try:
             pid = proc.info["pid"]
             if pid in skip_pids:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or [])
+            cmdline = proc.info.get("cmdline") or []
             user = proc.info.get("username") or ""
             if employee and user == f"_atlas_{employee}":
-                matched.append(pid)
+                _add_with_children(proc)
                 continue
-            if browser_dir and browser_dir in cmdline:
-                matched.append(pid)
-                continue
-            if (
-                "atlas.cli" in cmdline
-                or "atlas.service" in cmdline
-                or re.search(r"(?:^|/|\s)atlas\s+(web|telegram|schedule|voice|service)\b", cmdline)
-            ):
-                matched.append(pid)
+            if _cmdline_is_atlas_process(cmdline, browser_dir=browser_dir):
+                _add_with_children(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return matched
@@ -162,7 +215,6 @@ def stop_everything(
 
     emp_id = plan.get("employee_id") or plan.get("target_id", "")
 
-    # 1. Quiesce & seal broker FIRST (before revocation or export).
     q_res = hooks.broker_hook.quiesce_and_seal(emp_id, plan)
     if not q_res.ok:
         _log_offboard_error(plan, f"Step 2 broker quiesce_and_seal failed: {q_res.detail}")
@@ -170,7 +222,6 @@ def stop_everything(
         save_frozen_plan(plan_path, plan)
         return q_res
 
-    # 2. Stop & unload services.
     s_res = hooks.service_hook.stop_and_unload(plan)
     if not s_res.ok:
         _log_offboard_error(plan, f"Step 2 service stop_and_unload failed: {s_res.detail}")
@@ -178,14 +229,12 @@ def stop_everything(
         save_frozen_plan(plan_path, plan)
         return s_res
 
-    # 3. Close Atlas's browser in this process.
     try:
         from ..browser.engine import close_all
         close_all()
     except Exception:  # noqa: BLE001
         pass
 
-    # 4. Stop matched Atlas processes (never stopping offboarding itself or its terminal).
     finder = process_finder or _default_find_atlas_processes
     pids = finder(plan)
     still_alive = _terminate_pids(pids) if pids else []
@@ -196,7 +245,6 @@ def stop_everything(
         save_frozen_plan(plan_path, plan)
         return OffboardHookResult(ok=False, detail=detail, items=tuple(str(p) for p in still_alive))
 
-    # 5. Check cockpit port closed (single-install).
     if plan.get("mode") == "single-install":
         check_port = port_checker or _default_port_open
         host = plan.get("cockpit_host", "127.0.0.1")
@@ -215,32 +263,47 @@ def stop_everything(
 
 # --- Step 3: Revoke and test every key --------------------------------------------------------
 
-def _default_key_tester(key_name: str) -> tuple[int, str]:
-    """Test a single-install key against its service; returns (http_status, detail).
+def _default_key_tester(key_name: str, *, role: str = "") -> tuple[int | None, str]:
+    """Test a single-install key against its service.
 
-    Only raw HTTP 401 is treated as verified revocation.
+    Returns:
+    - ``(None, "absent")`` when confirmed absent from BOTH the keyring and environment;
+    - ``(401, ...)`` only when the provider returns raw HTTP 401 (or local web cockpit token);
+    - ``(0, error_detail)`` on keyring failure, network error, or non-401 status (fails closed).
     """
-    from ..secrets import get_secret
+    from ..secrets import probe_keyring_secret
 
-    val = get_secret(key_name)
+    ok, kr_val, err = probe_keyring_secret(key_name)
+    if not ok:
+        return 0, f"keyring error checking {key_name}: {err}"
+    val = kr_val or os.environ.get(key_name) or None
     if not val:
-        # Key is already absent from keyring and env -> nothing active to revoke.
-        return 401, "not present in keyring or environment"
+        return None, "absent"
 
-    # Web cockpit token stops working once cockpit stops (Step 2) and token is deleted (Step 6).
-    if key_name == "ATLAS_WEB_TOKEN":
+    effective_role = role
+    if not effective_role:
+        if key_name == "ATLAS_WEB_TOKEN":
+            effective_role = "web"
+        elif key_name == "TELEGRAM_BOT_TOKEN":
+            effective_role = "telegram"
+        elif key_name == "OPENAI_API_KEY":
+            effective_role = "openai"
+        elif key_name == "ANTHROPIC_API_KEY":
+            effective_role = "anthropic"
+
+    if effective_role == "web":
         return 401, "local cockpit stopped"
 
     import httpx
 
     try:
-        if key_name == "TELEGRAM_BOT_TOKEN":
+        if effective_role == "telegram":
             r = httpx.get(f"https://api.telegram.org/bot{val}/getMe", timeout=10.0)
             return r.status_code, f"telegram HTTP {r.status_code}"
-        if key_name == "OPENAI_API_KEY":
+        if effective_role == "openai":
             r = httpx.get("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {val}"}, timeout=10.0)
             return r.status_code, f"openai HTTP {r.status_code}"
-        if key_name == "ANTHROPIC_API_KEY":
+        if effective_role == "anthropic":
             r = httpx.get(
                 "https://api.anthropic.com/v1/models",
                 headers={"x-api-key": val, "anthropic-version": "2023-06-01"},
@@ -259,7 +322,7 @@ def revoke_and_test_keys(
     plan_path: Path,
     *,
     hooks: OffboardHooks,
-    key_tester: Callable[[str], tuple[int, str]] | None = None,
+    key_tester: Callable[[str], tuple[int | None, str]] | None = None,
 ) -> OffboardHookResult:
     """Step 3: Revoke broker leases or verify single-install key revocation (raw HTTP 401 only)."""
     if plan["stages"]["revoke_keys"].get("status") == "done":
@@ -267,7 +330,6 @@ def revoke_and_test_keys(
 
     emp_id = plan.get("employee_id") or plan.get("target_id", "")
 
-    # Managed-employee broker lease revocation + 401 verification
     b_res = hooks.broker_hook.revoke_all_leases(emp_id, plan)
     if not b_res.ok:
         _log_offboard_error(plan, f"Step 3 broker revoke_all_leases failed: {b_res.detail}")
@@ -275,9 +337,8 @@ def revoke_and_test_keys(
         save_frozen_plan(plan_path, plan)
         return b_res
 
-    # Single-install keys
     kept = set(plan.get("kept_keys") or [])
-    tester = key_tester or _default_key_tester
+    key_roles = plan.get("key_roles") or {}
     failures: list[str] = []
     results = dict(plan.get("key_results") or {})
 
@@ -285,14 +346,26 @@ def revoke_and_test_keys(
         if key_name in kept:
             results[key_name] = {"status": "kept", "at": time.time()}
             continue
-        if results.get(key_name, {}).get("status") == "revoked" and results[key_name].get("http_status") == 401:
+        prev = results.get(key_name) or {}
+        if prev.get("status") == "absent" or (prev.get("status") == "revoked" and prev.get("http_status") == 401):
             continue
-        http_status, detail = tester(key_name)
-        if http_status == 401:
+        if key_tester is not None:
+            http_status, detail = key_tester(key_name)
+        else:
+            http_status, detail = _default_key_tester(key_name, role=key_roles.get(key_name, ""))
+
+        if http_status is None and detail == "absent":
+            results[key_name] = {"status": "absent", "at": time.time()}
+        elif http_status == 401:
             results[key_name] = {"status": "revoked", "http_status": 401, "at": time.time()}
         else:
-            results[key_name] = {"status": "failed", "http_status": http_status, "detail": redact_secrets(detail), "at": time.time()}
-            failures.append(f"{key_name} (expected HTTP 401, got {http_status}: {redact_secrets(detail)})")
+            results[key_name] = {
+                "status": "failed",
+                "http_status": http_status,
+                "detail": redact_secrets(detail),
+                "at": time.time(),
+            }
+            failures.append(f"{key_name} ({redact_secrets(detail)})")
 
     plan["key_results"] = results
     if failures:
@@ -337,7 +410,7 @@ def _dump_sqlite_scrubbed(db_path: Path, *, scrub_pii: bool) -> bytes:
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         for tbl in sorted(tables):
-            rows = cur.execute(f'SELECT * FROM "{tbl}"').fetchall()  # noqa: S608 - table names from sqlite_master
+            rows = cur.execute(f'SELECT * FROM "{tbl}"').fetchall()  # noqa: S608 - from sqlite_master
             cols = [d[0] for d in (cur.description or [])]
             scrubbed_rows = []
             for row in rows:
@@ -369,6 +442,21 @@ def _secure_delete_sqlite(db_path: Path) -> None:
         pass
 
 
+def _decode_supported_text(raw: bytes) -> str | None:
+    """Decode UTF-8 or BOM-marked UTF-16 text; return None for opaque binary content."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def export_archive(
     settings,
     plan: dict[str, Any],
@@ -376,7 +464,11 @@ def export_archive(
     *,
     scrub_pii: bool = False,
 ) -> OffboardHookResult:
-    """Step 5: Build scrubbed tar.gz archive + manifest, verify checksums, atomic rename."""
+    """Step 5: Build scrubbed tar.gz archive + manifest, verify checksums, atomic rename.
+
+    Fails closed if any required source file or SQLite database cannot be read or dumped.
+    Never copies unscreened binary bytes into the scrubbed archive.
+    """
     if plan["stages"]["export"].get("status") == "done":
         existing_path = plan.get("archive", {}).get("path")
         if existing_path and Path(existing_path).is_file():
@@ -394,11 +486,16 @@ def export_archive(
     final_archive = export_dir / f"export-{target_id}.tar.gz"
     browser_dir = str(Path(plan["browser_dir"]).resolve(strict=False))
 
-    # Collect source roots to archive: state_dir, workspace deliverables/control files, and staged employee folders
     sources: list[tuple[str, Path]] = []
     state_p = Path(plan["state_dir"])
     if state_p.is_dir():
         sources.append(("state", state_p))
+
+    locs = plan.get("locations") or {}
+    for idx, cdir in enumerate(locs.get("config_dirs") or []):
+        cp = Path(cdir)
+        if cp.is_dir() and cp.resolve(strict=False) != state_p.resolve(strict=False):
+            sources.append((f"config_{idx}", cp))
 
     ws_p = Path(plan["workspace"])
     if ws_p.is_dir():
@@ -417,45 +514,50 @@ def export_archive(
                     arc = f"external/{cp.name}"
                 sources.append((arc, cp))
 
-    # Optional managed-employee staged work/home dirs
     staging = plan.get("managed", {}).get("staging_dir")
     if staging and Path(staging).is_dir():
         sources.append(("staged", Path(staging)))
 
     manifest_entries: list[dict[str, Any]] = []
-    archived_members: dict[str, bytes] = {}  # arcname -> expected bytes (or None for metadata-only)
+    archived_members: dict[str, bytes] = {}
+    errors: list[str] = []
 
     def _add_path(arc_prefix: str, path: Path) -> None:
-        # Never follow symlinks: record metadata only.
-        if os.path.islink(path):
+        if _is_link_or_junction(path):
+            target = ""
+            try:
+                target = os.readlink(path)
+            except OSError:
+                target = "<junction>"
             manifest_entries.append({
                 "arcname": arc_prefix,
                 "kind": "symlink",
-                "target": os.readlink(path),
+                "target": target,
                 "size": 0,
                 "sha256": "",
             })
             return
         resolved = str(path.resolve(strict=False))
-        # Never export Atlas's browser folder or .env files.
         if resolved == browser_dir or resolved.startswith(browser_dir + os.sep):
             return
         if path.name == ".env" or path.name.endswith(".env") or path.name.endswith(".lock"):
             return
         if path.is_dir():
             try:
-                for entry in sorted(path.iterdir(), key=lambda x: x.name):
-                    _add_path(f"{arc_prefix}/{entry.name}", entry)
-            except OSError:
-                pass
+                children = sorted(path.iterdir(), key=lambda x: x.name)
+            except OSError as exc:
+                errors.append(f"could not read directory {path}: {exc}")
+                return
+            for entry in children:
+                _add_path(f"{arc_prefix}/{entry.name}", entry)
             return
         if not path.is_file():
             return
         try:
             st = os.lstat(path)
-        except OSError:
+        except OSError as exc:
+            errors.append(f"could not stat {path}: {exc}")
             return
-        # Multi-hardlink file: record in manifest rather than copying.
         if st.st_nlink > 1:
             manifest_entries.append({
                 "arcname": arc_prefix,
@@ -465,25 +567,33 @@ def export_archive(
                 "sha256": "",
             })
             return
-        # SQLite database: export scrubbed text dump, never raw .db file (nor WAL/SHM sidecars).
         if path.suffix in (".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm"):
             return
         if path.suffix in (".db", ".sqlite", ".sqlite3"):
             try:
                 data = _dump_sqlite_scrubbed(path, scrub_pii=scrub_pii)
                 arcname = f"{arc_prefix}.scrubbed.json"
-            except sqlite3.Error:
+            except sqlite3.Error as exc:
+                errors.append(f"could not dump SQLite database {path.name}: {exc}")
                 return
         else:
             try:
                 raw = path.read_bytes()
-            except OSError:
+            except OSError as exc:
+                errors.append(f"could not read file {path}: {exc}")
                 return
-            try:
-                text = raw.decode("utf-8")
-                data = _scrub_text(text, scrub_pii=scrub_pii).encode("utf-8")
-            except UnicodeDecodeError:
-                data = raw
+            decoded = _decode_supported_text(raw)
+            if decoded is None:
+                # Never copy unscreened binary bytes into a scrubbed archive!
+                manifest_entries.append({
+                    "arcname": arc_prefix,
+                    "kind": "binary-omitted",
+                    "size": len(raw),
+                    "sha256": "",
+                    "reason": "unscreened binary content omitted from scrubbed export",
+                })
+                return
+            data = _scrub_text(decoded, scrub_pii=scrub_pii).encode("utf-8")
             arcname = arc_prefix
 
         if arcname in archived_members:
@@ -500,7 +610,16 @@ def export_archive(
     for arc_prefix, src in sources:
         _add_path(arc_prefix, src)
 
-    manifest_bytes = (json.dumps({"target_id": target_id, "entries": manifest_entries}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if errors:
+        detail = "Export aborted due to unreadable source(s): " + "; ".join(errors)
+        _log_offboard_error(plan, detail)
+        plan["stages"]["export"] = {"status": "failed", "detail": detail, "at": time.time()}
+        save_frozen_plan(plan_path, plan)
+        return OffboardHookResult(ok=False, detail=detail, items=tuple(errors))
+
+    manifest_bytes = (
+        json.dumps({"target_id": target_id, "entries": manifest_entries}, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".export-{target_id}.", suffix=".writing", dir=export_dir)
@@ -516,7 +635,6 @@ def export_archive(
                 info.size = len(data)
                 tf.addfile(info, io.BytesIO(data))
 
-        # Verify archive contents against manifest before renaming into place.
         with tarfile.open(tmp_path, "r:gz") as tf:
             mf = tf.extractfile("manifest.json")
             if mf is None:
@@ -559,7 +677,6 @@ def export_archive(
     plan["stages"]["export"] = {"status": "done", "at": time.time()}
     save_frozen_plan(plan_path, plan)
 
-    # Remove temporary admin staging dir immediately after archive verifies.
     if staging and Path(staging).is_dir():
         _safe_remove_tree(Path(staging))
 
@@ -568,12 +685,21 @@ def export_archive(
 
 # --- Step 6: Wipe (re-verify archive checksum first!) -----------------------------------------
 
-def _safe_unlink_or_rmdir(path: Path) -> bool:
-    """Remove a file, symlink, or directory without ever following a symlink or junction."""
-    if not os.path.lexists(path):
-        return False
+def _unlink_link_or_junction(path: Path) -> None:
+    """Remove a symlink or Windows junction itself without touching its target."""
     if os.path.islink(path):
         os.unlink(path)
+    else:
+        # Windows NTFS junctions are removed with os.rmdir without descending.
+        os.rmdir(path)
+
+
+def _safe_unlink_or_rmdir(path: Path) -> bool:
+    """Remove a file, symlink/junction, or directory without ever following a link/junction."""
+    if not os.path.lexists(path):
+        return False
+    if _is_link_or_junction(path):
+        _unlink_link_or_junction(path)
         return True
     if path.is_dir():
         _safe_remove_tree(path)
@@ -588,8 +714,8 @@ def _safe_remove_tree(root: Path) -> None:
     """Recursively delete ``root`` without following symlinks or junctions."""
     if not os.path.lexists(root):
         return
-    if os.path.islink(root):
-        os.unlink(root)
+    if _is_link_or_junction(root):
+        _unlink_link_or_junction(root)
         return
     if not root.is_dir():
         if root.suffix in (".db", ".sqlite", ".sqlite3"):
@@ -668,7 +794,7 @@ def wipe_targets(
             audit_checksums[fname] = _sha256_file(dst)
     plan["audit_checksums"] = audit_checksums
 
-    # 3. Managed employee broker mirror cleanup + tombstones + registry removal.
+    # 3. Managed employee broker mirror cleanup.
     emp_id = plan.get("employee_id") or plan.get("target_id", "")
     m_res = hooks.broker_hook.remove_mirrors(emp_id, plan)
     if not m_res.ok:
@@ -677,50 +803,90 @@ def wipe_targets(
         save_frozen_plan(plan_path, plan)
         return m_res
 
-    # Clear UF_APPEND on managed tripwire if listed
     tripwire = plan.get("managed", {}).get("tripwire_file")
     if tripwire:
         _clear_uf_append(Path(tripwire))
 
-    # 4. Delete single-install keyring entries (including keys marked "kept" — removed from Atlas's store).
+    # 4. Delete single-install keyring entries strictly (fail closed if keyring delete fails!).
     if plan.get("mode") == "single-install":
-        from ..secrets import delete_secret
+        from ..secrets import delete_secret_strict
+        key_delete_errors: list[str] = []
         for key_name in plan.get("key_names") or []:
-            delete_secret(key_name)
+            ok, err = delete_secret_strict(key_name)
+            if not ok:
+                key_delete_errors.append(f"{key_name}: {err}")
+        if key_delete_errors:
+            detail = "Could not delete keyring entries: " + "; ".join(key_delete_errors)
+            _log_offboard_error(plan, detail)
+            plan["stages"]["wipe"] = {"status": "failed", "detail": detail, "at": time.time()}
+            save_frozen_plan(plan_path, plan)
+            return OffboardHookResult(ok=False, detail=detail, items=tuple(key_delete_errors))
 
-    # 5. Delete browser_dir and state/config/legacy folders from the frozen plan.
+    # 5. Delete browser_dir.
     browser_p = Path(plan["browser_dir"])
     if _safe_unlink_or_rmdir(browser_p):
         deleted_count += 1
 
-    # Remove only Atlas-owned workspace control files/folders and files recorded as atlas_created.
+    # 6. Remove Atlas-owned workspace control files/folders.
     ws_p = Path(plan["workspace"])
     for ctrl in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "MEMORY.proposed.md",
                  "HEARTBEAT.md", "scope.txt", "memory", "skills", "tasks"):
         if _safe_unlink_or_rmdir(ws_p / ctrl):
             deleted_count += 1
 
-    for created in plan.get("workspace_files", {}).get("atlas_created", []):
-        if _safe_unlink_or_rmdir(Path(created)):
-            deleted_count += 1
+    # 7. Remove individually verified Atlas-created files (rechecking identity immediately before unlink!).
+    ws_files = plan.get("workspace_files") or {}
+    identities = ws_files.get("atlas_created_identities") or {}
+    skipped_replaced: list[str] = list(plan.get("skipped_replaced_files") or [])
 
-    # Remove state_dir and extra .env/atlas.toml files from the frozen plan.
+    for created in ws_files.get("atlas_created") or []:
+        cp = Path(created)
+        if not os.path.lexists(cp):
+            continue
+        if cp.is_dir() and not _is_link_or_junction(cp):
+            # Never recursively nuke a directory here; handle empty-only dir removal below.
+            continue
+        rec_id = identities.get(created)
+        if rec_id is not None and not matches_recorded_identity(cp, rec_id):
+            if created not in skipped_replaced:
+                skipped_replaced.append(created)
+            continue
+        if _safe_unlink_or_rmdir(cp):
+            deleted_count += 1
+    plan["skipped_replaced_files"] = skipped_replaced
+
+    # 8. Remove Atlas-created directories ONLY if empty (deepest first), preserving any user files inside!
+    created_dirs = sorted(ws_files.get("atlas_created_dirs") or [], key=lambda s: len(Path(s).parts), reverse=True)
+    for d_str in created_dirs:
+        dp = Path(d_str)
+        if dp.is_dir() and not _is_link_or_junction(dp):
+            try:
+                os.rmdir(dp)
+                deleted_count += 1
+            except OSError:
+                # Non-empty (contains user files): keep intact!
+                pass
+
+    # 9. Remove state_dir and ALL frozen config/state/legacy directories and verified Atlas extra files.
     if _safe_unlink_or_rmdir(state_p):
         deleted_count += 1
 
     locs = plan.get("locations") or {}
+    for group in ("config_dirs", "state_dirs", "legacy_dirs"):
+        for d_str in locs.get(group) or []:
+            if _safe_unlink_or_rmdir(Path(d_str)):
+                deleted_count += 1
+
     for extra in locs.get("extra_files") or []:
         ep = Path(extra)
-        if ep.name in (".env", "atlas.toml") and _safe_unlink_or_rmdir(ep):
+        if ep.name in (".env", "atlas.toml", "config.toml") and _safe_unlink_or_rmdir(ep):
             deleted_count += 1
 
-    # Remove managed-employee owner-owned folders if specified in plan["managed"]
     for mkey in ("owner_dirs", "owner_files"):
         for item in plan.get("managed", {}).get(mkey) or []:
             if _safe_unlink_or_rmdir(Path(item)):
                 deleted_count += 1
 
-    # Remove Atlas temporary folders (atlas-tool-*, atlas-voice-*, atlas-stt-*)
     tmp_root = Path(tempfile.gettempdir())
     try:
         for entry in tmp_root.iterdir():
@@ -730,7 +896,6 @@ def wipe_targets(
     except OSError:
         pass
 
-    # Record retired ID in offboarded-ids.jsonl and remove from registry.json (managed employee)
     if tombstones_path is not None and emp_id:
         if not is_id_offboarded(tombstones_path, emp_id):
             record_offboarded_id(
@@ -776,6 +941,7 @@ def verify_nothing_left(
     registry_path: Path | None = None,
     temp_root: Path | None = None,
     startup_entries: list[dict[str, Any]] | None = None,
+    scheduler_reader: Callable[[], dict[str, str]] | None = None,
 ) -> OffboardHookResult:
     """Step 7: Driven strictly by the frozen plan; fails and names every leftover found."""
     leftovers: list[str] = []
@@ -791,7 +957,24 @@ def verify_nothing_left(
     except Exception as exc:  # noqa: BLE001
         leftovers.append(f"records volume check failed: {exc}")
 
-    # 2. Files: state_dir, browser_dir, Atlas-created workspace files, legacy fallback dirs, managed owner dirs
+    # 2. Verify retained audit hash chain & anchor before certifying!
+    rec_dir = Path(plan["records_dir"])
+    anchor = plan.get("audit_anchor") or {}
+    if anchor.get("count", 0) > 0 or (rec_dir / "audit.jsonl").is_file() or (rec_dir / "audit.jsonl.1").is_file():
+        from .. import audit as audit_mod
+        ok_chain, chain_detail, chain_count, first_h, _last_h = audit_mod.verify_chain(rec_dir)
+        if not ok_chain:
+            leftovers.append(f"retained audit log chain failed verification: {chain_detail}")
+        elif anchor.get("first_hash") and first_h != anchor.get("first_hash"):
+            leftovers.append(
+                f"retained audit log anchor mismatch (expected {anchor.get('first_hash')}, got {first_h})"
+            )
+        elif anchor.get("count", 0) > 0 and chain_count < anchor.get("count", 0):
+            leftovers.append(
+                f"retained audit log truncated (expected at least {anchor.get('count')} entries, got {chain_count})"
+            )
+
+    # 3. Files: state_dir, browser_dir, ALL frozen config/state/legacy/extra locations, Atlas-created files
     for label, p_str in (
         ("state folder", plan.get("state_dir")),
         ("browser folder", plan.get("browser_dir")),
@@ -799,13 +982,23 @@ def verify_nothing_left(
         if p_str and os.path.lexists(p_str):
             leftovers.append(f"{label} still exists: {p_str}")
 
+    skipped_replaced = set(plan.get("skipped_replaced_files") or [])
     for created in plan.get("workspace_files", {}).get("atlas_created", []):
+        if created in skipped_replaced:
+            continue
         if os.path.lexists(created):
             leftovers.append(f"Atlas-created file still exists: {created}")
 
-    for legacy in (plan.get("locations") or {}).get("legacy_dirs") or []:
-        if os.path.lexists(legacy):
-            leftovers.append(f"legacy Atlas folder still exists: {legacy}")
+    locs = plan.get("locations") or {}
+    for label, group in (
+        ("config folder", "config_dirs"),
+        ("state folder", "state_dirs"),
+        ("legacy Atlas folder", "legacy_dirs"),
+        ("Atlas config file", "extra_files"),
+    ):
+        for item in locs.get(group) or []:
+            if os.path.lexists(item):
+                leftovers.append(f"{label} still exists: {item}")
 
     for mkey in ("owner_dirs", "owner_files"):
         for item in plan.get("managed", {}).get(mkey) or []:
@@ -816,24 +1009,24 @@ def verify_nothing_left(
     if usage_dir and os.path.lexists(usage_dir):
         leftovers.append(f"control/usage/ reappeared after wipe: {usage_dir}")
 
-    # 3. Keys & shell startup files (single-install)
+    # 4. Keys & shell startup files (single-install; fail closed on keyring errors!)
     if plan.get("mode") == "single-install":
-        from ..secrets import _keyring, SERVICE
+        from ..secrets import probe_keyring_secret
         kept = set(plan.get("kept_keys") or [])
         key_results = plan.get("key_results") or {}
-        backend = _keyring()
         for key_name in plan.get("key_names") or []:
-            if backend is not None:
-                try:
-                    if backend.get_password(SERVICE, key_name):
-                        leftovers.append(f"keychain item still exists: {key_name}")
-                except Exception:  # noqa: BLE001
-                    pass
+            ok_kr, kr_val, kr_err = probe_keyring_secret(key_name)
+            if not ok_kr:
+                leftovers.append(f"could not verify keyring removal for {key_name}: {kr_err}")
+            elif kr_val:
+                leftovers.append(f"keychain item still exists: {key_name}")
             if key_name not in kept:
                 kr = key_results.get(key_name) or {}
-                if kr.get("status") != "revoked" or kr.get("http_status") != 401:
+                if kr.get("status") not in ("absent", "revoked") or (
+                    kr.get("status") == "revoked" and kr.get("http_status") != 401
+                ):
                     leftovers.append(f"key lacks verified HTTP 401 revocation: {key_name}")
-        # Check shell startup files for non-kept key assignments
+
         if shell_rc_files is not None:
             rc_list = shell_rc_files
         else:
@@ -852,7 +1045,7 @@ def verify_nothing_left(
                 if re.search(rf"^\s*(?:export\s+)?{re.escape(key_name)}\s*=", content, re.MULTILINE):
                     leftovers.append(f"key {key_name} still defined in shell startup file {rc}")
 
-    # 4. Processes, cockpit port, and services (via service_hook)
+    # 5. Processes, cockpit port, and services
     finder = process_finder or _default_find_atlas_processes
     running_pids = finder(plan)
     if running_pids:
@@ -870,7 +1063,7 @@ def verify_nothing_left(
         leftovers.append(f"service still present: {svc_res.detail}")
         leftovers.extend(svc_res.items)
 
-    # 5. Employee OS account, groups, registry & tombstones (via account_hook)
+    # 6. Employee OS account, groups, registry & tombstones
     acct_res = hooks.account_hook.verify_removed(plan)
     if not acct_res.ok:
         leftovers.append(f"employee OS account/group still present: {acct_res.detail}")
@@ -889,13 +1082,29 @@ def verify_nothing_left(
             except (OSError, ValueError):
                 leftovers.append("registry.json unreadable during verification")
 
-    # 6. Recorded startup entries (e.g. git hooks / LaunchAgents added by shell_run)
+    # 7. Recorded startup entries (files AND scheduler entries like crontab/atq)
+    sched_snap: dict[str, str] | None = None
     for row in (startup_entries if startup_entries is not None else plan.get("recorded_startup_entries") or []):
-        sp = row.get("path")
-        if sp and os.path.lexists(sp):
+        sp = row.get("path", "")
+        if not sp:
+            continue
+        if sp.startswith("scheduler:"):
+            if sched_snap is None:
+                reader = scheduler_reader or default_scheduler_reader
+                try:
+                    sched_snap = reader() or {}
+                except Exception:  # noqa: BLE001
+                    sched_snap = {}
+            sname = sp.split(":", 1)[1]
+            body = sched_snap.get(sname, "")
+            if body.strip():
+                cur_fp = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+                if cur_fp == row.get("fingerprint") or "atlas" in body.lower():
+                    leftovers.append(f"recorded scheduler startup entry still present: {sp}")
+        elif os.path.lexists(sp):
             leftovers.append(f"recorded startup entry still exists: {sp}")
 
-    # 7. Atlas temp folders
+    # 8. Atlas temp folders
     troot = temp_root if temp_root is not None else Path(tempfile.gettempdir())
     if troot.is_dir():
         try:
@@ -948,8 +1157,10 @@ def write_certificate(
         "attested_by": attested_by,
         "reason": reason,
         "archive": plan.get("archive", {}),
+        "audit_anchor": plan.get("audit_anchor", {}),
         "audit_checksums": plan.get("audit_checksums", {}),
         "deleted_count": plan.get("deleted_count", 0),
+        "skipped_replaced_files": plan.get("skipped_replaced_files", []),
         "kept_keys": plan.get("kept_keys", []),
         "key_results": plan.get("key_results", {}),
         "retention_days": plan.get("retention_days", 365),
@@ -970,12 +1181,10 @@ def write_certificate(
         return sig_res
     cert["signature"] = sig_res.detail
 
-    # Write JSON certificate atomically
     from .offboard_plan import _atomic_write_json
     cert_json_path = rec_dir / "certificate.json"
     _atomic_write_json(cert_json_path, cert)
 
-    # Write plain-English certificate atomically
     lines = [
         "# Atlas Offboarding Certificate",
         "",
@@ -1032,14 +1241,13 @@ def purge_expired_records(
     today: str | None = None,
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
-    """Delete completed offboarding record folders whose ``delete_by <= today`` and log to ``purge-ledger.jsonl``."""
+    """Delete completed offboarding records whose ``delete_by <= today``, including verified external archives."""
     root = Path(records_root)
     if not root.is_dir():
         return []
     cutoff = today or datetime.now(tz=timezone.utc).date().isoformat()
     purged: list[dict[str, Any]] = []
 
-    # Find every offboarding.json under records_root (1 or 2 levels deep: <id>/ or <emp>/<id>/)
     candidates = sorted(root.glob(f"*/{OFFBOARDING_FILENAME}")) + sorted(root.glob(f"*/*/{OFFBOARDING_FILENAME}"))
     seen: set[Path] = set()
     for plan_path in candidates:
@@ -1056,6 +1264,22 @@ def purge_expired_records(
         delete_by = str(data.get("delete_by") or "")
         if not delete_by or delete_by > cutoff:
             continue
+
+        arch = data.get("archive") or {}
+        arch_path_str = arch.get("path", "")
+        arch_sha = arch.get("sha256", "")
+        archive_purged = False
+
+        if not dry_run and arch_path_str and arch_sha:
+            ap = Path(arch_path_str)
+            if ap.is_file() and not _is_link_or_junction(ap):
+                try:
+                    if _sha256_file(ap) == arch_sha:
+                        ap.unlink()
+                        archive_purged = True
+                except OSError:
+                    pass
+
         entry = {
             "purged_at": time.time(),
             "cutoff": cutoff,
@@ -1063,6 +1287,7 @@ def purge_expired_records(
             "target_id": data.get("target_id", rec_dir.name),
             "employee": data.get("employee", ""),
             "records_dir": str(rec_dir),
+            "archive_purged": archive_purged,
         }
         if not dry_run:
             _safe_remove_tree(rec_dir)

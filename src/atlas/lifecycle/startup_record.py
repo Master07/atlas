@@ -10,9 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .._filelock import exclusive_lock
 from ..platform.base import effective_platform
@@ -91,13 +92,37 @@ def _file_fingerprint(path: Path) -> str:
         return ""
 
 
+def default_scheduler_reader() -> dict[str, str]:
+    """Read current POSIX crontab / atq entries (empty strings when unavailable)."""
+    out: dict[str, str] = {"crontab": "", "atq": ""}
+    if os.name == "nt":
+        return out
+    for key, argv in (("crontab", ["crontab", "-l"]), ("atq", ["atq"])):
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                out[key] = proc.stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return out
+
+
 def snapshot_startup_entries(
     settings,
     *,
     home: Path | None = None,
     platform_name: str | None = None,
+    scheduler_reader: Callable[[], dict[str, str]] | None = None,
 ) -> dict[str, str]:
-    """Snapshot all monitored startup files into ``{resolved_path: fingerprint}``."""
+    """Snapshot all monitored startup files and scheduler entries into ``{key: fingerprint}``."""
     dirs, files = startup_locations(settings, home=home, platform_name=platform_name)
     snap: dict[str, str] = {}
 
@@ -121,6 +146,15 @@ def snapshot_startup_entries(
             fp = _file_fingerprint(f)
             if fp:
                 snap[key] = fp
+
+    reader = scheduler_reader or default_scheduler_reader
+    try:
+        sched = reader() or {}
+    except Exception:  # noqa: BLE001
+        sched = {}
+    for sname, body in sched.items():
+        if isinstance(body, str) and body.strip():
+            snap[f"scheduler:{sname}"] = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     return snap
 

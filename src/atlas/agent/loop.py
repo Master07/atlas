@@ -89,6 +89,11 @@ class Agent:
         self.surface = surface
         self.client = client
         self.settings = settings
+        try:
+            from ..lifecycle.identity import ensure_install_identity
+            ensure_install_identity(settings)
+        except OSError:
+            pass
         self.store = store
         self.tools = tools
         self.echo = echo

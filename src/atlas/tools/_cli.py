@@ -4,34 +4,59 @@ import os
 import signal
 import subprocess
 import threading
+import time
 
 DEFAULT_MAX_OUTPUT = 20000
 
 
-def _kill_proc_group(proc: subprocess.Popen) -> None:
+def _signal_pgrp(pid: int, sig: int) -> bool:
     try:
-        if os.name == "nt":
-            proc.terminate()
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
+        os.killpg(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+
+
+def _kill_proc_group(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+
+    # Signal the entire process group, then poll the group (not just leader!) so
+    # descendants that outlive a prompt leader exit still receive SIGKILL.
+    pgid = proc.pid
+    if not _signal_pgrp(pgid, signal.SIGTERM):
         try:
             proc.terminate()
         except OSError:
             pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        proc.poll()
+        if not _signal_pgrp(pgid, 0):
+            return
+        time.sleep(0.05)
+    _signal_pgrp(pgid, signal.SIGKILL)
     try:
-        proc.wait(timeout=1.5)
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1.0)
     except subprocess.TimeoutExpired:
-        try:
-            if os.name == "nt":
-                proc.kill()
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        pass
 
 
 def run_cli(argv: list[str], timeout: int = 30, max_output: int = DEFAULT_MAX_OUTPUT) -> str:

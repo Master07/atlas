@@ -161,7 +161,7 @@ def read_file_records(settings) -> list[dict[str, Any]]:
     return out
 
 
-def _matches_recorded_identity(path: Path, state: dict[str, Any]) -> bool:
+def matches_recorded_identity(path: Path, state: dict[str, Any]) -> bool:
     """True if the file currently on disk still matches Atlas's recorded file_id or sha256."""
     cur_id, cur_hash = _stat_info(path)
     rec_id = state.get("file_id")
@@ -171,6 +171,9 @@ def _matches_recorded_identity(path: Path, state: dict[str, Any]) -> bool:
     if rec_hash and cur_hash and cur_hash == rec_hash:
         return True
     return False
+
+
+_matches_recorded_identity = matches_recorded_identity
 
 
 def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[str, list[str]]:
@@ -228,6 +231,8 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
                 tracked[path] = {"origin": "user", "file_id": None, "sha256": "", "deleted": True}
 
     atlas_created: list[str] = []
+    atlas_created_dirs: list[str] = []
+    atlas_created_identities: dict[str, dict[str, Any]] = {}
     changed_by_atlas: list[str] = []
     changed_while: list[str] = []
     not_atlas: list[str] = []
@@ -241,8 +246,16 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
             # Deleted by Atlas, then something exists now -> recreated by user!
             continue
         if info["origin"] == "atlas":
-            if _matches_recorded_identity(p, info):
+            if info.get("is_dir") or (p.is_dir() and not os.path.islink(p)):
+                # Keep directories separate so wipe removes them only when empty (never nuking user children).
+                atlas_created_dirs.append(p_str)
+                seen_paths.add(p_str)
+            elif matches_recorded_identity(p, info):
                 atlas_created.append(p_str)
+                atlas_created_identities[p_str] = {
+                    "file_id": info.get("file_id"),
+                    "sha256": info.get("sha256", ""),
+                }
                 seen_paths.add(p_str)
             else:
                 # Replaced with a different file since Atlas wrote it -> treat as user's.
@@ -300,6 +313,8 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
 
     return {
         "atlas_created": sorted(atlas_created),
+        "atlas_created_dirs": sorted(atlas_created_dirs),
+        "atlas_created_identities": atlas_created_identities,
         "changed_by_atlas": sorted(changed_by_atlas),
         "changed_while_atlas_worked": sorted(changed_while),
         "not_atlas": sorted(not_atlas),

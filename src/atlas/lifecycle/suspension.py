@@ -83,6 +83,18 @@ def status(settings, *, missing_means_suspended: bool = False) -> Suspension:
                 by="trigger",
                 trigger="missing-record",
             )
+        # Durable offboarding state keeps Atlas suspended even after Step 6 wipes state_dir/suspension.json.
+        from .offboard_plan import offboarding_block_reason
+
+        blocked = offboarding_block_reason(settings)
+        if blocked is not None:
+            return Suspension(
+                suspended=True,
+                since=time.time(),
+                reason=blocked,
+                by="trigger",
+                trigger="offboarding",
+            )
         return Suspension()
     # Change time, size and file identity together: a rewrite within one timestamp tick still shows (it's a new
     # file, put in place with a rename).
@@ -157,7 +169,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
     reason = _clean(reason)
     with _lock_file(settings):
         current = status(settings)
-        if current.suspended:
+        if current.suspended and path(settings).exists():
             return current
         now = time.time()
         record = Suspension(suspended=True, since=now, reason=reason, by=by, trigger=trigger, count=current.count + 1,

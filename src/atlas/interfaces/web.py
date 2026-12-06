@@ -229,7 +229,13 @@ def build_app(
 
     # --- Suspend (lifecycle L1) ---------------------------------------------------------------------------------
     from ..lifecycle import suspension
+    from ..lifecycle.identity import ensure_install_identity
     from ..lifecycle.triggers import budget_status
+
+    try:
+        ensure_install_identity(settings)
+    except OSError:
+        pass
 
     @app.exception_handler(suspension.SuspensionError)
     async def suspension_refused(request, exc):

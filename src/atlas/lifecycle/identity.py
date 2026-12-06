@@ -113,16 +113,21 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
     if legacy_ws.exists():
         legacy_dirs.append(legacy_ws)
 
-    # $ATLAS_CONFIG and ./atlas.toml / ./.env in launch_dir and its parents
+    # Only include verified Atlas config sources (never walk arbitrary ancestor project .env files).
+    from ..config import find_config_file
+
+    found_cfg = find_config_file()
+    if found_cfg is not None and found_cfg.exists():
+        extra_files.append(found_cfg)
+    for cdir in config_dirs:
+        cfg_env = cdir / ".env"
+        if cfg_env.exists():
+            extra_files.append(cfg_env)
     env_cfg = os.environ.get("ATLAS_CONFIG")
     if env_cfg:
-        extra_files.append(Path(os.path.expanduser(env_cfg)))
-
-    for ancestor in (launch_dir, *launch_dir.parents):
-        for fname in ("atlas.toml", ".env"):
-            cand = ancestor / fname
-            if cand.exists():
-                extra_files.append(cand)
+        ec = Path(os.path.expanduser(env_cfg))
+        if ec.exists():
+            extra_files.append(ec)
 
     def _dedup(paths: list[Path]) -> list[str]:
         seen: list[str] = []

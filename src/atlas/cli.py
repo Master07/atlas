@@ -939,7 +939,7 @@ def secrets_set(
     if value is None:
         value = typer.prompt(f"Value for {name}", hide_input=True, confirmation_prompt=False)
     try:
-        set_secret(name, value)
+        set_secret(name, value, settings=load_settings())
     except RuntimeError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
@@ -1231,8 +1231,12 @@ def status() -> None:
         console.print(f"This month: ${b['spend_usd']:.2f} of the ${b['budget_usd']:g} budget{note}")
 
 
-def _read_tty_line(prompt: str) -> str:
-    """Read confirmation directly from the controlling terminal (/dev/tty on POSIX), refusing pipes."""
+def _read_tty_line(prompt: str, *, tty_path: str = "/dev/tty") -> str:
+    """Read confirmation directly from the controlling terminal, refusing pipes.
+
+    Opens separate read and write streams on POSIX because ``/dev/tty`` is non-seekable
+    and Python's buffered ``r+`` mode rejects non-seekable character devices.
+    """
     if os.environ.get("ATLAS_RUNNING_COMMAND"):
         raise RuntimeError("A command Atlas runs cannot confirm offboarding.")
     if os.name == "nt":
@@ -1240,10 +1244,10 @@ def _read_tty_line(prompt: str) -> str:
             raise RuntimeError("atlas offboard needs a person at an interactive console.")
         return input(prompt).strip()
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
-            tty.write(prompt)
-            tty.flush()
-            return tty.readline().strip()
+        with open(tty_path, "w", encoding="utf-8") as tty_out, open(tty_path, "r", encoding="utf-8") as tty_in:
+            tty_out.write(prompt)
+            tty_out.flush()
+            return tty_in.readline().strip()
     except OSError as exc:
         raise RuntimeError("atlas offboard needs a person at an interactive terminal (/dev/tty).") from exc
 
