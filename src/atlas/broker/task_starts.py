@@ -183,6 +183,21 @@ class TaskStartsStore:
             finally:
                 conn.close()
 
+    def stop_employee_active_tasks(self, employee_id: str, *, finished_at: float | None = None) -> int:
+        """Mark all active approved tasks for `employee_id` as `stopped` on suspend or offboard."""
+        fin = time.time() if finished_at is None else float(finished_at)
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE task_starts SET status = 'stopped', finished_at = ? WHERE employee_id = ? AND status = 'active'",
+                    (fin, employee_id),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
     def validate_active_task(
         self,
         *,
