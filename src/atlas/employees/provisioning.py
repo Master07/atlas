@@ -20,6 +20,7 @@ from .signing import validate_safe_identifier
 
 _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PRIVILEGED_GROUPS = ("admin", "wheel", "staff")
+_RESERVED_EMPLOYEE_SLUGS = frozenset({"verify"})
 
 
 class ProvisioningError(HireValidationError):
@@ -95,9 +96,16 @@ class IsolationVerificationReport:
     checks: tuple[IsolationCheckItem, ...]
 
 
-def _validate_employee_and_owner(employee: str, owner: str) -> None:
+def _validate_employee_slug(employee: Any) -> str:
     if not isinstance(employee, str) or not _VALID_SLUG_RE.fullmatch(employee):
         raise ProvisioningError(f"Unsafe employee slug: {employee!r}")
+    if employee in _RESERVED_EMPLOYEE_SLUGS:
+        raise ProvisioningError(f"Reserved employee slug cannot be used: {employee!r}")
+    return employee
+
+
+def _validate_employee_and_owner(employee: str, owner: str) -> None:
+    _validate_employee_slug(employee)
     if not isinstance(owner, str) or not _OWNER_NAME_RE.fullmatch(owner) or owner == "root":
         raise ProvisioningError(f"Unsafe non-root owner username: {owner!r}")
 
@@ -130,8 +138,7 @@ def allocate_account_ids(
     id_range: range = range(351, 499),
 ) -> ProvisioningAccountIds:
     """Allocate non-colliding UIDs/GIDs for an employee outside existing OS accounts/groups."""
-    if not isinstance(employee, str) or not _VALID_SLUG_RE.fullmatch(employee):
-        raise ProvisioningError(f"Unsafe employee slug: {employee!r}")
+    _validate_employee_slug(employee)
 
     users = list(existing_users) if existing_users is not None else _default_all_users()
     groups = list(existing_groups) if existing_groups is not None else _default_all_groups()
@@ -802,9 +809,7 @@ class EmployeeAccountHook:
     def _extract_targets(frozen_plan: dict[str, Any]) -> tuple[str, Path, Path, Path, Path | None, str]:
         if not isinstance(frozen_plan, dict):
             raise ProvisioningError("frozen_plan must be a mapping")
-        employee = frozen_plan.get("employee")
-        if not isinstance(employee, str) or not _VALID_SLUG_RE.fullmatch(employee):
-            raise ProvisioningError(f"Invalid employee slug in frozen_plan: {employee!r}")
+        employee = _validate_employee_slug(frozen_plan.get("employee"))
 
         emp_id = frozen_plan.get("employee_id")
         if emp_id is not None:

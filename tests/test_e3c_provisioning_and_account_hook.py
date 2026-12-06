@@ -838,3 +838,63 @@ def test_account_hook_rejects_staging_dir_overlapping_removal_targets(tmp_path: 
         }
     )
     assert cmds
+
+
+def test_reserved_verify_slug_rejected_across_provisioning_and_removal() -> None:
+    from atlas.employees.hire import HireSpec, HireValidationError, ModelPriceSpec
+    from atlas.employees.provisioning import allocate_account_ids
+    from atlas.employees.templates import JUNO_PILOT_TEMPLATE, TemplateCompilationError, compile_role_template
+
+    with pytest.raises(ProvisioningError):
+        allocate_account_ids(employee="verify", existing_users=(), existing_groups=())
+
+    with pytest.raises(ProvisioningError):
+        prepare_provision_commands(
+            employee="verify",
+            owner="alice",
+            ids=ProvisioningAccountIds(351, 351, 352, 350, 350),
+            existing_users=(),
+            existing_groups=(),
+        )
+
+    with pytest.raises(ProvisioningError):
+        verify_isolation(
+            employee="verify",
+            owner="alice",
+            user_resolver=lambda _: None,
+            group_resolver=lambda _: None,
+            all_groups_provider=list,
+        )
+
+    hook = EmployeeAccountHook()
+    with pytest.raises(ProvisioningError):
+        hook.prepare_removal_commands({"employee": "verify", "owner": "alice"})
+    with pytest.raises(ProvisioningError):
+        hook.verify_removed({"employee": "verify"})
+
+    with pytest.raises(TemplateCompilationError):
+        compile_role_template(
+            JUNO_PILOT_TEMPLATE,
+            employee="verify",
+            employee_id="emp_v",
+            base_dir=Path("/Library/Atlas"),
+        )
+
+    with pytest.raises(HireValidationError):
+        HireSpec(
+            employee="verify",
+            employee_id="emp_v",
+            role="tester",
+            client="acme",
+            owner="alice",
+            listed_people=(123,),
+            targets=("acme/widget",),
+            model="gpt-5-mini",
+            model_price_usd=ModelPriceSpec("0.25", "0.025", "2.00", "0.3125"),
+            monthly_budget_usd="10.00",  # type: ignore[arg-type]
+            tool_allowlist=("fs_read",),
+            config_sha256="a" * 64,
+            role_pack_sha256="b" * 64,
+            issued_at=100,
+            valid_until=200,
+        )

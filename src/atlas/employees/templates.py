@@ -644,6 +644,8 @@ def compile_role_template(
     """Compile a RoleTemplate into default-deny `control/config.toml` and pin `config_sha256`."""
     if not isinstance(employee, str) or not _VALID_SLUG_RE.fullmatch(employee):
         raise TemplateCompilationError("employee slug must match ^[a-z0-9]{1,16}$")
+    if employee == "verify":
+        raise TemplateCompilationError("employee slug 'verify' is reserved")
     try:
         validate_safe_identifier(employee_id, "employee_id")
     except SigningError as exc:

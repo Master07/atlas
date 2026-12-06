@@ -6,7 +6,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -33,6 +33,7 @@ from .signing import (
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_RESERVED_EMPLOYEE_SLUGS = frozenset({"verify"})
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _CONTROL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
@@ -239,6 +240,8 @@ class HireSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.employee, str) or not _VALID_SLUG_RE.fullmatch(self.employee):
             raise HireValidationError("employee slug must match ^[a-z0-9]{1,16}$")
+        if self.employee in _RESERVED_EMPLOYEE_SLUGS:
+            raise HireValidationError(f"employee slug {self.employee!r} is reserved")
         try:
             validate_safe_identifier(self.employee_id, "employee_id")
         except SigningError as exc:
@@ -285,6 +288,7 @@ class TemplateChangeSpec:
     target_employee_id: str | None = None
     previous_config_sha256: str | None = None
     config_sha256: str | None = None
+    target_hire_seq: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "template_id", _validate_nonempty_clean_str(self.template_id, "template_id"))
@@ -309,6 +313,8 @@ class TemplateChangeSpec:
                 )
             if not isinstance(self.target_employee, str) or not _VALID_SLUG_RE.fullmatch(self.target_employee):
                 raise HireValidationError("target_employee slug must match ^[a-z0-9]{1,16}$")
+            if self.target_employee in _RESERVED_EMPLOYEE_SLUGS:
+                raise HireValidationError(f"target_employee slug {self.target_employee!r} is reserved")
             try:
                 validate_safe_identifier(self.target_employee_id, "target_employee_id")
             except SigningError as exc:
@@ -323,6 +329,11 @@ class TemplateChangeSpec:
                 "config_sha256",
                 _validate_sha256_hex(self.config_sha256, "config_sha256"),
             )
+        if self.target_hire_seq is not None:
+            if self.config_sha256 is None:
+                raise HireValidationError("target_hire_seq requires targeted config fields")
+            if type(self.target_hire_seq) is not int or self.target_hire_seq < 1:
+                raise HireValidationError("target_hire_seq must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -407,6 +418,8 @@ def build_template_change_payload(spec: TemplateChangeSpec) -> dict[str, Any]:
         payload["target_employee_id"] = spec.target_employee_id
         payload["previous_config_sha256"] = spec.previous_config_sha256
         payload["config_sha256"] = spec.config_sha256
+        if spec.target_hire_seq is not None:
+            payload["target_hire_seq"] = spec.target_hire_seq
     return payload
 
 
@@ -643,6 +656,7 @@ def load_and_verify_hire(
 
     spec = hire_spec_from_envelope(hire_doc)
 
+    hire_seq = int(hire_doc["seq"])
     expected_config_sha256 = spec.config_sha256
     if template_decisions_path is not None:
         emp_epochs = _extract_hire_epochs(envelopes)
@@ -657,8 +671,12 @@ def load_and_verify_hire(
         for t_env in t_envs:
             t_issued = int(t_env["issued_at"])
             t_payload = t_env["payload"]
+            t_hire_seq = t_payload.get("target_hire_seq")
+            matches_epoch = (
+                t_hire_seq == hire_seq if t_hire_seq is not None else t_issued >= spec.issued_at
+            )
             if (
-                t_issued >= spec.issued_at
+                matches_epoch
                 and t_payload.get("target_employee") == spec.employee
                 and t_payload.get("target_employee_id") == spec.employee_id
                 and t_payload.get("config_sha256") is not None
@@ -685,7 +703,6 @@ def load_and_verify_hire(
         (int(e["seq"]) for e in envelopes if e.get("kind") in ("hire", "resume")),
         default=int(eff.latest_hire["seq"]),
     )
-    hire_seq = int(hire_doc["seq"])
     resumes_after_hire = tuple(
         e for e in envelopes if int(e["seq"]) > hire_seq and e.get("kind") == "resume"
     )
@@ -723,19 +740,31 @@ def _resolve_hire_epoch(
     epochs_by_emp: dict[str, Sequence[tuple[int, int, str]]] | None,
     emp_id: str | None,
     issued_at: int,
-) -> tuple[int, str | None]:
-    if not epochs_by_emp or not emp_id:
-        return -1, None
-    emp_epochs = epochs_by_emp.get(emp_id)
+    *,
+    target_hire_seq: int | None = None,
+) -> tuple[tuple[str, int], int | None, str | None]:
+    emp_epochs = (epochs_by_emp or {}).get(emp_id) if emp_id else None
+    if target_hire_seq is not None:
+        if emp_epochs:
+            for _h_issued, h_seq, h_cfg in emp_epochs:
+                if h_seq == target_hire_seq:
+                    return ("seq", h_seq), h_seq, h_cfg
+            raise SigningError(
+                "template_chain_mismatch",
+                f"target_hire_seq {target_hire_seq} does not match any verified hire for {emp_id!r}",
+            )
+        return ("seq", target_hire_seq), target_hire_seq, None
     if not emp_epochs:
-        return -1, None
-    matched_idx = -1
+        return ("none", -1), None, None
+    matched_seq: int | None = None
     matched_cfg: str | None = None
-    for idx, (h_issued, _h_seq, h_cfg) in enumerate(emp_epochs):
+    for h_issued, h_seq, h_cfg in emp_epochs:
         if h_issued <= issued_at:
-            matched_idx = idx
+            matched_seq = h_seq
             matched_cfg = h_cfg
-    return matched_idx, matched_cfg
+    if matched_seq is None:
+        return ("none", -1), None, None
+    return ("seq", matched_seq), matched_seq, matched_cfg
 
 
 def _verified_hire_epochs(
@@ -791,52 +820,73 @@ def sign_template_change(
             combined.extend(vals)
             combined.sort(key=lambda item: (item[0], item[1]))
 
+    try:
+        target_epoch_key, target_epoch_seq, target_epoch_cfg = _resolve_hire_epoch(
+            eff_epochs,
+            spec.target_employee_id,
+            eff_now,
+            target_hire_seq=spec.target_hire_seq,
+        )
+    except SigningError as exc:
+        raise HireValidationError(str(exc), code=exc.code) from exc
+
+    eff_spec = (
+        replace(spec, target_hire_seq=target_epoch_seq)
+        if spec.target_hire_seq is None and target_epoch_seq is not None and spec.config_sha256 is not None
+        else spec
+    )
+
     existing: list[dict[str, Any]] = []
     if decisions_path.exists() or decisions_path.is_symlink():
         existing = load_and_verify_template_changes(
             decisions_path=decisions_path,
             owner_keys_path=resolved_keys_path,
-            template_id=spec.template_id,
+            template_id=eff_spec.template_id,
             expected_owner_uid=expected_owner_uid,
-            target_employee_id=spec.target_employee_id,
+            target_employee_id=eff_spec.target_employee_id,
             hire_epochs=eff_epochs,
             now=eff_now,
         )
-    target_epoch_idx, target_epoch_cfg = _resolve_hire_epoch(
-        eff_epochs, spec.target_employee_id, eff_now
-    )
     scoped = [
         e
         for e in existing
-        if e["payload"].get("target_employee_id") == spec.target_employee_id
-        and _resolve_hire_epoch(eff_epochs, spec.target_employee_id, int(e["issued_at"]))[0]
-        == target_epoch_idx
+        if e["payload"].get("target_employee_id") == eff_spec.target_employee_id
+        and (
+            target_epoch_seq is None
+            or _resolve_hire_epoch(
+                eff_epochs,
+                eff_spec.target_employee_id,
+                int(e["issued_at"]),
+                target_hire_seq=e["payload"].get("target_hire_seq"),
+            )[0]
+            == target_epoch_key
+        )
     ]
     if scoped:
         prev_payload = scoped[-1]["payload"]
         prev_sha = prev_payload["template_sha256"]
-        if spec.previous_sha256 != prev_sha:
+        if eff_spec.previous_sha256 != prev_sha:
             raise HireValidationError(
-                f"previous_sha256 ({spec.previous_sha256}) does not match latest {spec.template_id!r} template_sha256 ({prev_sha})",
+                f"previous_sha256 ({eff_spec.previous_sha256}) does not match latest {eff_spec.template_id!r} template_sha256 ({prev_sha})",
                 code="template_chain_mismatch",
             )
         if (
-            spec.config_sha256 is not None
+            eff_spec.config_sha256 is not None
             and prev_payload.get("config_sha256") is not None
-            and spec.previous_config_sha256 != prev_payload["config_sha256"]
+            and eff_spec.previous_config_sha256 != prev_payload["config_sha256"]
         ):
             raise HireValidationError(
-                f"previous_config_sha256 ({spec.previous_config_sha256}) does not match latest {spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
+                f"previous_config_sha256 ({eff_spec.previous_config_sha256}) does not match latest {eff_spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
                 code="template_chain_mismatch",
             )
     elif (
-        target_epoch_idx >= 0
-        and spec.config_sha256 is not None
+        target_epoch_seq is not None
+        and eff_spec.config_sha256 is not None
         and target_epoch_cfg is not None
-        and target_epoch_cfg not in (spec.previous_config_sha256, spec.config_sha256)
+        and target_epoch_cfg not in (eff_spec.previous_config_sha256, eff_spec.config_sha256)
     ):
         raise HireValidationError(
-            f"previous_config_sha256 ({spec.previous_config_sha256}) and config_sha256 ({spec.config_sha256}) do not match active hire config_sha256 ({target_epoch_cfg})",
+            f"previous_config_sha256 ({eff_spec.previous_config_sha256}) and config_sha256 ({eff_spec.config_sha256}) do not match active hire config_sha256 ({target_epoch_cfg})",
             code="template_chain_mismatch",
         )
 
@@ -846,7 +896,7 @@ def sign_template_change(
         employee=None,
         employee_id=None,
         valid_until=None,
-        payload=build_template_change_payload(spec),
+        payload=build_template_change_payload(eff_spec),
         key_id=key_id,
         now=eff_now,
     )
@@ -872,8 +922,8 @@ def load_and_verify_template_changes(
     if not res.ok:
         raise SigningError(res.code, res.detail)
 
-    last_sha_by_key: dict[tuple[str, str | None, int], str] = {}
-    last_cfg_by_key: dict[tuple[str, str | None, int], str] = {}
+    last_sha_by_key: dict[tuple[str, str | None, tuple[str, int]], str] = {}
+    last_cfg_by_key: dict[tuple[str, str | None, tuple[str, int]], str] = {}
     changes: list[dict[str, Any]] = []
     for env in envelopes:
         if env.get("kind") != "template_change":
@@ -890,6 +940,7 @@ def load_and_verify_template_changes(
             target_employee_id=payload.get("target_employee_id"),
             previous_config_sha256=payload.get("previous_config_sha256"),
             config_sha256=payload.get("config_sha256"),
+            target_hire_seq=payload.get("target_hire_seq"),
         )
         if (
             target_employee_id is not None
@@ -897,10 +948,13 @@ def load_and_verify_template_changes(
             and spec.target_employee_id != target_employee_id
         ):
             continue
-        epoch_idx, epoch_cfg = _resolve_hire_epoch(
-            hire_epochs, spec.target_employee_id, int(env["issued_at"])
+        epoch_key, epoch_seq, epoch_cfg = _resolve_hire_epoch(
+            hire_epochs,
+            spec.target_employee_id,
+            int(env["issued_at"]),
+            target_hire_seq=spec.target_hire_seq,
         )
-        chain_key = (tid, spec.target_employee_id, epoch_idx)
+        chain_key = (tid, spec.target_employee_id, epoch_key)
         if chain_key in last_sha_by_key:
             if spec.previous_sha256 != last_sha_by_key[chain_key]:
                 raise SigningError(
@@ -917,7 +971,7 @@ def load_and_verify_template_changes(
                     f"Broken template previous_config_sha256 at seq {env['seq']} for {tid!r}",
                 )
         elif (
-            epoch_idx >= 0
+            epoch_seq is not None
             and spec.config_sha256 is not None
             and epoch_cfg is not None
             and epoch_cfg not in (spec.previous_config_sha256, spec.config_sha256)

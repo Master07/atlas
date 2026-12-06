@@ -1523,3 +1523,131 @@ def test_first_template_change_on_new_shared_log_validates_hire_baseline(tmp_pat
         now=now + 15,
     )
     assert loaded.effective_config_sha256 == c2.config_sha256
+
+
+def test_same_second_template_update_and_renewed_hire_disambiguated_by_hire_seq(tmp_path: Path) -> None:
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_same_sec"
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    shared_decisions = base_dir / "control" / "template-decisions.jsonl"
+    cfg_path = emp_ctrl / "config.toml"
+    ts = int(time.time())
+
+    v1 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "template_version": "1", "monthly_budget_usd": Decimal("25.00")})
+    v2 = RoleTemplate(**{**v1.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("20.00")})
+    v3 = RoleTemplate(**{**v1.__dict__, "template_version": "3", "monthly_budget_usd": Decimal("35.00")})
+    v4 = RoleTemplate(**{**v3.__dict__, "template_version": "4", "monthly_budget_usd": Decimal("30.00")})
+
+    # Hire 1 (seq=1) and narrowing v1 -> v2 BOTH happen at exact timestamp `ts`
+    c1 = compile_role_template(v1, employee="juno", employee_id="emp_same_sec", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id="emp_same_sec",
+            role=v1.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v1.model,
+            model_price_usd=v1.model_price_usd,
+            monthly_budget_usd=v1.monthly_budget_usd,
+            tool_allowlist=v1.tool_allowlist,
+            config_sha256=c1.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=ts,
+            valid_until=ts + 86400 * 30,
+        ),
+        compiled_config_path=cfg_path,
+    )
+    apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="juno",
+        employee_id="emp_same_sec",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Epoch 1 narrow at ts",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=ts,
+    )
+
+    # Renewed Hire 2 (seq=2) ALSO signed at the EXACT same second `ts`!
+    c3 = compile_role_template(v3, employee="juno", employee_id="emp_same_sec", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id="emp_same_sec",
+            role=v3.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v3.model,
+            model_price_usd=v3.model_price_usd,
+            monthly_budget_usd=v3.monthly_budget_usd,
+            tool_allowlist=v3.tool_allowlist,
+            config_sha256=c3.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=ts,
+            valid_until=ts + 86400 * 30,
+        ),
+        compiled_config_path=cfg_path,
+    )
+    loaded_h2 = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=ts,
+    )
+    assert loaded_h2.effective_config_sha256 == c3.config_sha256
+
+    # Subsequent narrowing v3 -> v4 STILL in exact same second `ts` succeeds cleanly
+    c4 = apply_template_update(
+        old_template=v3,
+        new_template=v4,
+        employee="juno",
+        employee_id="emp_same_sec",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Epoch 2 narrow at ts",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=ts,
+    )
+    loaded_h2_narrow = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=ts,
+    )
+    assert loaded_h2_narrow.effective_config_sha256 == c4.config_sha256
+
+    t_envs = load_and_verify_template_changes(
+        decisions_path=shared_decisions,
+        owner_keys_path=keys_path,
+        target_employee_id="emp_same_sec",
+        now=ts,
+    )
+    assert [e["payload"].get("target_hire_seq") for e in t_envs] == [1, 2]
