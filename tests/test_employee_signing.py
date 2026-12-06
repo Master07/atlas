@@ -14,6 +14,7 @@ from atlas.employees.contracts import SigningHook, SigningVerifier
 from atlas.employees.signing import (
     DOMAIN_PREFIX,
     GENESIS_PREV_HASH,
+    HIRE_MAX_SECONDS,
     DecisionSigner,
     DecisionVerifier,
     EmployeeSigningHook,
@@ -447,9 +448,12 @@ def test_es256_webauthn_passkey_verification(tmp_path: Path) -> None:
         {k: v for k, v in env.items() if k != "signature"}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
 
-    def make_webauthn_sig(*, flags: int = 0x05, origin: str = f"https://{rp_id}") -> str:
+    def make_webauthn_sig(*, flags: int = 0x05, origin: str = f"https://{rp_id}", cross_origin: bool = False) -> str:
         challenge = b64u_encode(hashlib.sha256(signed_bytes).digest())
-        client_raw = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": origin}).encode("utf-8")
+        client_obj = {"type": "webauthn.get", "challenge": challenge, "origin": origin}
+        if cross_origin:
+            client_obj["crossOrigin"] = True
+        client_raw = json.dumps(client_obj).encode("utf-8")
         auth_data = hashlib.sha256(rp_id.encode("utf-8")).digest() + bytes([flags]) + b"\x00\x00\x00\x01"
         der_sig = ec_priv.sign(auth_data + hashlib.sha256(client_raw).digest(), ec.ECDSA(hashes.SHA256()))
         return b64u_encode(
@@ -468,5 +472,152 @@ def test_es256_webauthn_passkey_verification(tmp_path: Path) -> None:
     assert v.verify_envelope({**env, "signature": make_webauthn_sig(flags=0x01)}, now=now).ok is False
     # Wrong origin fails
     assert v.verify_envelope({**env, "signature": make_webauthn_sig(origin="https://evil.test")}, now=now).ok is False
+    # crossOrigin=True fails
+    assert v.verify_envelope({**env, "signature": make_webauthn_sig(cross_origin=True)}, now=now).ok is False
     # Computer-only kind ("hire") disallowed for this key
     assert v.verify_envelope({**env, "kind": "hire", "payload": _hire_payload(), "valid_until": now + 1000, "signature": make_webauthn_sig()}, now=now).code == "kind_not_allowed"
+
+
+def test_signing_round1_revocation_monotonic_hire_cap_and_offboard_idempotency(tmp_path: Path) -> None:
+    ks, keys_path, key_id, verifier, signer = _setup_signer(tmp_path)
+    now = int(time.time()) - 100
+    decisions = tmp_path / "employees" / "juno" / "control" / "decisions.jsonl"
+
+    # Hire valid_until > HIRE_MAX_SECONDS rejected
+    with pytest.raises(Exception, match="maximum duration|366|valid_until"):
+        signer.append_decision(
+            decisions,
+            kind="hire",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now + HIRE_MAX_SECONDS + 10,
+            payload=_hire_payload(),
+            key_id=key_id,
+            now=now,
+        )
+
+    e1 = signer.append_decision(
+        decisions,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=now + 86400 * 30,
+        payload=_hire_payload(),
+        key_id=key_id,
+        now=now,
+    )
+    # Shared-chain role_pack and template_change decisions pass schema and chain verification
+    shared_decisions = tmp_path / "shared" / "decisions.jsonl"
+    s1 = signer.append_decision(
+        shared_decisions,
+        kind="role_pack",
+        employee=None,
+        employee_id=None,
+        valid_until=None,
+        payload={
+            "pack_id": "qa-pack",
+            "pack_version": "1.0.0",
+            "manifest_sha256": "c" * 64,
+            "files": {"ROLE.md": "d" * 64},
+        },
+        key_id=key_id,
+        now=now + 10,
+    )
+    s2 = signer.append_decision(
+        shared_decisions,
+        kind="template_change",
+        employee=None,
+        employee_id=None,
+        valid_until=None,
+        payload={
+            "template_id": "t-v2",
+            "template_version": "2.0.0",
+            "template_sha256": "e" * 64,
+            "previous_sha256": "f" * 64,
+            "summary": "harden sandbox",
+        },
+        key_id=key_id,
+        now=now + 20,
+    )
+    assert s1["seq"] == 1 and s2["seq"] == 2
+    assert verifier.verify_chain([s1, s2], now=now + 30).ok is True
+
+    # Non-monotonic issued_at (< prev issued_at) fails verify_chain
+    e2 = signer.append_decision(
+        decisions,
+        kind="widening",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=now + 86400 * 10,
+        payload={"autonomy_level": "probation", "tasks_completed": 1, "suspensions_since_hire": 0, "budget_usd": "25.00", "reason": "bump"},
+        key_id=key_id,
+        now=now + 10,
+    )
+    bad_ts = signer.sign_envelope(
+        kind="widening",
+        employee="juno",
+        employee_id="emp_1",
+        seq=3,
+        prev_hash=envelope_line_sha256(e2),
+        issued_at=now + 5,
+        valid_until=now + 86400 * 10,
+        payload={"autonomy_level": "probation", "tasks_completed": 2, "suspensions_since_hire": 0, "budget_usd": "26.00", "reason": "backdated"},
+        key_id=key_id,
+    )
+    chain_res = verifier.verify_chain([e1, e2, bad_ts], now=now + 20)
+    assert chain_res.ok is False and chain_res.code == "non_monotonic_issued_at"
+
+    # task_counter enforced inside DecisionVerifier
+    verifier_19 = DecisionVerifier(keys_path, task_counter=lambda _eid, _since: 19)
+    e3_w = signer.sign_envelope(
+        kind="widening",
+        employee="juno",
+        employee_id="emp_1",
+        seq=3,
+        prev_hash=envelope_line_sha256(e2),
+        issued_at=now + 20,
+        valid_until=now + 86400 * 10,
+        payload={"autonomy_level": "earned", "tasks_completed": 25, "suspensions_since_hire": 0, "reason": "ready"},
+        key_id=key_id,
+    )
+    assert verifier_19.evaluate_effective_state([e1, e2, e3_w], now=now + 30).autonomy_level == "probation"
+    verifier_20 = DecisionVerifier(keys_path, task_counter=lambda _eid, _since: 20)
+    assert verifier_20.evaluate_effective_state([e1, e2, e3_w], now=now + 30).autonomy_level == "earned"
+
+    # Backdated key revocation via revoked_at_seq rejects seq > revoked_at_seq
+    keys = load_owner_keys(keys_path)
+    orig = keys[key_id]
+    keys[key_id] = OwnerKeyRecord(
+        key_id=orig.key_id,
+        algorithm=orig.algorithm,
+        public_key=orig.public_key,
+        signer_kind=orig.signer_kind,
+        allowed_kinds=orig.allowed_kinds,
+        revoked_at=now + 1000,
+        revoked_at_seq=2,
+    )
+    save_owner_keys(keys_path, keys)
+    assert verifier.verify_envelope(e3_w, now=now + 30).code == "revoked_key"
+
+    # Restore unrevoked key & verify sign_offboard_certificate checks_passed=False rejected and repeat is idempotent
+    save_owner_keys(keys_path, {key_id: orig})
+    hook = EmployeeSigningHook(
+        signer=signer,
+        key_id=key_id,
+        decisions_path_for_employee=lambda _eid: decisions,
+        offboarded_ids_path=tmp_path / "control" / "offboarded-ids.jsonl",
+        records_dir=tmp_path / "records",
+    )
+    bad_cert = hook.sign_offboard_certificate("emp_1", {"employee": "juno"})
+    assert bad_cert.ok is False
+    plan = {
+        "employee": "juno",
+        "reason": "done",
+        "plan_sha256": "a" * 64,
+        "archive_sha256": "b" * 64,
+        "audit_sha256s": ["c" * 64],
+        "checks_passed": True,
+    }
+    first_cert = hook.sign_offboard_certificate("emp_1", plan)
+    second_cert = hook.sign_offboard_certificate("emp_1", plan)
+    assert first_cert.ok is True and second_cert.ok is True

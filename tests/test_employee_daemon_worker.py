@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import plistlib
 import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -284,6 +288,173 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
             latch_write_fn=lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
         )
         assert rc_fail == 1 and worker.work_active is False and not (tripwire_dir / "armed" / "token.json").exists()
+    finally:
+        worker._close_client()
+        srv.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_path: Path) -> None:
+    # 1. Strict [a-z0-9]{1,16} slug & plist confinement in daemon.py
+    with pytest.raises(ValueError):
+        render_launchd_plist(EmployeeDaemonSpec(employee="bad_slug"))
+    with pytest.raises(ValueError):
+        render_launchd_plist(EmployeeDaemonSpec(employee="toolongemployeename1"))
+
+    plist_root = tmp_path / "LaunchDaemons"
+    plist_root.mkdir()
+    hook = EmployeeServiceHook(
+        plist_path_for_employee=lambda name: plist_root / f"dev.atlas.emp.{name}.plist",
+        cmd_runner=lambda _argv: (0, "", ""),
+    )
+    esc = hook.stop_and_unload({"employee": "juno", "plist_path": str(tmp_path / "escape" / "dev.atlas.emp.juno.plist")})
+    assert esc.ok is False and "escapes" in esc.detail
+    bad_emp = hook.verify_removed({"employee": "bad_slug"})
+    assert bad_emp.ok is False
+
+    # 2. FIFO inside work/tasks/<id> fails immediately (non-blocking) in read_task_file
+    work_dir = tmp_path / "emp" / "work"
+    tdir = work_dir / "tasks" / "t1"
+    tdir.mkdir(parents=True)
+    fifo_path = tdir / "trap.fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError, match="regular file"):
+        read_task_file(work_dir, "t1", "trap.fifo")
+
+    # 3. Worker handle_suspend kills tracked child process group & Cockpit resume honors acknowledged_tripwire_hashes + run_loop heartbeats
+    ks = InMemoryKeyStore()
+    keys_path = tmp_path / "trust" / "owner-keys.json"
+    rec = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+    emp_root = tmp_path / "emp"
+    control_dir = emp_root / "control"
+    tripwire_dir = emp_root / "tripwire"
+    owner_arm_state = tmp_path / "owner_arm.json"
+    ensure_tripwire_events_file(tripwire_dir / EVENTS_FILENAME, set_uappnd=False)
+
+    now_box = [1_796_600_000]
+    decisions_path = control_dir / "decisions.jsonl"
+    signer.append_decision(
+        decisions_path,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=now_box[0] + 86400 * 30,
+        payload=_hire_payload(),
+        key_id=rec.key_id,
+        now=now_box[0],
+    )
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=tmp_path / "owner_susp",
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=rec.key_id,
+    )
+    emp_susp_path = control_dir / "suspension.json"
+    signed_active_doc = susp_store.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+        suspended=False,
+        reason="hire",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=1,
+    )
+    arm_tripwire_token(
+        tripwire_dir / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="atlas-sock-", dir="/tmp"))
+    sock_path = sock_dir / "ctl.sock"
+    hb_count = [0]
+    srv = ControlSocketServer(
+        sock_path,
+        employee="juno",
+        employee_id="emp_1",
+        expected_employee_uid=os.geteuid(),
+        on_hello=lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": 1,
+            "signed_state": signed_active_doc,
+        },
+        on_request=lambda ftype, _b: (
+            hb_count.__setitem__(0, hb_count[0] + 1) or {"ok": True}
+            if ftype == "heartbeat"
+            else {"ok": True}
+        ),
+    )
+    worker = EmployeeWorker(
+        employee="juno",
+        employee_id="emp_1",
+        role="software_engineer",
+        employee_root=emp_root,
+        owner_uid=os.geteuid(),
+        owner_keys_path=keys_path,
+        socket_path=sock_path,
+        clock=lambda: now_box[0],
+        owner_arm_state_path=owner_arm_state,
+    )
+    try:
+        srv.start()
+        ok_start, msg = worker.startup_safety_gate()
+        assert ok_start is True, msg
+
+        # Verify tracked child PGID termination on handle_suspend
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        worker.register_child_proc(child)
+        assert child.poll() is None
+        worker.handle_suspend({})
+        assert child.wait(timeout=2.0) is not None
+
+        # Simulate real tripwire line written to events.jsonl; acknowledge exact SHA-256 hash to resume
+        ev_line = '{"kind":"tripwire","trigger":"canary","ts":1796600001}'
+        (tripwire_dir / EVENTS_FILENAME).write_text(ev_line + "\n", encoding="utf-8")
+        ev_hash = hashlib.sha256(ev_line.encode("utf-8")).hexdigest()
+        ok_unacked, _ = worker.startup_safety_gate()
+        assert ok_unacked is False
+
+        signed_active_doc = susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_path,
+            suspended=False,
+            reason="acked",
+            by="cockpit",
+            trigger="",
+            count=0,
+            decision_seq=1,
+            acknowledged_tripwire_hashes=[ev_hash],
+        )
+        # run_loop sends heartbeat frames and exits cleanly on stop_event
+        worker.state = "initializing"
+        stop_ev = threading.Event()
+        res_holder: list[int] = []
+
+        def _stop_soon():
+            import time as _t
+
+            _t.sleep(0.15)
+            stop_ev.set()
+
+        t_stop = threading.Thread(target=_stop_soon, daemon=True)
+        t_stop.start()
+        rc_loop = worker.run_loop(poll_interval_s=0.03, heartbeat_interval_s=0.03, stop_event=stop_ev, max_iterations=10)
+        assert rc_loop == 0 and hb_count[0] >= 1
     finally:
         worker._close_client()
         srv.close()

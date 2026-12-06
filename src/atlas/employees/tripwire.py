@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
+import secrets
 import stat
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +61,63 @@ def _canonical_token_bytes(doc: dict[str, Any]) -> bytes:
     )
 
 
+def _atomic_write_owner_nonce(owner_nonce_path: Path, doc: dict[str, Any]) -> None:
+    owner_nonce_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=f".{owner_nonce_path.name}.", suffix=".tmp", dir=owner_nonce_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            full_fsync(fh.fileno())
+        os.replace(tmp, owner_nonce_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_owner_arm_nonce(
+    owner_nonce_path: Path,
+    *,
+    expected_employee_id: str,
+    expected_seq: int,
+    expected_suspension_count: int,
+) -> str | None:
+    """Read owner-only `arm_nonce` binding via `O_NOFOLLOW` cleanly closing descriptor on all paths."""
+    fd = os.open(owner_nonce_path, os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        doc = json.loads(b"".join(chunks).decode("utf-8"))
+        if (
+            not isinstance(doc, dict)
+            or doc.get("employee_id") != expected_employee_id
+            or doc.get("armed_for_seq") != int(expected_seq)
+            or doc.get("armed_for_suspension_count") != int(expected_suspension_count)
+        ):
+            return None
+        nonce = doc.get("arm_nonce")
+        return nonce if isinstance(nonce, str) and len(nonce) >= 16 else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def arm_tripwire_token(
     armed_dir: Path,
     *,
@@ -68,9 +128,10 @@ def arm_tripwire_token(
     armed_for_seq: int,
     armed_for_suspension_count: int,
     issued_at: int | None = None,
-    mode: int = 0o660,
+    mode: int = 0o640,
+    owner_arm_state_path: Path | None = None,
 ) -> Path:
-    """Atomically create an owner-signed `tripwire/armed/token.json` inside `armed_dir`."""
+    """Atomically create an owner-signed `tripwire/armed/token.json` (`0640` default) via `renameat` semantics."""
     keys = load_owner_keys(owner_keys_path)
     rec = keys.get(key_id)
     if rec is None or rec.algorithm != "ed25519":
@@ -81,35 +142,57 @@ def arm_tripwire_token(
     priv = ed25519.Ed25519PrivateKey.from_private_bytes(raw_priv)
 
     ts = int(time.time()) if issued_at is None else int(issued_at)
+    arm_nonce = secrets.token_hex(16)
     doc: dict[str, Any] = {
         "version": 1,
         "employee_id": employee_id,
         "armed_for_seq": int(armed_for_seq),
         "armed_for_suspension_count": int(armed_for_suspension_count),
+        "arm_nonce": arm_nonce,
         "issued_at": ts,
         "key_id": key_id,
     }
     doc["signature"] = b64u_encode(priv.sign(_canonical_token_bytes(doc)))
     payload = (json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
 
+    if owner_arm_state_path is not None:
+        _atomic_write_owner_nonce(
+            owner_arm_state_path,
+            {
+                "employee_id": employee_id,
+                "armed_for_seq": int(armed_for_seq),
+                "armed_for_suspension_count": int(armed_for_suspension_count),
+                "arm_nonce": arm_nonce,
+                "issued_at": ts,
+            },
+        )
+
     armed_dir.mkdir(parents=True, exist_ok=True)
     dir_fd = os.open(armed_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
-    tmp_name = f".token.{os.getpid()}.{time.time_ns()}.tmp"
+    tmp_name = f".token.{secrets.token_hex(8)}.tmp"
     try:
         fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, mode, dir_fd=dir_fd)
+        wrapped = False
         try:
             os.fchmod(fd, mode)
             with os.fdopen(fd, "wb") as fh:
+                wrapped = True
                 fh.write(payload)
                 fh.flush()
                 full_fsync(fh.fileno())
         except BaseException:
+            if not wrapped:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
             raise
-        os.replace(armed_dir / tmp_name, armed_dir / TOKEN_FILENAME)
+        # Use dir_fd-anchored replace (`renameat` semantics)
+        os.replace(tmp_name, TOKEN_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         full_fsync(dir_fd)
     finally:
         os.close(dir_fd)
@@ -124,8 +207,10 @@ def verify_tripwire_token(
     employee_id: str,
     expected_seq: int,
     expected_suspension_count: int,
+    expected_arm_nonce: str | None = None,
+    owner_arm_state_path: Path | None = None,
 ) -> VerificationResult:
-    """Strictly verify `tripwire/armed/token.json` ownership, mode, non-emptiness, signature, and bindings."""
+    """Strictly verify `token.json`: `st_nlink == 1`, `st_uid == owner`, zero world bits, sig, bindings, and nonce."""
     try:
         dir_fd = os.open(armed_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError as exc:
@@ -139,6 +224,12 @@ def verify_tripwire_token(
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
                 return VerificationResult(ok=False, code="disarmed", detail="token.json missing or zero-byte")
+            if st.st_nlink != 1:
+                return VerificationResult(
+                    ok=False,
+                    code="hardlink_detected",
+                    detail=f"token.json has unexpected link count st_nlink={st.st_nlink}",
+                )
             if st.st_uid != expected_owner_uid:
                 return VerificationResult(
                     ok=False,
@@ -147,7 +238,13 @@ def verify_tripwire_token(
                 )
             if (st.st_mode & 0o007) != 0:
                 return VerificationResult(ok=False, code="bad_permissions", detail="token.json must have 0 world bits")
-            raw = os.read(fd, 65536).decode("utf-8")
+            chunks: list[bytes] = []
+            while True:
+                c = os.read(fd, 65536)
+                if not c:
+                    break
+                chunks.append(c)
+            raw = b"".join(chunks).decode("utf-8")
         finally:
             os.close(fd)
     except (OSError, UnicodeDecodeError) as exc:
@@ -175,6 +272,29 @@ def verify_tripwire_token(
                 code="count_mismatch",
                 detail="token.json armed_for_suspension_count mismatch",
             )
+        token_nonce = doc.get("arm_nonce")
+        if not isinstance(token_nonce, str) or len(token_nonce) < 16:
+            return VerificationResult(ok=False, code="invalid_token", detail="token.json missing arm_nonce")
+
+        bound_nonce = expected_arm_nonce
+        if bound_nonce is None and owner_arm_state_path is not None:
+            bound_nonce = read_owner_arm_nonce(
+                owner_arm_state_path,
+                expected_employee_id=employee_id,
+                expected_seq=expected_seq,
+                expected_suspension_count=expected_suspension_count,
+            )
+            if bound_nonce is None:
+                return VerificationResult(
+                    ok=False, code="disarmed", detail="Owner arm-state binding missing or disarmed"
+                )
+        if bound_nonce is not None and token_nonce != bound_nonce:
+            return VerificationResult(
+                ok=False,
+                code="nonce_mismatch",
+                detail="token.json arm_nonce does not match owner arm state (possible restored token)",
+            )
+
         kid = str(doc.get("key_id") or "")
         keys = load_owner_keys(owner_keys_path)
         rec = keys.get(kid)
@@ -193,12 +313,18 @@ def verify_tripwire_token(
 def disarm_tripwire_token(
     armed_dir: Path,
     *,
+    owner_arm_state_path: Path | None = None,
     unlink_fn: Callable[..., None] = os.unlink,
     open_fn: Callable[..., int] = os.open,
     ftruncate_fn: Callable[[int, int], None] = os.ftruncate,
     full_fsync_fn: Callable[[int], None] = full_fsync,
 ) -> bool:
     """Disarm `tripwire/armed/token.json` with ENOSPC-safe checked unlinkat + F_FULLFSYNC (and ftruncate fallback)."""
+    if owner_arm_state_path is not None and owner_arm_state_path.exists():
+        try:
+            owner_invalidate_suspensions_on_enospc([owner_arm_state_path])
+        except OSError:
+            pass
     try:
         dir_fd = os.open(armed_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError as exc:
@@ -212,7 +338,6 @@ def disarm_tripwire_token(
             full_fsync_fn(dir_fd)
             return True
         except OSError as unlink_exc:
-            # Fallback: O_WRONLY | O_TRUNC | O_NOFOLLOW -> ftruncate(0) -> full_fsync
             try:
                 tfd = open_fn(TOKEN_FILENAME, os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, dir_fd=dir_fd)
             except OSError as trunc_open_exc:
@@ -278,10 +403,11 @@ def append_tripwire_line(events_path: Path, entry: dict[str, Any]) -> None:
 
 @dataclass(frozen=True)
 class TripwireEventsScan:
-    """Parsed view of new `tripwire/events.jsonl` lines since `acknowledged_lines`."""
+    """Parsed view of `tripwire/events.jsonl` filtered ONLY against owner-acknowledged SHA-256 hashes."""
 
     tripwires: tuple[dict[str, Any], ...]
     malformed: tuple[str, ...]
+    unacknowledged_hashes: tuple[str, ...]
     total_lines: int
 
     @property
@@ -289,42 +415,77 @@ class TripwireEventsScan:
         return bool(self.tripwires or self.malformed)
 
 
-def read_tripwire_events(events_path: Path, *, acknowledged_lines: int = 0) -> TripwireEventsScan:
-    """Inspect `events.jsonl` via `O_NOFOLLOW`; treat anything except valid `startup_check` as a tripwire."""
+def read_tripwire_events(
+    events_path: Path,
+    *,
+    acknowledged_hashes: set[str] | frozenset[str] = frozenset(),
+) -> TripwireEventsScan:
+    """Inspect `events.jsonl` via `O_NOFOLLOW`; only `startup_check` or exact acknowledged SHA-256 hashes pass."""
     fd = os.open(events_path, os.O_RDONLY | _O_NOFOLLOW)
+    wrapped = False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return TripwireEventsScan(tripwires=(), malformed=("events.jsonl is not a regular file",), total_lines=0)
-        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
-            lines = fh.read().splitlines()
-    except UnicodeDecodeError as exc:
-        return TripwireEventsScan(tripwires=(), malformed=(f"utf8 decode error: {exc}",), total_lines=0)
+            return TripwireEventsScan(
+                tripwires=(),
+                malformed=("events.jsonl is not a regular file",),
+                unacknowledged_hashes=(),
+                total_lines=0,
+            )
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+                wrapped = True
+                lines = fh.read().splitlines()
+        except UnicodeDecodeError as exc:
+            return TripwireEventsScan(
+                tripwires=(),
+                malformed=(f"utf8 decode error: {exc}",),
+                unacknowledged_hashes=(),
+                total_lines=0,
+            )
+    finally:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     tripwires: list[dict[str, Any]] = []
     malformed: list[str] = []
+    unack_hashes: list[str] = []
     for idx, line in enumerate(lines):
-        if idx < acknowledged_lines:
+        line_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
+        if line_hash in acknowledged_hashes:
             continue
         if not line.strip():
             malformed.append(f"line {idx + 1}: empty line")
+            unack_hashes.append(line_hash)
             continue
         try:
             obj = json.loads(line)
         except ValueError as exc:
             malformed.append(f"line {idx + 1}: {exc}")
+            unack_hashes.append(line_hash)
             continue
         if not isinstance(obj, dict):
             malformed.append(f"line {idx + 1}: non-object JSON")
+            unack_hashes.append(line_hash)
             continue
         kind = obj.get("kind")
         if kind == "startup_check":
             continue
         if kind == "tripwire":
             tripwires.append(obj)
+            unack_hashes.append(line_hash)
         else:
             malformed.append(f"line {idx + 1}: unexpected kind {kind!r}")
-    return TripwireEventsScan(tripwires=tuple(tripwires), malformed=tuple(malformed), total_lines=len(lines))
+            unack_hashes.append(line_hash)
+    return TripwireEventsScan(
+        tripwires=tuple(tripwires),
+        malformed=tuple(malformed),
+        unacknowledged_hashes=tuple(unack_hashes),
+        total_lines=len(lines),
+    )
 
 
 def startup_tripwire_check(
@@ -336,7 +497,9 @@ def startup_tripwire_check(
     employee_id: str,
     expected_seq: int,
     expected_suspension_count: int,
-    acknowledged_lines: int = 0,
+    acknowledged_hashes: set[str] | frozenset[str] = frozenset(),
+    expected_arm_nonce: str | None = None,
+    owner_arm_state_path: Path | None = None,
     now: int | None = None,
 ) -> VerificationResult:
     """Run Steps 2-3 of `emp-worker`'s mandatory startup gate before activating any work."""
@@ -356,13 +519,15 @@ def startup_tripwire_check(
         employee_id=employee_id,
         expected_seq=expected_seq,
         expected_suspension_count=expected_suspension_count,
+        expected_arm_nonce=expected_arm_nonce,
+        owner_arm_state_path=owner_arm_state_path,
     )
     if not tok_res.ok:
         return tok_res
 
     events_path = tripwire_dir / EVENTS_FILENAME
     try:
-        scan = read_tripwire_events(events_path, acknowledged_lines=acknowledged_lines)
+        scan = read_tripwire_events(events_path, acknowledged_hashes=acknowledged_hashes)
     except OSError as exc:
         return VerificationResult(ok=False, code="events_unreadable", detail=f"Cannot read events.jsonl: {exc}")
     if scan.triggered:
@@ -397,6 +562,7 @@ def trigger_local_tripwire(
     work_dir: Path,
     trigger: str,
     detail: str,
+    owner_arm_state_path: Path | None = None,
     now: int | None = None,
     socket_notify: Callable[[dict[str, Any]], None] | None = None,
     append_fn: Callable[[Path, dict[str, Any]], None] = append_tripwire_line,
@@ -409,7 +575,7 @@ def trigger_local_tripwire(
     disarmed = False
     disarm_err = ""
     try:
-        disarmed = disarm_tripwire_token(tripwire_dir / "armed")
+        disarmed = disarm_tripwire_token(tripwire_dir / "armed", owner_arm_state_path=owner_arm_state_path)
     except TripwireDisarmError as exc:
         disarm_err = str(exc)
 
@@ -442,7 +608,7 @@ def trigger_local_tripwire(
     if socket_notify is not None:
         try:
             socket_notify(event)
-        except Exception:  # noqa: BLE001 - best effort when control socket is offline
+        except Exception:  # noqa: BLE001
             pass
 
     clean_exit_zero = bool(disarmed and (events_appended or latch_written))
@@ -463,12 +629,17 @@ def owner_invalidate_suspensions_on_enospc(
     ftruncate_fn: Callable[[int, int], None] = os.ftruncate,
     full_fsync_fn: Callable[[int], None] = full_fsync,
 ) -> None:
-    """Invalidate stale 'not suspended' files on ENOSPC via checked unlinkat + F_FULLFSYNC / ftruncate fallback."""
+    """Invalidate EVERY path independently on ENOSPC via checked unlinkat / ftruncate(0) and verify post-state."""
+    failures: list[str] = []
     for p in paths:
         parent = p.parent
         if not parent.exists():
             continue
-        dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        except OSError as exc:
+            failures.append(f"{p}: open parent failed ({exc})")
+            continue
         try:
             try:
                 try:
@@ -476,16 +647,41 @@ def owner_invalidate_suspensions_on_enospc(
                 except FileNotFoundError:
                     pass
                 full_fsync_fn(dir_fd)
-            except OSError:
+            except OSError as unlink_exc:
                 try:
                     fd = open_fn(p.name, os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, dir_fd=dir_fd)
                 except FileNotFoundError:
                     full_fsync_fn(dir_fd)
+                except OSError as open_exc:
+                    failures.append(f"{p}: unlink ({unlink_exc}) and fallback open ({open_exc})")
                     continue
-                try:
-                    ftruncate_fn(fd, 0)
-                    full_fsync_fn(fd)
-                finally:
-                    os.close(fd)
+                else:
+                    try:
+                        ftruncate_fn(fd, 0)
+                        full_fsync_fn(fd)
+                    except OSError as trunc_exc:
+                        failures.append(f"{p}: ftruncate/sync ({trunc_exc})")
+                        continue
+                    finally:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
         finally:
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+        # Post-verify: target MUST be missing or a zero-byte regular file
+        try:
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
+                failures.append(f"{p}: post-check still non-empty (size={st.st_size})")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(f"{p}: post-check lstat failed ({exc})")
+
+    if failures:
+        raise OSError(errno.EIO, "Failed to invalidate all suspension files: " + "; ".join(failures))

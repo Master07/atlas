@@ -20,6 +20,7 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024  # 4 MiB (§5.2)
 MACOS_MAX_SUN_PATH = 103
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 HEARTBEAT_MISSED_LIMIT = 3
+_UMASK_LOCK = threading.Lock()
 
 MESSAGE_TYPES = frozenset(
     {
@@ -98,9 +99,16 @@ def get_peer_uid(sock: socket.socket) -> int:
         raise PermissionError("Closed socket cannot be peer-authenticated")
     if sys.platform == "darwin":
         libc = ctypes.CDLL("libSystem.B.dylib")
+        getpeereid_fn = libc.getpeereid
+        getpeereid_fn.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        getpeereid_fn.restype = ctypes.c_int
         euid = ctypes.c_uint32()
         egid = ctypes.c_uint32()
-        rc = libc.getpeereid(int(fd), ctypes.byref(euid), ctypes.byref(egid))
+        rc = getpeereid_fn(int(fd), ctypes.byref(euid), ctypes.byref(egid))
         if rc != 0:
             raise PermissionError(f"getpeereid failed with rc={rc}")
         return int(euid.value)
@@ -181,7 +189,7 @@ def recv_frame(sock: socket.socket, *, max_bytes: int = MAX_FRAME_BYTES) -> dict
     raw = _recv_exact(sock, length)
     try:
         obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ProtocolError("bad_request", f"Malformed UTF-8 JSON frame: {exc}") from exc
     return _validate_envelope(obj)
 
@@ -259,8 +267,12 @@ class ControlSocketServer:
         self._validate_socket_path()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            srv.bind(str(self.socket_path))
-            os.chmod(self.socket_path, 0o660)
+            with _UMASK_LOCK:
+                prev_umask = os.umask(0o117)
+                try:
+                    srv.bind(str(self.socket_path))
+                finally:
+                    os.umask(prev_umask)
             srv.listen(4)
             srv.settimeout(0.2)
         except BaseException:
@@ -349,13 +361,8 @@ class ControlSocketServer:
 
     def _fail_pending(self, exc: Exception) -> None:
         with self._pending_lock:
-            items = list(self._pending.items())
-            self._pending.clear()
-        for _k, (ev, _val) in items:
-            pass
-        # Set results under lock then wake
-        with self._pending_lock:
-            for k, (ev, _val) in items:
+            for k in list(self._pending.keys()):
+                ev, _val = self._pending[k]
                 self._pending[k] = (ev, exc)
                 ev.set()
 
@@ -413,7 +420,17 @@ class ControlSocketServer:
             self._send_envelope(conn, make_envelope("hello_ack", ack_body, msg_id=first["id"]))
             authenticated = True
             with self._conn_lock:
+                prev_conn = self._active_conn
                 self._active_conn = conn
+            if prev_conn is not None and prev_conn is not conn:
+                try:
+                    prev_conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    prev_conn.close()
+                except OSError:
+                    pass
 
             while not self._stop.is_set():
                 try:
@@ -482,10 +499,13 @@ class ControlSocketServer:
         except (FrameTooLargeError, ProtocolError, EOFError, OSError):
             pass
         finally:
+            was_active = False
             with self._conn_lock:
                 if self._active_conn is conn:
                     self._active_conn = None
-            self._fail_pending(ConnectionError("Worker socket closed"))
+                    was_active = True
+            if was_active:
+                self._fail_pending(ConnectionError("Worker socket closed"))
             try:
                 conn.close()
             except OSError:

@@ -12,7 +12,7 @@ from typing import Any
 
 from .contracts import OffboardHookResult, ServiceHook
 
-_VALID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_VALID_SLUG_RE = re.compile(r"^[a-z0-9]{1,16}$")
 
 
 @dataclass(frozen=True)
@@ -133,15 +133,33 @@ class EmployeeServiceHook(ServiceHook):
 
     def _employee_from_plan(self, frozen_plan: dict[str, Any]) -> tuple[str, str, Path]:
         emp = str(frozen_plan.get("employee") or frozen_plan.get("slug") or frozen_plan.get("target") or "")
-        label = str(frozen_plan.get("service_label") or (self._label_for_employee(emp) if emp else ""))
+        if not _VALID_SLUG_RE.fullmatch(emp):
+            raise ValueError(f"Invalid employee slug in offboard plan: {emp!r}")
+        expected_label = self._label_for_employee(emp)
+        label = str(frozen_plan.get("service_label") or expected_label)
+        if not label or "/" in label or "\\" in label or ".." in label:
+            raise ValueError(f"Invalid service_label in offboard plan: {label!r}")
+        default_plist = self._plist_path_for_employee(emp)
         plist_raw = frozen_plan.get("plist_path")
-        plist_path = Path(str(plist_raw)) if plist_raw else self._plist_path_for_employee(emp)
+        if plist_raw:
+            cand = Path(str(plist_raw))
+            if cand.is_symlink() or ".." in cand.parts or cand.name != f"{label}.plist":
+                raise ValueError(f"Unsafe plist_path in offboard plan: {plist_raw!r}")
+            if os.path.realpath(cand.parent) != os.path.realpath(default_plist.parent):
+                raise ValueError(
+                    f"plist_path {cand} escapes LaunchDaemons dir {default_plist.parent}"
+                )
+            plist_path = cand
+        else:
+            plist_path = default_plist
         return emp, label, plist_path
 
     def stop_and_unload(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        emp, label, plist_path = self._employee_from_plan(frozen_plan)
-        if not label:
-            return OffboardHookResult(ok=False, detail="Missing service_label / employee in offboard plan")
+        try:
+            emp, label, plist_path = self._employee_from_plan(frozen_plan)
+        except ValueError as exc:
+            return OffboardHookResult(ok=False, detail=str(exc))
+        del emp
         rc, _out, err = self._cmd_runner(["/bin/launchctl", "bootout", f"system/{label}"])
         # rc == 3 / "No such process" / "Could not find service" means already unloaded
         low_err = err.lower()
@@ -149,6 +167,8 @@ class EmployeeServiceHook(ServiceHook):
             return OffboardHookResult(ok=False, detail=f"launchctl bootout failed ({rc}): {err.strip()}")
         removed: list[str] = []
         if plist_path.exists() or plist_path.is_symlink():
+            if plist_path.is_symlink():
+                return OffboardHookResult(ok=False, detail=f"Refusing to remove symlink plist: {plist_path}")
             try:
                 plist_path.unlink()
                 removed.append(str(plist_path))
@@ -157,7 +177,10 @@ class EmployeeServiceHook(ServiceHook):
         return OffboardHookResult(ok=True, detail=f"unloaded {label}", items=tuple(removed))
 
     def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
-        emp, label, plist_path = self._employee_from_plan(frozen_plan)
+        try:
+            emp, label, plist_path = self._employee_from_plan(frozen_plan)
+        except ValueError as exc:
+            return OffboardHookResult(ok=False, detail=str(exc))
         leftovers: list[str] = []
         if plist_path.exists() or plist_path.is_symlink():
             leftovers.append(f"plist:{plist_path}")

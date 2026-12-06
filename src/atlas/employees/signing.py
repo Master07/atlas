@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -25,6 +25,7 @@ DOMAIN_PREFIX = b"atlas-decision-v1\n"
 SIGNING_KEYRING_SERVICE = "atlas-signing"
 GENESIS_PREV_HASH = "0" * 64
 MAX_CLOCK_SKEW_SECONDS = 60
+HIRE_MAX_SECONDS = 366 * 86400
 WIDENING_MAX_SECONDS = 30 * 86400
 RESUME_MAX_SECONDS = 3600
 FIRST_WIDENING_MIN_TASKS = 20
@@ -151,7 +152,36 @@ def envelope_line_sha256(envelope: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(envelope, strip_signature=False)).hexdigest()
 
 
-def _read_text_nofollow(path: Path) -> str:
+def assert_owner_owned_fd(
+    fd: int,
+    *,
+    expected_owner_uid: int | None = None,
+    max_mode: int = 0o640,
+    path_hint: Path | None = None,
+) -> None:
+    """Verify via `fstat` that descriptor is a regular owner-owned file with no disallowed permissions."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SigningError("invalid_file_type", f"Expected regular file: {path_hint or '<fd>'}")
+    if expected_owner_uid is not None and st.st_uid != int(expected_owner_uid):
+        raise SigningError(
+            "invalid_owner",
+            f"Owner check failed for {path_hint or '<fd>'}: UID {st.st_uid} != expected {expected_owner_uid}",
+        )
+    actual_mode = stat.S_IMODE(st.st_mode)
+    if (actual_mode & ~max_mode) != 0:
+        raise SigningError(
+            "bad_permissions",
+            f"Permissive mode {oct(actual_mode)} > allowed {oct(max_mode)} on {path_hint or '<fd>'}",
+        )
+
+
+def _read_text_nofollow(
+    path: Path,
+    *,
+    expected_owner_uid: int | None = None,
+    max_mode: int = 0o644,
+) -> str:
     flags = os.O_RDONLY | _O_NOFOLLOW
     try:
         fd = os.open(path, flags)
@@ -159,18 +189,20 @@ def _read_text_nofollow(path: Path) -> str:
         raise
     except OSError as exc:
         raise SigningError("unreadable_file", f"Cannot safely read {path}: {exc}") from exc
+    wrapped = False
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise SigningError("invalid_file_type", f"Expected regular file: {path}")
+        assert_owner_owned_fd(fd, expected_owner_uid=expected_owner_uid, max_mode=max_mode, path_hint=path)
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            wrapped = True
             return fh.read()
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    except OSError as exc:
+        raise SigningError("unreadable_file", f"Cannot safely read {path}: {exc}") from exc
+    finally:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _atomic_write_text(path: Path, text: str, mode: int) -> None:
@@ -246,6 +278,7 @@ class OwnerKeyRecord:
     signer_kind: str  # "owner_keychain" | "phone_passkey"
     allowed_kinds: tuple[str, ...]
     revoked_at: int | None = None
+    revoked_at_seq: int | None = None
     rp_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -257,6 +290,8 @@ class OwnerKeyRecord:
             "allowed_kinds": list(self.allowed_kinds),
             "revoked_at": self.revoked_at,
         }
+        if self.revoked_at_seq is not None:
+            out["revoked_at_seq"] = self.revoked_at_seq
         if self.rp_id is not None:
             out["rp_id"] = self.rp_id
         return out
@@ -305,10 +340,14 @@ def save_owner_keys(owner_keys_path: Path, keys: dict[str, OwnerKeyRecord]) -> N
     _atomic_write_text(owner_keys_path, json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o644)
 
 
-def load_owner_keys(owner_keys_path: Path) -> dict[str, OwnerKeyRecord]:
+def load_owner_keys(
+    owner_keys_path: Path,
+    *,
+    expected_owner_uid: int | None = None,
+) -> dict[str, OwnerKeyRecord]:
     """Load `owner-keys.json` strictly with `O_NOFOLLOW`, rejecting malformed schemas."""
     try:
-        raw = _read_text_nofollow(owner_keys_path)
+        raw = _read_text_nofollow(owner_keys_path, expected_owner_uid=expected_owner_uid, max_mode=0o644)
     except FileNotFoundError as exc:
         raise SigningError("missing_owner_keys", f"Missing owner-keys.json at {owner_keys_path}") from exc
     try:
@@ -331,6 +370,9 @@ def load_owner_keys(owner_keys_path: Path) -> dict[str, OwnerKeyRecord]:
         rev = entry.get("revoked_at")
         if rev is not None:
             _strict_int(rev, "revoked_at", minimum=0)
+        rev_seq = entry.get("revoked_at_seq")
+        if rev_seq is not None:
+            _strict_int(rev_seq, "revoked_at_seq", minimum=0)
         rp_id = entry.get("rp_id")
         if rp_id is not None and not isinstance(rp_id, str):
             raise SigningError("corrupt_owner_keys", f"Invalid rp_id for key {kid}")
@@ -341,6 +383,7 @@ def load_owner_keys(owner_keys_path: Path) -> dict[str, OwnerKeyRecord]:
             signer_kind=skind,
             allowed_kinds=tuple(allowed),
             revoked_at=rev,
+            revoked_at_seq=rev_seq,
             rp_id=rp_id,
         )
     return out
@@ -395,8 +438,11 @@ def validate_envelope_schema(envelope: dict[str, Any]) -> None:
         raise SigningError("invalid_schema", "payload must be an object")
 
     if kind == "hire":
-        if valid_until is None or valid_until <= issued_at:
-            raise SigningError("invalid_valid_until", "hire requires valid_until > issued_at")
+        if valid_until is None or valid_until <= issued_at or valid_until > issued_at + HIRE_MAX_SECONDS:
+            raise SigningError(
+                "invalid_valid_until",
+                "hire requires issued_at < valid_until <= issued_at + 366 days",
+            )
         _strict_nonempty_str(payload.get("role"), "payload.role")
         _strict_nonempty_str(payload.get("client"), "payload.client")
         _strict_nonempty_str(payload.get("owner"), "payload.owner")
@@ -518,6 +564,7 @@ def _verify_signature_for_key(key: OwnerKeyRecord, signed_bytes: bytes, signatur
             or client_json.get("type") != "webauthn.get"
             or client_json.get("challenge") != expected_challenge
             or client_json.get("origin") != expected_origin
+            or client_json.get("crossOrigin") is True
         ):
             raise SigningError("invalid_signature", "WebAuthn clientDataJSON check failed")
 
@@ -602,11 +649,59 @@ def _record_has_offboard_cert(records_dir: Path, employee: str | None, employee_
     return False
 
 
+def check_first_widening_gate(
+    *,
+    payload: dict[str, Any],
+    employee_id: str,
+    latest_hire_issued_at: int,
+    resumes_since_hire: int,
+    task_counter: Callable[[str, int], int] | None = None,
+    owner_verified_tasks_completed: int | None = None,
+    owner_verified_suspensions_since_hire: int | None = None,
+) -> tuple[bool, str]:
+    """Enforce A1 §3.2 / owner decision 6 first-widening probation gate across issuance & verification."""
+    if payload.get("autonomy_level") not in ("earned", "trusted"):
+        return True, ""
+    if owner_verified_tasks_completed is not None:
+        tasks_done = int(owner_verified_tasks_completed)
+    elif task_counter is not None:
+        tasks_done = int(task_counter(employee_id, int(latest_hire_issued_at)))
+    else:
+        tasks_done = int(payload.get("tasks_completed", -1))
+
+    susps = (
+        int(owner_verified_suspensions_since_hire)
+        if owner_verified_suspensions_since_hire is not None
+        else int(payload.get("suspensions_since_hire", 0))
+    )
+    if (
+        tasks_done < FIRST_WIDENING_MIN_TASKS
+        or int(payload.get("tasks_completed", -1)) < FIRST_WIDENING_MIN_TASKS
+        or susps > 0
+        or int(payload.get("suspensions_since_hire", 0)) > 0
+        or resumes_since_hire > 0
+    ):
+        return (
+            False,
+            f"First autonomy widening requires >= {FIRST_WIDENING_MIN_TASKS} verified completed probation tasks "
+            f"and 0 suspensions since hire (got tasks={tasks_done}, suspensions={susps}, resumes={resumes_since_hire})",
+        )
+    return True, ""
+
+
 class DecisionVerifier(SigningVerifier):
     """Verify owner-signed decision envelopes, chains, probation gates, and effective state (A1 §3.2)."""
 
-    def __init__(self, keys_path: Path) -> None:
+    def __init__(
+        self,
+        keys_path: Path,
+        *,
+        expected_owner_uid: int | None = None,
+        task_counter: Callable[[str, int], int] | None = None,
+    ) -> None:
         self._keys_path = Path(keys_path)
+        self._expected_owner_uid = expected_owner_uid
+        self._task_counter = task_counter
 
     def owner_keys_path(self) -> Path:
         return self._keys_path
@@ -617,7 +712,7 @@ class DecisionVerifier(SigningVerifier):
         now_ts = int(time.time()) if now is None else int(now)
         try:
             validate_envelope_schema(envelope)
-            keys = load_owner_keys(self._keys_path)
+            keys = load_owner_keys(self._keys_path, expected_owner_uid=self._expected_owner_uid)
             kid = str(envelope["key_id"])
             rec = keys.get(kid)
             if rec is None:
@@ -631,8 +726,23 @@ class DecisionVerifier(SigningVerifier):
                     detail=f"Key {kid} is not allowed to sign {envelope['kind']!r}",
                 )
             issued_at = int(envelope["issued_at"])
-            if rec.revoked_at is not None and issued_at >= rec.revoked_at:
-                return VerificationResult(ok=False, code="revoked_key", detail=f"Key {kid} was revoked")
+            seq = int(envelope["seq"])
+            valid_until = envelope["valid_until"]
+            if rec.revoked_at is not None:
+                if issued_at >= rec.revoked_at:
+                    return VerificationResult(ok=False, code="revoked_key", detail=f"Key {kid} was revoked")
+                if rec.revoked_at_seq is not None and seq > rec.revoked_at_seq:
+                    return VerificationResult(
+                        ok=False,
+                        code="revoked_key",
+                        detail=f"Key {kid} was revoked at seq {rec.revoked_at_seq}",
+                    )
+                if valid_until is not None and int(valid_until) > rec.revoked_at and envelope["kind"] in ("widening", "resume"):
+                    return VerificationResult(
+                        ok=False,
+                        code="revoked_key",
+                        detail=f"Key {kid} was revoked before envelope valid_until",
+                    )
             if issued_at > now_ts + MAX_CLOCK_SKEW_SECONDS:
                 return VerificationResult(
                     ok=False,
@@ -640,7 +750,7 @@ class DecisionVerifier(SigningVerifier):
                     detail=f"Envelope issued_at={issued_at} exceeds clock skew limit at now={now_ts}",
                 )
             _verify_signature_for_key(rec, canonical_signed_bytes(envelope), str(envelope["signature"]))
-            return VerificationResult(ok=True, code="ok", highest_seq=int(envelope["seq"]))
+            return VerificationResult(ok=True, code="ok", highest_seq=seq)
         except SigningError as exc:
             return VerificationResult(ok=False, code=exc.code, detail=str(exc))
 
@@ -653,6 +763,7 @@ class DecisionVerifier(SigningVerifier):
         chain_emp: str | None = None
         chain_emp_id: str | None = None
         prev_hash = GENESIS_PREV_HASH
+        prev_issued_at = 0
         expected_seq = 1
         for idx, env in enumerate(envelopes):
             res = self.verify_envelope(env, now=now_ts)
@@ -675,6 +786,13 @@ class DecisionVerifier(SigningVerifier):
                     detail=f"Expected seq {expected_seq}, got {env['seq']}",
                     highest_seq=expected_seq - 1,
                 )
+            if idx > 0 and int(env["issued_at"]) < prev_issued_at:
+                return VerificationResult(
+                    ok=False,
+                    code="non_monotonic_issued_at",
+                    detail=f"Envelope issued_at={env['issued_at']} < previous issued_at={prev_issued_at}",
+                    highest_seq=expected_seq - 1,
+                )
             if env["prev_hash"] != prev_hash:
                 return VerificationResult(
                     ok=False,
@@ -683,15 +801,21 @@ class DecisionVerifier(SigningVerifier):
                     highest_seq=expected_seq - 1,
                 )
             prev_hash = envelope_line_sha256(env)
+            prev_issued_at = int(env["issued_at"])
             expected_seq += 1
         return VerificationResult(ok=True, code="ok", highest_seq=expected_seq - 1)
 
     def load_and_verify_decisions_file(
-        self, decisions_path: Path, *, now: int | None = None
+        self,
+        decisions_path: Path,
+        *,
+        now: int | None = None,
+        expected_owner_uid: int | None = None,
     ) -> tuple[VerificationResult, list[dict[str, Any]]]:
         """Strictly load `decisions.jsonl` from `seq == 1` and Phase-A verify the entire chain."""
+        uid = expected_owner_uid if expected_owner_uid is not None else self._expected_owner_uid
         try:
-            raw = _read_text_nofollow(decisions_path)
+            raw = _read_text_nofollow(decisions_path, expected_owner_uid=uid, max_mode=0o640)
         except FileNotFoundError:
             return VerificationResult(ok=True, code="ok", highest_seq=0), []
         except SigningError as exc:
@@ -836,29 +960,18 @@ class DecisionVerifier(SigningVerifier):
             if env["kind"] == "widening":
                 payload = env["payload"]
                 target_level = payload["autonomy_level"]
-                # First autonomy widening (earned/trusted) enforces 20 tasks & 0 suspensions since hire
-                if target_level in ("earned", "trusted"):
-                    tasks_done = (
-                        owner_verified_tasks_completed
-                        if owner_verified_tasks_completed is not None
-                        else int(payload["tasks_completed"])
-                    )
-                    susps = (
-                        owner_verified_suspensions_since_hire
-                        if owner_verified_suspensions_since_hire is not None
-                        else int(payload["suspensions_since_hire"])
-                    )
-                    if (
-                        tasks_done < FIRST_WIDENING_MIN_TASKS
-                        or int(payload["tasks_completed"]) < FIRST_WIDENING_MIN_TASKS
-                        or susps > 0
-                        or int(payload["suspensions_since_hire"]) > 0
-                        or resumes_since_hire > 0
-                    ):
-                        widening_rejected_reason = (
-                            f"probation_gate_failed (tasks={tasks_done}, suspensions={susps}, resumes={resumes_since_hire})"
-                        )
-                        continue
+                ok_gate, gate_msg = check_first_widening_gate(
+                    payload=payload,
+                    employee_id=emp_id or "",
+                    latest_hire_issued_at=int(latest_hire["issued_at"]),
+                    resumes_since_hire=resumes_since_hire,
+                    task_counter=self._task_counter,
+                    owner_verified_tasks_completed=owner_verified_tasks_completed,
+                    owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+                )
+                if not ok_gate:
+                    widening_rejected_reason = f"probation_gate_failed: {gate_msg}"
+                    continue
                 # Apply widening only if still valid at now and no later resume clears it
                 if now_ts < int(env["valid_until"]):
                     autonomy = target_level
@@ -899,11 +1012,16 @@ class DecisionVerifier(SigningVerifier):
         employee: str | None,
         employee_id: str | None,
         now: int | None = None,
+        prev_issued_at: int | None = None,
         suspension_count: int = 0,
         suspension_since: int | None = None,
         offboarded_ids_path: Path | None = None,
+        latest_hire_issued_at: int | None = None,
+        resumes_since_hire: int = 0,
+        owner_verified_tasks_completed: int | None = None,
+        owner_verified_suspensions_since_hire: int | None = None,
     ) -> VerificationResult:
-        """Validate a single new envelope before applying/appending (blocks replay/stale resume)."""
+        """Validate a single new envelope before applying/appending (blocks replay, backdating, stale resume, & widening bypass)."""
         now_ts = int(time.time()) if now is None else int(now)
         res = self.verify_envelope(envelope, now=now_ts)
         if not res.ok:
@@ -913,6 +1031,13 @@ class DecisionVerifier(SigningVerifier):
                 ok=False,
                 code="seq_replay",
                 detail=f"Expected next seq {highest_seq + 1}, got {envelope['seq']}",
+                highest_seq=highest_seq,
+            )
+        if prev_issued_at is not None and int(envelope["issued_at"]) < int(prev_issued_at):
+            return VerificationResult(
+                ok=False,
+                code="non_monotonic_issued_at",
+                detail=f"Envelope issued_at={envelope['issued_at']} < previous issued_at={prev_issued_at}",
                 highest_seq=highest_seq,
             )
         if envelope["prev_hash"] != last_line_sha256:
@@ -936,6 +1061,20 @@ class DecisionVerifier(SigningVerifier):
                     code="offboarded",
                     detail="Refusing decision for retired employee_id",
                     highest_seq=highest_seq,
+                )
+        if envelope["kind"] == "widening":
+            ok_gate, gate_msg = check_first_widening_gate(
+                payload=envelope["payload"],
+                employee_id=employee_id or "",
+                latest_hire_issued_at=latest_hire_issued_at or 0,
+                resumes_since_hire=resumes_since_hire,
+                task_counter=self._task_counter,
+                owner_verified_tasks_completed=owner_verified_tasks_completed,
+                owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+            )
+            if not ok_gate:
+                return VerificationResult(
+                    ok=False, code="probation_gate_failed", detail=gate_msg, highest_seq=highest_seq
                 )
         if envelope["kind"] == "resume":
             if now_ts >= int(envelope["valid_until"]):
@@ -966,9 +1105,16 @@ class DecisionVerifier(SigningVerifier):
 class DecisionSigner:
     """Owner-side decision issuer and append-only chain writer."""
 
-    def __init__(self, key_store: KeyStore, verifier: SigningVerifier) -> None:
+    def __init__(
+        self,
+        key_store: KeyStore,
+        verifier: SigningVerifier,
+        *,
+        task_counter: Callable[[str, int], int] | None = None,
+    ) -> None:
         self._key_store = key_store
         self._verifier = verifier
+        self._task_counter = task_counter or getattr(verifier, "_task_counter", None)
 
     def sign_envelope(
         self,
@@ -983,11 +1129,13 @@ class DecisionSigner:
         payload: dict[str, Any],
         key_id: str,
     ) -> dict[str, Any]:
-        """Construct and Ed25519-sign one envelope, checking schema and signature locally."""
+        """Construct and Ed25519-sign one envelope, checking schema, revocation, and signature locally."""
         keys = load_owner_keys(self._verifier.owner_keys_path())
         rec = keys.get(key_id)
         if rec is None or rec.algorithm != "ed25519":
             raise SigningError("unknown_key", f"Ed25519 signing key not registered: {key_id}")
+        if rec.revoked_at is not None and issued_at >= rec.revoked_at:
+            raise SigningError("revoked_key", f"Cannot sign with revoked key {key_id}")
         if kind not in rec.allowed_kinds:
             raise SigningError("kind_not_allowed", f"Key {key_id} is not allowed to sign {kind!r}")
         raw_priv = self._key_store.get_private_key(key_id)
@@ -1048,30 +1196,20 @@ class DecisionSigner:
             hires = [e for e in chain if e["kind"] == "hire"]
             if not hires:
                 raise SigningError("missing_hire", "Cannot widen autonomy without an active hire record")
-            latest_hire_seq = int(hires[-1]["seq"])
+            latest_hire = hires[-1]
+            latest_hire_seq = int(latest_hire["seq"])
             resumes_since_hire = sum(1 for e in chain if int(e["seq"]) > latest_hire_seq and e["kind"] == "resume")
-            tasks_done = (
-                owner_verified_tasks_completed
-                if owner_verified_tasks_completed is not None
-                else int(payload.get("tasks_completed", -1))
+            ok_gate, gate_msg = check_first_widening_gate(
+                payload=payload,
+                employee_id=employee_id or "",
+                latest_hire_issued_at=int(latest_hire["issued_at"]),
+                resumes_since_hire=resumes_since_hire,
+                task_counter=self._task_counter,
+                owner_verified_tasks_completed=owner_verified_tasks_completed,
+                owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
             )
-            susps = (
-                owner_verified_suspensions_since_hire
-                if owner_verified_suspensions_since_hire is not None
-                else int(payload.get("suspensions_since_hire", 0))
-            )
-            if (
-                tasks_done < FIRST_WIDENING_MIN_TASKS
-                or int(payload.get("tasks_completed", -1)) < FIRST_WIDENING_MIN_TASKS
-                or susps > 0
-                or int(payload.get("suspensions_since_hire", 0)) > 0
-                or resumes_since_hire > 0
-            ):
-                raise SigningError(
-                    "probation_gate_failed",
-                    f"First autonomy widening requires >= {FIRST_WIDENING_MIN_TASKS} verified completed probation tasks "
-                    f"and 0 suspensions since hire (got tasks={tasks_done}, suspensions={susps}, resumes={resumes_since_hire})",
-                )
+            if not ok_gate:
+                raise SigningError("probation_gate_failed", gate_msg)
 
         if chain:
             seq = int(chain[-1]["seq"]) + 1
@@ -1127,42 +1265,80 @@ class EmployeeSigningHook(SigningHook):
             employee = str(certificate.get("employee") or certificate.get("slug") or "")
             if not employee:
                 return OffboardHookResult(ok=False, detail="certificate missing employee slug")
+            checks_passed = certificate.get("checks_passed")
+            if checks_passed is None or checks_passed is False or (isinstance(checks_passed, list) and not checks_passed):
+                return OffboardHookResult(ok=False, detail="certificate checks_passed must be explicitly passing")
             decisions_path = Path(self._decisions_path_for_employee(employee))
-            payload = {
-                "install_or_employee_id": employee_id,
-                "reason": str(certificate.get("reason") or "offboarded"),
-                "plan_sha256": str(certificate.get("plan_sha256") or ""),
-                "archive_sha256": str(certificate.get("archive_sha256") or ""),
-                "audit_sha256s": [str(x) for x in certificate.get("audit_sha256s", [])],
-                "checks_passed": certificate.get("checks_passed", True),
-            }
-            env = self._signer.append_decision(
-                decisions_path,
-                kind="offboard",
-                employee=employee,
-                employee_id=employee_id,
-                valid_until=None,
-                payload=payload,
-                key_id=self._key_id,
-                offboarded_ids_path=self._offboarded_ids_path,
+
+            # Idempotent retry recovery: reuse matching offboard decision if already committed on prior crash
+            env: dict[str, Any] | None = None
+            if decisions_path.exists():
+                verifier = self._signer._verifier
+                if isinstance(verifier, DecisionVerifier):
+                    res, existing_chain = verifier.load_and_verify_decisions_file(decisions_path)
+                    if not res.ok:
+                        return OffboardHookResult(ok=False, detail=f"Existing chain invalid: {res.detail}")
+                    existing_off = [
+                        e
+                        for e in existing_chain
+                        if e["kind"] == "offboard"
+                        and e.get("employee") == employee
+                        and e.get("employee_id") == employee_id
+                    ]
+                    if existing_off:
+                        env = existing_off[-1]
+
+            if env is None:
+                payload = {
+                    "install_or_employee_id": employee_id,
+                    "reason": str(certificate.get("reason") or "offboarded"),
+                    "plan_sha256": str(certificate.get("plan_sha256") or ""),
+                    "archive_sha256": str(certificate.get("archive_sha256") or ""),
+                    "audit_sha256s": [str(x) for x in certificate.get("audit_sha256s", [])],
+                    "checks_passed": checks_passed,
+                }
+                env = self._signer.append_decision(
+                    decisions_path,
+                    kind="offboard",
+                    employee=employee,
+                    employee_id=employee_id,
+                    valid_until=None,
+                    payload=payload,
+                    key_id=self._key_id,
+                    offboarded_ids_path=self._offboarded_ids_path,
+                )
+
+            existing_retired = (
+                read_offboarded_ids(self._offboarded_ids_path) if self._offboarded_ids_path.exists() else set()
             )
-            self._offboarded_ids_path.parent.mkdir(parents=True, exist_ok=True)
-            tombstone = {
-                "employee_id": employee_id,
-                "employee": employee,
-                "offboarded_at": env["issued_at"],
-                "decision_seq": env["seq"],
-                "decision_sha256": envelope_line_sha256(env),
-            }
-            fd = os.open(
-                self._offboarded_ids_path,
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW,
-                0o600,
-            )
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(tombstone, sort_keys=True, separators=(",", ":")) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            if employee_id not in existing_retired:
+                self._offboarded_ids_path.parent.mkdir(parents=True, exist_ok=True)
+                tombstone = {
+                    "employee_id": employee_id,
+                    "employee": employee,
+                    "offboarded_at": env["issued_at"],
+                    "decision_seq": env["seq"],
+                    "decision_sha256": envelope_line_sha256(env),
+                }
+                fd = os.open(
+                    self._offboarded_ids_path,
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW,
+                    0o600,
+                )
+                wrapped = False
+                try:
+                    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                        wrapped = True
+                        fh.write(json.dumps(tombstone, sort_keys=True, separators=(",", ":")) + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                finally:
+                    if not wrapped:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
             if self._records_dir is not None:
                 cert_path = self._records_dir / employee / employee_id / "offboard.cert.json"
                 _atomic_write_text(

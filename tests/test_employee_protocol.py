@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from atlas.employees.protocol import (
+    MACOS_MAX_SUN_PATH,
     MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
     ControlSocketClient,
@@ -231,4 +232,57 @@ def test_isolated_getpeereid_and_protocol_version_rejections() -> None:
             raw.close()
     finally:
         srv2.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_protocol_round1_socketpair_103path_recursion_and_umask() -> None:
+    # 1. Real AF_UNIX socketpair peer UID check (ctypes argtypes/restype)
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        assert get_peer_uid(a) == os.geteuid()
+        assert get_peer_uid(b) == os.geteuid()
+    finally:
+        a.close()
+        b.close()
+
+    # 2. Deeply nested JSON triggers RecursionError -> wrapped into ProtocolError("bad_request")
+    s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        nested = ("[" * 1500 + "1" + "]" * 1500).encode("utf-8")
+        s1.sendall(struct.pack("!I", len(nested)) + nested)
+        with pytest.raises(ProtocolError) as exc_rec:
+            recv_frame(s2)
+        assert exc_rec.value.code == "bad_request"
+    finally:
+        s1.close()
+        s2.close()
+
+    # 3. 103-byte sun_path allowed; >103-byte rejected
+    d = _short_sock_dir()
+    try:
+        base = str(d) + "/"
+        ok_name = "a" * (MACOS_MAX_SUN_PATH - len(base))
+        assert len((base + ok_name).encode("utf-8")) == MACOS_MAX_SUN_PATH
+        srv_ok = ControlSocketServer(
+            Path(base + ok_name),
+            employee="juno",
+            employee_id="emp_1",
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda _b: {"protocol_version": 1, "employee": "juno", "employee_id": "emp_1", "signed_state": {}},
+        )
+        srv_ok.start()
+        assert stat.S_IMODE(Path(base + ok_name).stat().st_mode) == 0o660
+        srv_ok.close()
+
+        too_long = Path(base + ok_name + "x")
+        srv_bad = ControlSocketServer(
+            too_long,
+            employee="juno",
+            employee_id="emp_1",
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda _b: {},
+        )
+        with pytest.raises(ValueError, match="103"):
+            srv_bad.start()
+    finally:
         shutil.rmtree(d, ignore_errors=True)

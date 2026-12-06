@@ -1,8 +1,10 @@
 """Three-state `emp-worker` lifecycle, 4-step startup safety gate, and task file reader (A2 §§2.3, 4.1, 13.7)."""
 from __future__ import annotations
 
+import base64
 import json
 import os
+import signal
 import stat
 import threading
 import time
@@ -11,17 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import VerificationResult
-from .protocol import ControlSocketClient, ProtocolError, get_peer_uid
-from .registry import SignedSuspensionRecord, read_verified_suspension, sign_suspension_dict
+from .protocol import ControlSocketClient, get_peer_uid, reconnect_backoff
+from .registry import read_verified_suspension, verify_suspension_doc
 from .signing import (
     DecisionVerifier,
     EffectiveDecisionState,
     SigningError,
-    b64u_decode,
+    assert_owner_owned_fd,
     envelope_line_sha256,
-    load_owner_keys,
 )
-from .signing import canonical_json_bytes as _canonical_json_bytes
 from .tripwire import (
     TripwireTriggerResult,
     startup_tripwire_check,
@@ -32,56 +32,28 @@ WORKER_STATES = ("initializing", "suspended-idle", "running", "offboarding")
 MAX_READ_TASK_FILE_BYTES = 512 * 1024
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
-def _suspension_sig_ok(
-    raw_doc: Any,
-    *,
-    owner_keys_path: Path,
-    employee: str,
-    employee_id: str,
-) -> tuple[bool, SignedSuspensionRecord | None, str]:
-    """Verify an in-memory Ed25519-signed suspension dictionary returned in `hello_ack`."""
-    if not isinstance(raw_doc, dict) or raw_doc.get("version") != 1:
-        return False, None, "Invalid hello_ack signed_state schema"
+def _read_json_nofollow_owned(
+    path: Path, *, expected_owner_uid: int | None, max_mode: int = 0o640
+) -> dict[str, Any]:
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    wrapped = False
     try:
-        from cryptography.hazmat.primitives.asymmetric import ed25519
-        from .registry import _suspension_signed_bytes
-
-        if raw_doc.get("employee") != employee or raw_doc.get("employee_id") != employee_id:
-            return False, None, "hello_ack signed_state identity mismatch"
-        if type(raw_doc.get("suspended")) is not bool:
-            return False, None, "hello_ack signed_state missing boolean 'suspended'"
-        kid = str(raw_doc.get("key_id") or "")
-        keys = load_owner_keys(owner_keys_path)
-        rec = keys.get(kid)
-        if rec is None or rec.algorithm != "ed25519":
-            return False, None, f"Unknown key in hello_ack signed_state: {kid!r}"
-        pub = ed25519.Ed25519PublicKey.from_public_bytes(b64u_decode(rec.public_key))
-        pub.verify(b64u_decode(str(raw_doc.get("signature") or "")), _suspension_sig_ok_bytes(raw_doc))
-        parsed = SignedSuspensionRecord(
-            employee=str(raw_doc["employee"]),
-            employee_id=str(raw_doc["employee_id"]),
-            suspended=bool(raw_doc["suspended"]),
-            since=raw_doc.get("since"),
-            reason=str(raw_doc.get("reason") or ""),
-            by=str(raw_doc.get("by") or ""),
-            trigger=str(raw_doc.get("trigger") or ""),
-            count=int(raw_doc.get("count", 0)),
-            decision_seq=int(raw_doc.get("decision_seq", 0)),
-            key_id=kid,
-            signer_kind=str(raw_doc.get("signer_kind") or ""),
-            signature=str(raw_doc.get("signature") or ""),
-        )
-        return True, parsed, ""
-    except Exception as exc:  # noqa: BLE001
-        return False, None, f"hello_ack signed_state signature invalid: {exc}"
-
-
-def _suspension_sig_ok_bytes(raw_doc: dict[str, Any]) -> bytes:
-    from .registry import _suspension_signed_bytes
-
-    return _suspension_signed_bytes(raw_doc)
+        assert_owner_owned_fd(fd, expected_owner_uid=expected_owner_uid, max_mode=max_mode, path_hint=path)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+            wrapped = True
+            obj = json.loads(fh.read())
+        if not isinstance(obj, dict):
+            raise ValueError(f"Expected JSON object in {path}")
+        return obj
+    finally:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def read_task_file(
@@ -113,10 +85,11 @@ def read_task_file(
             nxt = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = nxt
-        leaf_fd = os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW, dir_fd=cur_fd)
+        leaf_fd = os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=cur_fd)
     finally:
         os.close(cur_fd)
 
+    wrapped = False
     try:
         st = os.fstat(leaf_fd)
         if not stat.S_ISREG(st.st_mode):
@@ -124,6 +97,7 @@ def read_task_file(
         if st.st_size > max_bytes:
             raise ValueError(f"Deliverable exceeds {max_bytes}-byte socket read cap")
         with os.fdopen(leaf_fd, "rb") as fh:
+            wrapped = True
             data = fh.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError(f"Deliverable exceeds {max_bytes}-byte socket read cap")
@@ -131,20 +105,18 @@ def read_task_file(
             text = data.decode("utf-8")
             return {"ok": True, "path": rel_path, "encoding": "utf-8", "content": text}
         except UnicodeDecodeError:
-            import base64
-
             return {
                 "ok": True,
                 "path": rel_path,
                 "encoding": "base64",
                 "content": base64.b64encode(data).decode("ascii"),
             }
-    except BaseException:
-        try:
-            os.close(leaf_fd)
-        except OSError:
-            pass
-        raise
+    finally:
+        if not wrapped:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
 
 
 class EmployeeWorker:
@@ -164,6 +136,7 @@ class EmployeeWorker:
         on_cancel_work: Callable[[], None] | None = None,
         peer_uid_getter: Callable[[Any], int] = get_peer_uid,
         clock: Callable[[], int] | None = None,
+        owner_arm_state_path: Path | None = None,
     ) -> None:
         self.employee = employee
         self.employee_id = employee_id
@@ -175,13 +148,15 @@ class EmployeeWorker:
         self.owner_uid = int(owner_uid)
         self.owner_keys_path = Path(owner_keys_path)
         self.socket_path = Path(socket_path)
-        self.verifier = DecisionVerifier(self.owner_keys_path)
+        self.owner_arm_state_path = Path(owner_arm_state_path) if owner_arm_state_path is not None else None
+        self.verifier = DecisionVerifier(self.owner_keys_path, expected_owner_uid=self.owner_uid)
         self.on_start_work = on_start_work
         self.on_cancel_work = on_cancel_work
         self.peer_uid_getter = peer_uid_getter
         self.clock = clock or (lambda: int(time.time()))
 
         self._lock = threading.Lock()
+        self._procs: set[Any] = set()
         self.state: str = "initializing"
         self.work_active: bool = False
         self.highest_seq: int = 0
@@ -192,6 +167,55 @@ class EmployeeWorker:
         self.client: ControlSocketClient | None = None
         self.started_at: float = time.monotonic()
         self.exit_code: int | None = None
+
+    def register_child_proc(self, proc: Any) -> None:
+        with self._lock:
+            self._procs.add(proc)
+
+    def unregister_child_proc(self, proc: Any) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def _kill_tracked_children(self) -> None:
+        with self._lock:
+            procs = list(self._procs)
+            self._procs.clear()
+        for proc in procs:
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+        for proc in procs:
+            poll_fn = getattr(proc, "poll", None)
+            wait_fn = getattr(proc, "wait", None)
+            if callable(poll_fn) and poll_fn() is None and callable(wait_fn):
+                try:
+                    wait_fn(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    pid = getattr(proc, "pid", None)
+                    if isinstance(pid, int) and pid > 0:
+                        try:
+                            os.killpg(os.getpgid(pid), signal.SIGKILL)
+                        except Exception:  # noqa: BLE001
+                            try:
+                                proc.kill()
+                            except Exception:  # noqa: BLE001
+                                pass
+                    else:
+                        try:
+                            proc.kill()
+                        except Exception:  # noqa: BLE001
+                            pass
 
     def _decisions_path(self) -> Path:
         return self.control_dir / "decisions.jsonl"
@@ -211,7 +235,11 @@ class EmployeeWorker:
             except Exception:  # noqa: BLE001
                 pass
 
-    def startup_safety_gate(self, *, acknowledged_tripwire_lines: int = 0) -> tuple[bool, str]:
+    def startup_safety_gate(
+        self,
+        *,
+        acknowledged_tripwire_hashes: set[str] | frozenset[str] = frozenset(),
+    ) -> tuple[bool, str]:
         """Run the mandatory 4-step startup safety gate; ANY failure keeps worker in `suspended-idle`."""
         now_ts = int(self.clock())
         with self._lock:
@@ -237,24 +265,26 @@ class EmployeeWorker:
             return self._park_suspended(f"Employee not active ({eff.code}): {eff.detail}")
 
         hire_json = self._hire_json_path()
-        if hire_json.exists():
+        if hire_json.exists() or hire_json.is_symlink():
             try:
-                hj = json.loads(hire_json.read_text(encoding="utf-8"))
+                hj = _read_json_nofollow_owned(hire_json, expected_owner_uid=self.owner_uid, max_mode=0o640)
                 if hj.get("employee") != self.employee or hj.get("employee_id") != self.employee_id:
                     return self._park_suspended("hire.json identity mismatch")
-            except (OSError, ValueError) as exc:
-                return self._park_suspended(f"Unreadable hire.json: {exc}")
+            except (OSError, ValueError, SigningError) as exc:
+                return self._park_suspended(f"Unreadable or invalid hire.json: {exc}")
 
         local_susp = read_verified_suspension(
             self._suspension_path(),
             owner_keys_path=self.owner_keys_path,
             expected_employee_id=self.employee_id,
             expected_employee=self.employee,
+            expected_owner_uid=self.owner_uid,
+            max_mode=0o640,
         )
         with self._lock:
             self.suspension_count = local_susp.count
             self.suspension_since = local_susp.since
-        if local_susp.suspended:
+        if local_susp.fail_closed or local_susp.suspended:
             return self._park_suspended(f"Locally suspended: {local_susp.reason}")
 
         # Determine latest hire/resume seq that armed token.json must bind to
@@ -262,6 +292,7 @@ class EmployeeWorker:
             (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
             default=int(eff.latest_hire["seq"]),
         )
+        ack_hashes = frozenset(acknowledged_tripwire_hashes) | frozenset(local_susp.acknowledged_tripwire_hashes)
 
         # Steps 2 & 3: Tripwire latch, armed token ownership/UID/Ed25519 sig, events.jsonl R/W probe
         tw_res: VerificationResult = startup_tripwire_check(
@@ -272,7 +303,8 @@ class EmployeeWorker:
             employee_id=self.employee_id,
             expected_seq=armed_seq,
             expected_suspension_count=local_susp.count,
-            acknowledged_lines=acknowledged_tripwire_lines,
+            acknowledged_hashes=ack_hashes,
+            owner_arm_state_path=self.owner_arm_state_path,
             now=now_ts,
         )
         if not tw_res.ok:
@@ -295,15 +327,15 @@ class EmployeeWorker:
         except Exception as exc:  # noqa: BLE001
             return self._park_suspended(f"Control process offline or handshake failed: {exc}")
 
-        ok_sig, owner_susp, err = _suspension_sig_ok(
-            ack.get("signed_state"),
+        owner_susp = verify_suspension_doc(
+            ack.get("signed_state") if isinstance(ack.get("signed_state"), dict) else {},
             owner_keys_path=self.owner_keys_path,
-            employee=self.employee,
-            employee_id=self.employee_id,
+            expected_employee_id=self.employee_id,
+            expected_employee=self.employee,
         )
-        if not ok_sig or owner_susp is None:
+        if owner_susp.fail_closed:
             cli.close()
-            return self._park_suspended(err)
+            return self._park_suspended(f"Owner hello_ack signed_state invalid: {owner_susp.reason}")
         if owner_susp.suspended:
             cli.close()
             with self._lock:
@@ -311,8 +343,28 @@ class EmployeeWorker:
                 self.suspension_since = owner_susp.since
             return self._park_suspended(f"Owner confirmed suspended: {owner_susp.reason}")
 
+        owner_ack_hashes = frozenset(acknowledged_tripwire_hashes) | frozenset(owner_susp.acknowledged_tripwire_hashes)
+        if owner_susp.count != local_susp.count or owner_ack_hashes != ack_hashes:
+            tw_recheck: VerificationResult = startup_tripwire_check(
+                tripwire_dir=self.tripwire_dir,
+                work_dir=self.work_dir,
+                owner_keys_path=self.owner_keys_path,
+                expected_owner_uid=self.owner_uid,
+                employee_id=self.employee_id,
+                expected_seq=armed_seq,
+                expected_suspension_count=owner_susp.count,
+                acknowledged_hashes=owner_ack_hashes,
+                owner_arm_state_path=self.owner_arm_state_path,
+                now=now_ts,
+            )
+            if not tw_recheck.ok:
+                cli.close()
+                return self._park_suspended(f"Tripwire recheck failed ({tw_recheck.code}): {tw_recheck.detail}")
+
         with self._lock:
             self.client = cli
+            self.suspension_count = owner_susp.count
+            self.suspension_since = owner_susp.since
             self.state = "running"
             self.work_active = True
             self.gate_error = ""
@@ -360,13 +412,16 @@ class EmployeeWorker:
             self.handle_suspend(body)
             return None
         if msg_type == "resume":
-            self.handle_resume(body.get("signed_decision") or body)
+            ack_list = body.get("acknowledged_tripwire_hashes") if isinstance(body, dict) else None
+            ack_hashes = frozenset(ack_list) if isinstance(ack_list, list) else frozenset()
+            self.handle_resume(body.get("signed_decision") or body, acknowledged_tripwire_hashes=ack_hashes)
             return None
         return None
 
     def handle_suspend(self, body: dict[str, Any] | None = None) -> int:
         """Stop all running work immediately and prepare clean exit `0` so launchd respawns into `suspended-idle`."""
         del body
+        self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
@@ -379,7 +434,12 @@ class EmployeeWorker:
         self._close_client()
         return 0
 
-    def handle_resume(self, signed_resume: dict[str, Any], *, acknowledged_tripwire_lines: int = 0) -> tuple[bool, str]:
+    def handle_resume(
+        self,
+        signed_resume: dict[str, Any],
+        *,
+        acknowledged_tripwire_hashes: set[str] | frozenset[str] = frozenset(),
+    ) -> tuple[bool, str]:
         """Verify signed resume decision against chain/count and re-run complete 4-step gate without sudo kickstart."""
         with self._lock:
             cur_seq = self.highest_seq
@@ -402,7 +462,7 @@ class EmployeeWorker:
         if signed_resume.get("kind") != "resume":
             return False, "Expected kind='resume'"
 
-        return self.startup_safety_gate(acknowledged_tripwire_lines=acknowledged_tripwire_lines)
+        return self.startup_safety_gate(acknowledged_tripwire_hashes=acknowledged_tripwire_hashes)
 
     def trigger_canary_or_safety_trip(
         self,
@@ -413,6 +473,7 @@ class EmployeeWorker:
         latch_write_fn: Any = None,
     ) -> int:
         """Cancel all running work, fire ENOSPC-safe tripwire, and return exit code (`0` clean, `1` double write fail)."""
+        self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
@@ -447,3 +508,84 @@ class EmployeeWorker:
             self.exit_code = code
         self._close_client()
         return code
+
+    def run_loop(
+        self,
+        *,
+        poll_interval_s: float = 0.5,
+        heartbeat_interval_s: float = 15.0,
+        stop_event: threading.Event | None = None,
+        max_iterations: int | None = None,
+    ) -> int:
+        """Resident lifecycle loop: gate startup, periodic heartbeats when running, and reconnect/resume polling."""
+        backoff = reconnect_backoff(initial=max(0.05, min(1.0, poll_interval_s)), maximum=30.0)
+        last_hb = 0.0
+        iters = 0
+        try:
+            while stop_event is None or not stop_event.is_set():
+                if max_iterations is not None and iters >= max_iterations:
+                    break
+                iters += 1
+
+                with self._lock:
+                    cur_state = self.state
+                    cli = self.client
+
+                if cur_state == "offboarding":
+                    return 0
+
+                if cur_state == "initializing":
+                    ok, _msg = self.startup_safety_gate()
+                    if ok:
+                        backoff = reconnect_backoff(initial=max(0.05, min(1.0, poll_interval_s)), maximum=30.0)
+                        last_hb = time.monotonic()
+                    continue
+
+                if cur_state == "running":
+                    if cli is None:
+                        self._park_suspended("Control socket disconnected")
+                        continue
+                    now_m = time.monotonic()
+                    if (now_m - last_hb) >= heartbeat_interval_s:
+                        try:
+                            with self._lock:
+                                act = 1 if self.work_active else 0
+                                st_name = self.state
+                            cli.request("heartbeat", {"state": st_name, "active_tasks": act}, timeout=5.0)
+                            last_hb = now_m
+                        except Exception as exc:  # noqa: BLE001
+                            self._park_suspended(f"Heartbeat failed: {exc}")
+                            continue
+                    if stop_event is not None:
+                        stop_event.wait(timeout=poll_interval_s)
+                    else:
+                        time.sleep(poll_interval_s)
+                    continue
+
+                # suspended-idle: poll signed local state for owner resume/offboard without exiting if still online
+                local_susp = read_verified_suspension(
+                    self._suspension_path(),
+                    owner_keys_path=self.owner_keys_path,
+                    expected_employee_id=self.employee_id,
+                    expected_employee=self.employee,
+                    expected_owner_uid=self.owner_uid,
+                    max_mode=0o640,
+                )
+                if not local_susp.fail_closed and not local_susp.suspended:
+                    ok, _msg = self.startup_safety_gate()
+                    if ok:
+                        backoff = reconnect_backoff(initial=max(0.05, min(1.0, poll_interval_s)), maximum=30.0)
+                        last_hb = time.monotonic()
+                        continue
+                with self._lock:
+                    if self.state == "offboarding":
+                        return 0
+                wait_s = min(next(backoff), max(poll_interval_s, 30.0))
+                if stop_event is not None:
+                    stop_event.wait(timeout=wait_s)
+                else:
+                    time.sleep(wait_s)
+        finally:
+            self._kill_tracked_children()
+            self._close_client()
+        return self.exit_code if self.exit_code is not None else 0

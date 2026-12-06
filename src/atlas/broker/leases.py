@@ -157,32 +157,41 @@ class _CachedReadLease:
 
 def _read_text_nofollow(path: Path) -> str:
     fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    wrapped = False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Expected regular file at {path}")
         with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+            wrapped = True
             return fh.read()
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    finally:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _atomic_write_json_0600(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    wrapped = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as fh:
+            wrapped = True
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:
@@ -226,14 +235,20 @@ class LeaseStore:
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         line = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         fd = os.open(self.jsonl_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+        wrapped = False
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as fh:
+                wrapped = True
                 fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
-        except OSError:
-            raise
+        finally:
+            if not wrapped:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def _decrypt_entry(self, lease_id: str, employee_id: str, enc_entry: dict[str, Any]) -> str:
         kek = self.kek_store.get_kek()
@@ -272,6 +287,7 @@ class LeaseStore:
         ct = AESGCM(kek).encrypt(nonce, token.encode("utf-8"), aad)
         enc_entry = {
             "employee_id": employee_id,
+            "task_id": task_id,
             "nonce": base64.urlsafe_b64encode(nonce).decode("ascii"),
             "ciphertext": base64.urlsafe_b64encode(ct).decode("ascii"),
         }
@@ -363,28 +379,40 @@ class LeaseStore:
         return out
 
     def _scan_leases_unlocked(self) -> dict[str, dict[str, Any]]:
-        """Reconstruct latest state per `lease_id` from `broker-leases.jsonl`."""
-        if not self.jsonl_path.exists():
-            return {}
-        raw = _read_text_nofollow(self.jsonl_path)
+        """Reconstruct latest state per `lease_id` from `broker-leases.jsonl` and `broker-leases.enc`."""
         leases: dict[str, dict[str, Any]] = {}
-        for line_no, line in enumerate(raw.splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError as exc:
-                raise LeaseRecoveryError("<store>", f"Malformed broker-leases.jsonl line {line_no}: {exc}") from exc
-            lid = str(ev.get("lease_id") or "")
-            if not lid:
-                raise LeaseRecoveryError("<store>", f"Missing lease_id on line {line_no}")
-            if ev.get("event") == "mint":
-                leases[lid] = dict(ev)
-            elif ev.get("event") == "revoke":
-                cur = leases.get(lid, {"lease_id": lid})
-                cur["revoked_at"] = ev.get("revoked_at")
-                cur["verified_401"] = bool(ev.get("verified_401"))
-                leases[lid] = cur
+        if self.jsonl_path.exists():
+            raw = _read_text_nofollow(self.jsonl_path)
+            for line_no, line in enumerate(raw.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError as exc:
+                    raise LeaseRecoveryError("<store>", f"Malformed broker-leases.jsonl line {line_no}: {exc}") from exc
+                lid = str(ev.get("lease_id") or "")
+                if not lid:
+                    raise LeaseRecoveryError("<store>", f"Missing lease_id on line {line_no}")
+                if ev.get("event") == "mint":
+                    leases[lid] = dict(ev)
+                elif ev.get("event") == "revoke":
+                    cur = leases.get(lid, {"lease_id": lid})
+                    cur["revoked_at"] = ev.get("revoked_at")
+                    cur["verified_401"] = bool(ev.get("verified_401"))
+                    leases[lid] = cur
+        enc_entries = self._load_enc_unlocked()
+        for lid, enc_entry in enc_entries.items():
+            if lid not in leases:
+                leases[lid] = {
+                    "lease_id": lid,
+                    "employee_id": str(enc_entry.get("employee_id") or ""),
+                    "task_id": str(enc_entry.get("task_id") or ""),
+                    "verified_401": False,
+                    "orphan_enc": True,
+                    "has_ciphertext": True,
+                }
+            else:
+                leases[lid]["has_ciphertext"] = True
         return leases
 
     def revoke_lease_verified_401(
@@ -399,10 +427,13 @@ class LeaseStore:
             meta = leases.get(lease_id)
             if meta is None:
                 raise LeaseRecoveryError(lease_id, "Unknown lease_id in broker-leases.jsonl")
+            entries = self._load_enc_unlocked()
             if meta.get("verified_401") is True:
+                if lease_id in entries:
+                    entries.pop(lease_id, None)
+                    self._save_enc_unlocked(entries)
                 return True
             employee_id = str(meta.get("employee_id") or "")
-            entries = self._load_enc_unlocked()
             enc_entry = entries.get(lease_id)
             if enc_entry is None:
                 raise LeaseRecoveryError(lease_id, "Ciphertext missing in broker-leases.enc for unrevoked lease")
@@ -414,12 +445,9 @@ class LeaseStore:
 
         # Network revocation & mandatory raw HTTP 401 probe OUTSIDE lock
         try:
-            del_code = revocation_client.revoke_installation_token(token)
+            _del_code = revocation_client.revoke_installation_token(token)
         except Exception as exc:  # noqa: BLE001
             raise LeaseRevocationError(lease_id, f"DELETE /installation/token failed: {exc}") from exc
-        if del_code not in (204, 401, 404):
-            # Even if delete returns unexpected status, still probe 401 and fail if active
-            pass
         try:
             probe_code = revocation_client.verify_revoked_401(token)
         except Exception as exc:  # noqa: BLE001
@@ -446,17 +474,19 @@ class LeaseStore:
         return True
 
     def unrevoked_lease_ids(self, *, employee_id: str | None = None, task_id: str | None = None) -> list[str]:
-        """List all lease IDs lacking durable `verified_401: true`."""
+        """List all lease IDs lacking durable `verified_401: true` (or lingering ciphertext in `.enc`)."""
         with self._lock:
             leases = self._scan_leases_unlocked()
             out: list[str] = []
             for lid, meta in leases.items():
-                if meta.get("verified_401") is True:
+                if meta.get("verified_401") is True and not meta.get("has_ciphertext"):
                     continue
                 if employee_id is not None and meta.get("employee_id") != employee_id:
                     continue
-                if task_id is not None and meta.get("task_id") != task_id:
-                    continue
+                if task_id is not None:
+                    meta_tid = meta.get("task_id")
+                    if not (meta.get("orphan_enc") and not meta_tid) and meta_tid != task_id:
+                        continue
                 out.append(lid)
             return out
 

@@ -29,6 +29,7 @@ from atlas.employees.tripwire import (
     clear_tripwire_append_flag,
     disarm_tripwire_token,
     ensure_tripwire_events_file,
+    owner_invalidate_suspensions_on_enospc,
     read_tripwire_events,
     startup_tripwire_check,
     trigger_local_tripwire,
@@ -428,3 +429,162 @@ def test_registry_approval_ledger_and_remount_reconciliation(tmp_path: Path) -> 
     # Reverse (internal newer count=3, external older count=2): internal wins!
     assert reconcile_external_suspension(r_ext, r_int).count == 3
     assert reconcile_external_suspension(r_int, None, external_has_offboard_cert=True).suspended is True
+
+
+def test_tripwire_hardlink_nonce_hashes_enospc_isolation_and_fail_closed_reconcile(tmp_path: Path) -> None:
+    import hashlib
+
+    ks, keys_path, key_id = _setup_keys(tmp_path)
+    uid = os.geteuid()
+    armed_dir = tmp_path / "emp" / "tripwire" / "armed"
+    work_dir = tmp_path / "emp" / "work"
+    tripwire_dir = tmp_path / "emp" / "tripwire"
+    work_dir.mkdir(parents=True)
+    ensure_tripwire_events_file(tripwire_dir / EVENTS_FILENAME, set_uappnd=False)
+    owner_arm_state = tmp_path / "control" / "arm_juno.json"
+
+    # 1. Replaying older armed token fails once owner re-arms with fresh arm_nonce
+    tok1 = arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+    saved_old = tok1.read_bytes()
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+    tok1.write_bytes(saved_old)
+    os.chmod(tok1, 0o640)
+    res_replay = verify_tripwire_token(
+        armed_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+    assert res_replay.ok is False and res_replay.code == "nonce_mismatch"
+
+    # Re-arm cleanly, then verify hardlink st_nlink > 1 is rejected
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+    hardlink_path = tmp_path / "evil_hardlink.json"
+    os.link(tok1, hardlink_path)
+    res_hl = verify_tripwire_token(
+        armed_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
+    assert res_hl.ok is False and res_hl.code == "hardlink_detected"
+    hardlink_path.unlink()
+
+    # 2. Exact SHA-256 acknowledged_hashes blocks line-append confusion
+    line1 = json.dumps({"kind": "tripwire", "trigger": "canary", "ts": 100})
+    line2 = json.dumps({"kind": "tripwire", "trigger": "tamper", "ts": 101})
+    (tripwire_dir / EVENTS_FILENAME).write_text(line1 + "\n", encoding="utf-8")
+    h1 = hashlib.sha256(line1.encode("utf-8")).hexdigest()
+    ok_ack = startup_tripwire_check(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+        acknowledged_hashes=frozenset({h1}),
+        owner_arm_state_path=owner_arm_state,
+    )
+    assert ok_ack.ok is True
+    with open(tripwire_dir / EVENTS_FILENAME, "a", encoding="utf-8") as fh:
+        fh.write(line2 + "\n")
+    blocked_new = startup_tripwire_check(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+        acknowledged_hashes=frozenset({h1}),
+        owner_arm_state_path=owner_arm_state,
+    )
+    assert blocked_new.ok is False and blocked_new.code == "tripwire_triggered"
+
+    # 3. owner_invalidate_suspensions_on_enospc isolates errors per path and raises OSError
+    p_bad = tmp_path / "bad_dir_as_file"
+    p_bad.mkdir()
+    p_good = tmp_path / "good_susp.json"
+    p_good.write_text("{\"suspended\":false}", encoding="utf-8")
+    with pytest.raises(OSError):
+        owner_invalidate_suspensions_on_enospc([p_bad, p_good])
+    assert not p_good.exists()
+
+    # 4. reconcile_external_suspension never clears fail_closed or suspended internal state
+    from atlas.employees.registry import verify_suspension_doc
+
+    corrupt_path = tmp_path / "corrupt_int.json"
+    corrupt_path.write_text("{corrupt", encoding="utf-8")
+    r_corrupt = read_verified_suspension(corrupt_path, owner_keys_path=keys_path)
+    assert r_corrupt.fail_closed is True
+    r_ext_active = verify_suspension_doc(
+        sign_suspension_dict(
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=key_id,
+            employee="juno",
+            employee_id="emp_1",
+            suspended=False,
+            since=None,
+            reason="resumed",
+            by="cockpit",
+            trigger="",
+            count=5,
+            decision_seq=5,
+        ),
+        owner_keys_path=keys_path,
+    )
+    r_int_susp = verify_suspension_doc(
+        sign_suspension_dict(
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=key_id,
+            employee="juno",
+            employee_id="emp_1",
+            suspended=True,
+            since=100,
+            reason="local trip",
+            by="trigger",
+            trigger="canary",
+            count=2,
+            decision_seq=2,
+        ),
+        owner_keys_path=keys_path,
+    )
+    assert reconcile_external_suspension(r_corrupt, r_ext_active).suspended is True
+    assert reconcile_external_suspension(r_corrupt, r_ext_active).fail_closed is True
+    assert reconcile_external_suspension(r_int_susp, r_ext_active).suspended is True

@@ -29,6 +29,7 @@ from atlas.employees.contracts import BrokerClient, BrokerHook
 from atlas.employees.git_safety import create_outbound_bundle
 from atlas.employees.registry import EmployeeSuspensionStore
 from atlas.employees.signing import DecisionSigner, DecisionVerifier, InMemoryKeyStore, generate_owner_ed25519_key
+from atlas.employees.tripwire import TOKEN_FILENAME, arm_tripwire_token
 from atlas.providers.base import LLMResponse, Usage
 
 
@@ -76,7 +77,14 @@ class _FakeGitHubHandler(BaseHTTPRequestHandler):
         if tok not in state["active_tokens"]:
             self._reply(401, {"message": "Bad credentials"})
             return
-        self._reply(200, {"number": 7, "title": "Fix bug"})
+        if state.get("get_entered") is not None:
+            state["get_entered"].set()
+        if state.get("get_delay_ev") is not None:
+            state["get_delay_ev"].wait(timeout=3.0)
+        try:
+            self._reply(200, {"number": 7, "title": "Fix bug"})
+        except OSError:
+            pass
 
     def do_DELETE(self):
         state = self.server.state
@@ -171,6 +179,17 @@ def _build_env(tmp_path: Path, *, budget: float = 10.0, clock_box=None, provider
         count=0,
         decision_seq=1,
     )
+    owner_arm_state = control_dir / "arm_state" / "juno.json"
+    arm_tripwire_token(
+        emp_dir / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
+    )
 
     rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = rsa_priv.private_bytes(
@@ -230,6 +249,7 @@ def _build_env(tmp_path: Path, *, budget: float = 10.0, clock_box=None, provider
         github_private_key_pem=pem,
         github_api_base=api_base,
         provider_client_factory=provider_factory or default_factory,
+        owner_arm_state_path=owner_arm_state,
     )
     broker.register_employee(ctx)
     return broker, ctx, task_starts, lease_store, susp_store, kek_store
@@ -609,6 +629,361 @@ def test_lease_recovery_negative_controls_403_200_missing_kek_and_remove_mirrors
         (ctx.git_mirror_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         assert broker.remove_mirrors("emp_1", {}).ok is True
         assert not ctx.git_mirror_dir.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        broker, ctx, tasks, lease_store, susp_store, kek_store = _build_env(tmp_path, budget=10.0, api_base=api_base)
+        tasks.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="10.00",
+        )
+
+        # 1. Exact Decimal pricing is preserved without float rounding in eff_settings
+        _eff, eff_settings, budget_cap = broker._verify_active_decisions_and_suspension(ctx, broker._get_state("emp_1"))
+        assert isinstance(eff_settings.employee.model_price_usd.input, Decimal)
+        assert isinstance(budget_cap, Decimal) and budget_cap == Decimal("10.00")
+
+        # 2. Removing/disarming token.json blocks proxy_model_call & connector_call & verify_hello_admission marks suspended
+        tok_file = ctx.employee_dir / "tripwire" / "armed" / TOKEN_FILENAME
+        saved_tok = tok_file.read_bytes()
+        tok_file.unlink()
+        with pytest.raises(BrokerError, match="Tripwire arm token check failed"):
+            broker.proxy_model_call(task_id="t1", session_id="s1", lifecycle_gen=1, source="chat", messages=[], tools=[])
+        hello_ack = broker.verify_hello_admission("emp_1")
+        assert hello_ack["signed_state"]["suspended"] is True
+
+        # Cannot resume while disarmed or locally suspended
+        with pytest.raises(BrokerError, match="Cannot resume"):
+            broker.resume_employee("emp_1")
+
+        # Restore armed token without re-arming for count=1 -> count_mismatch fails resume_employee
+        susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=ctx.suspension_path,
+            suspended=False,
+            reason="owner resume",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=1,
+        )
+        tok_file.write_bytes(saved_tok)
+        os.chmod(tok_file, 0o640)
+        with pytest.raises(BrokerError, match="count_mismatch"):
+            broker.resume_employee("emp_1")
+
+        # Happy-path resume_employee & task-starts.db 19 vs 20 probation gate
+        from atlas.employees.signing import envelope_line_sha256
+
+        ks_r = InMemoryKeyStore()
+        r_dir = tmp_path / "resume_happy"
+        keys_r = r_dir / "trust" / "owner-keys.json"
+        rec_r = generate_owner_ed25519_key(ks_r, keys_r)
+        v_r = DecisionVerifier(keys_r)
+        s_r = DecisionSigner(ks_r, v_r)
+        emp_r = r_dir / "employees" / "juno"
+        dec_r = emp_r / "control" / "decisions.jsonl"
+        now_r = int(time.time())
+        e_h = s_r.append_decision(
+            dec_r,
+            kind="hire",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now_r + 86400 * 30,
+            key_id=rec_r.key_id,
+            now=now_r,
+            payload={
+                "role": "software_engineer",
+                "client": "internal",
+                "owner": "navneet",
+                "listed_people": [101],
+                "targets": ["owner/repo-a"],
+                "model": "signed-model",
+                "model_price_usd": {"input": "1.0", "cached_input": "0.1", "output": "2.0", "cache_write": "1.25"},
+                "monthly_budget_usd": "10.00",
+                "tool_allowlist": ["fs_read"],
+                "config_sha256": "a" * 64,
+                "role_pack_sha256": "b" * 64,
+                "probation_stage": "probation",
+            },
+        )
+        forged_w = s_r.sign_envelope(
+            kind="widening",
+            employee="juno",
+            employee_id="emp_1",
+            seq=2,
+            prev_hash=envelope_line_sha256(e_h),
+            issued_at=now_r + 10,
+            valid_until=now_r + 86400 * 10,
+            payload={"autonomy_level": "earned", "tasks_completed": 25, "suspensions_since_hire": 0, "reason": "fake"},
+            key_id=rec_r.key_id,
+        )
+        with open(dec_r, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(forged_w, sort_keys=True, separators=(",", ":")) + "\n")
+
+        ss_r = EmployeeSuspensionStore(
+            owner_suspensions_dir=r_dir / "control" / "susp",
+            owner_keys_path=keys_r,
+            key_store=ks_r,
+            key_id=rec_r.key_id,
+        )
+        emp_susp_r = emp_r / "control" / "suspension.json"
+        ss_r.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_r,
+            suspended=False,
+            reason="hire",
+            by="owner",
+            trigger="",
+            count=0,
+            decision_seq=1,
+        )
+        arm_r = r_dir / "control" / "arm.json"
+        arm_tripwire_token(
+            emp_r / "tripwire" / "armed",
+            key_store=ks_r,
+            owner_keys_path=keys_r,
+            key_id=rec_r.key_id,
+            employee_id="emp_1",
+            armed_for_seq=1,
+            armed_for_suspension_count=0,
+            owner_arm_state_path=arm_r,
+        )
+        ts_r = TaskStartsStore(r_dir / "control" / "task-starts.db")
+        brk_r = OwnerKeyBroker(
+            control_dir=r_dir / "control",
+            task_starts=ts_r,
+            lease_store=LeaseStore(r_dir / "control", InMemoryKekStore()),
+            verifier=v_r,
+            suspension_store=ss_r,
+        )
+        set_r = Settings(
+            workspace=emp_r / "work",
+            state_dir=emp_r / "control",
+            lifecycle=LifecycleConfig(monthly_budget_usd=10.0),
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+            employee=EmployeeRuntimeConfig(
+                enabled=True,
+                employee_id="emp_1",
+                name="juno",
+                task_dir=emp_r / "work" / "tasks" / "t0",
+                tmp_dir=emp_r / "work" / "tmp" / "t0",
+                employee_root=emp_r,
+                model_price_usd=ModelPrice(input=1.0, cached_input=0.1, output=2.0),
+            ),
+        )
+        ctx_r = EmployeeBrokerContext(
+            employee="juno",
+            employee_id="emp_1",
+            employee_dir=emp_r,
+            decisions_path=dec_r,
+            suspension_path=emp_susp_r,
+            settings=set_r,
+            provider_client_factory=lambda *_: (None, None),
+            owner_arm_state_path=arm_r,
+        )
+        brk_r.register_employee(ctx_r)
+
+        for i in range(19):
+            tid = f"prob-{i}"
+            ts_r.approve_task(
+                task_id=tid,
+                employee_id="emp_1",
+                session_id=f"s-{i}",
+                lifecycle_gen=1,
+                repos=["owner/repo-a"],
+                allowed_actions=["github_read"],
+                max_spend_usd="1.00",
+                started_at=now_r + 1 + i,
+            )
+            ts_r.set_status(tid, "completed", finished_at=now_r + 2 + i)
+        eff_19, _, _ = brk_r._verify_active_decisions_and_suspension(ctx_r, brk_r._get_state("emp_1"))
+        assert eff_19.autonomy_level == "probation"
+        ts_r.approve_task(
+            task_id="prob-19",
+            employee_id="emp_1",
+            session_id="s-19",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="1.00",
+            started_at=now_r + 25,
+        )
+        ts_r.set_status("prob-19", "completed", finished_at=now_r + 26)
+        eff_20, _, _ = brk_r._verify_active_decisions_and_suspension(ctx_r, brk_r._get_state("emp_1"))
+        assert eff_20.autonomy_level == "earned"
+
+        brk_r.suspend_employee("emp_1", reason="test", trigger="owner")
+        ss_r.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_r,
+            suspended=False,
+            reason="resumed",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=1,
+        )
+        arm_tripwire_token(
+            emp_r / "tripwire" / "armed",
+            key_store=ks_r,
+            owner_keys_path=keys_r,
+            key_id=rec_r.key_id,
+            employee_id="emp_1",
+            armed_for_seq=1,
+            armed_for_suspension_count=1,
+            owner_arm_state_path=arm_r,
+        )
+        res_susp = brk_r.resume_employee("emp_1")
+        assert res_susp.suspended is False and brk_r._get_state("emp_1").admission_state == "active"
+
+        # Re-build fresh env to test suspend_employee surfacing LeaseRecoveryError cleanly
+        b2, ctx2, t2, ls2, ss2, kek2 = _build_env(tmp_path / "b2", api_base=api_base)
+        ls2.record_minted_lease(
+            lease_id="lease_fail_susp",
+            employee="juno",
+            employee_id="emp_1",
+            task_id="t2",
+            session_id="s2",
+            lifecycle_gen=1,
+            connector="github",
+            repos=["owner/repo-a"],
+            permissions={"contents": "read"},
+            token="ghs_unrevokable",
+            issued_at=time.time(),
+            expires_at=time.time() + 3600.0,
+        )
+        srv.state["probe_status_override"] = 403
+        kek2.drop_key()
+        with pytest.raises(BrokerError, match="lease_fail_susp"):
+            b2.suspend_employee("emp_1", reason="manual", trigger="owner")
+        assert b2._get_state("emp_1").admission_state == "suspended"
+
+        # 3. Orphan entry in broker-leases.enc (crash before .jsonl append) & lingering ciphertext with verified_401=True
+        srv.state["probe_status_override"] = None
+        srv.state["active_tokens"]["ghs_orphan_enc"] = {}
+        kek3 = InMemoryKekStore()
+        ls3 = LeaseStore(tmp_path / "l3", kek3)
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        import base64 as _b64
+
+        kek_bytes = kek3.ensure_kek()
+        nonce = os.urandom(12)
+        ct = AESGCM(kek_bytes).encrypt(nonce, b"ghs_orphan_enc", b"emp_1|lease_orphan_enc")
+        ls3._save_enc_unlocked(
+            {
+                "lease_orphan_enc": {
+                    "employee_id": "emp_1",
+                    "task_id": "t9",
+                    "nonce": _b64.urlsafe_b64encode(nonce).decode("ascii"),
+                    "ciphertext": _b64.urlsafe_b64encode(ct).decode("ascii"),
+                }
+            }
+        )
+        assert "lease_orphan_enc" in ls3.unrevoked_lease_ids(employee_id="emp_1", task_id="t9")
+        from atlas.broker import UrllibRevocationHttpClient
+
+        ls3.recover_and_revoke_all(revocation_client=UrllibRevocationHttpClient(api_base), employee_id="emp_1")
+        assert json.loads(ls3.enc_path.read_text(encoding="utf-8"))["leases"] == {}
+
+        # Crash between verified_401=True jsonl append and .enc erase -> second cleanup scrubs .enc without error
+        ls3.record_minted_lease(
+            lease_id="lease_scrub",
+            employee="juno",
+            employee_id="emp_1",
+            task_id="t10",
+            session_id="s10",
+            lifecycle_gen=1,
+            connector="github",
+            repos=["owner/repo-a"],
+            permissions={"contents": "read"},
+            token="ghs_scrub",
+            issued_at=time.time(),
+            expires_at=time.time() + 3600.0,
+        )
+        ls3._append_jsonl_unlocked({"event": "revoke", "lease_id": "lease_scrub", "employee_id": "emp_1", "revoked_at": time.time(), "verified_401": True})
+        assert "lease_scrub" in ls3.unrevoked_lease_ids(employee_id="emp_1")
+        ls3.recover_and_revoke_all(revocation_client=UrllibRevocationHttpClient(api_base), employee_id="emp_1")
+        assert json.loads(ls3.enc_path.read_text(encoding="utf-8"))["leases"] == {}
+
+        # 4. Mid-flight connector_call cancelled by suspend_employee discards reply
+        b4, ctx4, t4, _ls4, _ss4, _k4 = _build_env(tmp_path / "b4", api_base=api_base)
+        t4.approve_task(
+            task_id="t4",
+            employee_id="emp_1",
+            session_id="s4",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+        )
+        entered = threading.Event()
+        delay_ev = threading.Event()
+        srv.state["get_entered"] = entered
+        srv.state["get_delay_ev"] = delay_ev
+        conn_errs: list[BrokerError] = []
+        th = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: b4.connector_call(
+                    task_id="t4",
+                    session_id="s4",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_read",
+                    repo="owner/repo-a",
+                    payload={"issue_number": 7},
+                ),
+                conn_errs,
+            )
+        )
+        th.start()
+        assert entered.wait(timeout=2.0)
+        b4.suspend_employee("emp_1", reason="cancel connector", trigger="owner")
+        delay_ev.set()
+        th.join(timeout=2.0)
+        assert conn_errs and conn_errs[0].code == "suspended"
+
+        # 5. push_bundle rejects unsafe task_id & ignores untrusted settings.employee.task_dir; remove_mirrors cleans staging
+        bad_task_dir = tmp_path / "escape_target"
+        bad_task_dir.mkdir(parents=True)
+        ctx4_bad = b4._get_context("emp_1")
+        ctx4_bad.settings = ctx4_bad.settings.model_copy(
+            update={"employee": ctx4_bad.settings.employee.model_copy(update={"task_dir": bad_task_dir})}
+        )
+        with pytest.raises(BrokerError, match="Unsafe task_id"):
+            b4.push_bundle(
+                task_id="../escape",
+                session_id="s4",
+                lifecycle_gen=2,
+                repo="owner/repo-a",
+                branch="atlas/juno/x",
+                bundle_path=bad_task_dir / "x.bundle",
+                bundle_sha256="a" * 64,
+            )
+
+        staging_emp = b4.control_dir / "staging" / "juno"
+        staging_emp.mkdir(parents=True, exist_ok=True)
+        (staging_emp / "leftover.bundle").write_bytes(b"data")
+        # remove_mirrors rejects equal root and cleans staging/<employee>
+        b4.mirrors_root.mkdir(parents=True, exist_ok=True)
+        saved_mirror = ctx4_bad.git_mirror_dir
+        ctx4_bad.git_mirror_dir = b4.mirrors_root
+        assert b4.remove_mirrors("emp_1", {}).ok is False
+        ctx4_bad.git_mirror_dir = saved_mirror
+        rm_res = b4.remove_mirrors("emp_1", {})
+        assert rm_res.ok is True and not staging_emp.exists()
     finally:
         srv.shutdown()
         srv.server_close()

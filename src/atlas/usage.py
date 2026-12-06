@@ -285,6 +285,20 @@ def _strict_parse_month_file(
     return rows, len(raw_lines), prev_hex
 
 
+def read_usage_state_checked(settings: Settings) -> dict[str, Any] | None:
+    """Strictly validate and return usage-state.json for managed employees (or None if absent)."""
+    return _read_state_checked(settings)
+
+
+def strict_parse_usage_month(
+    path: Path,
+    *,
+    expected_month_state: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Strictly parse and hash-chain-verify a monthly usage JSONL file."""
+    return _strict_parse_month_file(path, expected_month_state=expected_month_state)
+
+
 def _ensure_not_sealed(settings: Settings, state: dict[str, Any] | None = None) -> None:
     if settings.employee.offboarding_sealed or (state is not None and state.get("sealed")):
         raise UsageIntegrityError("offboarding_sealed", "usage store is sealed for offboarding")
