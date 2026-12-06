@@ -93,7 +93,7 @@ def _file_fingerprint(path: Path) -> str:
 
 
 def default_scheduler_reader() -> dict[str, str]:
-    """Read current POSIX crontab / atq entries (empty strings when unavailable)."""
+    """Read current POSIX crontab / atq entries, flagging real query errors distinctly."""
     out: dict[str, str] = {"crontab": "", "atq": ""}
     if os.name == "nt":
         return out
@@ -110,8 +110,17 @@ def default_scheduler_reader() -> dict[str, str]:
             )
             if proc.returncode == 0:
                 out[key] = proc.stdout or ""
-        except (OSError, subprocess.SubprocessError):
+            else:
+                err_low = (proc.stderr or "").lower()
+                # Benign "no crontab for <user>" is simply empty; other errors are surfaced.
+                if key == "crontab" and "no crontab" in err_low:
+                    continue
+                if err_low.strip():
+                    out[f"{key}_error"] = proc.stderr.strip()
+        except FileNotFoundError:
             pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            out[f"{key}_error"] = str(exc)
     return out
 
 
@@ -173,7 +182,14 @@ def diff_and_record_startup_entries(
         if path not in before:
             added.append({"ts": now, "kind": "added", "path": path, "fingerprint": fp, "source": command_label})
         elif before[path] != fp:
-            added.append({"ts": now, "kind": "modified", "path": path, "fingerprint": fp, "source": command_label})
+            added.append({
+                "ts": now,
+                "kind": "modified",
+                "path": path,
+                "fingerprint": fp,
+                "before_fingerprint": before[path],
+                "source": command_label,
+            })
 
     if added and settings is not None:
         try:

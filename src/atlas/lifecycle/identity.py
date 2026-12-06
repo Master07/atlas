@@ -113,7 +113,9 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
     if legacy_ws.exists():
         legacy_dirs.append(legacy_ws)
 
-    # Only include verified Atlas config sources (never walk arbitrary ancestor project .env files).
+    # Include verified Atlas config sources AND the dotenv file python-dotenv loads at runtime.
+    # Shared repo-local .env files live in `shared_env_files` so Step 6 strips only Atlas keys
+    # rather than deleting an unrelated project's .env wholesale.
     from ..config import find_config_file
 
     found_cfg = find_config_file()
@@ -128,6 +130,20 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
         ec = Path(os.path.expanduser(env_cfg))
         if ec.exists():
             extra_files.append(ec)
+
+    shared_env_files: list[Path] = []
+    try:
+        from dotenv import find_dotenv
+        cwd_env = find_dotenv(usecwd=True)
+        if cwd_env:
+            ep = Path(cwd_env)
+            if ep.is_file() and ep not in extra_files:
+                # Only treat as shared if it sits outside Atlas's own config directories.
+                resolved_cdirs = {d.resolve(strict=False) for d in config_dirs}
+                if ep.parent.resolve(strict=False) not in resolved_cdirs:
+                    shared_env_files.append(ep)
+    except Exception:  # noqa: BLE001
+        pass
 
     def _dedup(paths: list[Path]) -> list[str]:
         """Preserve the final path component so symlinked legacy dirs stay links during wipe."""
@@ -145,4 +161,5 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
         "state_dirs": _dedup(state_dirs),
         "legacy_dirs": _dedup(legacy_dirs),
         "extra_files": _dedup(extra_files),
+        "shared_env_files": _dedup(shared_env_files),
     }

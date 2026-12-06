@@ -37,7 +37,22 @@ class SingleInstallServiceHook:
         self._platform_name = platform_name
 
     def stop_and_unload(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        from ..phone.access import is_phone_on, manifest_path, turn_off
         from ..service.manage import ServiceError, uninstall_service
+
+        details: list[str] = []
+        # Tear down phone access BEFORE state_dir/manifests are wiped so Tailscale Serve is cleaned up cleanly.
+        try:
+            if is_phone_on(self._settings) or manifest_path(self._settings).exists():
+                phone_lines = turn_off(self._settings, runner=self._runner)
+                if is_phone_on(self._settings) or manifest_path(self._settings).exists():
+                    return OffboardHookResult(
+                        ok=False,
+                        detail="phone access could not be completely turned off (serve entry or manifest remains)",
+                    )
+                details.extend(phone_lines or ["phone access turned off"])
+        except Exception as exc:  # noqa: BLE001
+            return OffboardHookResult(ok=False, detail=f"could not remove phone access before wipe: {exc}")
 
         try:
             lines = uninstall_service(
@@ -46,7 +61,8 @@ class SingleInstallServiceHook:
                 home=self._home,
                 platform_name=self._platform_name,
             )
-            return OffboardHookResult(ok=True, detail="; ".join(lines))
+            details.extend(lines)
+            return OffboardHookResult(ok=True, detail="; ".join(details))
         except ServiceError as exc:
             return OffboardHookResult(ok=False, detail=str(exc))
 
@@ -75,6 +91,12 @@ class SingleInstallServiceHook:
                     leftovers.append(f"Windows Task Scheduler still has task {TASK_NAME} registered")
         except Exception as exc:  # noqa: BLE001
             leftovers.append(f"could not verify OS service manager state: {exc}")
+        try:
+            from ..phone.access import is_phone_on, manifest_path
+            if is_phone_on(self._settings) or manifest_path(self._settings).exists():
+                leftovers.append("phone access is still enabled or manifest remains")
+        except Exception as exc:  # noqa: BLE001
+            leftovers.append(f"could not verify phone access removal: {exc}")
         if leftovers:
             return OffboardHookResult(ok=False, detail="service entry or registration remains", items=tuple(leftovers))
         return OffboardHookResult(ok=True, detail="no service entries")
@@ -145,6 +167,7 @@ def run_offboard(
     port_checker: Callable[[str, int], bool] | None = None,
     process_finder: Callable[[dict[str, Any]], list[int]] | None = None,
     shell_rc_files: list[Path] | None = None,
+    scheduler_reader: Callable[[], dict[str, str]] | None = None,
     temp_root: Path | None = None,
     scrub_pii: bool = False,
     attested_by: str = "",
@@ -189,7 +212,8 @@ def run_offboard(
             pin_path=pin_path, probe_fn=probe_fn,
             require_external_check=require_external_check,
             port_checker=port_checker, process_finder=process_finder,
-            shell_rc_files=shell_rc_files, tombstones_path=tombstones_path,
+            shell_rc_files=shell_rc_files, scheduler_reader=scheduler_reader,
+            tombstones_path=tombstones_path,
             registry_path=registry_path, temp_root=temp_root,
         )),
         ("certificate", lambda: write_certificate(

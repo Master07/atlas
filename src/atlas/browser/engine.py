@@ -663,8 +663,10 @@ def engine_for(settings) -> BrowserEngine:
             _engines[key] = engine
 
             def _close_on_suspend(_before=None, _key=key) -> None:
+                # Close Playwright cleanly while keeping the cached BrowserEngine instance
+                # reusable (avoiding leaked event-loop threads and duplicate suspend callbacks).
                 with _engines_lock:
-                    eng = _engines.pop(_key, None)
+                    eng = _engines.get(_key)
                 if eng is not None:
                     eng.close()
 

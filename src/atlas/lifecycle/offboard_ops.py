@@ -94,29 +94,62 @@ def _default_port_open(host: str, port: int) -> bool:
 
 
 def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
-    """Match Atlas runtime processes from argv (excluding offboard/records commands)."""
+    """Match Atlas runtime processes by actual executable/interpreter invocation or browser profile flag.
+
+    Never matches unrelated programs (such as editors) that merely take a path ending in ``atlas``.
+    """
     if not cmdline:
         return False
-    joined = " ".join(cmdline)
-    if browser_dir and browser_dir in joined:
-        return True
 
-    # Find executable / module invocation in argv
-    for i, arg in enumerate(cmdline):
-        base = os.path.basename(arg).lower()
-        if base in ("atlas", "atlas.exe"):
-            sub = cmdline[i + 1].lower() if i + 1 < len(cmdline) else ""
-            if sub in ("offboard", "records"):
+    # 1. Browser profile flag match: --user-data-dir=<browser_dir> or --user-data-dir <browser_dir>
+    if browser_dir:
+        norm_b = os.path.normcase(os.path.realpath(browser_dir)).rstrip(os.sep)
+        for idx, arg in enumerate(cmdline):
+            val = ""
+            if arg.startswith("--user-data-dir="):
+                val = arg.split("=", 1)[1]
+            elif arg == "--user-data-dir" and idx + 1 < len(cmdline):
+                val = cmdline[idx + 1]
+            if val:
+                norm_val = os.path.normcase(os.path.realpath(val)).rstrip(os.sep)
+                if norm_val == norm_b or norm_val.startswith(norm_b + os.sep):
+                    return True
+
+    # 2. Direct `atlas` console script at argv[0]
+    exe = os.path.basename(cmdline[0]).lower()
+    if exe in ("atlas", "atlas.exe"):
+        sub = cmdline[1].lower() if len(cmdline) > 1 else ""
+        if sub in ("offboard", "records"):
+            return False
+        return sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub
+
+    # 3. `python -m atlas ...` (checking argv[0] is a Python interpreter)
+    if re.match(r"^python[0-9.]*(?:\.exe)?$", exe):
+        for i in range(1, len(cmdline) - 1):
+            if cmdline[i] == "-m":
+                mod = cmdline[i + 1].lower()
+                if mod == "atlas" or mod.startswith("atlas."):
+                    sub = cmdline[i + 2].lower() if i + 2 < len(cmdline) else ""
+                    if sub in ("offboard", "records"):
+                        return False
+                    return True
                 return False
-            if sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub:
-                return True
-        if arg == "-m" and i + 1 < len(cmdline):
-            mod = cmdline[i + 1].lower()
-            if mod == "atlas" or mod.startswith("atlas."):
-                sub = cmdline[i + 2].lower() if i + 2 < len(cmdline) else ""
+            if not cmdline[i].startswith("-"):
+                return False
+
+    # 4. `uv run atlas ...`
+    if exe in ("uv", "uv.exe") and len(cmdline) >= 3 and cmdline[1] == "run":
+        for i in range(2, len(cmdline)):
+            tok = cmdline[i]
+            if tok.startswith("-"):
+                continue
+            if os.path.basename(tok).lower() in ("atlas", "atlas.exe"):
+                sub = cmdline[i + 1].lower() if i + 1 < len(cmdline) else ""
                 if sub in ("offboard", "records"):
                     return False
-                return True
+                return sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub
+            return False
+
     return False
 
 
@@ -184,30 +217,27 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
 
 
 def _terminate_pids(pids: list[int]) -> list[int]:
-    """Terminate matched PIDs; return any PIDs still alive afterwards."""
-    remaining: list[int] = []
+    """Terminate matched PIDs portably across macOS/Linux/Windows using psutil."""
+    if not pids:
+        return []
+    import psutil
+
+    procs: list[psutil.Process] = []
     for pid in pids:
         try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
+            p = psutil.Process(pid)
+            p.terminate()
+            procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    if pids:
-        time.sleep(0.3)
-    for pid in pids:
+    _gone, alive = psutil.wait_procs(procs, timeout=0.5)
+    for p in alive:
         try:
-            os.kill(pid, 0)
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
+            p.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    if pids:
-        time.sleep(0.1)
-    for pid in pids:
-        try:
-            os.kill(pid, 0)
-            remaining.append(pid)
-        except OSError:
-            continue
-    return remaining
+    _gone2, still_alive = psutil.wait_procs(alive, timeout=0.5)
+    return [p.pid for p in still_alive if p.is_running()]
 
 
 # --- Step 2: Stop everything & drain broker ---------------------------------------------------
@@ -319,11 +349,41 @@ def _frozen_dotenv_files(plan: dict[str, Any]) -> list[Path]:
         p = Path(ef)
         if p.name == ".env" and p not in out:
             out.append(p)
+    for sf in locs.get("shared_env_files") or []:
+        p = Path(sf)
+        if p not in out:
+            out.append(p)
     for cdir in locs.get("config_dirs") or []:
         p = Path(cdir) / ".env"
         if p not in out:
             out.append(p)
     return out
+
+
+def _strip_atlas_keys_from_shared_env(env_path: Path, key_names: list[str]) -> bool:
+    """Remove only lines defining Atlas keys from a shared repo ``.env`` file, preserving other keys."""
+    if not env_path.is_file() or not key_names:
+        return False
+    targets = set(key_names)
+    try:
+        orig_lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    except OSError:
+        return False
+    kept_lines: list[str] = []
+    changed = False
+    for line in orig_lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k.startswith("export "):
+                k = k[len("export "):].strip()
+            if k in targets:
+                changed = True
+                continue
+        kept_lines.append(line)
+    if changed:
+        env_path.write_text("".join(kept_lines), encoding="utf-8")
+    return changed
 
 
 def _verify_single_secret_value(key_name: str, val: str, *, effective_role: str) -> tuple[int, str]:
@@ -676,6 +736,7 @@ def export_archive(
     manifest_entries: list[dict[str, Any]] = []
     archived_members: dict[str, bytes] = {}
     errors: list[str] = []
+    omitted_binaries: list[str] = []
 
     def _add_path(arc_prefix: str, path: Path) -> None:
         if _is_link_or_junction(path):
@@ -739,13 +800,15 @@ def export_archive(
                 return
             decoded = _decode_supported_text(raw)
             if decoded is None:
-                # Never copy unscreened binary bytes into a scrubbed archive!
+                # Never copy unscreened binary bytes into a scrubbed archive, AND record the source
+                # path so Step 6 preserves unbacked-up Atlas deliverables instead of deleting them!
+                omitted_binaries.append(str(path.resolve(strict=False)))
                 manifest_entries.append({
                     "arcname": arc_prefix,
                     "kind": "binary-omitted",
                     "size": len(raw),
                     "sha256": "",
-                    "reason": "unscreened binary content omitted from scrubbed export",
+                    "reason": "unscreened binary content omitted from scrubbed export (original preserved)",
                 })
                 return
             data = _scrub_text(decoded, scrub_pii=scrub_pii).encode("utf-8")
@@ -825,6 +888,7 @@ def export_archive(
         return OffboardHookResult(ok=False, detail=detail)
 
     archive_sha = _sha256_file(final_archive)
+    plan["omitted_binary_files"] = sorted(set(omitted_binaries))
     plan["archive"] = {
         "path": str(final_archive),
         "sha256": archive_sha,
@@ -1006,6 +1070,7 @@ def wipe_targets(
     ws_files = plan.get("workspace_files") or {}
     identities = ws_files.get("atlas_created_identities") or {}
     skipped_replaced: list[str] = list(plan.get("skipped_replaced_files") or [])
+    omitted_binaries = set(plan.get("omitted_binary_files") or [])
 
     for created in ws_files.get("atlas_created") or []:
         cp = Path(created)
@@ -1013,6 +1078,9 @@ def wipe_targets(
             continue
         if cp.is_dir() and not _is_link_or_junction(cp):
             # Never recursively nuke a directory here; handle empty-only dir removal below.
+            continue
+        # Preserve unbacked-up binary deliverables omitted from scrubbed export.
+        if created in omitted_binaries or str(cp.resolve(strict=False)) in omitted_binaries:
             continue
         rec_id = identities.get(created)
         if rec_id is not None and not matches_recorded_identity(cp, rec_id):
@@ -1047,7 +1115,12 @@ def wipe_targets(
 
     for extra in locs.get("extra_files") or []:
         ep = Path(extra)
-        if ep.name in (".env", "atlas.toml", "config.toml") and _safe_unlink_or_rmdir(ep):
+        if _safe_unlink_or_rmdir(ep):
+            deleted_count += 1
+
+    # Strip only Atlas's own key entries from shared repo-local .env files (preserving unrelated project keys).
+    for shared_env in locs.get("shared_env_files") or []:
+        if _strip_atlas_keys_from_shared_env(Path(shared_env), plan.get("key_names") or []):
             deleted_count += 1
 
     for mkey in ("owner_dirs", "owner_files"):
@@ -1125,17 +1198,31 @@ def verify_nothing_left(
     except Exception as exc:  # noqa: BLE001
         leftovers.append(f"records volume check failed: {exc}")
 
-    # 2. Verify retained audit hash chain & anchor before certifying!
+    # 2. Verify retained audit hash chain, anchor (first + last hash), AND per-file checksums before certifying!
     rec_dir = Path(plan["records_dir"])
     anchor = plan.get("audit_anchor") or {}
+    audit_checksums = plan.get("audit_checksums") or {}
+    for fname, expected_sha in audit_checksums.items():
+        fp = rec_dir / fname
+        if not fp.is_file():
+            leftovers.append(f"retained audit file missing: {fname}")
+        else:
+            actual_sha = _sha256_file(fp)
+            if actual_sha != expected_sha:
+                leftovers.append(f"retained audit file {fname} checksum mismatch (expected {expected_sha}, got {actual_sha})")
+
     if anchor.get("count", 0) > 0 or (rec_dir / "audit.jsonl").is_file() or (rec_dir / "audit.jsonl.1").is_file():
         from .. import audit as audit_mod
-        ok_chain, chain_detail, chain_count, first_h, _last_h = audit_mod.verify_chain(rec_dir)
+        ok_chain, chain_detail, chain_count, first_h, last_h = audit_mod.verify_chain(rec_dir)
         if not ok_chain:
             leftovers.append(f"retained audit log chain failed verification: {chain_detail}")
         elif anchor.get("first_hash") and first_h != anchor.get("first_hash"):
             leftovers.append(
                 f"retained audit log anchor mismatch (expected {anchor.get('first_hash')}, got {first_h})"
+            )
+        elif anchor.get("last_hash") and last_h != anchor.get("last_hash"):
+            leftovers.append(
+                f"retained audit log tail mismatch (expected {anchor.get('last_hash')}, got {last_h})"
             )
         elif anchor.get("count", 0) > 0 and chain_count < anchor.get("count", 0):
             leftovers.append(
@@ -1151,8 +1238,9 @@ def verify_nothing_left(
             leftovers.append(f"{label} still exists: {p_str}")
 
     skipped_replaced = set(plan.get("skipped_replaced_files") or [])
+    omitted_binaries = set(plan.get("omitted_binary_files") or [])
     for created in plan.get("workspace_files", {}).get("atlas_created", []):
-        if created in skipped_replaced:
+        if created in skipped_replaced or created in omitted_binaries:
             continue
         if os.path.lexists(created):
             leftovers.append(f"Atlas-created file still exists: {created}")
@@ -1194,6 +1282,15 @@ def verify_nothing_left(
                     kr.get("status") == "revoked" and kr.get("http_status") != 401
                 ):
                     leftovers.append(f"key lacks verified HTTP 401 revocation: {key_name}")
+
+        # Verify no Atlas key remains in shared repo-local .env files
+        for shared_env in locs.get("shared_env_files") or []:
+            sep = Path(shared_env)
+            if not sep.is_file():
+                continue
+            for key_name in plan.get("key_names") or []:
+                if _read_dotenv_values([sep], key_name):
+                    leftovers.append(f"Atlas key {key_name} still present in shared .env file {sep}")
 
         if shell_rc_files is not None:
             rc_list = shell_rc_files
@@ -1251,6 +1348,9 @@ def verify_nothing_left(
                 leftovers.append("registry.json unreadable during verification")
 
     # 7. Recorded startup entries (files AND scheduler entries like crontab/atq)
+    from .startup_record import _file_fingerprint
+
+    reader = scheduler_reader or default_scheduler_reader
     sched_snap: dict[str, str] | None = None
     for row in (startup_entries if startup_entries is not None else plan.get("recorded_startup_entries") or []):
         sp = row.get("path", "")
@@ -1258,10 +1358,10 @@ def verify_nothing_left(
             continue
         if sp.startswith("scheduler:"):
             if sched_snap is None:
-                reader = scheduler_reader or default_scheduler_reader
                 try:
                     sched_snap = reader() or {}
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    leftovers.append(f"could not query scheduler entries: {exc}")
                     sched_snap = {}
             sname = sp.split(":", 1)[1]
             body = sched_snap.get(sname, "")
@@ -1270,33 +1370,40 @@ def verify_nothing_left(
                 if cur_fp == row.get("fingerprint") or "atlas" in body.lower():
                     leftovers.append(f"recorded scheduler startup entry still present: {sp}")
         elif os.path.lexists(sp):
+            # If a pre-existing file (e.g. .zshrc) was modified and later restored to its original content, accept it.
+            before_fp = row.get("before_fingerprint")
+            if row.get("kind") == "modified" and before_fp and _file_fingerprint(Path(sp)) == before_fp:
+                continue
             leftovers.append(f"recorded startup entry still exists: {sp}")
 
-    # 7b. Also scan live scheduler entries for pre-existing Atlas references when scheduler_reader is provided
-    # or during live verification (catching cron/at jobs created before startup_record existed).
-    if scheduler_reader is not None:
-        if sched_snap is None:
-            try:
-                sched_snap = scheduler_reader() or {}
-            except Exception:  # noqa: BLE001
-                sched_snap = {}
-        needles = [
-            str(plan.get("state_dir", "")),
-            str(plan.get("browser_dir", "")),
-            "atlas ",
-            "atlas.cli",
-            "atlas.service",
-        ]
-        for sname, body in (sched_snap or {}).items():
-            if not isinstance(body, str) or not body.strip():
-                continue
-            low = body.lower()
-            for needle in needles:
-                if needle and needle.lower() in low:
-                    msg = f"existing scheduler entry ({sname}) still references Atlas ({needle.strip()})"
-                    if msg not in leftovers:
-                        leftovers.append(msg)
-                    break
+    # 7b. Always scan live scheduler entries (crontab/atq) for pre-existing Atlas references or query errors.
+    if sched_snap is None:
+        try:
+            sched_snap = reader() or {}
+        except Exception as exc:  # noqa: BLE001
+            leftovers.append(f"could not query scheduler entries: {exc}")
+            sched_snap = {}
+    for err_key in ("crontab_error", "atq_error"):
+        if sched_snap.get(err_key):
+            leftovers.append(f"scheduler verification error ({err_key}): {sched_snap[err_key]}")
+    needles = [
+        str(plan.get("state_dir", "")),
+        str(plan.get("browser_dir", "")),
+        "atlas ",
+        "atlas.cli",
+        "atlas.service",
+    ]
+    for sname in ("crontab", "atq"):
+        body = sched_snap.get(sname, "")
+        if not isinstance(body, str) or not body.strip():
+            continue
+        low = body.lower()
+        for needle in needles:
+            if needle and needle.lower() in low:
+                msg = f"existing scheduler entry ({sname}) still references Atlas ({needle.strip()})"
+                if msg not in leftovers:
+                    leftovers.append(msg)
+                break
 
     # 8. Atlas temp folders
     troot = temp_root if temp_root is not None else Path(tempfile.gettempdir())
@@ -1355,6 +1462,7 @@ def write_certificate(
         "audit_checksums": plan.get("audit_checksums", {}),
         "deleted_count": plan.get("deleted_count", 0),
         "skipped_replaced_files": plan.get("skipped_replaced_files", []),
+        "omitted_binary_files": plan.get("omitted_binary_files", []),
         "kept_keys": plan.get("kept_keys", []),
         "key_results": plan.get("key_results", {}),
         "retention_days": plan.get("retention_days", 365),
@@ -1449,6 +1557,20 @@ def purge_expired_records(
         if rec_dir in seen:
             continue
         seen.add(rec_dir)
+        # Reject symlinks/junctions in ANY component below records_root so we never follow links outside root!
+        try:
+            rel_parts = rec_dir.relative_to(root).parts
+        except ValueError:
+            continue
+        cur = root
+        has_link_ancestor = False
+        for part in rel_parts:
+            cur = cur / part
+            if _is_link_or_junction(cur):
+                has_link_ancestor = True
+                break
+        if has_link_ancestor or _is_link_or_junction(plan_path):
+            continue
         try:
             data = json.loads(plan_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):

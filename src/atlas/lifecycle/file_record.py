@@ -266,13 +266,22 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
             else:
                 # Moving an untracked file means it existed before Atlas moved it -> user's file.
                 origin = "user"
+            is_dir_move = bool(prev.get("is_dir", False)) if prev else (Path(path).is_dir() and not os.path.islink(path))
             tracked[path] = {
                 "origin": origin,
                 "file_id": row.get("file_id"),
                 "sha256": row.get("sha256", ""),
                 "deleted": False,
-                "is_dir": prev.get("is_dir", False) if prev else False,
+                "is_dir": is_dir_move,
             }
+            # Rebase tracked descendants when a directory is moved/renamed.
+            if src:
+                src_prefix = src.rstrip(os.sep) + os.sep
+                descendants = [k for k in list(tracked.keys()) if k.startswith(src_prefix)]
+                for old_desc in descendants:
+                    rel = old_desc[len(src_prefix):]
+                    new_desc = path.rstrip(os.sep) + os.sep + rel
+                    tracked[new_desc] = tracked.pop(old_desc)
         elif action == "delete":
             prev = tracked.get(path)
             if prev is not None:

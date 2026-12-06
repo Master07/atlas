@@ -67,7 +67,7 @@ def on_change(callback) -> None:
     _listeners.append(callback)
 
 
-def status(settings, *, missing_means_suspended: bool = False) -> Suspension:
+def status(settings, *, missing_means_suspended: bool = False, _check_offboarding: bool = True) -> Suspension:
     p = path(settings)
     key = str(p)
     try:
@@ -83,7 +83,40 @@ def status(settings, *, missing_means_suspended: bool = False) -> Suspension:
                 by="trigger",
                 trigger="missing-record",
             )
-        # Durable offboarding state keeps Atlas suspended even after Step 6 wipes state_dir/suspension.json.
+        if _check_offboarding:
+            # Durable offboarding state keeps Atlas suspended even after Step 6 wipes state_dir/suspension.json.
+            from .offboard_plan import offboarding_block_reason
+
+            blocked = offboarding_block_reason(settings)
+            if blocked is not None:
+                return Suspension(
+                    suspended=True,
+                    since=time.time(),
+                    reason=blocked,
+                    by="trigger",
+                    trigger="offboarding",
+                )
+        return Suspension()
+    # Change time, size and file identity together: a rewrite within one timestamp tick still shows (it's a new
+    # file, put in place with a rename).
+    mtime = (st.st_mtime_ns, st.st_size, st.st_ino)
+    record: Suspension | None = None
+    with _lock:
+        cached = _cache.get(key)
+        if cached and cached[0] == mtime:
+            record = cached[1]
+    if record is None:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            record = Suspension(**{k: data[k] for k in Suspension.__dataclass_fields__ if k in data})
+        except (OSError, ValueError, TypeError):
+            # A damaged record fails safe: suspended, and says so.
+            record = Suspension(suspended=True, since=time.time(), reason="The suspension record couldn't be read",
+                                by="trigger", trigger="damaged-record")
+        with _lock:
+            _cache[key] = (mtime, record)
+    # Durable offboarding state is authoritative even over a stale `suspended=False` file (cached or fresh).
+    if _check_offboarding and not record.suspended:
         from .offboard_plan import offboarding_block_reason
 
         blocked = offboarding_block_reason(settings)
@@ -95,23 +128,6 @@ def status(settings, *, missing_means_suspended: bool = False) -> Suspension:
                 by="trigger",
                 trigger="offboarding",
             )
-        return Suspension()
-    # Change time, size and file identity together: a rewrite within one timestamp tick still shows (it's a new
-    # file, put in place with a rename).
-    mtime = (st.st_mtime_ns, st.st_size, st.st_ino)
-    with _lock:
-        cached = _cache.get(key)
-        if cached and cached[0] == mtime:
-            return cached[1]
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        record = Suspension(**{k: data[k] for k in Suspension.__dataclass_fields__ if k in data})
-    except (OSError, ValueError, TypeError):
-        # A damaged record fails safe: suspended, and says so.
-        record = Suspension(suspended=True, since=time.time(), reason="The suspension record couldn't be read",
-                            by="trigger", trigger="damaged-record")
-    with _lock:
-        _cache[key] = (mtime, record)
     return record
 
 
@@ -168,7 +184,7 @@ def suspend(settings, reason: str, *, by: str, trigger: str = "") -> Suspension:
     """Suspend Atlas. Suspending while already suspended keeps the first reason."""
     reason = _clean(reason)
     with _lock_file(settings):
-        current = status(settings)
+        current = status(settings, _check_offboarding=False)
         if current.suspended and path(settings).exists():
             return current
         now = time.time()
@@ -212,18 +228,19 @@ def resume(
         raise SuspensionError("Atlas can only be resumed at this computer: in the cockpit, or with atlas resume in a terminal")
     if os.environ.get("ATLAS_RUNNING_COMMAND"):
         raise SuspensionError("A command Atlas runs can't resume it; a person resumes Atlas")
-    from .offboard_plan import offboarding_block_reason
-
-    blocked = offboarding_block_reason(
-        settings,
-        employee_id=employee_id,
-        tombstones_path=tombstones_path,
-        registry_path=registry_path,
-    )
-    if blocked is not None:
-        raise SuspensionError(blocked)
     reason = _clean(reason)
     with _lock_file(settings):
+        # Re-check offboarding INSIDE the suspension lock so freeze_plan and resume cannot race.
+        from .offboard_plan import offboarding_block_reason
+
+        blocked = offboarding_block_reason(
+            settings,
+            employee_id=employee_id,
+            tombstones_path=tombstones_path,
+            registry_path=registry_path,
+        )
+        if blocked is not None:
+            raise SuspensionError(blocked)
         current = status(settings)
         if not current.suspended:
             raise SuspensionError("Atlas isn't suspended")

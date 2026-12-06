@@ -229,11 +229,20 @@ def _discover_key_names(settings) -> list[str]:
             names.append(n)
     locs = candidate_config_and_state_locations(settings)
     env_files = [Path(p) for p in locs["extra_files"] if Path(p).name == ".env"]
+    for sf in locs.get("shared_env_files") or []:
+        sp = Path(sf)
+        if sp.is_file() and sp not in env_files:
+            env_files.append(sp)
     for cdir in locs["config_dirs"]:
         cand = Path(cdir) / ".env"
         if cand.is_file() and cand not in env_files:
             env_files.append(cand)
+    # Only harvest Atlas-recognized or known-indexed keys from shared repo .env files;
+    # harvest all keys from Atlas's own config-dir .env files.
+    shared_set = {str(Path(p).resolve(strict=False)) for p in (locs.get("shared_env_files") or [])}
+    atlas_known = set(names)
     for ef in env_files:
+        is_shared = str(ef.resolve(strict=False)) in shared_set
         try:
             for raw in ef.read_text(encoding="utf-8", errors="replace").splitlines():
                 s = raw.strip()
@@ -242,8 +251,11 @@ def _discover_key_names(settings) -> list[str]:
                 k = s.split("=", 1)[0].strip()
                 if k.startswith("export "):
                     k = k[len("export "):].strip()
-                if k and k not in names:
-                    names.append(k)
+                if not k or k in names:
+                    continue
+                if is_shared and k not in atlas_known and not k.startswith("ATLAS_"):
+                    continue
+                names.append(k)
         except OSError:
             continue
     return names
@@ -309,7 +321,11 @@ def build_plan(
     retention_days: int | None = None,
 ) -> dict[str, Any]:
     """Step 0: Read everything, verify volume prerequisite, change nothing."""
-    root = Path(records_root) if records_root is not None else settings.records_root
+    root = (
+        Path(records_root).expanduser().resolve(strict=False)
+        if records_root is not None
+        else settings.records_root.resolve(strict=False)
+    )
     check_records_volume(
         root,
         pin_path=pin_path or (Path(settings.lifecycle.records_volume_pin) if settings.lifecycle.records_volume_pin else None),
@@ -349,9 +365,10 @@ def build_plan(
             "state_dirs": [d for d in locations["state_dirs"] if os.path.lexists(d) or d == str(Path(settings.state_dir).resolve(strict=False))],
             "legacy_dirs": [d for d in locations["legacy_dirs"] if os.path.lexists(d)],
             "extra_files": [f for f in locations["extra_files"] if os.path.lexists(f)],
+            "shared_env_files": [f for f in (locations.get("shared_env_files") or []) if os.path.lexists(f)],
         }
     else:
-        locations = {"config_dirs": [], "state_dirs": [], "legacy_dirs": [], "extra_files": []}
+        locations = {"config_dirs": [], "state_dirs": [], "legacy_dirs": [], "extra_files": [], "shared_env_files": []}
 
     _validate_destinations_outside_wipe(
         rec_dir,
@@ -428,6 +445,7 @@ def build_plan(
         "audit_anchor": audit_anchor,
         "audit_checksums": {},
         "skipped_replaced_files": [],
+        "omitted_binary_files": [],
         "human_checklist": [
             "Review and revoke macOS privacy permissions if granted (Accessibility, Automation, Screen Recording, Full Disk Access, Microphone).",
             "Empty any files Atlas previously moved to the Trash if you no longer want them.",
@@ -452,7 +470,9 @@ def freeze_plan(
     """Step 1: Re-check volume, write frozen ``offboarding.json``, refuse overwrite, suspend L1."""
     from . import suspension
 
-    records_root = Path(plan["records_root"])
+    records_root = Path(plan["records_root"]).expanduser().resolve(strict=False)
+    plan = json.loads(json.dumps(plan))
+    plan["records_root"] = str(records_root)
     check_records_volume(
         records_root,
         pin_path=pin_path or (Path(settings.lifecycle.records_volume_pin) if settings.lifecycle.records_volume_pin else None),
@@ -555,36 +575,39 @@ def freeze_plan(
     plan["status"] = "in progress"
     plan["frozen_at"] = time.time()
     plan["stages"]["freeze_plan"] = {"status": "done", "at": plan["frozen_at"]}
-    _atomic_write_json(plan_path, plan)
 
-    ptr_payload = {
-        "target_id": target_id,
-        "plan_path": str(plan_path),
-        "records_dir": str(rec_dir),
-        "state_dir": plan["state_dir"],
-    }
-    ptr_roots: list[Path] = [Path(records_root).resolve(strict=False)]
-    for extra_root in (settings.records_root, _platform_default_records_root()):
-        er = Path(extra_root).resolve(strict=False)
-        if er not in ptr_roots:
-            ptr_roots.append(er)
-    for proot in ptr_roots:
-        try:
-            ensure_records_dir(proot)
-            _atomic_write_json(pointer_path_for(proot, target_id), ptr_payload)
-        except OSError:
-            pass
+    # Serialize writing durable offboarding markers with suspension.resume() under the suspension lock.
+    with suspension._lock_file(settings):
+        _atomic_write_json(plan_path, plan)
 
-    if not managed:
-        _atomic_write_json(state_marker_path(settings), {
+        ptr_payload = {
             "target_id": target_id,
             "plan_path": str(plan_path),
             "records_dir": str(rec_dir),
-            "started_at": plan["frozen_at"],
-        })
+            "state_dir": plan["state_dir"],
+        }
+        ptr_roots: list[Path] = [Path(records_root).resolve(strict=False)]
+        for extra_root in (settings.records_root, _platform_default_records_root()):
+            er = Path(extra_root).resolve(strict=False)
+            if er not in ptr_roots:
+                ptr_roots.append(er)
+        for proot in ptr_roots:
+            try:
+                ensure_records_dir(proot)
+                _atomic_write_json(pointer_path_for(proot, target_id), ptr_payload)
+            except OSError:
+                pass
 
-    if managed and registry_path is not None and Path(registry_path).exists():
-        _mark_registry_offboarding_started(Path(registry_path), target_id)
+        if not managed:
+            _atomic_write_json(state_marker_path(settings), {
+                "target_id": target_id,
+                "plan_path": str(plan_path),
+                "records_dir": str(rec_dir),
+                "started_at": plan["frozen_at"],
+            })
+
+        if managed and registry_path is not None and Path(registry_path).exists():
+            _mark_registry_offboarding_started(Path(registry_path), target_id)
 
     suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
     return plan, plan_path
