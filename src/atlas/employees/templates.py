@@ -408,24 +408,61 @@ def role_template_from_dict(data: dict[str, Any]) -> RoleTemplate:
     """Build and validate a `RoleTemplate` from a TOML/JSON mapping."""
     if not isinstance(data, dict):
         raise TemplateCompilationError("Role template must be a mapping")
-    prices_raw = data.get("model_price_usd")
-    prices = ModelPriceSpec.from_payload(prices_raw)
+    for req_key in (
+        "template_id",
+        "template_version",
+        "role",
+        "description",
+        "provider",
+        "model",
+        "model_price_usd",
+        "monthly_budget_usd",
+    ):
+        if req_key not in data or data[req_key] is None:
+            raise TemplateCompilationError(f"Role template missing required field {req_key!r}")
+    try:
+        prices = ModelPriceSpec.from_payload(data["model_price_usd"])
+    except HireValidationError as exc:
+        raise TemplateCompilationError(str(exc), code=exc.code) from exc
+
     jobs_raw = data.get("jobs") or []
-    jobs = tuple(
-        TemplateJobSpec(
-            name=j["name"],
-            cron=j["cron"],
-            instruction=j.get("instruction"),
-            skill=j.get("skill"),
-            enabled=j.get("enabled", True),
+    if not isinstance(jobs_raw, list):
+        raise TemplateCompilationError("jobs must be a list of job tables")
+    try:
+        jobs = tuple(
+            TemplateJobSpec(
+                name=j["name"],
+                cron=j["cron"],
+                instruction=j.get("instruction"),
+                skill=j.get("skill"),
+                enabled=j.get("enabled", True),
+            )
+            for j in jobs_raw
         )
-        for j in jobs_raw
-    )
+    except (KeyError, TypeError) as exc:
+        raise TemplateCompilationError(f"Invalid job entry in role template: {exc}") from exc
+
     rules_raw = data.get("path_rules") or {}
     if isinstance(rules_raw, dict):
         path_rules = tuple((k, v) for k, v in rules_raw.items())
     else:
-        path_rules = tuple((item[0], item[1]) for item in rules_raw)
+        try:
+            path_rules = tuple((item[0], item[1]) for item in rules_raw)
+        except (TypeError, IndexError) as exc:
+            raise TemplateCompilationError(f"Invalid path_rules entry: {exc}") from exc
+
+    allow_browser = data.get("allow_browser", False)
+    if type(allow_browser) is not bool:
+        raise TemplateCompilationError("allow_browser must be bool")
+    security_enabled = data.get("security_enabled", False)
+    if type(security_enabled) is not bool:
+        raise TemplateCompilationError("security_enabled must be bool")
+    max_output_tokens = data.get("max_output_tokens", 8192)
+    if type(max_output_tokens) is not int:
+        raise TemplateCompilationError("max_output_tokens must be int")
+    task_max_steps = data.get("task_max_steps", 40)
+    if type(task_max_steps) is not int:
+        raise TemplateCompilationError("task_max_steps must be int")
 
     raw_max_call = data.get("max_call_cost_usd", "0.50")
     return RoleTemplate(
@@ -444,18 +481,18 @@ def role_template_from_dict(data: dict[str, Any]) -> RoleTemplate:
         path_rules=path_rules,
         allowed_hosts=tuple(data.get("allowed_hosts") or ()),
         policy_mode=data.get("policy_mode", "normal"),
-        allow_browser=bool(data.get("allow_browser", False)),
-        security_enabled=bool(data.get("security_enabled", False)),
+        allow_browser=allow_browser,
+        security_enabled=security_enabled,
         auto_approve=tuple(data.get("auto_approve") or ()),
         allowed_exec_paths=tuple(
             data.get("allowed_exec_paths") or EMPLOYEE_DEFAULT_PATH.split(":")
         ),
         jobs=jobs,
         shell_sandbox=data.get("shell_sandbox", "employee"),
-        max_output_tokens=int(data.get("max_output_tokens", 8192)),
+        max_output_tokens=max_output_tokens,
         max_call_cost_usd=(None if raw_max_call is None else raw_max_call),
         task_max_minutes=data.get("task_max_minutes", "30"),
-        task_max_steps=int(data.get("task_max_steps", 40)),
+        task_max_steps=task_max_steps,
         task_max_spend_usd=data.get("task_max_spend_usd", "5.00"),
     )
 
@@ -784,7 +821,7 @@ def _check_jobs_narrowing(old_jobs: tuple[TemplateJobSpec, ...], new_jobs: tuple
 def _check_path_rules_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
     old_rules = {_norm_virtual_folder(p): _PATH_RULE_ORDER[m] for p, m in old.path_rules}
     new_rules = {_norm_virtual_folder(p): _PATH_RULE_ORDER[m] for p, m in new.path_rules}
-    new_allowed = [_norm_virtual_folder(f) for f in new.allowed_folders]
+    new_allowed = [_norm_virtual_folder(f) for f in new.allowed_folders] or [Path(_VIRTUAL_WORK_ANCHOR)]
 
     def _effective_mode(path: Path, rules: dict[Path, int], default_mode: int) -> int:
         best: tuple[int, int] | None = None
@@ -847,10 +884,10 @@ def verify_template_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
             raise TemplateWideningError(f"Host {host!r} widens allowed_hosts beyond {old.allowed_hosts}")
 
     old_folders = [_norm_virtual_folder(f) for f in old.allowed_folders] or [Path(_VIRTUAL_WORK_ANCHOR)]
-    for raw_nf in new.allowed_folders:
-        nf = _norm_virtual_folder(raw_nf)
+    new_folders = [_norm_virtual_folder(f) for f in new.allowed_folders] or [Path(_VIRTUAL_WORK_ANCHOR)]
+    for nf in new_folders:
         if not any(nf == of or nf.is_relative_to(of) for of in old_folders):
-            raise TemplateWideningError(f"Folder {raw_nf!r} widens allowed_folders")
+            raise TemplateWideningError(f"Folder {str(nf)!r} widens allowed_folders")
 
     new_denies = [_norm_virtual_folder(f) for f in new.denied_folders]
     for raw_od in old.denied_folders:
@@ -893,6 +930,7 @@ def verify_template_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
 def _has_signed_widening_authorization(
     *,
     compiled: CompiledEmployeeConfig,
+    old_template: RoleTemplate,
     new_template: RoleTemplate,
     employee_decisions_path: Path,
     owner_keys_path: Path,
@@ -910,22 +948,24 @@ def _has_signed_widening_authorization(
         return False
     if hire_payload.get("config_sha256") == compiled.config_sha256:
         return True
-    hire_seq = int(eff.latest_hire["seq"])
     ts = int(now) if now is not None else int(time.time())
-    has_active_widening = any(
-        int(e["seq"]) > hire_seq
-        and e.get("kind") == "widening"
-        and e.get("valid_until") is not None
-        and ts < int(e["valid_until"])
-        for e in envelopes
-    )
-    if has_active_widening:
-        hire_tools = set(hire_payload.get("tool_allowlist") or ())
-        if (
-            set(new_template.tool_allowlist) <= hire_tools
-            and new_template.monthly_budget_usd <= eff.monthly_budget_usd
-        ):
-            return True
+    if (
+        eff.widening_valid_until is not None
+        and ts < eff.widening_valid_until
+        and not eff.widening_rejected_reason
+        and not eff.budget_widening_required
+    ):
+        if new_template.monthly_budget_usd > eff.monthly_budget_usd:
+            return False
+        budget_neutral = replace(
+            new_template,
+            monthly_budget_usd=min(old_template.monthly_budget_usd, new_template.monthly_budget_usd),
+        )
+        try:
+            verify_template_narrowing(old_template, budget_neutral)
+        except TemplateWideningError:
+            return False
+        return True
     return False
 
 
@@ -976,6 +1016,7 @@ def apply_template_update(
         )
         if not _has_signed_widening_authorization(
             compiled=compiled,
+            old_template=old_template,
             new_template=new_template,
             employee_decisions_path=employee_decisions_path,
             owner_keys_path=Path(resolved_keys),

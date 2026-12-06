@@ -129,8 +129,10 @@ def validate_scoped_targets(targets: Iterable[Any]) -> tuple[str, ...]:
             raise HireValidationError(f"targets cannot contain wildcards: {raw!r}")
         if raw.startswith("@") or raw.lower() in ("all", "any"):
             raise HireValidationError(f"targets must be explicit scoped repos/targets, not {raw!r}")
-        if ".." in raw.split("/"):
-            raise HireValidationError(f"targets entry cannot contain path traversal '..': {raw!r}")
+        if ".." in raw.split("/") or "." in raw.split("/"):
+            raise HireValidationError(f"targets entry cannot contain '.' or '..': {raw!r}")
+        if "://" not in raw and (raw.startswith("/") or raw.endswith("/")):
+            raise HireValidationError(f"targets repo entry cannot start or end with '/': {raw!r}")
         if "/" in raw and "://" not in raw:
             parts = raw.split("/")
             if len(parts) != 2 or not all(parts):
@@ -299,6 +301,7 @@ class VerifiedHireRecord:
     envelope: dict[str, Any]
     effective_state: EffectiveDecisionState
     config_sha256_verified: bool
+    armed_seq: int = 1
 
 
 def _format_utc(epoch_seconds: int) -> str:
@@ -485,6 +488,10 @@ def sign_and_write_hire(
     if offboarded_ids_path is not None and spec.employee_id in read_offboarded_ids(offboarded_ids_path):
         raise SigningError("offboarded_id", f"Employee ID {spec.employee_id!r} was permanently offboarded")
 
+    resolved_keys_path = _resolve_owner_keys_path(signer, owner_keys_path)
+    if resolved_keys_path is None:
+        raise HireValidationError("owner_keys_path is required to verify signed hire decision")
+
     cfg_verified = False
     if compiled_config_path is not None:
         raw_cfg = _read_bytes_nofollow(compiled_config_path, expected_owner_uid=owner_uid, max_mode=0o640)
@@ -509,10 +516,6 @@ def sign_and_write_hire(
     )
     target_hire = hire_json_path if hire_json_path is not None else control_dir / "hire.json"
     _atomic_write_text(target_hire, json.dumps(envelope, indent=2, sort_keys=True) + "\n", mode=0o640)
-
-    resolved_keys_path = _resolve_owner_keys_path(signer, owner_keys_path)
-    if resolved_keys_path is None:
-        raise HireValidationError("owner_keys_path is required to verify signed hire decision")
 
     loaded = load_and_verify_hire(
         control_dir=control_dir,
@@ -603,11 +606,17 @@ def load_and_verify_hire(
             )
         cfg_verified = True
 
+    armed_seq = max(
+        (int(e["seq"]) for e in envelopes if e.get("kind") in ("hire", "resume")),
+        default=int(eff.latest_hire["seq"]),
+    )
+
     return VerifiedHireRecord(
         spec=spec,
         envelope=hire_doc,
         effective_state=eff,
         config_sha256_verified=cfg_verified,
+        armed_seq=armed_seq,
     )
 
 

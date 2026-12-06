@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .canaries import CanaryBundle
-from .hire import VerifiedHireRecord, decimal_to_str
+from .canaries import CanaryBundle, redact_canary_text
+from .hire import HireValidationError, VerifiedHireRecord, decimal_to_str
 from .provisioning import IsolationVerificationReport
 from .signing import _atomic_write_text
 from .templates import CompiledEmployeeConfig, RoleTemplate
@@ -79,6 +79,24 @@ def build_provisioning_report(
 ) -> ProvisioningReport:
     """Assemble structured provisioning report (redacting raw canary secret values)."""
     spec = hire.spec
+    if compiled.config_sha256 != spec.config_sha256:
+        raise HireValidationError(
+            f"Compiled config_sha256 ({compiled.config_sha256}) != signed hire config_sha256 ({spec.config_sha256})",
+            code="config_sha256_mismatch",
+        )
+    if compiled.employee != spec.employee or compiled.employee_id != spec.employee_id:
+        raise HireValidationError(
+            f"Compiled employee ({compiled.employee}, {compiled.employee_id}) != hire ({spec.employee}, {spec.employee_id})"
+        )
+    if isolation.employee != spec.employee or isolation.owner != spec.owner:
+        raise HireValidationError(
+            f"Isolation report ({isolation.employee}, owner={isolation.owner}) != hire ({spec.employee}, owner={spec.owner})"
+        )
+    if canaries is not None and (canaries.employee != spec.employee or canaries.employee_id != spec.employee_id):
+        raise HireValidationError(
+            f"Canary bundle ({canaries.employee}, {canaries.employee_id}) != hire ({spec.employee}, {spec.employee_id})"
+        )
+
     ts = int(generated_at) if generated_at is not None else int(time.time())
     bdir = isolation.base_dir
 
@@ -133,8 +151,10 @@ def build_provisioning_report(
     else:
         canary_info = {"count": 0, "paths": [], "entries": []}
 
+    canary_secrets = canaries.values if canaries is not None else ()
     iso_checks = tuple(
-        {"name": item.name, "ok": item.ok, "detail": item.detail} for item in isolation.checks
+        {"name": item.name, "ok": item.ok, "detail": redact_canary_text(item.detail, canary_secrets)}
+        for item in isolation.checks
     )
 
     return ProvisioningReport(

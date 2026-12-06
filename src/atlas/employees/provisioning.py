@@ -98,11 +98,20 @@ def _validate_employee_and_owner(employee: str, owner: str) -> None:
 
 
 def _validate_base_dir(base_dir: Path) -> Path:
+    raw = str(base_dir)
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ProvisioningError("base_dir contains control characters")
+    if raw.startswith("~"):
+        raise ProvisioningError(f"base_dir cannot use '~' user home expansion: {base_dir}")
     resolved = Path(base_dir)
+    if not resolved.is_absolute():
+        raise ProvisioningError(f"base_dir must be an absolute path: {base_dir}")
+    if ".." in resolved.parts:
+        raise ProvisioningError(f"base_dir cannot contain '..': {base_dir}")
+    if len(resolved.parts) < 2:
+        raise ProvisioningError(f"base_dir cannot be filesystem root '/': {base_dir}")
     if _is_under_user_or_volume(resolved):
         raise ProvisioningError(f"base_dir cannot live under /Users or /Volumes: {base_dir}")
-    if any(ch in str(resolved) for ch in ("\n", "\r", "\x00")):
-        raise ProvisioningError("base_dir contains control characters")
     return resolved
 
 
@@ -162,6 +171,7 @@ def prepare_provision_commands(
         # 3. Root-owned shared & runtime directories (never writable by employees)
         f"install -d -m 0755 -o root -g wheel {q(str(bdir))}",
         f"install -d -m 0755 -o root -g wheel {q(str(runtime_dir))}",
+        f"install -d -m 0755 -o root -g wheel {q(str(bdir / 'trust'))}",
         f"install -d -m 0755 -o root -g wheel {q(str(bdir / 'employees'))}",
         f"install -d -m 0755 -o root -g wheel {q(str(emp_root))}",
         # 4. Owner-only control & eval archive directories
@@ -175,9 +185,10 @@ def prepare_provision_commands(
         f"install -d -m 0770 -o {q(owner)} -g {ctl_group} {q(str(armed_dir))}",
         f"install -m 0660 -o {q(owner)} -g {ctl_group} /dev/null {q(str(events_file))}",
         f"chflags uappnd {q(str(events_file))}",
-        # 6. Employee-owned home, tmp, and setgid work folder
+        # 6. Employee-owned home, tmp, state, and setgid work folder
         f"install -d -m 0700 -o {emp_user} -g {emp_user} {q(str(home_dir))}",
         f"install -d -m 0700 -o {emp_user} -g {emp_user} {q(str(tmp_dir))}",
+        f"install -d -m 0750 -o {emp_user} -g {ctl_group} {q(str(emp_root / 'state'))}",
         f"install -d -m 2750 -o {emp_user} -g {ctl_group} {q(str(work_dir))}",
     ]
     return tuple(cmds)
@@ -525,22 +536,44 @@ class EmployeeAccountHook:
         raw_base = frozen_plan.get("base_dir", "/Library/Atlas")
         base_dir = _validate_base_dir(Path(raw_base))
 
+        canonical_emp_root = base_dir / "employees" / employee
         raw_emp_root = frozen_plan.get("employee_root")
-        emp_root = Path(raw_emp_root) if raw_emp_root is not None else (base_dir / "employees" / employee)
-        if _is_under_user_or_volume(emp_root):
-            raise ProvisioningError(f"employee_root cannot live under /Users or /Volumes: {emp_root}")
+        emp_root = Path(raw_emp_root) if raw_emp_root is not None else canonical_emp_root
+        if (
+            not emp_root.is_absolute()
+            or ".." in emp_root.parts
+            or emp_root != canonical_emp_root
+        ):
+            raise ProvisioningError(
+                f"employee_root must equal canonical {canonical_emp_root} (got {emp_root})"
+            )
 
+        canonical_run_dir = base_dir / "run" / employee
         raw_run_dir = frozen_plan.get("run_dir")
-        run_dir = Path(raw_run_dir) if raw_run_dir is not None else (base_dir / "run" / employee)
-        if _is_under_user_or_volume(run_dir):
-            raise ProvisioningError(f"run_dir cannot live under /Users or /Volumes: {run_dir}")
+        run_dir = Path(raw_run_dir) if raw_run_dir is not None else canonical_run_dir
+        if (
+            not run_dir.is_absolute()
+            or ".." in run_dir.parts
+            or run_dir != canonical_run_dir
+        ):
+            raise ProvisioningError(
+                f"run_dir must equal canonical {canonical_run_dir} (got {run_dir})"
+            )
 
         raw_staging = frozen_plan.get("staging_dir")
         staging_dir: Path | None = None
         if raw_staging is not None:
-            staging_dir = Path(raw_staging)
-            if any(ch in str(staging_dir) for ch in ("\n", "\r", "\x00")):
-                raise ProvisioningError("staging_dir contains control characters")
+            raw_s = str(raw_staging)
+            if any(ch in raw_s for ch in ("\n", "\r", "\x00")) or raw_s.startswith("~"):
+                raise ProvisioningError("staging_dir contains disallowed characters")
+            staging_dir = Path(raw_s)
+            if (
+                not staging_dir.is_absolute()
+                or ".." in staging_dir.parts
+                or len(staging_dir.parts) < 3
+                or staging_dir == base_dir
+            ):
+                raise ProvisioningError(f"Unsafe staging_dir in frozen_plan: {staging_dir}")
 
         owner = str(frozen_plan.get("owner", "root") or "root")
         if owner != "root" and not _OWNER_NAME_RE.fullmatch(owner):
@@ -564,7 +597,7 @@ class EmployeeAccountHook:
             cmds.append(
                 f"if [ -d {q(str(emp_root / 'home'))} ]; then cp -pPR {q(str(emp_root / 'home'))} {q(str(staging_dir / 'home'))}; fi"
             )
-            cmds.append(f"chown -R {q(owner)} {q(str(staging_dir))}")
+            cmds.append(f"chown -hR {q(owner)} {q(str(staging_dir))}")
             cmds.append(f"chmod -R go-rwx {q(str(staging_dir))}")
 
         cmds.extend(

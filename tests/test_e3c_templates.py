@@ -34,6 +34,7 @@ from atlas.employees.templates import (
     TemplateWideningError,
     apply_template_update,
     compile_role_template,
+    role_template_from_dict,
     role_template_from_toml,
     template_sha256,
     verify_compiled_config_hash,
@@ -311,6 +312,7 @@ def _base_tpl() -> RoleTemplate:
             TemplateJobSpec(name="poll", cron="*/10 * * * *", instruction="Check", enabled=False),
             TemplateJobSpec(name="extra", cron="* * * * *", instruction="Run", enabled=True),
         )}),
+        ("clear_allowed_folders", {"allowed_folders": ()}),
         ("raise_task_spend", {"task_max_spend_usd": Decimal("5.00")}),
     ],
 )
@@ -408,3 +410,131 @@ def test_widening_allowed_when_backed_by_new_signed_hire_or_widening_decision(tm
         now=now + 10,
     )
     assert updated.config_sha256 == compiled_new.config_sha256
+
+
+def test_role_template_from_dict_strict_types_and_scoped_widening(tmp_path: Path) -> None:
+    with pytest.raises(TemplateCompilationError, match="missing|required"):
+        role_template_from_dict({"template_id": "incomplete"})
+
+    bad_bool_dict = {
+        "template_id": "t1",
+        "template_version": "1",
+        "role": "dev",
+        "description": "Strict bool check",
+        "provider": "openai",
+        "model": "gpt-5-mini",
+        "model_price_usd": {
+            "input": "0.25",
+            "cached_input": "0.025",
+            "output": "2.00",
+            "cache_write": "0.3125",
+        },
+        "monthly_budget_usd": "10",
+        "tool_allowlist": ["fs_read"],
+        "shell_allowlist": ["ls"],
+        "allowed_folders": ["repos"],
+        "allow_browser": "false",
+    }
+    with pytest.raises(TemplateCompilationError, match="allow_browser"):
+        role_template_from_dict(bad_bool_dict)
+
+    bad_int_dict = dict(bad_bool_dict, allow_browser=False, max_output_tokens=True)
+    with pytest.raises(TemplateCompilationError, match="max_output_tokens"):
+        role_template_from_dict(bad_int_dict)
+
+    # Signed widening decision (budget only) allows raising budget, NOT sneaking in curl/browser/extra host
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_root2"
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    out_cfg = emp_ctrl / "config.toml"
+
+    old = _base_tpl()
+    old_compiled = compile_role_template(
+        old,
+        employee="juno",
+        employee_id="emp_juno_002",
+        base_dir=base_dir,
+        output_path=out_cfg,
+    )
+    now = int(time.time())
+    hire_spec = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_002",
+        role=old.role,
+        client="acme",
+        owner="alice",
+        listed_people=(12345,),
+        targets=("acme/widget",),
+        model=old.model,
+        model_price_usd=old.model_price_usd,
+        monthly_budget_usd=old.monthly_budget_usd,
+        tool_allowlist=old.tool_allowlist,
+        config_sha256=old_compiled.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now,
+        valid_until=now + 86400 * 30,
+    )
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=hire_spec,
+        compiled_config_path=out_cfg,
+    )
+    signer.append_decision(
+        emp_decisions,
+        kind="widening",
+        employee="juno",
+        employee_id="emp_juno_002",
+        valid_until=now + 86400 * 10,
+        payload={
+            "autonomy_level": "probation",
+            "tasks_completed": 25,
+            "suspensions_since_hire": 0,
+            "reason": "Raise monthly budget after 25 tasks",
+            "budget_usd": "35.00",
+        },
+        key_id=pub.key_id,
+        now=now + 5,
+    )
+
+    budget_only_tpl = RoleTemplate(
+        **{**old.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("35.00")}
+    )
+    compiled_widened = apply_template_update(
+        old_template=old,
+        new_template=budget_only_tpl,
+        employee="juno",
+        employee_id="emp_juno_002",
+        base_dir=base_dir,
+        output_path=out_cfg,
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 10,
+    )
+    assert compiled_widened.settings.lifecycle.monthly_budget_usd == 35.0
+
+    # Sneaking curl / extra host / allow_browser alongside budget widening MUST still fail closed
+    for extra_bad in (
+        {"shell_allowlist": ("git", "pytest", "curl")},
+        {"allowed_hosts": ("api.example.com", "evil.example")},
+        {"allow_browser": True},
+        {"tool_allowlist": ("fs_list", "fs_read", "fs_write", "shell_run")},
+    ):
+        sneaky = RoleTemplate(
+            **{**old.__dict__, **extra_bad, "template_version": "3", "monthly_budget_usd": Decimal("35.00")}
+        )
+        with pytest.raises(TemplateWideningError):
+            apply_template_update(
+                old_template=old,
+                new_template=sneaky,
+                employee="juno",
+                employee_id="emp_juno_002",
+                base_dir=base_dir,
+                employee_decisions_path=emp_decisions,
+                owner_keys_path=keys_path,
+                now=now + 15,
+            )

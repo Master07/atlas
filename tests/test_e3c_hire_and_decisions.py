@@ -322,3 +322,72 @@ def test_hire_refuses_previously_offboarded_employee_id(tmp_path: Path) -> None:
             spec=spec,
             offboarded_ids_path=offboarded,
         )
+
+
+def test_scoped_targets_dot_segments_precheck_and_armed_seq(tmp_path: Path) -> None:
+    from atlas.employees.hire import validate_scoped_targets
+
+    for bad_target in (".", "acme/.", "./acme", "/acme/repo", "acme/repo/"):
+        with pytest.raises(HireValidationError, match="targets"):
+            validate_scoped_targets([bad_target])
+
+    # sign_and_write_hire must resolve owner_keys_path BEFORE writing decisions.jsonl or hire.json
+    ctrl = tmp_path / "control_precheck"
+    ctrl.mkdir()
+    now = int(time.time())
+    spec = _sample_hire_spec(now=now)
+
+    class _StubSigner:
+        def __init__(self) -> None:
+            self.called = False
+
+        def append_decision(self, *args, **kwargs):
+            self.called = True
+            return {}
+
+    stub = _StubSigner()
+    with pytest.raises(HireValidationError, match="owner_keys_path"):
+        sign_and_write_hire(
+            control_dir=ctrl,
+            decisions_path=ctrl / "decisions.jsonl",
+            signer=stub,  # type: ignore[arg-type]
+            key_id="k1",
+            spec=spec,
+        )
+    assert stub.called is False
+    assert not (ctrl / "decisions.jsonl").exists()
+    assert not (ctrl / "hire.json").exists()
+
+    # load_and_verify_hire records highest hire/resume seq in armed_seq
+    _, pub, keys_path, signer = _setup_owner(tmp_path)
+    ctrl2 = tmp_path / "control_resume"
+    ctrl2.mkdir()
+    rec = sign_and_write_hire(
+        control_dir=ctrl2,
+        decisions_path=ctrl2 / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=spec,
+    )
+    assert rec.armed_seq == int(rec.envelope["seq"])
+    res_env = signer.append_decision(
+        ctrl2 / "decisions.jsonl",
+        kind="resume",
+        employee=spec.employee,
+        employee_id=spec.employee_id,
+        valid_until=now + 1800,
+        payload={
+            "reason": "Cleared false alarm",
+            "resumes_suspension_count": 1,
+            "resumes_since": now - 10,
+            "after_trigger": "canary",
+        },
+        key_id=pub.key_id,
+        now=now + 10,
+    )
+    loaded = load_and_verify_hire(
+        control_dir=ctrl2,
+        owner_keys_path=keys_path,
+        now=now + 20,
+    )
+    assert loaded.armed_seq == int(res_env["seq"])

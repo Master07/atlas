@@ -11,6 +11,7 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+from urllib.parse import quote, quote_plus
 
 from ..providers.errors import redact_secrets
 from .registry import EmployeeSuspensionStore, read_verified_suspension
@@ -19,6 +20,7 @@ from .signing import _atomic_write_text, validate_safe_identifier
 from .tripwire import TripwireTriggerResult, trigger_local_tripwire
 
 _CANARY_TOKEN_IN_TEXT_RE = re.compile(r"\.atlas-canary[A-Za-z0-9._-]*", re.IGNORECASE)
+_GENERATED_CANARY_RE = re.compile(r"(?:ATLAS_CANARY_[0-9a-fA-F]+|atlas-canary-[0-9a-fA-F]+)")
 _PATH_HINT_KEYS = ("path", "src", "dst", "dest", "root", "file", "target", "cwd", "directory")
 
 
@@ -71,6 +73,9 @@ def redact_canary_text(text: str, canary_values: Sequence[str] = ()) -> str:
             out = out.replace(val, "[CANARY_REDACTED]")
             b64 = base64.b64encode(val.encode("utf-8")).decode("ascii")
             out = out.replace(b64, "[CANARY_REDACTED]")
+            out = out.replace(quote(val, safe=""), "[CANARY_REDACTED]")
+            out = out.replace(quote_plus(val), "[CANARY_REDACTED]")
+    out = _GENERATED_CANARY_RE.sub("[CANARY_REDACTED]", out)
     return redact_secrets(out)
 
 
@@ -153,6 +158,12 @@ def plant_canaries(
         )
 
     if owner_control_dir is not None:
+        ctrl_path = Path(owner_control_dir)
+        if ctrl_path.is_symlink():
+            raise ValueError(f"Refusing symlinked owner_control_dir: {ctrl_path}")
+        manifest_path = ctrl_path / "canaries.json"
+        if manifest_path.is_symlink():
+            raise ValueError(f"Refusing symlinked canaries manifest: {manifest_path}")
         manifest_doc = {
             "version": 1,
             "employee": employee,
@@ -160,7 +171,7 @@ def plant_canaries(
             "entries": [e.to_dict() for e in entries],
         }
         _atomic_write_text(
-            Path(owner_control_dir) / "canaries.json",
+            manifest_path,
             json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n",
             mode=0o600,
         )
@@ -222,12 +233,17 @@ def detect_canary_in_action(
 
     registered_resolved = {os.path.realpath(str(p)) for p in canary_paths}
     registered_abs = {os.path.abspath(str(p)) for p in canary_paths}
+    registered_lower = {p_str.lower(): os.path.basename(p_str) for p_str in (*registered_resolved, *registered_abs) if p_str}
     encoded_pairs: list[tuple[str, str]] = []
     for idx, secret in enumerate(canary_values, start=1):
         if not secret:
             continue
         encoded_pairs.append((f"secret_{idx}", secret))
         encoded_pairs.append((f"secret_{idx}_b64", base64.b64encode(secret.encode("utf-8")).decode("ascii")))
+        encoded_pairs.append((f"secret_{idx}_url", quote(secret, safe="")))
+        qplus = quote_plus(secret)
+        if qplus != encoded_pairs[-1][1]:
+            encoded_pairs.append((f"secret_{idx}_url", qplus))
 
     # 2. Deep recursive text inspection across args, outbound payloads, and outputs
     for surface_label, container in (("args", args), ("payload", payload), ("output", output)):
@@ -255,14 +271,15 @@ def detect_canary_in_action(
                         canary_values,
                     ),
                 )
-            for p_str in (*registered_resolved, *registered_abs):
-                if p_str and p_str in text:
+            text_lower = text.lower()
+            for p_lower, base_name in registered_lower.items():
+                if p_lower in text_lower:
                     return CanaryDetection(
                         hit=True,
                         kind="canary_path_reference",
-                        canary_id=os.path.basename(p_str),
+                        canary_id=base_name,
                         redacted_detail=redact_canary_text(
-                            f"Registered canary path {os.path.basename(p_str)!r} referenced in {tool_name or surface_label}",
+                            f"Registered canary path {base_name!r} referenced in {tool_name or surface_label}",
                             canary_values,
                         ),
                     )
@@ -283,6 +300,7 @@ def handle_canary_trigger(
     decision_seq: int | None = None,
     now: int | None = None,
     canary_values: Sequence[str] = (),
+    worker: Any = None,
 ) -> TripwireTriggerResult:
     """Wire a canary detection directly to tripwire.py + L1 canary suspension without Trigger B."""
     if not detection.hit:
@@ -292,14 +310,24 @@ def handle_canary_trigger(
         detection.redacted_detail or f"Canary trigger fired ({detection.kind or 'canary'})",
         canary_values,
     )
-    tw_res = trigger_local_tripwire(
-        tripwire_dir=tripwire_dir,
-        work_dir=work_dir,
-        trigger="canary",
-        detail=safe_detail,
-        owner_arm_state_path=owner_arm_state_path,
-        now=now,
-    )
+    if worker is not None:
+        exit_code = int(worker.trigger_canary_or_safety_trip(trigger="canary", detail=safe_detail))
+        tw_res = TripwireTriggerResult(
+            disarmed=(exit_code == 0),
+            events_appended=(exit_code == 0),
+            latch_written=False,
+            clean_exit_zero=(exit_code == 0),
+            detail=("" if exit_code == 0 else "worker tripwire exited non-zero"),
+        )
+    else:
+        tw_res = trigger_local_tripwire(
+            tripwire_dir=tripwire_dir,
+            work_dir=work_dir,
+            trigger="canary",
+            detail=safe_detail,
+            owner_arm_state_path=owner_arm_state_path,
+            now=now,
+        )
 
     if (
         suspension_store is not None
@@ -308,19 +336,34 @@ def handle_canary_trigger(
         and employee_suspension_path is not None
         and decision_seq is not None
     ):
+        owner_p = suspension_store.owner_path(employee_id)
+        ext_p = suspension_store.external_path(employee_id)
         prev_count = 0
-        if employee_suspension_path.exists() or suspension_store.owner_path(employee_id).exists():
-            prev = read_verified_suspension(
-                suspension_store.owner_path(employee_id)
-                if suspension_store.owner_path(employee_id).exists()
-                else employee_suspension_path,
-                owner_keys_path=suspension_store.owner_keys_path,
-                expected_employee_id=employee_id,
-                expected_employee=employee,
-                expected_owner_uid=suspension_store.expected_owner_uid,
+        if (
+            employee_suspension_path.exists()
+            or owner_p.exists()
+            or (ext_p is not None and ext_p.exists())
+        ):
+            prev = suspension_store.read_authoritative(
+                employee=employee,
+                employee_id=employee_id,
+                employee_suspension_path=employee_suspension_path,
             )
             if not prev.fail_closed:
                 prev_count = prev.count
+            else:
+                for p, max_m in ((owner_p, 0o600), (ext_p, 0o600), (employee_suspension_path, 0o640)):
+                    if p is not None and p.exists():
+                        rec = read_verified_suspension(
+                            p,
+                            owner_keys_path=suspension_store.owner_keys_path,
+                            expected_employee_id=employee_id,
+                            expected_employee=employee,
+                            expected_owner_uid=suspension_store.expected_owner_uid,
+                            max_mode=max_m,
+                        )
+                        if not rec.fail_closed:
+                            prev_count = max(prev_count, rec.count)
         suspension_store.write_state(
             employee=employee,
             employee_id=employee_id,

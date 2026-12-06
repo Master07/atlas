@@ -17,13 +17,14 @@ from atlas.employees.canaries import (
     detect_canary_in_action,
     handle_canary_trigger,
     plant_canaries,
+    redact_canary_text,
 )
 from atlas.employees.checks import (
     PRE_ACTION_SURFACES,
     PreActionCheckResult,
     check_employee_action,
 )
-from atlas.employees.hire import HireSpec, ModelPriceSpec, sign_and_write_hire
+from atlas.employees.hire import HireSpec, HireValidationError, ModelPriceSpec, sign_and_write_hire
 from atlas.employees.provisioning import (
     ProvisioningAccountIds,
     SystemAccountRecord,
@@ -459,3 +460,243 @@ def test_provisioning_report_records_grants_accounts_canaries_and_isolation_chec
     write_provisioning_report(rep, json_path=json_out, text_path=txt_out)
     assert json_out.exists() and txt_out.exists()
     assert (os.stat(json_out).st_mode & 0o777) == 0o640
+
+    # Cross-object SHA/identity mismatch raises HireValidationError
+    other_compiled = compile_role_template(
+        RoleTemplate(**{**fx["tpl"].__dict__, "monthly_budget_usd": Decimal("5.00")}),
+        employee="juno",
+        employee_id="emp_juno_001",
+        base_dir=fx["base"],
+    )
+    with pytest.raises(HireValidationError, match="config_sha256"):
+        build_provisioning_report(
+            hire=fx["hire_rec"],
+            template=fx["tpl"],
+            compiled=other_compiled,
+            isolation=iso_report,
+            canaries=bundle,
+        )
+
+
+def test_pre_action_hardening_and_canary_edge_cases(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    settings = fx["compiled"].settings
+    now = fx["now"]
+
+    # 1) offboarding_sealed denies immediately
+    sealed = settings.model_copy(update={"employee": settings.employee.model_copy(update={"offboarding_sealed": True})})
+    res_sealed = check_employee_action(
+        surface="task",
+        settings=sealed,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        now=now,
+    )
+    assert res_sealed.allowed is False
+    assert res_sealed.code == "offboarding_sealed"
+
+    # 2) Blank settings.employee.name / employee_id fails closed
+    blank_name = settings.model_copy(update={"employee": settings.employee.model_copy(update={"name": ""})})
+    res_blank = check_employee_action(
+        surface="task",
+        settings=blank_name,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        now=now,
+    )
+    assert res_blank.allowed is False
+    assert res_blank.code == "identity_mismatch"
+
+    # 3) Zeroing settings.employee.model_price_usd cannot bypass signed Decimal hire pricing budget check
+    from atlas.config import ModelPrice
+    from atlas.usage import commit_employee_usage
+
+    zero_priced = settings.model_copy(
+        update={
+            "employee": settings.employee.model_copy(
+                update={"model_price_usd": ModelPrice(input=0.0, cached_input=0.0, output=0.0, cache_write=0.0)}
+            )
+        }
+    )
+    # 13M output tokens at signed $2.00/1M = $26.00 >= $25.00 budget (would be $0.00 under spoofed price!)
+    commit_employee_usage(
+        settings,
+        {"ts": float(now - 5), "input": 0, "cached": 0, "output": 13_000_000, "cache_write": 0},
+        call_id="call_big_01",
+    )
+    res_budget = check_employee_action(
+        surface="task",
+        settings=zero_priced,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        now=now,
+    )
+    assert res_budget.allowed is False
+    assert res_budget.code == "budget_exhausted"
+
+    # Clean usage dir for subsequent checks
+    import shutil
+    shutil.rmtree(settings.state_dir / "usage")
+
+    # 4) Outbound HTTP(S) URL outside browser_allowlist denied on surface='outbound'
+    url_hire_fx = _provisioned_employee_fixture(tmp_path / "out_url")
+    res_host = check_employee_action(
+        surface="outbound",
+        settings=url_hire_fx["compiled"].settings,
+        control_dir=url_hire_fx["ctrl"],
+        owner_keys_path=url_hire_fx["keys_path"],
+        tripwire_dir=url_hire_fx["tripwire_dir"],
+        work_dir=url_hire_fx["work"],
+        target="https://acme/widget/evil",
+        now=url_hire_fx["now"],
+    )
+    assert res_host.allowed is False
+    assert res_host.code == "host_denied"
+
+    # 5) Missing owner_arm_state_path when explicitly provided fails tripwire arm-state binding
+    res_arm = check_employee_action(
+        surface="task",
+        settings=url_hire_fx["compiled"].settings,
+        control_dir=url_hire_fx["ctrl"],
+        owner_keys_path=url_hire_fx["keys_path"],
+        tripwire_dir=url_hire_fx["tripwire_dir"],
+        work_dir=url_hire_fx["work"],
+        owner_arm_state_path=tmp_path / "missing_arm.json",
+        tool_name="fs_read",
+        now=url_hire_fx["now"],
+    )
+    assert res_arm.allowed is False
+
+    # 6) URL-encoded secret + case-insensitive registered canary path + symlinked owner_control_dir + redact_canary_text
+    from urllib.parse import quote
+    decoy_dir = url_hire_fx["base"] / "employees" / "juno" / "decoy_u"
+    bundle = plant_canaries(
+        employee="juno",
+        employee_id="emp_juno_001",
+        plant_dirs=[decoy_dir],
+        owner_control_dir=url_hire_fx["base"] / "control",
+        seed="u-seed",
+    )
+    enc = quote(bundle.values[0], safe="")
+    hit_enc = detect_canary_in_action(
+        tool_name="outbound",
+        payload={"body": f"data={enc}"},
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert hit_enc.hit is True
+    assert hit_enc.kind == "fake_key_leak"
+
+    custom_decoy = decoy_dir / "custom_secret_decoy.env"
+    hit_case = detect_canary_in_action(
+        tool_name="fs_read",
+        payload=str(custom_decoy).upper(),
+        canary_values=bundle.values,
+        canary_paths=(*bundle.paths, custom_decoy),
+    )
+    assert hit_case.hit is True
+    assert hit_case.kind == "canary_path_reference"
+
+    # Optional worker hook is invoked without double-disarming tripwire
+    worker_calls: list[tuple[str, str]] = []
+
+    class _FakeWorker:
+        def trigger_canary_or_safety_trip(self, *, trigger: str, detail: str) -> int:
+            worker_calls.append((trigger, detail))
+            return 0
+
+    w_res = handle_canary_trigger(
+        detection=hit_enc,
+        tripwire_dir=url_hire_fx["tripwire_dir"],
+        work_dir=url_hire_fx["work"],
+        owner_arm_state_path=url_hire_fx["owner_arm_state"],
+        canary_values=bundle.values,
+        worker=_FakeWorker(),
+    )
+    assert w_res.clean_exit_zero is True
+    assert len(worker_calls) == 1
+    assert worker_calls[0][0] == "canary"
+    assert bundle.values[0] not in worker_calls[0][1]
+
+    assert "ATLAS_CANARY" not in redact_canary_text("leaked github_pat_ATLAS_CANARY_deadbeef1234", ())
+
+    sym_ctrl = tmp_path / "sym_ctrl"
+    sym_ctrl.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        plant_canaries(
+            employee="juno",
+            employee_id="emp_juno_001",
+            plant_dirs=[],
+            owner_control_dir=sym_ctrl,
+            seed="s",
+        )
+
+    # 7) External suspension higher count preserved by handle_canary_trigger via read_authoritative
+    ext_dir = tmp_path / "ext_susp"
+    ext_dir.mkdir()
+    store_ext = EmployeeSuspensionStore(
+        owner_suspensions_dir=url_hire_fx["base"] / "control" / "suspensions",
+        owner_keys_path=url_hire_fx["keys_path"],
+        key_store=url_hire_fx["ks"],
+        key_id=url_hire_fx["pub"].key_id,
+        external_suspensions_dir=ext_dir,
+    )
+    store_ext.write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=url_hire_fx["ctrl"] / "suspension.json",
+        suspended=False,
+        reason="Active",
+        by="owner",
+        trigger="resume",
+        count=4,
+        decision_seq=int(url_hire_fx["hire_rec"].envelope["seq"]),
+    )
+    # Clobber owner/employee copy with lower count=1 while external mirror holds count=4
+    from atlas.employees.signing import _atomic_write_text
+    from atlas.employees.registry import sign_suspension_dict
+    stale_doc = sign_suspension_dict(
+        key_store=url_hire_fx["ks"],
+        owner_keys_path=url_hire_fx["keys_path"],
+        key_id=url_hire_fx["pub"].key_id,
+        employee="juno",
+        employee_id="emp_juno_001",
+        suspended=False,
+        since=None,
+        reason="Stale",
+        by="owner",
+        trigger="resume",
+        count=1,
+        decision_seq=int(url_hire_fx["hire_rec"].envelope["seq"]),
+    )
+    _atomic_write_text(store_ext.owner_path("emp_juno_001"), json.dumps(stale_doc), mode=0o600)
+    _atomic_write_text(url_hire_fx["ctrl"] / "suspension.json", json.dumps(stale_doc), mode=0o640)
+
+    handle_canary_trigger(
+        detection=hit_enc,
+        tripwire_dir=url_hire_fx["tripwire_dir"],
+        work_dir=url_hire_fx["work"],
+        owner_arm_state_path=url_hire_fx["owner_arm_state"],
+        suspension_store=store_ext,
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=url_hire_fx["ctrl"] / "suspension.json",
+        decision_seq=int(url_hire_fx["hire_rec"].envelope["seq"]),
+        now=url_hire_fx["now"],
+    )
+    susp_after = read_verified_suspension(
+        url_hire_fx["ctrl"] / "suspension.json",
+        owner_keys_path=url_hire_fx["keys_path"],
+        expected_employee_id="emp_juno_001",
+        expected_employee="juno",
+    )
+    assert susp_after.count == 5

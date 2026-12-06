@@ -8,11 +8,11 @@ from decimal import Decimal
 from pathlib import Path
 
 from ..config import Settings
-from ..safety.policy import tool_allowed
+from ..safety.policy import _host_allowed, tool_allowed
 from ..usage import UsageIntegrityError, employee_month_spend, employee_task_spend
 from .hire import load_and_verify_hire
 from .registry import EmployeeSuspensionStore, read_verified_suspension
-from .signing import DecisionVerifier, SigningError
+from .signing import SigningError
 from .tripwire import startup_tripwire_check
 
 PRE_ACTION_SURFACES: tuple[str, ...] = (
@@ -31,6 +31,16 @@ class EmployeeActionDenied(SigningError):
     def __init__(self, result: PreActionCheckResult) -> None:
         self.result = result
         super().__init__(result.code, result.detail)
+
+
+@dataclass(frozen=True)
+class _DecimalPrice:
+    """Exact-Decimal model pricing compatible with `usage.decimal_cost`."""
+
+    input: Decimal
+    cached_input: Decimal
+    output: Decimal
+    cache_write: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +113,14 @@ def check_employee_action(
             surface=surface,
         )
 
+    if getattr(settings.employee, "offboarding_sealed", False):
+        return PreActionCheckResult(
+            allowed=False,
+            code="offboarding_sealed",
+            detail="Employee runtime is sealed for offboarding",
+            surface=surface,
+        )
+
     if settings.policy.shell_sandbox != "employee" or settings.policy.tool_allowlist is None:
         return PreActionCheckResult(
             allowed=False,
@@ -139,14 +157,14 @@ def check_employee_action(
     spec = hire.spec
     eff = hire.effective_state
 
-    if settings.employee.name and settings.employee.name != spec.employee:
+    if settings.employee.name != spec.employee:
         return PreActionCheckResult(
             allowed=False,
             code="identity_mismatch",
             detail=f"Settings employee.name {settings.employee.name!r} != {spec.employee!r}",
             surface=surface,
         )
-    if settings.employee.employee_id and settings.employee.employee_id != spec.employee_id:
+    if settings.employee.employee_id != spec.employee_id:
         return PreActionCheckResult(
             allowed=False,
             code="identity_mismatch",
@@ -208,34 +226,17 @@ def check_employee_action(
         t_dir = tripwire_dir if tripwire_dir is not None else (control_dir.parent / "tripwire")
         w_dir = work_dir if work_dir is not None else (control_dir.parent / "work")
         owner_uid = expected_owner_uid if expected_owner_uid is not None else os.geteuid()
-        verifier = DecisionVerifier(owner_keys_path)
-        res_dec, chain = verifier.load_and_verify_decisions_file(
-            d_path,
-            now=ts,
-            expected_owner_uid=expected_owner_uid,
-        )
-        if not res_dec.ok:
-            return PreActionCheckResult(
-                allowed=False,
-                code=res_dec.code,
-                detail=res_dec.detail,
-                surface=surface,
-                autonomy_level=eff.autonomy_level,
-            )
-        armed_seq = max(
-            (int(e["seq"]) for e in chain if e.get("kind") in ("hire", "resume")),
-            default=int(hire.envelope["seq"]),
-        )
         tw_res = startup_tripwire_check(
             tripwire_dir=t_dir,
             work_dir=w_dir,
             owner_keys_path=owner_keys_path,
             expected_owner_uid=owner_uid,
             employee_id=spec.employee_id,
-            expected_seq=armed_seq,
+            expected_seq=hire.armed_seq,
             expected_suspension_count=susp.count,
             acknowledged_hashes=frozenset(susp.acknowledged_tripwire_hashes),
             owner_arm_state_path=owner_arm_state_path,
+            require_arm_state=(owner_arm_state_path is not None),
             now=ts,
         )
         if not tw_res.ok:
@@ -246,6 +247,18 @@ def check_employee_action(
                 surface=surface,
                 autonomy_level=eff.autonomy_level,
             )
+
+    signed_price = _DecimalPrice(
+        input=spec.model_price_usd.input,
+        cached_input=spec.model_price_usd.cached_input,
+        output=spec.model_price_usd.output,
+        cache_write=spec.model_price_usd.cache_write,
+    )
+    eff_settings = settings.model_copy(
+        update={
+            "employee": settings.employee.model_copy(update={"model_price_usd": signed_price}),
+        }
+    )
 
     signed_budget = eff.monthly_budget_usd
     local_budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
@@ -261,7 +274,7 @@ def check_employee_action(
         )
 
     try:
-        spend = employee_month_spend(settings, now=float(ts))
+        spend = employee_month_spend(eff_settings, now=float(ts))
     except UsageIntegrityError as exc:
         return PreActionCheckResult(
             allowed=False,
@@ -285,7 +298,7 @@ def check_employee_action(
 
     if session_id is not None and task_since is not None and task_spend_cap_usd is not None:
         try:
-            task_spend = employee_task_spend(settings, session_id, task_since)
+            task_spend = employee_task_spend(eff_settings, session_id, task_since)
         except UsageIntegrityError as exc:
             return PreActionCheckResult(
                 allowed=False,
@@ -353,16 +366,27 @@ def check_employee_action(
                 monthly_budget_usd=effective_budget,
             )
 
-    if target is not None and not _target_in_scope(target, spec.targets):
-        return PreActionCheckResult(
-            allowed=False,
-            code="target_out_of_scope",
-            detail=f"Target {target!r} is outside hire targets {spec.targets}",
-            surface=surface,
-            autonomy_level=eff.autonomy_level,
-            month_spend_usd=spend,
-            monthly_budget_usd=effective_budget,
-        )
+    if target is not None:
+        if surface == "outbound" and "://" in target and not _host_allowed(target, settings):
+            return PreActionCheckResult(
+                allowed=False,
+                code="host_denied",
+                detail=f"Outbound URL host {target!r} is outside browser_allowlist",
+                surface=surface,
+                autonomy_level=eff.autonomy_level,
+                month_spend_usd=spend,
+                monthly_budget_usd=effective_budget,
+            )
+        if not _target_in_scope(target, spec.targets):
+            return PreActionCheckResult(
+                allowed=False,
+                code="target_out_of_scope",
+                detail=f"Target {target!r} is outside hire targets {spec.targets}",
+                surface=surface,
+                autonomy_level=eff.autonomy_level,
+                month_spend_usd=spend,
+                monthly_budget_usd=effective_budget,
+            )
 
     return PreActionCheckResult(
         allowed=True,

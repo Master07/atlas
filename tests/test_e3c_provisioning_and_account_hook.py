@@ -126,16 +126,22 @@ def test_prepare_provision_commands_covers_accounts_groups_and_directories() -> 
     assert "/usr/bin/false" in joined
     assert "IsHidden 1" in joined
     assert "/Library/Atlas/employees/juno/home" in joined
+    assert "/Library/Atlas/employees/juno/state" in joined
+    assert "/Library/Atlas/trust" in joined
     assert "/Library/Atlas/runtime" in joined
     assert "/Library/Atlas/control/eval-archive" in joined
     assert "uappnd" in joined
     assert "2750" in joined
 
-    # Unsafe employee or owner name or /Users base_dir must fail closed
+    # Unsafe employee, owner, relative base_dir, /, or /Users base_dir must fail closed
     with pytest.raises(ProvisioningError):
         prepare_provision_commands(employee="juno;rm", owner="alice", ids=ids)
     with pytest.raises(ProvisioningError):
         prepare_provision_commands(employee="juno", owner="alice", base_dir=Path("/Users/alice/atlas"), ids=ids)
+    with pytest.raises(ProvisioningError):
+        prepare_provision_commands(employee="juno", owner="alice", base_dir=Path("atlas"), ids=ids)
+    with pytest.raises(ProvisioningError):
+        prepare_provision_commands(employee="juno", owner="alice", base_dir=Path("/"), ids=ids)
 
 
 def test_verify_isolation_passes_healthy_layout_and_catches_every_violation() -> None:
@@ -396,10 +402,19 @@ def test_account_hook_prepare_removal_and_verify_removed(tmp_path: Path) -> None
     assert "dscl . -delete /Groups/_atlas_ctl_juno" in joined
     assert "dscl . -delete /Groups/_atlas_juno" in joined
     assert "atlas-offboard-staging-juno" in joined
+    assert "chown -hR" in joined
 
-    # Unsafe plan slug or missing employee fails closed
+    # Unsafe plan slug, tampered roots, or shallow staging_dir fails closed
     with pytest.raises(ProvisioningError):
         hook.prepare_removal_commands({"employee": "bad;id"})
+    for bad_plan in (
+        {"employee": "juno", "base_dir": "/Library/Atlas", "employee_root": "/"},
+        {"employee": "juno", "base_dir": "/Library/Atlas", "employee_root": "/Library/Atlas/employees/other"},
+        {"employee": "juno", "base_dir": "/Library/Atlas", "run_dir": "/etc"},
+        {"employee": "juno", "base_dir": "/Library/Atlas", "staging_dir": "/tmp"},
+    ):
+        with pytest.raises(ProvisioningError):
+            hook.prepare_removal_commands(bad_plan)
 
     # Test verify_removed when leftovers exist vs clean removal
     base = tmp_path / "atlas"
