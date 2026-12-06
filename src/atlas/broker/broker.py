@@ -152,6 +152,12 @@ def _contains_canary(obj: Any, canaries: tuple[str, ...]) -> str | None:
     return None
 
 
+def _parse_positive_int(val: Any, field: str) -> int:
+    if type(val) is not int or val <= 0:
+        raise BrokerError("bad_request", f"{field} must be a positive integer")
+    return val
+
+
 def _mint_github_app_jwt(app_id: str, private_key_pem: bytes, *, now: int | None = None) -> str:
     ts = int(time.time()) if now is None else int(now)
     hdr = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8")).rstrip(b"=")
@@ -754,12 +760,15 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             "signed_state": susp.to_dict(),
         }
 
-    def suspend_employee(self, employee_id: str, *, reason: str = "Suspended by owner", trigger: str = "owner") -> list[Callable[[], None]]:
-        """Non-blocking suspend: acquires ONLY `state_lock`, cancels in-flight, persists suspension, revokes leases."""
-        ctx = self._get_context(employee_id)
-        st = self._get_state(employee_id)
-        with st.state_lock:
-            handles = self._mark_suspended_unlocked(st)
+    def _finalize_suspension(
+        self,
+        ctx: EmployeeBrokerContext,
+        st: _EmployeeSyncState,
+        *,
+        handles: list[Callable[[], None]],
+        reason: str,
+        trigger: str,
+    ) -> None:
         for cancel in handles:
             try:
                 cancel()
@@ -767,11 +776,19 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 pass
         self._persist_suspension(ctx, st, reason=reason, trigger=trigger)
         rev_client = ctx.revocation_client or UrllibRevocationHttpClient(ctx.github_api_base)
-        self.lease_store.cached_read_lease_ids(employee_id=employee_id)
+        self.lease_store.cached_read_lease_ids(employee_id=ctx.employee_id)
         try:
-            self.lease_store.recover_and_revoke_all(revocation_client=rev_client, employee_id=employee_id)
+            self.lease_store.recover_and_revoke_all(revocation_client=rev_client, employee_id=ctx.employee_id)
         except LeaseRecoveryError as exc:
             raise BrokerError("internal_error", f"Suspended employee, but lease revocation failed: {exc}") from exc
+
+    def suspend_employee(self, employee_id: str, *, reason: str = "Suspended by owner", trigger: str = "owner") -> list[Callable[[], None]]:
+        """Non-blocking suspend: acquires ONLY `state_lock`, cancels in-flight, persists suspension, revokes leases."""
+        ctx = self._get_context(employee_id)
+        st = self._get_state(employee_id)
+        with st.state_lock:
+            handles = self._mark_suspended_unlocked(st)
+        self._finalize_suspension(ctx, st, handles=handles, reason=reason, trigger=trigger)
         return handles
 
     def resume_employee(self, employee_id: str) -> SignedSuspensionRecord:
@@ -942,12 +959,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
 
             if pre_suspend_info is not None:
                 err_code, susp_reason, susp_trigger, handles = pre_suspend_info
-                for fn in handles:
-                    try:
-                        fn()
-                    except Exception:  # noqa: BLE001
-                        pass
-                self._persist_suspension(ctx, st, reason=susp_reason, trigger=susp_trigger)
+                self._finalize_suspension(ctx, st, handles=handles, reason=susp_reason, trigger=susp_trigger)
                 raise BrokerError(err_code, susp_reason)
 
             reply: LLMResponse | None = None
@@ -1058,12 +1070,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     usage.unregister_active_call(eff_settings, call_id)
                 if post_suspend_info is not None:
                     p_reason, p_trigger, handles = post_suspend_info
-                    for fn in handles:
-                        try:
-                            fn()
-                        except Exception:  # noqa: BLE001
-                            pass
-                    self._persist_suspension(ctx, st, reason=p_reason, trigger=p_trigger)
+                    self._finalize_suspension(ctx, st, handles=handles, reason=p_reason, trigger=p_trigger)
 
             out_canary_hit: str | None = None
             canary_handles: list[Callable[[], None]] = []
@@ -1088,14 +1095,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if out_canary_hit:
                     canary_handles = self._mark_suspended_unlocked(st)
             if out_canary_hit:
-                for fn in canary_handles:
-                    try:
-                        fn()
-                    except Exception:  # noqa: BLE001
-                        pass
-                self._persist_suspension(
+                self._finalize_suspension(
                     ctx,
                     st,
+                    handles=canary_handles,
                     reason=f"Canary detected in model output ({out_canary_hit})",
                     trigger="canary",
                 )
@@ -1188,6 +1191,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         eff_settings: Settings,
         budget_cap: Decimal,
         st: _EmployeeSyncState,
+        *,
+        task: ApprovedTask,
+        session_id: str,
     ) -> tuple[str, str, str, list[Callable[[], None]]] | None:
         if eff.budget_widening_required:
             raise BrokerError(
@@ -1205,8 +1211,18 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         self._mark_suspended_unlocked(st),
                     )
             month_spend = usage.employee_month_spend(eff_settings, now=self.clock())
+            task_spend = usage.employee_task_spend(eff_settings, session_id=session_id, since=task.started_at)
         except usage.UsageIntegrityError as exc:
             return (exc.code, exc.detail, "budget", self._mark_suspended_unlocked(st))
+        if task_spend >= task.max_spend_usd:
+            try:
+                self.task_starts.set_status(task.task_id, "stopped", finished_at=self.clock())
+            except Exception:  # noqa: BLE001
+                pass
+            raise BrokerError(
+                "unapproved_task",
+                f"Task {task.task_id} spend ${task_spend:.4f} reached cap ${task.max_spend_usd}",
+            )
         if month_spend >= budget_cap:
             return (
                 "budget_exceeded",
@@ -1309,7 +1325,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
             try:
-                self.task_starts.validate_active_task(
+                approved_task = self.task_starts.validate_active_task(
                     task_id=task_id,
                     session_id=session_id,
                     employee_id=ctx.employee_id,
@@ -1320,19 +1336,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 )
             except UnapprovedTaskError as exc:
                 raise BrokerError(exc.code, str(exc)) from exc
-            conn_susp_info = self._check_connector_budget_and_pending_unlocked(eff, eff_settings, budget_cap, st)
+            conn_susp_info = self._check_connector_budget_and_pending_unlocked(
+                eff, eff_settings, budget_cap, st, task=approved_task, session_id=session_id
+            )
             if conn_susp_info is None:
                 call_gen = st.lifecycle_gen
                 st.in_flight[call_id] = _cancel_conn
 
         if conn_susp_info is not None:
             err_code, susp_reason, susp_trigger, handles = conn_susp_info
-            for fn in handles:
-                try:
-                    fn()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._persist_suspension(ctx, st, reason=susp_reason, trigger=susp_trigger)
+            self._finalize_suspension(ctx, st, handles=handles, reason=susp_reason, trigger=susp_trigger)
             raise BrokerError(err_code, susp_reason)
 
         rev_client = ctx.revocation_client or UrllibRevocationHttpClient(ctx.github_api_base)
@@ -1344,12 +1357,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             if action == "github_read":
                 issue_num = payload.get("issue_number")
                 if issue_num is not None:
-                    try:
-                        issue_num_i = int(issue_num)
-                    except (TypeError, ValueError) as exc:
-                        raise BrokerError("bad_request", "issue_number must be a positive integer") from exc
-                    if issue_num_i <= 0:
-                        raise BrokerError("bad_request", "issue_number must be positive")
+                    issue_num_i = _parse_positive_int(issue_num, "issue_number")
                     api_path = f"/repos/{repo}/issues/{issue_num_i}"
                 else:
                     api_path = f"/repos/{repo}/issues"
@@ -1390,20 +1398,23 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         cache_read_only=True,
                     )
 
-                def _revoke_read_lease_on_abort() -> None:
+                def _revoke_read_lease_on_abort() -> Exception | None:
                     targets_lids = set(
                         self.lease_store.cached_read_lease_ids(employee_id=ctx.employee_id, task_id=task_id)
                     )
                     if lease_id:
                         targets_lids.add(lease_id)
+                    unrevoked = set(self.lease_store.unrevoked_lease_ids(employee_id=ctx.employee_id))
+                    first_err: Exception | None = None
                     for r_lid in sorted(targets_lids):
+                        if r_lid not in unrevoked:
+                            continue
                         try:
-                            if r_lid == lease_id or r_lid in self.lease_store.unrevoked_lease_ids(
-                                employee_id=ctx.employee_id
-                            ):
-                                self.lease_store.revoke_lease_verified_401(r_lid, revocation_client=rev_client)
-                        except Exception:  # noqa: BLE001
-                            pass
+                            self.lease_store.revoke_lease_verified_401(r_lid, revocation_client=rev_client)
+                        except Exception as exc:  # noqa: BLE001
+                            if first_err is None:
+                                first_err = exc
+                    return first_err
 
                 with st.state_lock:
                     pre_inv = (
@@ -1413,7 +1424,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         or st.admission_state != "active"
                     )
                 if pre_inv:
-                    _revoke_read_lease_on_abort()
+                    if rev_err := _revoke_read_lease_on_abort():
+                        raise BrokerError(
+                            "internal_error", f"Failed revoking aborted read lease: {rev_err}"
+                        ) from rev_err
                     raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
 
                 try:
@@ -1425,7 +1439,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         close_holder=client_close_holder,
                         cancel_ev=cancel_ev,
                     )
-                except BaseException:
+                except BaseException as exc:
                     with st.state_lock:
                         aborted = (
                             cancel_ev.is_set()
@@ -1434,7 +1448,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             or st.admission_state != "active"
                         )
                     if aborted:
-                        _revoke_read_lease_on_abort()
+                        if rev_err := _revoke_read_lease_on_abort():
+                            raise BrokerError(
+                                "internal_error", f"Failed revoking aborted read lease: {rev_err}"
+                            ) from rev_err
                     raise
 
                 with st.state_lock:
@@ -1445,7 +1462,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         or st.admission_state != "active"
                     )
                 if post_inv:
-                    _revoke_read_lease_on_abort()
+                    if rev_err := _revoke_read_lease_on_abort():
+                        raise BrokerError(
+                            "internal_error", f"Failed revoking aborted read lease: {rev_err}"
+                        ) from rev_err
                     raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
                 return BrokerConnectorReply(
                     ok=True,
@@ -1454,6 +1474,22 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     verified_401=False,
                     payload=resp_data if isinstance(resp_data, dict) else {"items": resp_data},
                 )
+
+            # Validate write-action inputs BEFORE revoking read leases or minting a write token
+            write_issue_num = 0
+            write_head_branch = ""
+            write_base_branch = ""
+            if action == "github_comment":
+                write_issue_num = _parse_positive_int(payload.get("issue_number"), "issue_number")
+            else:  # github_pr (draft pull request only!)
+                write_head_branch = str(payload.get("head") or "")
+                if not write_head_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(
+                    write_head_branch
+                ):
+                    raise BrokerError("scope_denied", "PR head branch must start with atlas/<employee>/")
+                write_base_branch = str(payload.get("base") or "main")
+                if not _is_safe_branch_name(write_base_branch):
+                    raise BrokerError("scope_denied", "Invalid PR base branch name")
 
             # Write action: immediately revoke any cached read leases for this task FIRST
             for old_lid in self.lease_store.cached_read_lease_ids(employee_id=ctx.employee_id, task_id=task_id):
@@ -1484,25 +1520,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if cancel_ev.is_set():
                     raise BrokerError("suspended", "Connector call cancelled")
                 if action == "github_comment":
-                    issue_num = int(payload["issue_number"])
-                    if issue_num <= 0:
-                        raise BrokerError("bad_request", "issue_number must be positive")
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,
                         method="POST",
-                        path=f"/repos/{repo}/issues/{issue_num}/comments",
+                        path=f"/repos/{repo}/issues/{write_issue_num}/comments",
                         payload={"body": str(payload.get("body") or "")},
                         close_holder=client_close_holder,
                         cancel_ev=cancel_ev,
                     )
                 else:  # github_pr (draft pull request only!)
-                    head_branch = str(payload.get("head") or "")
-                    if not head_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(head_branch):
-                        raise BrokerError("scope_denied", "PR head branch must start with atlas/<employee>/")
-                    base_branch = str(payload.get("base") or "main")
-                    if not _is_safe_branch_name(base_branch):
-                        raise BrokerError("scope_denied", "Invalid PR base branch name")
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,
@@ -1511,8 +1538,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         payload={
                             "title": str(payload.get("title") or ""),
                             "body": str(payload.get("body") or ""),
-                            "head": head_branch,
-                            "base": base_branch,
+                            "head": write_head_branch,
+                            "base": write_base_branch,
                             "draft": True,
                         },
                         close_holder=client_close_holder,
@@ -1589,7 +1616,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} not in signed hire targets")
             try:
-                self.task_starts.validate_active_task(
+                approved_push_task = self.task_starts.validate_active_task(
                     task_id=task_id,
                     session_id=session_id,
                     employee_id=ctx.employee_id,
@@ -1600,19 +1627,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 )
             except UnapprovedTaskError as exc:
                 raise BrokerError(exc.code, str(exc)) from exc
-            push_susp_info = self._check_connector_budget_and_pending_unlocked(eff, eff_settings, budget_cap, st)
+            push_susp_info = self._check_connector_budget_and_pending_unlocked(
+                eff, eff_settings, budget_cap, st, task=approved_push_task, session_id=session_id
+            )
             if push_susp_info is None:
                 call_gen = st.lifecycle_gen
                 st.in_flight[call_id] = _cancel_push
 
         if push_susp_info is not None:
             err_code, susp_reason, susp_trigger, handles = push_susp_info
-            for fn in handles:
-                try:
-                    fn()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._persist_suspension(ctx, st, reason=susp_reason, trigger=susp_trigger)
+            self._finalize_suspension(ctx, st, handles=handles, reason=susp_reason, trigger=susp_trigger)
             raise BrokerError(err_code, susp_reason)
 
         mirror_dir = ctx.git_mirror_dir or (self.mirrors_root / ctx.employee)

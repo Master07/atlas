@@ -2072,3 +2072,234 @@ def test_broker_round8_regressions(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_broker_round9_regressions(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_200_000.0]
+
+        # 1. _revoke_read_lease_on_abort fails closed with BrokerError("internal_error") when 401 probe returns 403
+        brk1, _ctx1, ts1, ls1, _ss1, _k1 = _build_env(tmp_path / "r9_1", budget=5.0, clock_box=clock_box, api_base=api_base)
+        ts1.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        srv.state["get_entered"] = threading.Event()
+        srv.state["get_delay_ev"] = threading.Event()
+        r_errs: list[BrokerError] = []
+        th = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk1.connector_call(
+                    task_id="t1",
+                    session_id="s1",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_read",
+                    repo="owner/repo-a",
+                    payload={},
+                ),
+                r_errs,
+            ),
+            daemon=True,
+        )
+        th.start()
+        assert srv.state["get_entered"].wait(timeout=2.0)
+        srv.state["probe_status_override"] = 403
+        st1 = brk1._get_state("emp_1")
+        with st1.state_lock:
+            st1.lifecycle_gen += 1
+            st1.admission_state = "suspended"
+        srv.state["get_delay_ev"].set()
+        th.join(timeout=3.0)
+        srv.state["get_entered"] = None
+        srv.state["get_delay_ev"] = None
+        srv.state["probe_status_override"] = None
+        assert r_errs and r_errs[0].code == "internal_error" and "aborted read lease" in str(r_errs[0])
+        # Clean up unrevoked test lease now that 403 override is cleared
+        assert len(brk1.revoke_all_leases("emp_1", {}).items) == 1
+
+        # 2. In-session self-triggered suspension (model output canary) revokes cached github_read lease
+        def _out_canary_factory(_m, _o, _c):
+            class _C:
+                def chat(self, messages, tools, *, max_tokens=None):
+                    return LLMResponse(text="leak ATLAS_CANARY_XYZ", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))
+
+            return _C(), None
+
+        brk2, _ctx2, ts2, ls2, _ss2, _k2 = _build_env(
+            tmp_path / "r9_2", budget=5.0, clock_box=clock_box, provider_factory=_out_canary_factory, api_base=api_base
+        )
+        ts2.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        srv.state["revoked"].clear()
+        rep_r2 = brk2.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        assert rep_r2.ok is True and len(ls2.unrevoked_lease_ids(employee_id="emp_1")) == 1
+        with pytest.raises(BrokerError, match="Canary"):
+            brk2.proxy_model_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, source="chat", messages=[{"role": "user", "content": "hi"}], tools=[]
+            )
+        assert ls2.unrevoked_lease_ids(employee_id="emp_1") == []
+        assert len(srv.state["revoked"]) >= 1
+
+        # 3. connector_call and push_bundle enforce task.max_spend_usd even when monthly budget has headroom
+        brk3, ctx3, ts3, _ls3, _ss3, _k3 = _build_env(tmp_path / "r9_3", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts3.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "git_push"],
+            max_spend_usd="1.00",
+            started_at=clock_box[0],
+        )
+        usage.begin_pending_call(ctx3.settings, call_id="c-tcap", estimated_max_cost_usd=Decimal("1.00"), session_id="s1", now=clock_box[0])
+        usage.commit_employee_usage(
+            ctx3.settings,
+            {
+                "ts": clock_box[0],
+                "source": "chat",
+                "session_id": "s1",
+                "call_id": "c-tcap",
+                "model": "signed-model",
+                "local": False,
+                "input": 1000,
+                "cached": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache_write": 0,
+            },
+            call_id="c-tcap",
+        )
+        with pytest.raises(BrokerError, match="cap") as exc_tc:
+            brk3.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_tc.value.code == "unapproved_task"
+        # Reactivate task for direct push_bundle task-cap verification
+        ts3.set_status("t1", "active")
+        with pytest.raises(BrokerError, match="cap") as exc_tp:
+            brk3.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/b9",
+                bundle_path=tmp_path / "r9_3" / "none.bundle",
+                bundle_sha256="0" * 64,
+            )
+        assert exc_tp.value.code == "unapproved_task"
+
+        # 4. Strict integer issue_number + pre-mint write validation (zero wasted mints)
+        brk4, ctx4, ts4, _ls4, _ss4, _k4 = _build_env(tmp_path / "r9_4", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts4.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "github_pr", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        mints_before = srv.state["mint_count"]
+        for bad_num in (True, 1.9, "7", 0, -1):
+            with pytest.raises(BrokerError) as exc_bi:
+                brk4.connector_call(
+                    task_id="t1",
+                    session_id="s1",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_read",
+                    repo="owner/repo-a",
+                    payload={"issue_number": bad_num},
+                )
+            assert exc_bi.value.code == "bad_request"
+        with pytest.raises(BrokerError) as exc_miss:
+            brk4.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_comment",
+                repo="owner/repo-a",
+                payload={"body": "hi"},
+            )
+        assert exc_miss.value.code == "bad_request"
+        with pytest.raises(BrokerError) as exc_pr:
+            brk4.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_pr",
+                repo="owner/repo-a",
+                payload={"head": "main", "base": "main"},
+            )
+        assert exc_pr.value.code == "scope_denied"
+        assert srv.state["mint_count"] == mints_before
+
+        # 5. Remaining Round-8 coverage: symlink staging_dir, remove_mirrors rmtree OSError, connector_call orphaned pending_call
+        sym_stg = ctx4.control_dir if hasattr(ctx4, "control_dir") else brk4.control_dir
+        stg_parent = sym_stg / "staging"
+        stg_parent.mkdir(parents=True, exist_ok=True)
+        (stg_parent / "juno").symlink_to(tmp_path)
+        with pytest.raises(BrokerError, match="cannot be a symlink") as exc_sym:
+            brk4.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/b9",
+                bundle_path=tmp_path / "none.bundle",
+                bundle_sha256="0" * 64,
+            )
+        assert exc_sym.value.code == "scope_denied"
+        (stg_parent / "juno").unlink()
+
+        # remove_mirrors returns ok=False cleanly on OSError during shutil.rmtree
+        m_dir = ctx4.git_mirror_dir
+        assert m_dir is not None
+        m_dir.mkdir(parents=True, exist_ok=True)
+        old_mode = m_dir.stat().st_mode
+        (m_dir / "locked").mkdir()
+        (m_dir / "locked" / "f").write_text("x", encoding="utf-8")
+        os.chmod(m_dir / "locked", 0o555)
+        os.chmod(m_dir, 0o555)
+        try:
+            if os.geteuid() != 0:
+                res_rm = brk4.remove_mirrors("emp_1", {})
+                assert res_rm.ok is False and "Failed removing mirror" in res_rm.detail
+        finally:
+            os.chmod(m_dir, old_mode)
+            os.chmod(m_dir / "locked", 0o755)
+
+        # connector_call rejects orphaned pending_call with unreconciled_call & suspends
+        usage.begin_pending_call(ctx4.settings, call_id="c-orph", estimated_max_cost_usd=Decimal("0.10"), session_id="s1", now=clock_box[0])
+        usage.unregister_active_call(ctx4.settings, "c-orph")
+        with pytest.raises(BrokerError, match="pending_call") as exc_oc:
+            brk4.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_oc.value.code == "unreconciled_call"
+        assert brk4._get_state("emp_1").admission_state == "suspended"
+    finally:
+        srv.shutdown()
+        srv.server_close()
