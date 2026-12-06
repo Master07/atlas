@@ -467,6 +467,14 @@ def role_template_from_dict(data: dict[str, Any]) -> RoleTemplate:
     if type(task_max_steps) is not int:
         raise TemplateCompilationError("task_max_steps must be int")
 
+    if "allowed_exec_paths" not in data or data.get("allowed_exec_paths") is None:
+        exec_paths = tuple(EMPLOYEE_DEFAULT_PATH.split(":"))
+    else:
+        raw_exec = data["allowed_exec_paths"]
+        if isinstance(raw_exec, (str, bytes)) or not isinstance(raw_exec, (list, tuple)):
+            raise TemplateCompilationError("allowed_exec_paths must be a sequence of absolute paths")
+        exec_paths = tuple(raw_exec)
+
     raw_max_call = data.get("max_call_cost_usd", "0.50")
     return RoleTemplate(
         template_id=data["template_id"],
@@ -487,9 +495,7 @@ def role_template_from_dict(data: dict[str, Any]) -> RoleTemplate:
         allow_browser=allow_browser,
         security_enabled=security_enabled,
         auto_approve=tuple(data.get("auto_approve") or ()),
-        allowed_exec_paths=tuple(
-            data.get("allowed_exec_paths") or EMPLOYEE_DEFAULT_PATH.split(":")
-        ),
+        allowed_exec_paths=exec_paths,
         jobs=jobs,
         shell_sandbox=data.get("shell_sandbox", "employee"),
         max_output_tokens=max_output_tokens,

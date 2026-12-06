@@ -1153,3 +1153,286 @@ def test_new_signed_hire_resets_template_change_config_linkage(tmp_path: Path) -
             owner_keys_path=keys_path,
             now=now + 50,
         )
+
+
+def test_employee_reset_on_shared_template_log_does_not_break_other_employee(tmp_path: Path) -> None:
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_multi"
+    shared_decisions = base_dir / "control" / "template-decisions.jsonl"
+    now = int(time.time())
+
+    v1 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "template_version": "1", "monthly_budget_usd": Decimal("25.00")})
+    v2 = RoleTemplate(**{**v1.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("20.00")})
+    v2b = RoleTemplate(**{**v2.__dict__, "template_version": "2b", "monthly_budget_usd": Decimal("18.00")})
+    v3 = RoleTemplate(**{**v1.__dict__, "template_version": "3", "monthly_budget_usd": Decimal("35.00")})
+    v4 = RoleTemplate(**{**v3.__dict__, "template_version": "4", "monthly_budget_usd": Decimal("30.00")})
+
+    emps = {}
+    for slug, eid in (("juno", "emp_a"), ("wren", "emp_b")):
+        ectrl = base_dir / "employees" / slug / "control"
+        ectrl.mkdir(parents=True)
+        cfg = ectrl / "config.toml"
+        c1 = compile_role_template(v1, employee=slug, employee_id=eid, base_dir=base_dir, output_path=cfg)
+        sign_and_write_hire(
+            control_dir=ectrl,
+            decisions_path=ectrl / "decisions.jsonl",
+            signer=signer,
+            key_id=pub.key_id,
+            spec=HireSpec(
+                employee=slug,
+                employee_id=eid,
+                role=v1.role,
+                client="acme",
+                owner="alice",
+                listed_people=(12345,),
+                targets=("acme/widget",),
+                model=v1.model,
+                model_price_usd=v1.model_price_usd,
+                monthly_budget_usd=v1.monthly_budget_usd,
+                tool_allowlist=v1.tool_allowlist,
+                config_sha256=c1.config_sha256,
+                role_pack_sha256="b" * 64,
+                issued_at=now,
+                valid_until=now + 86400 * 30,
+            ),
+            compiled_config_path=cfg,
+        )
+        emps[slug] = (eid, ectrl, cfg)
+
+    # Both narrow v1 -> v2 on shared_decisions
+    a_eid, a_ctrl, a_cfg = emps["juno"]
+    b_eid, b_ctrl, b_cfg = emps["wren"]
+    apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="juno",
+        employee_id=a_eid,
+        base_dir=base_dir,
+        output_path=a_cfg,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow juno v1->v2",
+        now=now + 5,
+    )
+    b_c2 = apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="wren",
+        employee_id=b_eid,
+        base_dir=base_dir,
+        output_path=b_cfg,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow wren v1->v2",
+        now=now + 6,
+    )
+
+    # Now juno receives a new signed hire v3 and narrows v3 -> v4 on shared_decisions
+    a_c3 = compile_role_template(v3, employee="juno", employee_id=a_eid, base_dir=base_dir, output_path=a_cfg)
+    sign_and_write_hire(
+        control_dir=a_ctrl,
+        decisions_path=a_ctrl / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id=a_eid,
+            role=v3.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v3.model,
+            model_price_usd=v3.model_price_usd,
+            monthly_budget_usd=v3.monthly_budget_usd,
+            tool_allowlist=v3.tool_allowlist,
+            config_sha256=a_c3.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=now + 20,
+            valid_until=now + 86400 * 30,
+        ),
+        compiled_config_path=a_cfg,
+    )
+    apply_template_update(
+        old_template=v3,
+        new_template=v4,
+        employee="juno",
+        employee_id=a_eid,
+        base_dir=base_dir,
+        output_path=a_cfg,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow juno v3->v4 after reset",
+        employee_decisions_path=a_ctrl / "decisions.jsonl",
+        owner_keys_path=keys_path,
+        now=now + 30,
+    )
+
+    # Loading or updating UNRELATED wren MUST NOT break on juno's reset!
+    loaded_b = load_and_verify_hire(
+        control_dir=b_ctrl,
+        owner_keys_path=keys_path,
+        config_path=b_cfg,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 40,
+    )
+    assert loaded_b.effective_config_sha256 == b_c2.config_sha256
+
+    b_c2b = apply_template_update(
+        old_template=v2,
+        new_template=v2b,
+        employee="wren",
+        employee_id=b_eid,
+        base_dir=base_dir,
+        output_path=b_cfg,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow wren v2->v2b",
+        employee_decisions_path=b_ctrl / "decisions.jsonl",
+        owner_keys_path=keys_path,
+        now=now + 45,
+    )
+    loaded_b2 = load_and_verify_hire(
+        control_dir=b_ctrl,
+        owner_keys_path=keys_path,
+        config_path=b_cfg,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 50,
+    )
+    assert loaded_b2.effective_config_sha256 == b_c2b.config_sha256
+
+
+def test_renewed_hire_restoring_previous_config_allows_subsequent_template_update(tmp_path: Path) -> None:
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_epoch"
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    shared_decisions = base_dir / "control" / "template-decisions.jsonl"
+    cfg_path = emp_ctrl / "config.toml"
+    now = int(time.time())
+
+    v1 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "template_version": "1", "monthly_budget_usd": Decimal("25.00")})
+    v2 = RoleTemplate(**{**v1.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("20.00")})
+    v3 = RoleTemplate(**{**v1.__dict__, "template_version": "3", "monthly_budget_usd": Decimal("15.00")})
+
+    # Epoch 0: hire with v1 (cfg_A), narrow to v2 (cfg_B)
+    cfg_a = compile_role_template(v1, employee="juno", employee_id="emp_renew", base_dir=base_dir, output_path=cfg_path)
+    spec_a = HireSpec(
+        employee="juno",
+        employee_id="emp_renew",
+        role=v1.role,
+        client="acme",
+        owner="alice",
+        listed_people=(12345,),
+        targets=("acme/widget",),
+        model=v1.model,
+        model_price_usd=v1.model_price_usd,
+        monthly_budget_usd=v1.monthly_budget_usd,
+        tool_allowlist=v1.tool_allowlist,
+        config_sha256=cfg_a.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now,
+        valid_until=now + 86400 * 30,
+    )
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=spec_a,
+        compiled_config_path=cfg_path,
+    )
+    apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="juno",
+        employee_id="emp_renew",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Epoch 0 A->B",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 5,
+    )
+
+    # Epoch 1: renewed signed hire restores exact same config_sha256 = cfg_A!
+    compile_role_template(v1, employee="juno", employee_id="emp_renew", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=replace(spec_a, issued_at=now + 20, valid_until=now + 86400 * 30),
+        compiled_config_path=cfg_path,
+    )
+
+    # Epoch 1: narrowing A -> C MUST succeed even though cfg_A was consumed in Epoch 0
+    cfg_c = apply_template_update(
+        old_template=v1,
+        new_template=v3,
+        employee="juno",
+        employee_id="emp_renew",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Epoch 1 A->C",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 30,
+    )
+    loaded = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 35,
+    )
+    assert loaded.effective_config_sha256 == cfg_c.config_sha256
+
+    # Replaying A -> C inside the same Epoch 1 still fails closed
+    with pytest.raises(HireValidationError, match="template_chain_mismatch|previous_"):
+        apply_template_update(
+            old_template=v1,
+            new_template=v3,
+            employee="juno",
+            employee_id="emp_renew",
+            base_dir=base_dir,
+            decisions_path=shared_decisions,
+            signer=signer,
+            key_id=pub.key_id,
+            summary="Replay A->C in epoch 1 must fail",
+            employee_decisions_path=emp_decisions,
+            owner_keys_path=keys_path,
+            now=now + 40,
+        )
+
+
+def test_role_template_from_dict_preserves_explicit_empty_allowed_exec_paths() -> None:
+    from atlas.employees.sandbox import EMPLOYEE_DEFAULT_PATH
+
+    canon = JUNO_PILOT_TEMPLATE.to_canonical_dict()
+    canon["allowed_exec_paths"] = []
+    tpl_empty = role_template_from_dict(canon)
+    assert tpl_empty.allowed_exec_paths == ()
+
+    canon_omitted = dict(canon)
+    del canon_omitted["allowed_exec_paths"]
+    tpl_default = role_template_from_dict(canon_omitted)
+    assert tpl_default.allowed_exec_paths == tuple(EMPLOYEE_DEFAULT_PATH.split(":"))
+
+    canon_bad = dict(canon, allowed_exec_paths="/usr/bin")
+    with pytest.raises(TemplateCompilationError, match="allowed_exec_paths"):
+        role_template_from_dict(canon_bad)
