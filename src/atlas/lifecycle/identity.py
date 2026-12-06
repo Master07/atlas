@@ -111,15 +111,20 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
             home / ".local" / "state" / "atlas",
         ])
 
+    from ..config import _is_atlas_checkout, find_config_file, runtime_dotenv_files
+
+    legacy_workspaces: list[Path] = []
     legacy_ws = home / "CommandCode" / "atlas" / "workspace"
-    if legacy_ws.exists():
-        legacy_dirs.append(legacy_ws)
+    if (
+        legacy_ws.exists()
+        and not _is_atlas_checkout(legacy_ws.parent)
+        and legacy_ws.resolve(strict=False) != Path(settings.workspace).resolve(strict=False)
+    ):
+        legacy_workspaces.append(legacy_ws)
 
-    # Include verified Atlas config sources AND the dotenv file python-dotenv loads at runtime.
-    # Shared repo-local .env files live in `shared_env_files` so Step 6 strips only Atlas keys
-    # rather than deleting an unrelated project's .env wholesale.
-    from ..config import find_config_file
-
+    # Include verified Atlas config sources AND the dotenv files load_settings() actually loads.
+    # Shared .env files outside Atlas's own config dirs live in `shared_env_files` so Step 6 strips
+    # only Atlas keys rather than deleting an unrelated project's .env wholesale.
     found_cfg = find_config_file()
     if found_cfg is not None and found_cfg.exists():
         extra_files.append(found_cfg)
@@ -143,13 +148,10 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
 
     shared_env_files: list[Path] = []
     try:
-        from dotenv import find_dotenv
-        cwd_env = find_dotenv(usecwd=True)
-        if cwd_env:
-            ep = Path(cwd_env)
-            if ep.is_file() and ep not in extra_files:
-                # Only treat as shared if it sits outside Atlas's own config directories.
-                resolved_cdirs = {d.resolve(strict=False) for d in config_dirs}
+        resolved_cdirs = {d.resolve(strict=False) for d in config_dirs}
+        resolved_extras = {p.resolve(strict=False) for p in extra_files}
+        for ep in runtime_dotenv_files():
+            if ep.is_file() and ep.resolve(strict=False) not in resolved_extras:
                 if ep.parent.resolve(strict=False) not in resolved_cdirs:
                     shared_env_files.append(ep)
     except Exception:  # noqa: BLE001
@@ -170,6 +172,7 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
         "config_dirs": _dedup(config_dirs),
         "state_dirs": _dedup(state_dirs),
         "legacy_dirs": _dedup(legacy_dirs),
+        "legacy_workspaces": _dedup(legacy_workspaces),
         "extra_files": _dedup(extra_files),
         "shared_env_files": _dedup(shared_env_files),
     }

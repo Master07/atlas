@@ -1282,18 +1282,17 @@ def offboard(
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
+    from atlas.lifecycle.offboard_ops import _WORKSPACE_CONTROL_ITEMS
+
     ws_files = plan.get("workspace_files") or {}
     locs = plan.get("locations") or {}
     effective_kept = sorted(set(plan.get("kept_keys") or []) | set(plan.get("pending_keep_keys") or []))
     revoke_keys_list = [k for k in (plan.get("key_names") or []) if k not in set(effective_kept)]
 
-    def _fmt_list(items: list[str], *, cap: int = 12) -> str:
+    def _fmt_list(items: list[str]) -> str:
         if not items:
             return "  (none)"
-        shown = [f"  - {escape(x)}" for x in items[:cap]]
-        if len(items) > cap:
-            shown.append(f"  ... and {len(items) - cap} more")
-        return "\n".join(shown)
+        return "\n".join(f"  - {escape(x)}" for x in items)
 
     wipe_targets_list: list[str] = []
     for p in (
@@ -1305,8 +1304,24 @@ def offboard(
     ):
         if p and p not in wipe_targets_list:
             wipe_targets_list.append(p)
+
+    ws_control_targets: list[str] = []
+    ws_bases = [plan.get("workspace", "")] + list(locs.get("legacy_workspaces") or [])
+    for b_str in ws_bases:
+        if not b_str:
+            continue
+        bp = Path(b_str)
+        for ctrl in _WORKSPACE_CONTROL_ITEMS:
+            cand = bp / ctrl
+            if os.path.lexists(cand):
+                s_cand = str(cand)
+                if s_cand not in ws_control_targets:
+                    ws_control_targets.append(s_cand)
+
+    temp_targets = list(plan.get("temp_paths") or [])
     shared_envs = list(locs.get("shared_env_files") or [])
     atlas_created_files = list(ws_files.get("atlas_created") or [])
+    atlas_created_dirs = list(ws_files.get("atlas_created_dirs") or [])
     resuming_note = " [resuming in-progress offboarding]" if plan.get("status") == "in progress" else ""
 
     summary_lines = [
@@ -1319,12 +1334,19 @@ def offboard(
         f"Keys marked kept ({len(effective_kept)}): {escape(', '.join(effective_kept) or '(none)')}",
         f"Directories & config files to remove ({len(wipe_targets_list)}):",
         _fmt_list(wipe_targets_list),
+        f"Workspace control files/folders to remove ({len(ws_control_targets)}):",
+        _fmt_list(ws_control_targets),
+        f"Temporary Atlas folders to remove ({len(temp_targets)}):",
+        _fmt_list(temp_targets),
     ]
     if shared_envs:
         summary_lines.append(f"Shared .env files (Atlas keys stripped only, {len(shared_envs)}):")
         summary_lines.append(_fmt_list(shared_envs))
     summary_lines.append(f"Atlas-created workspace files to delete ({len(atlas_created_files)}):")
     summary_lines.append(_fmt_list(atlas_created_files))
+    if atlas_created_dirs:
+        summary_lines.append(f"Atlas-created workspace folders removed if empty ({len(atlas_created_dirs)}):")
+        summary_lines.append(_fmt_list(atlas_created_dirs))
     summary_lines.append(
         f"Workspace files kept: {len(ws_files.get('changed_by_atlas', []))} changed by Atlas, "
         f"{len(ws_files.get('changed_while_atlas_worked', []))} changed while Atlas worked, "

@@ -48,6 +48,43 @@ def _preserve_leaf_path(p: Path) -> str:
     return str(expanded.parent.resolve(strict=False) / expanded.name)
 
 
+def _target_lock_dir(fallback_root: Path) -> Path:
+    """Return a user-private directory outside the wipe tree and independent of ``--records-dir``.
+
+    Ensures concurrent runs for the same target using different ``--records-dir`` values serialize
+    on the exact same lock file. Falls back to ``fallback_root`` if the temp dir cannot be verified.
+    """
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    cand = Path(tempfile.gettempdir()) / f"atlas-offboard-locks-{uid}"
+    try:
+        cand.mkdir(parents=True, exist_ok=True)
+        if _is_link_or_junction_plan(cand):
+            return fallback_root
+        if os.name != "nt":
+            st = os.lstat(cand)
+            if st.st_uid != uid or not os.path.isdir(cand):
+                return fallback_root
+            try:
+                os.chmod(cand, 0o700)
+            except OSError:
+                pass
+        return cand
+    except OSError:
+        return fallback_root
+
+
+def _is_link_or_junction_plan(path: Path) -> bool:
+    if os.path.islink(path):
+        return True
+    isj = getattr(os.path, "isjunction", None)
+    if isj is not None:
+        try:
+            return bool(isj(path))
+        except OSError:
+            pass
+    return False
+
+
 @contextmanager
 def target_offboard_lock(
     records_root: Path,
@@ -55,20 +92,21 @@ def target_offboard_lock(
     employee_id: str | None = None,
     state_dir: str | Path = "",
 ):
-    """Serialize concurrent offboarding runs for the same target outside the wipe tree.
+    """Serialize concurrent offboarding runs for the same target independently of ``--records-dir``.
 
     Keyed by ``employee_id`` for managed employees or normalized ``state_dir`` hash for
-    single-install targets so concurrent fresh runs and retries share the exact same lock.
-    Re-entrant within the same thread so ``run_offboard`` -> ``freeze_plan`` never deadlocks.
+    single-install targets so concurrent runs (even with different ``--records-dir`` values)
+    share the exact same lock. Re-entrant within the same thread.
     """
     root = Path(records_root).expanduser().resolve(strict=False)
     ensure_records_dir(root)
+    lock_dir = _target_lock_dir(root)
     if employee_id:
         safe_key = f"emp-{hashlib.sha256(employee_id.encode('utf-8')).hexdigest()[:16]}"
     else:
         norm_state = os.path.normcase(str(Path(os.path.expanduser(str(state_dir))).resolve(strict=False)))
         safe_key = f"state-{hashlib.sha256(norm_state.encode('utf-8')).hexdigest()[:16]}"
-    lock_path = root / f".offboard-{safe_key}.lock"
+    lock_path = lock_dir / f".offboard-{safe_key}.lock"
     lock_id = str(lock_path)
     held: set[str] | None = getattr(_held_target_locks, "paths", None)
     if held is None:
@@ -261,6 +299,8 @@ def find_existing_in_progress_plan(
     *,
     records_root: Path | None = None,
     employee_id: str | None = None,
+    target_id: str | None = None,
+    plan_state_dir: str | None = None,
 ) -> tuple[dict[str, Any], Path] | None:
     """Recover an existing in-progress frozen plan via durable pointers (survives state_dir & config wipe)."""
     leaf_state = _preserve_leaf_path(Path(settings.state_dir))
@@ -268,7 +308,7 @@ def find_existing_in_progress_plan(
     roots_to_check: list[Path] = []
     for cand in (records_root, settings.records_root, _platform_default_records_root()):
         if cand is not None:
-            p = Path(cand).resolve(strict=False)
+            p = Path(cand).expanduser().resolve(strict=False)
             if p not in roots_to_check:
                 roots_to_check.append(p)
 
@@ -300,6 +340,10 @@ def find_existing_in_progress_plan(
                 if pdata.get("target_id") == employee_id:
                     return plan_data, plan_path
             else:
+                if target_id and (pdata.get("target_id") == target_id or plan_data.get("target_id") == target_id):
+                    return plan_data, plan_path
+                if plan_state_dir and pdata.get("state_dir") == plan_state_dir:
+                    return plan_data, plan_path
                 if pdata.get("state_dir") in (leaf_state, resolved_state):
                     return plan_data, plan_path
                 # After custom config.toml is deleted in Step 6, a bare retry (`records_root is None` and
@@ -450,15 +494,18 @@ def build_plan(
     retention_days: int | None = None,
 ) -> dict[str, Any]:
     """Step 0: Read everything, verify volume prerequisite, change nothing."""
-    root = (
-        Path(records_root).expanduser().resolve(strict=False)
-        if records_root is not None
-        else settings.records_root.resolve(strict=False)
-    )
+    # Pass raw `records_root` (`None` when omitted by caller) so bare configless retry recovery
+    # distinguishes an omitted root from an explicit `--records-dir` override.
+    recovered = find_existing_in_progress_plan(settings, records_root=records_root, employee_id=employee_id)
+    if recovered is not None:
+        root = Path(recovered[0]["records_root"]).expanduser().resolve(strict=False)
+    else:
+        root = (
+            Path(records_root).expanduser().resolve(strict=False)
+            if records_root is not None
+            else settings.records_root.resolve(strict=False)
+        )
 
-    # Check whether an in-progress frozen plan already exists before running volume check so a bare retry
-    # after config deletion still uses the frozen records_volume_pin!
-    recovered = find_existing_in_progress_plan(settings, records_root=root, employee_id=employee_id)
     frozen_pin_str = recovered[0].get("records_volume_pin", "") if recovered is not None else ""
     effective_pin = (
         pin_path
@@ -513,11 +560,19 @@ def build_plan(
             "config_dirs": [d for d in locations["config_dirs"] if os.path.lexists(d)],
             "state_dirs": [d for d in locations["state_dirs"] if os.path.lexists(d) or d == _preserve_leaf_path(Path(settings.state_dir))],
             "legacy_dirs": [d for d in locations["legacy_dirs"] if os.path.lexists(d)],
+            "legacy_workspaces": [d for d in (locations.get("legacy_workspaces") or []) if os.path.lexists(d)],
             "extra_files": [f for f in locations["extra_files"] if os.path.lexists(f)],
             "shared_env_files": [f for f in (locations.get("shared_env_files") or []) if os.path.lexists(f)],
         }
     else:
-        locations = {"config_dirs": [], "state_dirs": [], "legacy_dirs": [], "extra_files": [], "shared_env_files": []}
+        locations = {
+            "config_dirs": [],
+            "state_dirs": [],
+            "legacy_dirs": [],
+            "legacy_workspaces": [],
+            "extra_files": [],
+            "shared_env_files": [],
+        }
 
     _validate_destinations_outside_wipe(
         rec_dir,
@@ -680,8 +735,10 @@ def freeze_plan(
         # First check if an in-progress frozen plan already exists (survives state_dir wipe AND post-Step-6 ID retirement).
         recovered = find_existing_in_progress_plan(
             settings,
-            records_root=records_root,
+            records_root=None if (plan.get("status") != "in progress" and not settings.lifecycle.records_dir) else records_root,
             employee_id=plan.get("employee_id") if managed else None,
+            target_id=plan.get("target_id") if plan.get("status") == "in progress" else None,
+            plan_state_dir=plan.get("state_dir") if plan.get("status") == "in progress" else None,
         )
         if recovered is not None:
             existing, existing_path = recovered
@@ -689,6 +746,16 @@ def freeze_plan(
             if not suspension.is_suspended(settings):
                 suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
             return existing, existing_path
+
+        # If a concurrent run already completed offboarding under another --records-dir, refuse cleanly!
+        completed_block = offboarding_block_reason(
+            settings,
+            employee_id=plan.get("employee_id") if managed else None,
+            tombstones_path=tombstones_path,
+            registry_path=registry_path,
+        )
+        if completed_block is not None and "complete" in completed_block.lower():
+            raise OffboardError(f"Offboarding is already complete ({completed_block}); refusing to overwrite.")
 
         plan = json.loads(json.dumps(plan))
         plan.pop("pending_keep_keys", None)
@@ -935,9 +1002,12 @@ def offboarding_block_reason(
                         continue
                     if not isinstance(pdata, dict):
                         continue
-                    ptr_state = pdata.get("state_dir")
-                    ptr_state_real = os.path.realpath(ptr_state) if isinstance(ptr_state, str) and ptr_state else ""
-                    exact_match = ptr_state in (resolved_state, state_str) or (ptr_state_real and ptr_state_real == resolved_state)
+                    if employee_id:
+                        exact_match = pdata.get("target_id") == employee_id
+                    else:
+                        ptr_state = pdata.get("state_dir")
+                        ptr_state_real = os.path.realpath(ptr_state) if isinstance(ptr_state, str) and ptr_state else ""
+                        exact_match = ptr_state in (resolved_state, state_str) or (ptr_state_real and ptr_state_real == resolved_state)
                     # Fallback for single-install whose config was wiped (selecting a custom state_dir):
                     # only match when the loaded state_dir has no install.json of its own AND the frozen
                     # offboarding.json still exists, avoiding false positives on unrelated installs.

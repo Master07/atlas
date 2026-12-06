@@ -97,7 +97,7 @@ def test_r3_p1_4_offboarding_overrides_stale_running_suspension_file(tmp_path: P
     assert suspension.status(s).trigger == "offboarding"
 
 
-# R3-P1-5: Shared repo-local .env strips ONLY Atlas keys and preserves unrelated keys
+# R3-P1-5: Shared runtime .env strips ONLY Atlas keys and preserves unrelated keys
 def test_r3_p1_5_shared_repo_dotenv_strips_only_atlas_keys(tmp_path: Path, monkeypatch):
     repo = tmp_path / "myrepo"
     repo.mkdir()
@@ -106,7 +106,7 @@ def test_r3_p1_5_shared_repo_dotenv_strips_only_atlas_keys(tmp_path: Path, monke
         "DATABASE_URL=postgres://keep-me\nOPENAI_API_KEY=sk-atlas-strip-me\n",
         encoding="utf-8",
     )
-    monkeypatch.chdir(repo)
+    monkeypatch.setattr("atlas.config.runtime_dotenv_files", lambda: [shared_env])
 
     s = _settings(tmp_path)
     plan = build_plan(s)

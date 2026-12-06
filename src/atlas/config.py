@@ -401,9 +401,25 @@ def find_config_file() -> Path | None:
     return None
 
 
+def runtime_dotenv_files() -> list[Path]:
+    """Return the exact .env files that ``load_settings()`` loads, in load order."""
+    from dotenv import find_dotenv
+
+    out: list[Path] = []
+    cfg_env = default_config_dir() / ".env"
+    if cfg_env.is_file():
+        out.append(cfg_env)
+    found = find_dotenv(usecwd=False)
+    if found:
+        fp = Path(found)
+        if fp.is_file() and fp.resolve(strict=False) not in {p.resolve(strict=False) for p in out}:
+            out.append(fp)
+    return out
+
+
 def load_settings() -> Settings:
-    load_dotenv(default_config_dir() / ".env")
-    load_dotenv()
+    for env_file in runtime_dotenv_files():
+        load_dotenv(env_file)
 
     data: dict = {}
     cfg = find_config_file()

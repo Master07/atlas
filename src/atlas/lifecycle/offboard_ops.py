@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from .._filelock import exclusive_lock
 from ..employees.contracts import OffboardHookResult, OffboardHooks
-from ..providers.errors import redact_secrets
+from ..providers.errors import mask_everything, redact_secrets
 from .file_record import matches_recorded_identity
 from .offboard_plan import (
     OFFBOARDING_FILENAME,
@@ -29,7 +29,7 @@ from .offboard_plan import (
     save_frozen_plan,
 )
 from .records_volume import VolumeProbeInfo, check_records_volume
-from .startup_record import default_scheduler_reader
+from .startup_record import default_scheduler_reader, startup_locations
 
 # PII scrub patterns used when exporting HR / hiring roles (L2_OFFBOARD_DESIGN.md)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -37,6 +37,18 @@ _PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 
 _TEMP_PREFIXES = ("atlas-tool-", "atlas-voice-", "atlas-stt-")
+_WORKSPACE_CONTROL_ITEMS: tuple[str, ...] = (
+    "IDENTITY.md",
+    "SOUL.md",
+    "USER.md",
+    "MEMORY.md",
+    "MEMORY.proposed.md",
+    "HEARTBEAT.md",
+    "scope.txt",
+    "memory",
+    "skills",
+    "tasks",
+)
 _ATLAS_RUNTIME_SUBCOMMANDS = frozenset({
     "chat", "run", "web", "telegram", "schedule", "voice", "service",
     "teach", "triage", "maintain-memory", "skills", "approvals", "phone",
@@ -77,7 +89,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _scrub_text(text: str, *, scrub_pii: bool = False) -> str:
-    out = redact_secrets(text)
+    out = mask_everything(text)
     if scrub_pii:
         out = _EMAIL_RE.sub("[redacted-email]", out)
         out = _SSN_RE.sub("[redacted-id]", out)
@@ -299,27 +311,45 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
 
 
 def _terminate_pids(pids: list[int]) -> list[int]:
-    """Terminate matched PIDs portably across macOS/Linux/Windows using psutil."""
+    """Terminate matched PIDs portably across macOS/Linux/Windows using psutil.
+
+    Returns any matched PIDs that remain running OR cannot be signaled due to AccessDenied.
+    """
     if not pids:
         return []
     import psutil
 
     procs: list[psutil.Process] = []
+    unresolved: set[int] = set()
     for pid in pids:
         try:
             p = psutil.Process(pid)
             p.terminate()
             procs.append(p)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            unresolved.add(pid)
             continue
     _gone, alive = psutil.wait_procs(procs, timeout=0.5)
     for p in alive:
         try:
             p.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            unresolved.add(p.pid)
             continue
     _gone2, still_alive = psutil.wait_procs(alive, timeout=0.5)
-    return [p.pid for p in still_alive if p.is_running()]
+    for p in still_alive:
+        try:
+            if p.is_running():
+                unresolved.add(p.pid)
+        except psutil.AccessDenied:
+            unresolved.add(p.pid)
+        except psutil.NoSuchProcess:
+            continue
+    return sorted(unresolved)
 
 
 # --- Step 2: Stop everything & drain broker ---------------------------------------------------
@@ -751,8 +781,9 @@ def export_archive(
     _register_all_discovered_secrets(plan)
 
     export_dir = Path(plan["export_dir"])
+    export_existed = export_dir.exists()
     export_dir.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
+    if not export_existed and os.name != "nt":
         try:
             os.chmod(export_dir, 0o700)
         except OSError:
@@ -813,8 +844,7 @@ def export_archive(
     ws_p = Path(plan["workspace"])
     allowed_roots = [Path(r).resolve(strict=False) for r in (plan.get("allowed_roots") or [])]
     if ws_p.is_dir():
-        for name in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "MEMORY.proposed.md",
-                     "HEARTBEAT.md", "scope.txt", "memory", "skills", "tasks"):
+        for name in _WORKSPACE_CONTROL_ITEMS:
             cand = ws_p / name
             if os.path.lexists(cand):
                 sources.append((f"workspace/{name}", cand))
@@ -834,6 +864,14 @@ def export_archive(
                         parent_tag = hashlib.sha256(str(cp.parent).encode("utf-8")).hexdigest()[:8]
                         arc = f"external/{parent_tag}/{cp.name}"
                 sources.append((arc, cp))
+
+    for idx, lws in enumerate(locs.get("legacy_workspaces") or []):
+        lwp = Path(lws)
+        if lwp.is_dir() and not _is_link_or_junction(lwp):
+            for name in _WORKSPACE_CONTROL_ITEMS:
+                cand = lwp / name
+                if os.path.lexists(cand):
+                    sources.append((f"legacy_workspace_{idx}/{name}", cand))
 
     staging = plan.get("managed", {}).get("staging_dir")
     if staging and Path(staging).is_dir():
@@ -1228,16 +1266,20 @@ def wipe_targets(
     if _safe_unlink_or_rmdir(browser_p):
         deleted_count += 1
 
-    # 6. Remove Atlas-owned workspace control files/folders, preserving any binary deliverables omitted from export!
+    # 6. Remove Atlas-owned workspace control files/folders (and any legacy workspace control items),
+    # preserving user files and any binary deliverables omitted from scrubbed export!
     ws_p = Path(plan["workspace"])
     omitted_binaries = set(plan.get("omitted_binary_files") or [])
-    for ctrl in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "MEMORY.proposed.md",
-                 "HEARTBEAT.md", "scope.txt", "memory", "skills", "tasks"):
-        if omitted_binaries:
-            if _safe_remove_tree_preserving(ws_p / ctrl, omitted_binaries):
+    locs = plan.get("locations") or {}
+    ws_bases = [ws_p] + [Path(lws) for lws in (locs.get("legacy_workspaces") or []) if not _is_link_or_junction(Path(lws))]
+    for base_ws in ws_bases:
+        for ctrl in _WORKSPACE_CONTROL_ITEMS:
+            target = base_ws / ctrl
+            if omitted_binaries:
+                if _safe_remove_tree_preserving(target, omitted_binaries):
+                    deleted_count += 1
+            elif _safe_unlink_or_rmdir(target):
                 deleted_count += 1
-        elif _safe_unlink_or_rmdir(ws_p / ctrl):
-            deleted_count += 1
 
     # 7. Remove individually verified Atlas-created files (rechecking identity immediately before unlink!).
     ws_files = plan.get("workspace_files") or {}
@@ -1358,6 +1400,8 @@ def verify_nothing_left(
     temp_root: Path | None = None,
     startup_entries: list[dict[str, Any]] | None = None,
     scheduler_reader: Callable[[], dict[str, str]] | None = None,
+    startup_home: Path | None = None,
+    startup_platform: str | None = None,
 ) -> OffboardHookResult:
     """Step 7: Driven strictly by the frozen plan; fails and names every leftover found."""
     leftovers: list[str] = []
@@ -1440,6 +1484,18 @@ def verify_nothing_left(
         for item in plan.get("managed", {}).get(mkey) or []:
             if os.path.lexists(item):
                 leftovers.append(f"managed employee path still exists: {item}")
+
+    for lws in locs.get("legacy_workspaces") or []:
+        lwp = Path(lws)
+        if not lwp.is_dir() or _is_link_or_junction(lwp):
+            continue
+        for ctrl in _WORKSPACE_CONTROL_ITEMS:
+            cand = lwp / ctrl
+            if not os.path.lexists(cand):
+                continue
+            if omitted_binaries and (str(cand) in omitted_binaries or any(str(p) in omitted_binaries or str(p.resolve(strict=False)) in omitted_binaries for p in (cand.rglob("*") if cand.is_dir() else []))):
+                continue
+            leftovers.append(f"legacy workspace control entry still exists: {cand}")
 
     usage_dir = plan.get("managed", {}).get("usage_dir")
     if usage_dir and os.path.lexists(usage_dir):
@@ -1561,6 +1617,7 @@ def verify_nothing_left(
         else:
             file_history.setdefault(sp, []).append(row)
 
+    restored_startup_paths: set[str] = set()
     for sp, rows in file_history.items():
         if not os.path.lexists(sp):
             continue
@@ -1569,10 +1626,11 @@ def verify_nothing_left(
         first_row = rows[0]
         before_fp = first_row.get("before_fingerprint")
         if first_row.get("kind") == "modified" and before_fp and _file_fingerprint(Path(sp)) == before_fp:
+            restored_startup_paths.add(sp)
             continue
         leftovers.append(f"recorded startup entry still exists: {sp}")
 
-    # 7b. Always scan live scheduler entries (crontab/atq) for pre-existing Atlas references or query errors.
+    # 7b. Always scan live scheduler entries (crontab/atq) AND live startup locations for pre-existing Atlas references.
     if sched_snap is None:
         try:
             sched_snap = reader() or {}
@@ -1588,11 +1646,12 @@ def verify_nothing_left(
         str(plan.get("browser_dir_resolved", "")),
         "atlas.cli",
         "atlas.service",
+        "dev.atlas.agent",
     ]
     if plan.get("employee"):
         needles.append(f"dev.atlas.emp.{plan['employee']}")
         needles.append(f"_atlas_{plan['employee']}")
-    atlas_cmd_re = re.compile(r"(?:^|[\s/\\])atlas(?:\.exe)?(?:\s|$)", re.IGNORECASE | re.MULTILINE)
+    atlas_cmd_re = re.compile(r"(?:^|[\s/\\>\"'])atlas(?:\.exe)?(?:$|[\s<\"'])", re.IGNORECASE | re.MULTILINE)
     for sname in ("crontab", "atq"):
         body = sched_snap.get(sname, "")
         if not isinstance(body, str) or not body.strip():
@@ -1609,6 +1668,41 @@ def verify_nothing_left(
             msg = f"existing scheduler entry ({sname}) still references Atlas ({matched_label})"
             if msg not in leftovers:
                 leftovers.append(msg)
+
+    # Scan live startup directories (LaunchAgents, systemd/autostart, .git/hooks) for Atlas references.
+    live_startup_dirs, _live_files = startup_locations(settings, home=startup_home, platform_name=startup_platform)
+    for root_str in [plan.get("workspace", ""), *(plan.get("allowed_roots") or [])]:
+        if root_str:
+            hdir = Path(root_str) / ".git" / "hooks"
+            if hdir.is_dir() and hdir not in live_startup_dirs:
+                live_startup_dirs.append(hdir)
+    for sdir in live_startup_dirs:
+        if not sdir.is_dir() or _is_link_or_junction(sdir):
+            continue
+        try:
+            entries = sorted(sdir.iterdir(), key=lambda x: x.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.endswith(".sample") or str(entry) in restored_startup_paths:
+                continue
+            if entry.is_dir() and not _is_link_or_junction(entry):
+                continue
+            text = ""
+            try:
+                if os.path.islink(entry):
+                    text = os.readlink(entry)
+                elif entry.is_file():
+                    text = entry.read_bytes()[:262144].decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            if not text:
+                continue
+            low = text.lower()
+            if any(n and n.lower() in low for n in needles) or atlas_cmd_re.search(text):
+                msg = f"live startup entry still references Atlas: {entry}"
+                if msg not in leftovers:
+                    leftovers.append(msg)
 
     # 8. Target-scoped Atlas temp folders (frozen temp_paths + target-owned entries under temp_root)
     seen_tmp: set[str] = set()

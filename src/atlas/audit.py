@@ -1,6 +1,7 @@
 """Shareable decision records. Arguments and outputs never enter this file."""
 import hashlib
 import json
+import logging
 import math
 import threading
 from pathlib import Path
@@ -9,6 +10,7 @@ from .logs import append_log
 from .approvals import _redact_args
 
 _lock = threading.Lock()
+_log = logging.getLogger(__name__)
 
 # Only these wordings may leave the computer in an export. A reason that is
 # not one of them, even if it starts with "policy:", is not shareable.
@@ -89,18 +91,21 @@ def write(settings, record, args):
     with _lock:
         from .providers.errors import redact_values
         state_dir = Path(settings.state_dir)
-        state_dir.mkdir(parents=True, exist_ok=True)
         audit_path = state_dir / 'audit.jsonl'
         backup_path = state_dir / 'audit.jsonl.1'
-        with exclusive_lock(state_dir / '.audit.lock'):
-            prev_hash = _last_hash_in_file(audit_path) or _last_hash_in_file(backup_path)
-            # Redact the record itself, keys included, before hashing and serialising:
-            # escaping (\") would otherwise hide a secret from the text-level check in append_log.
-            clean = redact_values(record)
-            clean['prev_hash'] = prev_hash
-            clean['hash'] = _canonical_entry_hash(clean)
-            line = json.dumps(clean, sort_keys=True)
-            append_log(audit_path, line, settings.log_max_bytes)
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            with exclusive_lock(state_dir / '.audit.lock'):
+                prev_hash = _last_hash_in_file(audit_path) or _last_hash_in_file(backup_path)
+                # Redact the record itself, keys included, before hashing and serialising:
+                # escaping (\") would otherwise hide a secret from the text-level check in append_log.
+                clean = redact_values(record)
+                clean['prev_hash'] = prev_hash
+                clean['hash'] = _canonical_entry_hash(clean)
+                line = json.dumps(clean, sort_keys=True)
+                append_log(audit_path, line, settings.log_max_bytes)
+        except OSError as exc:
+            _log.warning("audit log write failed: %s", exc)
 
 
 def verify_chain(settings_or_dir) -> tuple[bool, str, int, str, str]:
