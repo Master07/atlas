@@ -1002,3 +1002,403 @@ def test_codex_r3_emp_offboard_cli_and_emp_worker_plist_and_auto_guard_owner_uid
     assert len(seen_brokers) == 1 and isinstance(seen_brokers[0], OwnerKeyBroker)
     payload = json.loads(res_off.output)
     assert payload["ok"] is True, payload
+
+
+def test_build_owner_broker_routes_to_live_broker_and_refuses_when_external_listener_active(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import socket
+    import tempfile
+
+    from atlas.employees.cli_ops import (
+        _employee_paths,
+        build_owner_broker_for_employee,
+        emp_hire,
+        get_active_owner_broker,
+        register_active_owner_broker,
+        unregister_active_owner_broker,
+    )
+
+    now = int(time.time())
+    short_root = Path(tempfile.mkdtemp(prefix="atlas-f1-", dir="/tmp"))
+    try:
+        base_dir = short_root / "atlas"
+        (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+        ks = InMemoryKeyStore()
+        kek = InMemoryKekStore()
+        pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+        hired = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 60,
+        )
+        emp_id = hired["employee_id"]
+        paths = _employee_paths(base_dir, "juno")
+
+        live_broker = OwnerKeyBroker(
+            control_dir=paths["owner_control"],
+            task_starts=TaskStartsStore(paths["owner_control"] / "task-starts.db"),
+            lease_store=LeaseStore(paths["owner_control"], kek),
+            verifier=DecisionVerifier(paths["trust_keys"]),
+            suspension_store=EmployeeSuspensionStore(
+                owner_suspensions_dir=paths["owner_suspensions"],
+                owner_keys_path=paths["trust_keys"],
+                key_store=ks,
+                key_id=pub.key_id,
+            ),
+        )
+        register_active_owner_broker(base_dir, emp_id, live_broker)
+        try:
+            assert get_active_owner_broker(base_dir, emp_id) is live_broker
+            got = build_owner_broker_for_employee(
+                employee="juno",
+                base_dir=base_dir,
+                key_store=ks,
+                kek_store=kek,
+            )
+            assert got is live_broker
+        finally:
+            unregister_active_owner_broker(base_dir, emp_id, live_broker)
+        assert get_active_owner_broker(base_dir, emp_id) is None
+
+        # Simulate external running owner control process listening on run/juno/control.sock
+        paths["run_dir"].mkdir(parents=True, exist_ok=True)
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv_sock.bind(str(paths["socket"]))
+            srv_sock.listen(1)
+            with pytest.raises(RuntimeError, match="live|active|control"):
+                build_owner_broker_for_employee(
+                    employee="juno",
+                    base_dir=base_dir,
+                    key_store=ks,
+                    kek_store=kek,
+                )
+        finally:
+            srv_sock.close()
+
+        # Once the external listener stops (even leaving a stale socket file), offline broker is allowed
+        offline_broker = build_owner_broker_for_employee(
+            employee="juno",
+            base_dir=base_dir,
+            key_store=ks,
+            kek_store=kek,
+        )
+        assert isinstance(offline_broker, OwnerKeyBroker)
+        assert offline_broker is not live_broker
+    finally:
+        shutil.rmtree(short_root, ignore_errors=True)
+
+
+def test_broker_hire_checks_preserve_earned_widened_budget(tmp_path: Path) -> None:
+    from atlas.usage import commit_employee_usage
+
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "widened_broker", now=now)
+
+    # Record 20 verified completed probation tasks in owner task-starts.db
+    task_starts = TaskStartsStore(fx["owner_ctrl"] / "task-starts.db")
+    for idx in range(20):
+        tid = f"prob_{idx}"
+        task_starts.approve_task(
+            task_id=tid,
+            employee_id=fx["emp_id"],
+            session_id=f"sess_{idx}",
+            lifecycle_gen=1,
+            repos=["acme/app"],
+            allowed_actions=["github_read"],
+            started_at=float(now - 50 + idx),
+        )
+        task_starts.set_status(tid, "completed", finished_at=float(now - 45 + idx))
+
+    # Sign valid widening raising monthly_budget_usd from $50.00 to $100.00
+    fx["signer"].append_decision(
+        fx["decisions_path"],
+        kind="widening",
+        employee="juno",
+        employee_id=fx["emp_id"],
+        valid_until=now + 86400 * 7,
+        payload={
+            "autonomy_level": "earned",
+            "budget_usd": "100.00",
+            "tasks_completed": 20,
+            "suspensions_since_hire": 0,
+            "reason": "Earned budget widening after 20 probation tasks",
+        },
+        key_id=fx["key_id"],
+        now=now - 5,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+    )
+
+    # Seed $60.00 spend this month (above $50 baseline, below $100 widened cap)
+    # _setup_signed_employee price: input=$1.00 / 1M tokens -> 60_000_000 input tokens = $60.00
+    commit_employee_usage(
+        fx["settings"],
+        {
+            "ts": float(now - 2),
+            "source": "chat",
+            "session_id": "seed_sess",
+            "model": "fake/model",
+            "input": 60_000_000,
+            "cached": 0,
+            "output": 0,
+            "cache_write": 0,
+        },
+        call_id="seed-widened-spend",
+    )
+
+    class _FakeProviderClient:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text="ok-widened",
+                tool_calls=[],
+                usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5),
+            )
+
+    broker = OwnerKeyBroker(
+        control_dir=fx["owner_ctrl"],
+        task_starts=task_starts,
+        lease_store=LeaseStore(fx["owner_ctrl"], InMemoryKekStore()),
+        verifier=fx["verifier"],
+        suspension_store=fx["susp_store"],
+        clock=lambda: float(now),
+    )
+    broker.register_employee(
+        EmployeeBrokerContext(
+            employee="juno",
+            employee_id=fx["emp_id"],
+            employee_dir=fx["emp_root"],
+            decisions_path=fx["decisions_path"],
+            suspension_path=fx["emp_susp_path"],
+            settings=fx["settings"],
+            provider_client_factory=lambda _m, _t, _ev: (_FakeProviderClient(), "fake-secret-key"),
+            owner_arm_state_path=fx["arm_state_path"],
+            enforce_hire_checks=True,
+        )
+    )
+    task_starts.approve_task(
+        task_id="widened_live_task",
+        employee_id=fx["emp_id"],
+        session_id="live_sess",
+        lifecycle_gen=1,
+        repos=["acme/app"],
+        allowed_actions=["github_read"],
+        max_spend_usd="5.00",
+        started_at=float(now - 1),
+    )
+
+    rep = broker.proxy_model_call(
+        task_id="widened_live_task",
+        session_id="live_sess",
+        lifecycle_gen=1,
+        source="chat",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+    )
+    assert rep.text == "ok-widened"
+
+
+def test_emp_status_queries_registered_control_server_without_disrupting_worker() -> None:
+    import shutil
+    import tempfile
+
+    from atlas.employees.cli_ops import (
+        _employee_paths,
+        emp_hire,
+        emp_status,
+        get_active_control_server,
+        register_active_control_server,
+        unregister_active_control_server,
+    )
+    from atlas.employees.protocol import PROTOCOL_VERSION, ControlSocketClient, ControlSocketServer
+
+    now = int(time.time())
+    short_root = Path(tempfile.mkdtemp(prefix="atlas-f3-", dir="/tmp"))
+    try:
+        base_dir = short_root / "atlas"
+        (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+        ks = InMemoryKeyStore()
+        pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+        hired = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 60,
+        )
+        emp_id = hired["employee_id"]
+        paths = _employee_paths(base_dir, "juno")
+        disconnected = [False]
+
+        srv = ControlSocketServer(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda body: {
+                "protocol_version": PROTOCOL_VERSION,
+                "employee": "juno",
+                "employee_id": emp_id,
+                "highest_seq": body["highest_seq"],
+                "signed_state": {"suspended": False},
+            },
+            on_disconnect=lambda _eid: disconnected.__setitem__(0, True),
+        )
+        worker_cli = ControlSocketClient(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_owner_uid=os.geteuid(),
+            on_push=lambda t, _b: {"state": "running", "active_tasks": 1} if t == "status" else None,
+        )
+        srv.start()
+        try:
+            worker_cli.connect(highest_seq=1, worker_state="running")
+
+            # Unregistered socket present: emp_status must NOT emit a broken client error or kick the worker
+            st_no_reg = emp_status(employee="juno", base_dir=base_dir)
+            assert "live_error" not in st_no_reg, st_no_reg
+            assert st_no_reg["control_socket_present"] is True
+            assert disconnected[0] is False
+
+            # Registered active control server: emp_status queries worker cleanly via ControlSocketServer
+            register_active_control_server(base_dir, "juno", srv)
+            try:
+                assert get_active_control_server(base_dir, "juno") is srv
+                st_live = emp_status(employee="juno", base_dir=base_dir)
+                assert "live_error" not in st_live, st_live
+                assert st_live["live"]["state"] == "running"
+                assert st_live["live"]["active_tasks"] == 1
+                # Worker connection remains intact across repeated status checks
+                st_live2 = emp_status(employee="juno", base_dir=base_dir)
+                assert st_live2["live"]["state"] == "running"
+                assert st_live2["live"]["active_tasks"] == 1
+                assert disconnected[0] is False
+            finally:
+                unregister_active_control_server(base_dir, "juno", srv)
+        finally:
+            worker_cli.close()
+            srv.close()
+    finally:
+        shutil.rmtree(short_root, ignore_errors=True)
+
+
+def test_write_certificate_persists_immutable_plan_snapshot_and_retry_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    from atlas.employees.contracts import OffboardHookResult, OffboardHooks
+    from atlas.employees.signing import EmployeeSigningHook
+    from atlas.lifecycle.offboard_ops import _sha256_file, write_certificate
+    from atlas.lifecycle.offboard_plan import build_plan, save_frozen_plan
+
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "cert_snap", now=now)
+    recs_root = tmp_path / "records"
+    plan = build_plan(
+        fx["settings"],
+        records_root=recs_root,
+        employee="juno",
+        employee_id=fx["emp_id"],
+    )
+    for st_name in ("stop_everything", "revoke_keys", "accounts", "export", "wipe", "verify_nothing_left"):
+        plan["stages"][st_name] = {"status": "done", "at": float(now)}
+    plan["archive"] = {"path": str(recs_root / "archive.tar.gz"), "sha256": "c" * 64}
+    plan["audit_checksums"] = {"decisions.jsonl": "d" * 64}
+
+    rec_dir = Path(plan["records_dir"])
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = rec_dir / "offboarding.json"
+    save_frozen_plan(plan_path, plan)
+
+    class _NoopBroker:
+        def quiesce_and_seal(self, employee_id: str, *, reason: str = "") -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+        def revoke_employee(self, employee_id: str, *, reason: str = "") -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+    class _NoopService:
+        def stop_employee(self, employee: str) -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+        def disable_and_remove_job(self, employee: str) -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+        def verify_not_running(self, employee: str) -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+    class _NoopAccount:
+        def prepare_removal_commands(self, employee: str) -> list[list[str]]:
+            return []
+
+        def verify_removed(self, employee: str) -> OffboardHookResult:
+            return OffboardHookResult(ok=True)
+
+    class _FailingSigningHook:
+        def sign_offboard_certificate(self, install_or_employee_id: str, summary: dict) -> OffboardHookResult:
+            return OffboardHookResult(ok=False, detail="transient_signing_error")
+
+    # 1) Initial Step 8 failure must still preserve immutable plan snapshot
+    failing_hooks = OffboardHooks(
+        broker_hook=_NoopBroker(),
+        service_hook=_NoopService(),
+        signing_hook=_FailingSigningHook(),
+        account_hook=_NoopAccount(),
+    )
+    res_fail = write_certificate(fx["settings"], plan, plan_path, hooks=failing_hooks, attested_by="alice", reason="end")
+    assert res_fail.ok is False
+
+    snapshot_path = rec_dir / "offboarding-plan-snapshot.json"
+    assert snapshot_path.is_file(), "Expected retained offboarding-plan-snapshot.json on disk"
+    snap_sha = _sha256_file(snapshot_path)
+
+    # 2) Retry with real EmployeeSigningHook uses exact same immutable plan_sha256
+    real_signing = EmployeeSigningHook(
+        signer=fx["signer"],
+        key_id=fx["key_id"],
+        offboarded_ids_path=fx["owner_ctrl"] / "offboarded-ids.jsonl",
+        decisions_path_for_employee=lambda _e: fx["decisions_path"],
+        records_dir=rec_dir,
+    )
+    ok_hooks = OffboardHooks(
+        broker_hook=_NoopBroker(),
+        service_hook=_NoopService(),
+        signing_hook=real_signing,
+        account_hook=_NoopAccount(),
+    )
+    res_ok = write_certificate(fx["settings"], plan, plan_path, hooks=ok_hooks, attested_by="alice", reason="end")
+    assert res_ok.ok is True, res_ok
+
+    cert = json.loads((rec_dir / "certificate.json").read_text(encoding="utf-8"))
+    assert cert["plan_sha256"] == snap_sha
+    assert snap_sha == hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+
+    dec_lines = [
+        json.loads(ln)
+        for ln in fx["decisions_path"].read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    off_envs = [e for e in dec_lines if e.get("kind") == "offboard"]
+    assert len(off_envs) == 1
+    assert off_envs[0]["payload"]["plan_sha256"] == snap_sha
+
+    # 3) A subsequent Step 8 retry hashes the exact same snapshot and succeeds idempotently
+    res_retry = write_certificate(fx["settings"], plan, plan_path, hooks=ok_hooks, attested_by="alice", reason="end")
+    assert res_retry.ok is True, res_retry
+    cert2 = json.loads((rec_dir / "certificate.json").read_text(encoding="utf-8"))
+    assert cert2["plan_sha256"] == snap_sha
+

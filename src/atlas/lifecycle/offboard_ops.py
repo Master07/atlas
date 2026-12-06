@@ -1,6 +1,7 @@
 """Offboarding execution primitives: Steps 2–8 and record purge (L2c / L2d)."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -1755,9 +1756,24 @@ def write_certificate(
     now = time.time()
     emp_id = plan.get("employee_id") or plan.get("target_id", "")
 
-    plan_sha = _sha256_file(plan_path) if plan_path.exists() else hashlib.sha256(
-        json.dumps(plan, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    from .offboard_plan import _atomic_write_json
+
+    snapshot_path = rec_dir / "offboarding-plan-snapshot.json"
+    if _is_link_or_junction(snapshot_path):
+        return OffboardHookResult(
+            ok=False,
+            detail=f"Refusing symlink or junction at offboarding plan snapshot path: {snapshot_path}",
+        )
+    if not snapshot_path.exists():
+        plan_snapshot = copy.deepcopy(plan)
+        stages = dict(plan_snapshot.get("stages") or {})
+        stages["certificate"] = {"status": "pending"}
+        plan_snapshot["stages"] = stages
+        plan_snapshot["status"] = "in_progress"
+        plan_snapshot.pop("completed_at", None)
+        _atomic_write_json(snapshot_path, plan_snapshot)
+
+    plan_sha = _sha256_file(snapshot_path)
     archive_sha = str((plan.get("archive") or {}).get("sha256") or "")
     audit_shas = [str(v) for v in (plan.get("audit_checksums") or {}).values() if isinstance(v, str) and v]
     pre_cert_stages = ("stop_everything", "revoke_keys", "accounts", "export", "wipe", "verify_nothing_left")
@@ -1773,6 +1789,7 @@ def write_certificate(
         "completed_at": now,
         "attested_by": attested_by,
         "reason": reason,
+        "plan_snapshot_file": snapshot_path.name,
         "plan_sha256": plan_sha,
         "archive_sha256": archive_sha,
         "audit_sha256s": audit_shas,
@@ -1803,7 +1820,6 @@ def write_certificate(
         return sig_res
     cert["signature"] = sig_res.detail
 
-    from .offboard_plan import _atomic_write_json
     cert_json_path = rec_dir / "certificate.json"
     _atomic_write_json(cert_json_path, cert)
 

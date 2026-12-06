@@ -899,6 +899,14 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         hire_json = ctx.employee_dir / "control" / "hire.json"
         if not ctx.enforce_hire_checks and not hire_json.exists():
             return
+        susp = self.suspension_store.read_authoritative(
+            employee=ctx.employee,
+            employee_id=ctx.employee_id,
+            employee_suspension_path=ctx.suspension_path,
+            expected_owner_uid=ctx.owner_uid,
+        )
+        if susp.fail_closed or susp.suspended:
+            raise BrokerError("suspended", f"Employee is suspended: {susp.reason}")
         gate = check_employee_action(
             surface=surface,
             settings=eff_settings,
@@ -912,6 +920,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             expected_owner_uid=ctx.owner_uid,
             owner_arm_state_path=self._arm_state_path(ctx),
             verify_tripwire=False,
+            task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
+                eid, since_ts=float(since_ts)
+            ),
+            owner_verified_suspensions_since_hire=susp.count,
             target=target,
             now=int(self.clock()),
         )

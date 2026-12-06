@@ -4,13 +4,15 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import socket
+import stat
+import threading
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .hire import HireSpec, ModelPriceSpec, load_and_verify_hire, sign_and_write_hire
-from .protocol import ControlSocketClient
 from .provisioning import EmployeeAccountHook, allocate_account_ids, verify_isolation
 from .registry import EmployeeSuspensionStore, OwnerRegistry
 from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
@@ -24,6 +26,123 @@ from .tripwire import (
     read_tripwire_events,
 )
 from .worker import EmployeeWorker
+
+if TYPE_CHECKING:
+    from ..broker import OwnerKeyBroker
+    from .protocol import ControlSocketServer
+
+_ACTIVE_BROKERS_LOCK = threading.Lock()
+_ACTIVE_BROKERS: dict[tuple[Path, str], Any] = {}
+_ACTIVE_SERVERS_LOCK = threading.Lock()
+_ACTIVE_SERVERS: dict[tuple[Path, str], Any] = {}
+
+
+def _registry_base_key(base_dir: Path) -> Path:
+    return Path(base_dir).resolve(strict=False)
+
+
+def register_active_owner_broker(base_dir: Path, employee_id: str, broker: Any) -> None:
+    """Register the live in-process `OwnerKeyBroker` so offboarding drains real in-flight calls."""
+    key = (_registry_base_key(base_dir), str(employee_id))
+    with _ACTIVE_BROKERS_LOCK:
+        _ACTIVE_BROKERS[key] = broker
+
+
+def unregister_active_owner_broker(
+    base_dir: Path, employee_id: str, broker: Any | None = None
+) -> None:
+    """Unregister a stopped in-process `OwnerKeyBroker` (only if matching when `broker` is given)."""
+    key = (_registry_base_key(base_dir), str(employee_id))
+    with _ACTIVE_BROKERS_LOCK:
+        if broker is None or _ACTIVE_BROKERS.get(key) is broker:
+            _ACTIVE_BROKERS.pop(key, None)
+
+
+def get_active_owner_broker(base_dir: Path, employee_id: str) -> Any | None:
+    """Return the live registered `OwnerKeyBroker` for `(base_dir, employee_id)`, or None."""
+    key = (_registry_base_key(base_dir), str(employee_id))
+    with _ACTIVE_BROKERS_LOCK:
+        return _ACTIVE_BROKERS.get(key)
+
+
+def register_active_control_server(base_dir: Path, employee: str, server: Any) -> None:
+    """Register a running owner `ControlSocketServer` for non-disruptive live status queries."""
+    key = (_registry_base_key(base_dir), str(employee))
+    with _ACTIVE_SERVERS_LOCK:
+        _ACTIVE_SERVERS[key] = server
+
+
+def unregister_active_control_server(
+    base_dir: Path, employee: str, server: Any | None = None
+) -> None:
+    """Unregister a stopped owner `ControlSocketServer`."""
+    key = (_registry_base_key(base_dir), str(employee))
+    with _ACTIVE_SERVERS_LOCK:
+        if server is None or _ACTIVE_SERVERS.get(key) is server:
+            _ACTIVE_SERVERS.pop(key, None)
+
+
+def get_active_control_server(base_dir: Path, employee: str) -> Any | None:
+    """Return the live registered `ControlSocketServer` for `(base_dir, employee)`, or None."""
+    key = (_registry_base_key(base_dir), str(employee))
+    with _ACTIVE_SERVERS_LOCK:
+        return _ACTIVE_SERVERS.get(key)
+
+
+def _control_socket_has_active_listener(socket_path: Path) -> bool:
+    """True if an active AF_UNIX listener is bound at `socket_path` (fails closed on probe error)."""
+    try:
+        st = os.lstat(socket_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.25)
+        sock.connect(str(socket_path))
+        return True
+    except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _service_lock_is_held(lock_path: Path) -> bool:
+    """True when the owner service lock file is actively held by another live process."""
+    if not lock_path.exists():
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
 
 
 def assert_owner_cli_account(*, username: str | None = None, uid: int | None = None) -> str:
@@ -98,8 +217,9 @@ def emp_status(
     employee: str,
     base_dir: Path = Path("/Library/Atlas"),
     owner: str | None = None,
+    control_server: Any | None = None,
 ) -> dict[str, Any]:
-    """Return owner-verified status of an employee from signed decisions, registry, and live socket if running."""
+    """Return owner-verified status of an employee from signed decisions, registry, and live server if running."""
     owner_name = assert_owner_cli_account(username=owner)
     paths = _employee_paths(base_dir, employee)
     registry = OwnerRegistry(paths["registry"])
@@ -146,16 +266,14 @@ def emp_status(
         except Exception as exc:  # noqa: BLE001
             out["status"] = "invalid"
             out["detail"] = str(exc)
-    if paths["socket"].exists():
+    srv = control_server if control_server is not None else get_active_control_server(paths["base"], employee)
+    if srv is not None:
         try:
-            cli = ControlSocketClient(
-                paths["socket"],
-                employee=employee,
-                employee_id=out["employee_id"] or f"emp_{employee}",
-            )
-            out["live"] = cli.request("status", {}, timeout=2.0)
+            out["live"] = srv.request_worker("status", {}, timeout=2.0)
         except Exception as exc:  # noqa: BLE001
             out["live_error"] = str(exc)
+    elif paths["socket"].exists():
+        out["control_socket_present"] = True
     return out
 
 
@@ -481,7 +599,7 @@ def build_owner_broker_for_employee(
     key_store: KeyStore | None = None,
     kek_store: Any = None,
 ) -> Any:
-    """Build and register a live `OwnerKeyBroker` instance for owner CLI lifecycle operations."""
+    """Return the live in-process `OwnerKeyBroker` or construct an offline broker when stopped."""
     from ..broker import EmployeeBrokerContext, LeaseStore, OwnerKeyBroker, TaskStartsStore
     from ..broker.leases import KeychainKekStore
 
@@ -495,6 +613,19 @@ def build_owner_broker_for_employee(
         hire_json_path=paths["hire_json"],
         require_active=False,
     )
+    live_broker = get_active_owner_broker(paths["base"], hire.spec.employee_id)
+    if live_broker is not None:
+        return live_broker
+    if _control_socket_has_active_listener(paths["socket"]):
+        raise RuntimeError(
+            f"Active owner control process is listening on {paths['socket']}; "
+            "stop the live control service or pass its running OwnerKeyBroker to quiesce in-flight calls"
+        )
+    if _service_lock_is_held(paths["owner_control"] / "service.lock"):
+        raise RuntimeError(
+            f"Active owner control lock held at {paths['owner_control'] / 'service.lock'}; "
+            "stop the live control service before offboarding with an offline OwnerKeyBroker"
+        )
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     susp_store = EmployeeSuspensionStore(
