@@ -424,3 +424,80 @@ def test_r5_p2_7_audit_last_hash_reads_tail_bounded(tmp_path: Path):
     assert ok, detail
     assert count == 120
     assert audit._last_hash_in_file(audit_file, chunk_size=1024) == last_h
+
+
+# Invariant sweep: post-offboard identity guard, symlink state recovery, EOL scheduler match, certificate notes
+def test_invariant_sweep_fixes(tmp_path: Path, monkeypatch):
+    from atlas.agent.loop import Agent
+    from atlas.interfaces.web import build_app
+    from atlas.lifecycle import offboard_plan
+    from atlas.lifecycle.identity import install_identity_path
+    from atlas.lifecycle.offboard_plan import find_existing_in_progress_plan
+
+    monkeypatch.setattr(offboard_plan, "_platform_default_records_root", lambda: tmp_path / "platform_records")
+
+    # 1. Agent() and build_app() do not recreate install.json or bypass suspension after offboarding wipe
+    s = _settings(tmp_path)
+    plan = build_plan(s)
+    plan["key_names"] = []
+    res = run_offboard(
+        s, plan, hooks=OffboardHooks.noop(),
+        port_checker=lambda _h, _p: False, process_finder=lambda _p: [],
+        shell_rc_files=[], scheduler_reader=lambda: {}, temp_root=tmp_path / "empty_tmp",
+    )
+    assert res.ok, res.detail
+    assert not install_identity_path(s).exists()
+
+    Agent(None, s, None, [])  # type: ignore[arg-type]
+    assert not install_identity_path(s).exists()
+    build_app(s)
+    assert not install_identity_path(s).exists()
+    assert suspension.is_suspended(s) is True
+
+    # 2. find_existing_in_progress_plan recovers an in-progress plan whose state_dir is a symlink
+    real_target = tmp_path / "sym_target"
+    real_target.mkdir()
+    state_link = tmp_path / "sym_state"
+    os.symlink(real_target, state_link)
+    s_sym = _settings(tmp_path, state_dir=state_link, records_dir=tmp_path / "sym_rec", workspace=tmp_path / "sym_ws")
+    plan_sym = build_plan(s_sym)
+    plan_sym["key_names"] = []
+    frozen_sym, path_sym = freeze_plan(s_sym, plan_sym)
+    recovered = find_existing_in_progress_plan(s_sym)
+    assert recovered is not None
+    assert recovered[1] == path_sym
+
+    # 3. verify_nothing_left catches `/opt/bin/atlas` at EOL (no trailing space)
+    s3 = _settings(tmp_path, state_dir=tmp_path / "s3", records_dir=tmp_path / "r3", workspace=tmp_path / "w3")
+    plan3 = build_plan(s3)
+    plan3["key_names"] = []
+    frozen3, path3 = freeze_plan(s3, plan3)
+    assert export_archive(s3, frozen3, path3).ok
+    assert wipe_targets(s3, frozen3, path3, hooks=OffboardHooks.noop()).ok
+    v = verify_nothing_left(
+        s3, frozen3, path3, hooks=OffboardHooks.noop(),
+        port_checker=lambda _h, _p: False, process_finder=lambda _p: [],
+        shell_rc_files=[], scheduler_reader=lambda: {"crontab": "0 9 * * * /opt/bin/atlas\n", "atq": ""},
+        temp_root=tmp_path / "empty_tmp3",
+    )
+    assert v.ok is False
+    assert any("scheduler" in item.lower() for item in v.items)
+
+    # 4. certificate.md lists omitted_binary_files when binary deliverables were preserved
+    w4 = tmp_path / "w4"
+    task_dir = w4 / "tasks" / "t1"
+    task_dir.mkdir(parents=True)
+    bin_file = task_dir / "report.pdf"
+    bin_file.write_bytes(b"%PDF-1.7\x00\xff\xfebinary")
+    s4 = _settings(tmp_path, state_dir=tmp_path / "s4", records_dir=tmp_path / "r4", workspace=w4)
+    plan4 = build_plan(s4)
+    plan4["key_names"] = []
+    res4 = run_offboard(
+        s4, plan4, hooks=OffboardHooks.noop(),
+        port_checker=lambda _h, _p: False, process_finder=lambda _p: [],
+        shell_rc_files=[], scheduler_reader=lambda: {}, temp_root=tmp_path / "empty_tmp4",
+    )
+    assert res4.ok, res4.detail
+    cert_md = (Path(res4.plan["records_dir"]) / "certificate.md").read_text(encoding="utf-8")
+    assert "report.pdf" in cert_md
+    assert "omitted from scrubbed export" in cert_md

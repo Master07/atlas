@@ -647,7 +647,8 @@ def _dump_sqlite_scrubbed(db_path: Path, *, scrub_pii: bool) -> bytes:
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         for tbl in sorted(tables):
-            rows = cur.execute(f'SELECT * FROM "{tbl}"').fetchall()  # noqa: S608 - from sqlite_master
+            quoted_tbl = tbl.replace('"', '""')
+            rows = cur.execute(f'SELECT * FROM "{quoted_tbl}"').fetchall()  # noqa: S608 - from sqlite_master
             cols = [d[0] for d in (cur.description or [])]
             scrubbed_rows = []
             for row in rows:
@@ -1584,21 +1585,30 @@ def verify_nothing_left(
     needles = [
         str(plan.get("state_dir", "")),
         str(plan.get("browser_dir", "")),
-        "atlas ",
+        str(plan.get("browser_dir_resolved", "")),
         "atlas.cli",
         "atlas.service",
     ]
+    if plan.get("employee"):
+        needles.append(f"dev.atlas.emp.{plan['employee']}")
+        needles.append(f"_atlas_{plan['employee']}")
+    atlas_cmd_re = re.compile(r"(?:^|[\s/\\])atlas(?:\.exe)?(?:\s|$)", re.IGNORECASE | re.MULTILINE)
     for sname in ("crontab", "atq"):
         body = sched_snap.get(sname, "")
         if not isinstance(body, str) or not body.strip():
             continue
         low = body.lower()
+        matched_label = ""
         for needle in needles:
             if needle and needle.lower() in low:
-                msg = f"existing scheduler entry ({sname}) still references Atlas ({needle.strip()})"
-                if msg not in leftovers:
-                    leftovers.append(msg)
+                matched_label = needle.strip()
                 break
+        if not matched_label and atlas_cmd_re.search(body):
+            matched_label = "atlas"
+        if matched_label:
+            msg = f"existing scheduler entry ({sname}) still references Atlas ({matched_label})"
+            if msg not in leftovers:
+                leftovers.append(msg)
 
     # 8. Target-scoped Atlas temp folders (frozen temp_paths + target-owned entries under temp_root)
     seen_tmp: set[str] = set()
@@ -1704,9 +1714,19 @@ def write_certificate(
         f"- **Deleted targets:** {cert['deleted_count']}",
         f"- **Keys marked kept:** {', '.join(cert['kept_keys']) or 'none'}",
         f"- **Retain records until:** {cert['delete_by']}",
+    ]
+    if cert["omitted_binary_files"]:
+        lines.append(f"- **Preserved binary deliverables omitted from scrubbed export:** {len(cert['omitted_binary_files'])}")
+        for ob in cert["omitted_binary_files"]:
+            lines.append(f"  - `{ob}`")
+    if cert["skipped_replaced_files"]:
+        lines.append(f"- **Preserved user-replaced files:** {len(cert['skipped_replaced_files'])}")
+        for sr in cert["skipped_replaced_files"]:
+            lines.append(f"  - `{sr}`")
+    lines.extend([
         "",
         "## Verification checks",
-    ]
+    ])
     for stage, st in cert["checks"].items():
         lines.append(f"- `{stage}`: {st}")
     lines.extend(["", "## Checklist for you"])

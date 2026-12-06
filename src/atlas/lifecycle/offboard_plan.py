@@ -263,6 +263,7 @@ def find_existing_in_progress_plan(
     employee_id: str | None = None,
 ) -> tuple[dict[str, Any], Path] | None:
     """Recover an existing in-progress frozen plan via durable pointers (survives state_dir & config wipe)."""
+    leaf_state = _preserve_leaf_path(Path(settings.state_dir))
     resolved_state = str(Path(settings.state_dir).resolve(strict=False))
     roots_to_check: list[Path] = []
     for cand in (records_root, settings.records_root, _platform_default_records_root()):
@@ -299,12 +300,23 @@ def find_existing_in_progress_plan(
                 if pdata.get("target_id") == employee_id:
                     return plan_data, plan_path
             else:
-                if pdata.get("state_dir") == resolved_state:
+                if pdata.get("state_dir") in (leaf_state, resolved_state):
                     return plan_data, plan_path
-                # After custom config.toml is deleted in Step 6, a bare retry sees the default
-                # state_dir instead of the deleted custom state_dir; track unique in-progress
-                # single-install plans from the durable pointer so retry recovers cleanly.
-                if plan_data.get("mode") == "single-install" and not os.path.exists(str(pdata.get("state_dir", ""))):
+                # After custom config.toml is deleted in Step 6, a bare retry (`records_root is None` and
+                # empty config `records_dir`) sees the default state_dir instead of the deleted custom
+                # state_dir; only match when the caller's state_dir has no install.json of its own AND
+                # either default_state_dir or workspace matches the frozen plan.
+                if (
+                    records_root is None
+                    and not settings.lifecycle.records_dir
+                    and plan_data.get("mode") == "single-install"
+                    and not os.path.exists(str(pdata.get("state_dir", "")))
+                    and not (Path(settings.state_dir) / "install.json").exists()
+                    and (
+                        pdata.get("default_state_dir") in (leaf_state, resolved_state)
+                        or pdata.get("workspace") == str(Path(settings.workspace).resolve(strict=False))
+                    )
+                ):
                     pair = (plan_data, plan_path)
                     if all(existing_p != plan_path for _, existing_p in fallback_single_install):
                         fallback_single_install.append(pair)

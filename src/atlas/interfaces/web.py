@@ -230,10 +230,12 @@ def build_app(
     # --- Suspend (lifecycle L1) ---------------------------------------------------------------------------------
     from ..lifecycle import suspension
     from ..lifecycle.identity import ensure_install_identity
+    from ..lifecycle.offboard_plan import offboarding_block_reason
     from ..lifecycle.triggers import budget_status
 
     try:
-        ensure_install_identity(settings)
+        if offboarding_block_reason(settings) is None:
+            ensure_install_identity(settings)
     except OSError:
         pass
 

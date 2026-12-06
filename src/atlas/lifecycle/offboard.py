@@ -199,8 +199,11 @@ def offboarding_status(settings) -> dict[str, Any]:
                         status_val = "damaged"
             except (OSError, ValueError, TypeError):
                 status_val = "damaged"
-    if "complete" in reason.lower():
+    reason_low = reason.lower()
+    if "complete" in reason_low:
         status_val = "complete"
+    elif any(w in reason_low for w in ("damaged", "unreadable", "missing", "unexpected status")):
+        status_val = "damaged"
     return {
         "active": True,
         "complete": status_val == "complete",

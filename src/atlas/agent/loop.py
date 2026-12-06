@@ -91,7 +91,10 @@ class Agent:
         self.settings = settings
         try:
             from ..lifecycle.identity import ensure_install_identity
-            ensure_install_identity(settings)
+            from ..lifecycle.offboard_plan import offboarding_block_reason
+
+            if offboarding_block_reason(settings) is None:
+                ensure_install_identity(settings)
         except OSError:
             pass
         self.store = store
