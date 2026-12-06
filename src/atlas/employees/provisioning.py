@@ -373,15 +373,15 @@ def prepare_provision_commands(
         # 5. Control-group shared directories and tripwire
         f"install -d -m 0750 -o {q(owner)} -g {ctl_group} {q(str(run_emp_dir))}",
         f"install -d -m 0750 -o {q(owner)} -g {ctl_group} {q(str(ctrl_dir))}",
+        f"install -d -m 0750 -o {q(owner)} -g {ctl_group} {q(str(ctrl_dir / 'usage'))}",
         f"install -d -m 0750 -o {q(owner)} -g {ctl_group} {q(str(logs_dir))}",
         f"install -d -m 0710 -o {q(owner)} -g {ctl_group} {q(str(trip_dir))}",
         f"install -d -m 0770 -o {q(owner)} -g {ctl_group} {q(str(armed_dir))}",
         f"install -m 0660 -o {q(owner)} -g {ctl_group} /dev/null {q(str(events_file))}",
         f"chflags uappnd {q(str(events_file))}",
-        # 6. Employee-owned home, tmp, state, and setgid work folder
+        # 6. Employee-owned home, tmp, and setgid work folder
         f"install -d -m 0700 -o {emp_user} -g {emp_user} {q(str(home_dir))}",
         f"install -d -m 0700 -o {emp_user} -g {emp_user} {q(str(tmp_dir))}",
-        f"install -d -m 0750 -o {emp_user} -g {ctl_group} {q(str(emp_root / 'state'))}",
         f"install -d -m 2750 -o {emp_user} -g {ctl_group} {q(str(work_dir))}",
     ]
     return tuple(cmds)
@@ -719,6 +719,13 @@ def verify_isolation(
     _check_path("employees_parent", bdir / "employees", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("employee_root", emp_root, expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("emp_control", emp_root / "control", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
+    _check_path(
+        "emp_control_usage",
+        emp_root / "control" / "usage",
+        expected_uid=owner_uid,
+        expected_gid=ctl_gid,
+        expected_mode=0o750,
+    )
     _check_path("emp_logs", emp_root / "logs", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
     _check_path("emp_tripwire", emp_root / "tripwire", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o710)
     _check_path(

@@ -207,6 +207,17 @@ def check_employee_action(
             surface=surface,
         )
 
+    if settings.state_dir.resolve(strict=False) != control_dir.resolve(strict=False):
+        return PreActionCheckResult(
+            allowed=False,
+            code="invalid_settings",
+            detail=(
+                f"Employee state_dir ({settings.state_dir}) must equal owner-owned "
+                f"control_dir ({control_dir}) so usage accounting is not employee-writable"
+            ),
+            surface=surface,
+        )
+
     ts = int(now) if now is not None else int(time.time())
     d_path = decisions_path if decisions_path is not None else (control_dir / "decisions.jsonl")
 
@@ -339,6 +350,7 @@ def check_employee_action(
     )
     eff_settings = settings.model_copy(
         update={
+            "state_dir": control_dir,
             "employee": settings.employee.model_copy(update={"model_price_usd": signed_price}),
         }
     )

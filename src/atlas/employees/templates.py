@@ -653,7 +653,7 @@ def compile_role_template(
 
     emp_root = base_dir / "employees" / employee
     work_dir = emp_root / "work"
-    state_dir = emp_root / "state"
+    state_dir = emp_root / "control"
     runtime_dir = base_dir / "runtime"
     tmp_dir = emp_root / "tmp"
 

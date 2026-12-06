@@ -99,6 +99,7 @@ def _healthy_env(base_dir: Path, owner: str = "alice", employee: str = "juno"):
         base_dir / "employees": _fake_stat(uid=0, gid=0, mode=0o755),
         emp_root: _fake_stat(uid=0, gid=0, mode=0o755),
         emp_root / "control": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
+        emp_root / "control" / "usage": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
         emp_root / "logs": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
         emp_root / "tripwire": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o710),
         emp_root / "tripwire" / "armed": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o770),
@@ -128,7 +129,8 @@ def test_prepare_provision_commands_covers_accounts_groups_and_directories() -> 
     assert "/usr/bin/false" in joined
     assert "IsHidden 1" in joined
     assert "/Library/Atlas/employees/juno/home" in joined
-    assert "/Library/Atlas/employees/juno/state" in joined
+    assert "install -d -m 0750 -o alice -g _atlas_ctl_juno /Library/Atlas/employees/juno/control/usage" in cmds
+    assert "/Library/Atlas/employees/juno/state" not in joined
     assert "/Library/Atlas/trust" in joined
     assert "/Library/Atlas/runtime" in joined
     assert "install -d -m 0755 -o root -g wheel /Library/Atlas/employees" in cmds
@@ -302,6 +304,22 @@ def test_verify_isolation_passes_healthy_layout_and_catches_every_violation() ->
             )
             assert rep_parent.ok is False
 
+    # 8) control/usage owned by employee instead of owner -> FAIL
+    bad_usage_paths = dict(paths)
+    bad_usage_paths[base / "employees" / "juno" / "control" / "usage"] = _fake_stat(
+        uid=351, gid=352, mode=0o750
+    )
+    rep_usage = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: bad_usage_paths[p],
+    )
+    assert rep_usage.ok is False
+
 
 def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Path) -> None:
     base = tmp_path / "atlas"
@@ -318,6 +336,7 @@ def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Pat
         (base / "employees", 0o755),
         (emp, 0o755),
         (emp / "control", 0o750),
+        (emp / "control" / "usage", 0o750),
         (emp / "logs", 0o750),
         (emp / "tripwire", 0o710),
         (emp / "tripwire" / "armed", 0o770),

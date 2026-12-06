@@ -75,6 +75,7 @@ def test_juno_pilot_template_compiles_default_deny_and_pins_sha256(tmp_path: Pat
     assert settings.employee.enabled is True
     assert settings.employee.name == "juno"
     assert settings.employee.employee_id == "emp_juno_001"
+    assert settings.state_dir == (base_dir / "employees" / "juno" / "control").resolve()
     assert settings.policy.shell_sandbox == "employee"
     assert settings.policy.host_allowlist_default_deny is True
     assert settings.policy.browser_allowlist == []

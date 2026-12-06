@@ -418,6 +418,7 @@ def test_provisioning_report_records_grants_accounts_canaries_and_isolation_chec
         b / "employees": _fake_stat(0, 0, 0o755),
         er: _fake_stat(0, 0, 0o755),
         er / "control": _fake_stat(501, 352, 0o750),
+        er / "control" / "usage": _fake_stat(501, 352, 0o750),
         er / "logs": _fake_stat(501, 352, 0o750),
         er / "tripwire": _fake_stat(501, 352, 0o710),
         er / "tripwire" / "armed": _fake_stat(501, 352, 0o770),
@@ -1081,6 +1082,7 @@ def test_provisioning_report_reflects_effective_grants_after_narrowing_and_widen
         b / "employees": _fake_stat(0, 0, 0o755),
         er: _fake_stat(0, 0, 0o755),
         er / "control": _fake_stat(501, 352, 0o750),
+        er / "control" / "usage": _fake_stat(501, 352, 0o750),
         er / "logs": _fake_stat(501, 352, 0o750),
         er / "tripwire": _fake_stat(501, 352, 0o710),
         er / "tripwire" / "armed": _fake_stat(501, 352, 0o770),
@@ -1222,3 +1224,23 @@ def test_provisioning_report_reflects_effective_grants_after_narrowing_and_widen
             isolation=iso_report,
             generated_at=fx["now"] + 30,
         )
+
+
+def test_pre_action_check_rejects_state_dir_outside_owner_control(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    tampered_settings = fx["compiled"].settings.model_copy(
+        update={"state_dir": fx["work"]}
+    )
+    res = check_employee_action(
+        surface="task",
+        settings=tampered_settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        owner_arm_state_path=fx["owner_arm_state"],
+        suspension_store=fx["susp_store"],
+        now=fx["now"],
+    )
+    assert res.allowed is False
+    assert res.code == "invalid_settings"
