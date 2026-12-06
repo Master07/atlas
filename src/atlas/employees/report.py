@@ -79,9 +79,10 @@ def build_provisioning_report(
 ) -> ProvisioningReport:
     """Assemble structured provisioning report (redacting raw canary secret values)."""
     spec = hire.spec
-    if compiled.config_sha256 != spec.config_sha256:
+    expected_cfg_sha = hire.effective_config_sha256 or spec.config_sha256
+    if compiled.config_sha256 != expected_cfg_sha:
         raise HireValidationError(
-            f"Compiled config_sha256 ({compiled.config_sha256}) != signed hire config_sha256 ({spec.config_sha256})",
+            f"Compiled config_sha256 ({compiled.config_sha256}) != active pinned config_sha256 ({expected_cfg_sha})",
             code="config_sha256_mismatch",
         )
     if compiled.employee != spec.employee or compiled.employee_id != spec.employee_id:
@@ -167,7 +168,7 @@ def build_provisioning_report(
         probation_stage=spec.probation_stage,
         issued_at=spec.issued_at,
         valid_until=spec.valid_until,
-        config_sha256=spec.config_sha256,
+        config_sha256=expected_cfg_sha,
         role_pack_sha256=spec.role_pack_sha256,
         template_id=compiled.template_id,
         template_version=compiled.template_version,

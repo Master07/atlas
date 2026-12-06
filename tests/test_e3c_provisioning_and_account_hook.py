@@ -444,3 +444,110 @@ def test_account_hook_prepare_removal_and_verify_removed(tmp_path: Path) -> None
     present_groups.clear()
     res_ok = leftover_hook.verify_removed(leftover_plan)
     assert res_ok.ok is True
+
+
+def test_per_employee_uid_gid_allocation_and_collision_detection() -> None:
+    # Calling ProvisioningAccountIds without explicit employee IDs or prepare_provision_commands without ids must fail
+    with pytest.raises(TypeError):
+        ProvisioningAccountIds()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        prepare_provision_commands(employee="juno", owner="alice")  # type: ignore[call-arg]
+
+    from atlas.employees.provisioning import allocate_account_ids
+
+    existing_users = [
+        SystemAccountRecord("alice", 501, 20, "/bin/zsh", "/Users/alice", False),
+        SystemAccountRecord("_atlas_verify", 350, 350, "/usr/bin/false", "/var/empty", True),
+    ]
+    existing_groups = [
+        SystemGroupRecord("admin", 80, ("root", "alice")),
+        SystemGroupRecord("staff", 20, ("root", "alice")),
+        SystemGroupRecord("wheel", 0, ("root",)),
+        SystemGroupRecord("_atlas_verify", 350, ("_atlas_verify",)),
+    ]
+
+    ids_juno = allocate_account_ids(
+        employee="juno",
+        existing_users=existing_users,
+        existing_groups=existing_groups,
+    )
+    assert ids_juno.employee_uid != ids_juno.verify_uid
+    assert ids_juno.ctl_gid != ids_juno.employee_gid
+
+    # Simulate juno provisioned; next employee wren MUST receive distinct IDs
+    existing_users.append(
+        SystemAccountRecord(
+            "_atlas_juno",
+            ids_juno.employee_uid,
+            ids_juno.employee_gid,
+            "/usr/bin/false",
+            "/Library/Atlas/employees/juno/home",
+            True,
+        )
+    )
+    existing_groups.extend(
+        [
+            SystemGroupRecord("_atlas_juno", ids_juno.employee_gid, ("_atlas_juno",)),
+            SystemGroupRecord("_atlas_ctl_juno", ids_juno.ctl_gid, ("alice", "_atlas_juno")),
+        ]
+    )
+    ids_wren = allocate_account_ids(
+        employee="wren",
+        existing_users=existing_users,
+        existing_groups=existing_groups,
+    )
+    assert ids_wren.employee_uid != ids_juno.employee_uid
+    assert ids_wren.employee_gid != ids_juno.employee_gid
+    assert ids_wren.ctl_gid != ids_juno.ctl_gid
+
+    # Passing colliding ids to prepare_provision_commands must fail closed
+    with pytest.raises(ProvisioningError, match="collision|already in use|UID|GID"):
+        prepare_provision_commands(
+            employee="wren",
+            owner="alice",
+            ids=ids_juno,
+            existing_users=existing_users,
+            existing_groups=existing_groups,
+        )
+
+    # verify_isolation catches another employee sharing _atlas_juno's UID or _atlas_ctl_juno's GID
+    base = Path("/Library/Atlas")
+    users, groups, paths = _healthy_env(base)
+    colliding_users = dict(users)
+    colliding_users["_atlas_wren"] = SystemAccountRecord(
+        "_atlas_wren",
+        351,  # collides with _atlas_juno!
+        361,
+        "/usr/bin/false",
+        "/Library/Atlas/employees/wren/home",
+        True,
+    )
+    rep_uid_collision = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=colliding_users.get,
+        group_resolver=groups.get,
+        all_users_provider=lambda: list(colliding_users.values()),
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_uid_collision.ok is False
+
+    colliding_groups = dict(groups)
+    colliding_groups["_atlas_ctl_wren"] = SystemGroupRecord(
+        "_atlas_ctl_wren",
+        352,  # collides with _atlas_ctl_juno!
+        ("alice", "_atlas_wren"),
+    )
+    rep_gid_collision = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=colliding_groups.get,
+        all_users_provider=lambda: list(users.values()),
+        all_groups_provider=lambda: list(colliding_groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_gid_collision.ok is False

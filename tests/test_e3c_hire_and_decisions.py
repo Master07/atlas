@@ -391,3 +391,56 @@ def test_scoped_targets_dot_segments_precheck_and_armed_seq(tmp_path: Path) -> N
         now=now + 20,
     )
     assert loaded.armed_seq == int(res_env["seq"])
+
+
+def test_load_and_verify_hire_accepts_verified_widening_evidence(tmp_path: Path) -> None:
+    _, pub, keys_path, signer = _setup_owner(tmp_path)
+    ctrl = tmp_path / "control_widen"
+    ctrl.mkdir()
+    now = int(time.time())
+    spec = _sample_hire_spec(now=now)
+    sign_and_write_hire(
+        control_dir=ctrl,
+        decisions_path=ctrl / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=spec,
+    )
+    signer.append_decision(
+        ctrl / "decisions.jsonl",
+        kind="widening",
+        employee=spec.employee,
+        employee_id=spec.employee_id,
+        valid_until=now + 86400 * 10,
+        payload={
+            "autonomy_level": "earned",
+            "tasks_completed": 25,
+            "suspensions_since_hire": 0,
+            "reason": "Earned autonomy and higher monthly budget",
+            "budget_usd": "40.00",
+        },
+        key_id=pub.key_id,
+        now=now + 5,
+        owner_verified_tasks_completed=25,
+        owner_verified_suspensions_since_hire=0,
+    )
+
+    # Without verified task counter, widening fails closed to probation + baseline budget
+    without_counter = load_and_verify_hire(
+        control_dir=ctrl,
+        owner_keys_path=keys_path,
+        now=now + 10,
+    )
+    assert without_counter.effective_state.autonomy_level == "probation"
+    assert without_counter.effective_state.monthly_budget_usd == Decimal("25.50")
+
+    # With task_counter / verified counts, widening takes effect cleanly
+    with_counter = load_and_verify_hire(
+        control_dir=ctrl,
+        owner_keys_path=keys_path,
+        task_counter=lambda _eid, _since: 25,
+        owner_verified_suspensions_since_hire=0,
+        now=now + 10,
+    )
+    assert with_counter.effective_state.autonomy_level == "earned"
+    assert with_counter.effective_state.monthly_budget_usd == Decimal("40.00")

@@ -501,9 +501,24 @@ def test_role_template_from_dict_strict_types_and_scoped_widening(tmp_path: Path
         now=now + 5,
     )
 
+    shared_decisions_2 = base_dir / "shared" / "decisions.jsonl"
     budget_only_tpl = RoleTemplate(
         **{**old.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("35.00")}
     )
+    # Without signed template_change (since new budget config SHA isn't pinned in hire), refuses to overwrite out_cfg
+    with pytest.raises(TemplateCompilationError):
+        apply_template_update(
+            old_template=old,
+            new_template=budget_only_tpl,
+            employee="juno",
+            employee_id="emp_juno_002",
+            base_dir=base_dir,
+            output_path=out_cfg,
+            employee_decisions_path=emp_decisions,
+            owner_keys_path=keys_path,
+            now=now + 10,
+        )
+
     compiled_widened = apply_template_update(
         old_template=old,
         new_template=budget_only_tpl,
@@ -511,6 +526,10 @@ def test_role_template_from_dict_strict_types_and_scoped_widening(tmp_path: Path
         employee_id="emp_juno_002",
         base_dir=base_dir,
         output_path=out_cfg,
+        decisions_path=shared_decisions_2,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Signed widening authorizes $35 budget",
         employee_decisions_path=emp_decisions,
         owner_keys_path=keys_path,
         now=now + 10,
@@ -538,3 +557,183 @@ def test_role_template_from_dict_strict_types_and_scoped_widening(tmp_path: Path
                 owner_keys_path=keys_path,
                 now=now + 15,
             )
+
+
+def test_task_defaults_allowed_folders_policy_and_narrow_config_pinning(tmp_path: Path) -> None:
+    import atlas.tools  # noqa: F401
+    from atlas.employees.hire import load_and_verify_hire
+    from atlas.safety.policy import decide
+    from atlas.tasks.store import check_limits
+    from atlas.tools import get_tool
+
+    base_dir = tmp_path / "atlas_root3"
+    compiled_juno = compile_role_template(
+        JUNO_PILOT_TEMPLATE,
+        employee="juno",
+        employee_id="emp_juno_003",
+        base_dir=base_dir,
+    )
+    # P2-2: check_limits(settings, None) must succeed for JUNO_PILOT_TEMPLATE and tighter custom templates
+    limits_juno = check_limits(compiled_juno.settings, None)
+    assert limits_juno["steps"] <= 40
+    assert limits_juno["minutes"] <= 30.0
+    assert limits_juno["spend_usd"] <= 5.0
+
+    tight_tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "task_max_minutes": Decimal("10"),
+            "task_max_steps": 15,
+            "task_max_spend_usd": Decimal("0.50"),
+        }
+    )
+    compiled_tight = compile_role_template(
+        tight_tpl,
+        employee="juno",
+        employee_id="emp_juno_003",
+        base_dir=base_dir,
+    )
+    limits_tight = check_limits(compiled_tight.settings, None)
+    assert limits_tight["steps"] <= 15
+    assert limits_tight["minutes"] <= 10.0
+    assert limits_tight["spend_usd"] <= 0.5
+
+    # P2-3: Implicit workspace must NOT grant unapproved siblings under work/
+    work_dir = base_dir / "employees" / "juno" / "work"
+    (work_dir / "repos").mkdir(parents=True, exist_ok=True)
+    (work_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    (work_dir / "not-approved").mkdir(parents=True, exist_ok=True)
+    (work_dir / "repos" / "app.py").write_text("ok\n", encoding="utf-8")
+    (work_dir / "tasks" / "t1.txt").write_text("ok\n", encoding="utf-8")
+    (work_dir / "not-approved" / "secret.txt").write_text("nope\n", encoding="utf-8")
+
+    fs_read = get_tool("fs_read")
+    dec_repo, _ = decide(fs_read, {"path": str(work_dir / "repos" / "app.py")}, compiled_juno.settings)
+    dec_task, _ = decide(fs_read, {"path": str(work_dir / "tasks" / "t1.txt")}, compiled_juno.settings)
+    dec_unapproved, _ = decide(
+        fs_read, {"path": str(work_dir / "not-approved" / "secret.txt")}, compiled_juno.settings
+    )
+    assert dec_repo != "deny"
+    assert dec_task != "deny"
+    assert dec_unapproved == "deny"
+
+    # Narrowing allowed_folders from (repos, tasks) -> (repos,) removes tasks/ access
+    repos_only = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "allowed_folders": ("repos",), "path_rules": (("repos", "ask"),)})
+    compiled_repos_only = compile_role_template(
+        repos_only,
+        employee="juno",
+        employee_id="emp_juno_003",
+        base_dir=base_dir,
+    )
+    dec_task_after, _ = decide(fs_read, {"path": str(work_dir / "tasks" / "t1.txt")}, compiled_repos_only.settings)
+    assert dec_task_after == "deny"
+
+    # P2-4: Path-rule narrowing must account for full-auto and auto_approve defaults
+    full_auto_ask = RoleTemplate(**{**_base_tpl().__dict__, "policy_mode": "full-auto", "path_rules": (("repos", "ask"),)})
+    full_auto_no_rule = RoleTemplate(**{**full_auto_ask.__dict__, "template_version": "2", "path_rules": ()})
+    with pytest.raises(TemplateWideningError):
+        verify_template_narrowing(full_auto_ask, full_auto_no_rule)
+
+    auto_app_ask = RoleTemplate(**{**_base_tpl().__dict__, "auto_approve": ("fs_write",), "path_rules": (("repos", "ask"),)})
+    auto_app_no_rule = RoleTemplate(**{**auto_app_ask.__dict__, "template_version": "2", "path_rules": ()})
+    with pytest.raises(TemplateWideningError):
+        verify_template_narrowing(auto_app_ask, auto_app_no_rule)
+
+    # P2-7: Narrow template update preserves config_sha256 verification via signed template_change
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True, exist_ok=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    shared_decisions = base_dir / "shared" / "decisions.jsonl"
+    cfg_path = emp_ctrl / "config.toml"
+
+    c1 = compile_role_template(
+        JUNO_PILOT_TEMPLATE,
+        employee="juno",
+        employee_id="emp_juno_003",
+        base_dir=base_dir,
+        output_path=cfg_path,
+    )
+    now = int(time.time())
+    hspec = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_003",
+        role=JUNO_PILOT_TEMPLATE.role,
+        client="acme",
+        owner="alice",
+        listed_people=(12345,),
+        targets=("acme/widget",),
+        model=JUNO_PILOT_TEMPLATE.model,
+        model_price_usd=JUNO_PILOT_TEMPLATE.model_price_usd,
+        monthly_budget_usd=JUNO_PILOT_TEMPLATE.monthly_budget_usd,
+        tool_allowlist=JUNO_PILOT_TEMPLATE.tool_allowlist,
+        config_sha256=c1.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now,
+        valid_until=now + 86400 * 30,
+    )
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=hspec,
+        compiled_config_path=cfg_path,
+    )
+
+    narrowed = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "template_version": "2",
+            "tool_allowlist": ("fs_list", "fs_read", "shell_run"),
+        }
+    )
+    # Refuses to overwrite config.toml with new hash if no signed template_change/hire provided
+    with pytest.raises(TemplateCompilationError):
+        apply_template_update(
+            old_template=JUNO_PILOT_TEMPLATE,
+            new_template=narrowed,
+            employee="juno",
+            employee_id="emp_juno_003",
+            base_dir=base_dir,
+            output_path=cfg_path,
+            now=now + 5,
+        )
+
+    c2 = apply_template_update(
+        old_template=JUNO_PILOT_TEMPLATE,
+        new_template=narrowed,
+        employee="juno",
+        employee_id="emp_juno_003",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow to read-only file tools",
+        now=now + 10,
+    )
+    assert c2.config_sha256 != c1.config_sha256
+
+    verified = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 20,
+    )
+    assert verified.config_sha256_verified is True
+    assert verified.effective_config_sha256 == c2.config_sha256
+
+    # Without template_decisions_path, old hire rejects swapped config_sha256; tampering config fails closed
+    cfg_path.write_text(cfg_path.read_text(encoding="utf-8") + "\n# tamper\n", encoding="utf-8")
+    with pytest.raises(Exception, match="config_sha256"):
+        load_and_verify_hire(
+            control_dir=emp_ctrl,
+            owner_keys_path=keys_path,
+            config_path=cfg_path,
+            template_decisions_path=shared_decisions,
+            require_config_match=True,
+            now=now + 20,
+        )

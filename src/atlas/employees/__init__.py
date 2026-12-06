@@ -81,6 +81,7 @@ from .provisioning import (
     ProvisioningError,
     SystemAccountRecord,
     SystemGroupRecord,
+    allocate_account_ids,
     prepare_provision_commands,
     verify_isolation,
 )
@@ -235,6 +236,7 @@ __all__ = [
     "VerificationResult",
     "VerifiedHireRecord",
     "WORKER_STATES",
+    "allocate_account_ids",
     "apply_template_update",
     "arm_tripwire_token",
     "assert_owner_owned_fd",

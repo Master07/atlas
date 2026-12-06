@@ -700,3 +700,223 @@ def test_pre_action_hardening_and_canary_edge_cases(tmp_path: Path) -> None:
         expected_employee="juno",
     )
     assert susp_after.count == 5
+
+
+def test_url_target_traversal_widening_budget_and_narrowed_config_in_pre_action(tmp_path: Path) -> None:
+    ks = InMemoryKeyStore()
+    base = tmp_path / "atlas_p2"
+    keys_path = base / "trust" / "owner-keys.json"
+    pub = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    emp_root = base / "employees" / "juno"
+    ctrl = emp_root / "control"
+    work = emp_root / "work"
+    tripwire_dir = emp_root / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    state_dir = emp_root / "state"
+    owner_susp_dir = base / "control" / "suspensions"
+    owner_arm_state = base / "control" / "tripwire-arm" / "emp_juno_p2.json"
+    shared_decisions = base / "shared" / "decisions.jsonl"
+
+    for d in (ctrl, work, tripwire_dir, armed_dir, state_dir, owner_susp_dir, owner_arm_state.parent, shared_decisions.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(tripwire_dir / "events.jsonl", set_uappnd=False)
+
+    from atlas.employees.templates import apply_template_update
+
+    tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "allowed_hosts": ("github.com",),
+            "monthly_budget_usd": Decimal("25.00"),
+        }
+    )
+    cfg_path = ctrl / "config.toml"
+    compiled = compile_role_template(
+        tpl,
+        employee="juno",
+        employee_id="emp_juno_p2",
+        base_dir=base,
+        output_path=cfg_path,
+    )
+    now = int(time.time())
+    hire_spec = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_p2",
+        role=tpl.role,
+        client="acme",
+        owner="alice",
+        listed_people=(123456,),
+        targets=("https://github.com/acme/widget", "acme/widget"),
+        model=tpl.model,
+        model_price_usd=tpl.model_price_usd,
+        monthly_budget_usd=Decimal("25.00"),
+        tool_allowlist=tpl.tool_allowlist,
+        config_sha256=compiled.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now - 60,
+        valid_until=now + 86400 * 30,
+    )
+    hire_rec = sign_and_write_hire(
+        control_dir=ctrl,
+        decisions_path=ctrl / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=hire_spec,
+        compiled_config_path=cfg_path,
+    )
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_susp_dir,
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    susp_store.write_state(
+        employee="juno",
+        employee_id="emp_juno_p2",
+        employee_suspension_path=ctrl / "suspension.json",
+        suspended=False,
+        reason="Active",
+        by="owner",
+        trigger="hire",
+        count=0,
+        decision_seq=int(hire_rec.envelope["seq"]),
+    )
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=pub.key_id,
+        employee_id="emp_juno_p2",
+        armed_for_seq=int(hire_rec.envelope["seq"]),
+        armed_for_suspension_count=0,
+        issued_at=now - 60,
+        owner_arm_state_path=owner_arm_state,
+    )
+
+    # 1) URL path traversal, percent-encoded traversal, userinfo spoof, and prefix spoof must be denied
+    for bad_target in (
+        "https://github.com/acme/widget/../../evil/repo",
+        "https://github.com/acme/widget/%2e%2e/%2e%2e/evil/repo",
+        "https://github.com/acme/widget/./sub",
+        "https://github.com@evil.com/acme/widget",
+        "acme/widget/../../evil/repo",
+    ):
+        res_bad = check_employee_action(
+            surface="outbound",
+            settings=compiled.settings,
+            control_dir=ctrl,
+            owner_keys_path=keys_path,
+            tripwire_dir=tripwire_dir,
+            work_dir=work,
+            owner_arm_state_path=owner_arm_state,
+            target=bad_target,
+            now=now,
+        )
+        assert res_bad.allowed is False, f"unexpectedly allowed {bad_target!r}"
+        assert res_bad.code in ("target_out_of_scope", "host_denied")
+
+    res_ok = check_employee_action(
+        surface="outbound",
+        settings=compiled.settings,
+        control_dir=ctrl,
+        owner_keys_path=keys_path,
+        tripwire_dir=tripwire_dir,
+        work_dir=work,
+        owner_arm_state_path=owner_arm_state,
+        target="https://github.com/acme/widget/issues/1",
+        now=now,
+    )
+    assert res_ok.allowed is True
+
+    # 2) Signed widening + narrowed config update + task_counter enforcement
+    signer.append_decision(
+        ctrl / "decisions.jsonl",
+        kind="widening",
+        employee="juno",
+        employee_id="emp_juno_p2",
+        valid_until=now + 86400 * 10,
+        payload={
+            "autonomy_level": "earned",
+            "tasks_completed": 25,
+            "suspensions_since_hire": 0,
+            "reason": "Earned $40 budget",
+            "budget_usd": "40.00",
+        },
+        key_id=pub.key_id,
+        now=now + 5,
+        owner_verified_tasks_completed=25,
+        owner_verified_suspensions_since_hire=0,
+    )
+    widened_budget_tpl = RoleTemplate(
+        **{
+            **tpl.__dict__,
+            "template_version": "2",
+            "monthly_budget_usd": Decimal("40.00"),
+            "tool_allowlist": ("fs_list", "fs_read", "shell_run"),
+        }
+    )
+    compiled_2 = apply_template_update(
+        old_template=tpl,
+        new_template=widened_budget_tpl,
+        employee="juno",
+        employee_id="emp_juno_p2",
+        base_dir=base,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Raise budget per widening and narrow tools",
+        employee_decisions_path=ctrl / "decisions.jsonl",
+        owner_keys_path=keys_path,
+        task_counter=lambda _eid, _since: 25,
+        owner_verified_suspensions_since_hire=0,
+        now=now + 10,
+    )
+
+    from atlas.usage import commit_employee_usage
+
+    # $30 spend (15M output tokens * $2/1M): denied without task_counter ($25 cap), allowed WITH task_counter ($40 cap)
+    commit_employee_usage(
+        compiled_2.settings,
+        {"ts": float(now), "input": 0, "cached": 0, "output": 15_000_000, "cache_write": 0},
+        call_id="call_widened_01",
+    )
+    res_no_counter = check_employee_action(
+        surface="task",
+        settings=compiled_2.settings,
+        control_dir=ctrl,
+        owner_keys_path=keys_path,
+        tripwire_dir=tripwire_dir,
+        work_dir=work,
+        owner_arm_state_path=owner_arm_state,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        tool_name="fs_read",
+        now=now + 20,
+    )
+    assert res_no_counter.allowed is False
+    assert res_no_counter.code == "budget_exhausted"
+
+    res_with_counter = check_employee_action(
+        surface="task",
+        settings=compiled_2.settings,
+        control_dir=ctrl,
+        owner_keys_path=keys_path,
+        tripwire_dir=tripwire_dir,
+        work_dir=work,
+        owner_arm_state_path=owner_arm_state,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        task_counter=lambda _eid, _since: 25,
+        owner_verified_suspensions_since_hire=0,
+        tool_name="fs_read",
+        now=now + 20,
+    )
+    assert res_with_counter.allowed is True
+    assert res_with_counter.autonomy_level == "earned"
+    assert res_with_counter.monthly_budget_usd == Decimal("40.00")

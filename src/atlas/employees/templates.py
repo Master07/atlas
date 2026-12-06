@@ -12,10 +12,11 @@ import tomllib
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Literal, Sequence
+from typing import Any, Callable, Iterable, Literal, Sequence
 
 from ..config import Settings, _is_under_user_or_volume
 from ..safety.scope import in_scope
+from ..tasks.store import check_limits
 from .daemon import _VALID_SLUG_RE
 from .hire import (
     HireValidationError,
@@ -278,6 +279,8 @@ class RoleTemplate:
             "task_max_minutes",
             _to_strict_decimal(self.task_max_minutes, "task_max_minutes", positive=True),
         )
+        if self.task_max_minutes < Decimal("1"):
+            raise TemplateCompilationError("task_max_minutes must be at least 1 minute")
         if type(self.task_max_steps) is not int or self.task_max_steps <= 0:
             raise TemplateCompilationError("task_max_steps must be positive integer")
         object.__setattr__(
@@ -675,7 +678,7 @@ def compile_role_template(
     doc: dict[str, Any] = {
         "provider": template.provider,
         "model": template.model,
-        "workspace": str(work_dir),
+        "workspace": str(allow_roots[0]),
         "state_dir": str(state_dir),
         "memory_autolog": False,
         "job_approvals": True,
@@ -712,6 +715,11 @@ def compile_role_template(
             "max_minutes": float(template.task_max_minutes),
             "max_steps": template.task_max_steps,
             "max_spend_usd": float(template.task_max_spend_usd),
+            "defaults": {
+                "minutes": min(30.0, float(template.task_max_minutes)),
+                "steps": min(60, template.task_max_steps),
+                "spend_usd": min(1.0, float(template.task_max_spend_usd)),
+            },
         },
         "employee": emp_table,
     }
@@ -722,6 +730,7 @@ def compile_role_template(
     try:
         parsed = tomllib.loads(toml_text)
         settings = Settings(**parsed)
+        check_limits(settings, None)
     except Exception as exc:
         raise TemplateCompilationError(f"Compiled config failed Settings validation: {exc}") from exc
 
@@ -832,25 +841,33 @@ def _check_path_rules_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
                     best = (depth, mode)
         return best[1] if best is not None else default_mode
 
-    old_default = _PATH_RULE_ORDER["ask"]
-    new_default = _PATH_RULE_ORDER["ask"]
+    old_default_for_adding = (
+        _PATH_RULE_ORDER["auto"]
+        if old.policy_mode == "full-auto"
+        else (_PATH_RULE_ORDER["deny"] if old.policy_mode == "readonly" else _PATH_RULE_ORDER["ask"])
+    )
+    new_default_for_removing = (
+        _PATH_RULE_ORDER["auto"]
+        if (new.policy_mode == "full-auto" or bool(new.auto_approve))
+        else (_PATH_RULE_ORDER["deny"] if new.policy_mode == "readonly" else _PATH_RULE_ORDER["ask"])
+    )
 
     for p, old_mode in old_rules.items():
         if old_mode == _PATH_RULE_ORDER["deny"]:
             # Once explicitly denied, it cannot become ask/auto if still reachable inside allowed folders
             if any(p == af or p.is_relative_to(af) or af.is_relative_to(p) for af in new_allowed):
-                eff_new = _effective_mode(p, new_rules, new_default)
+                eff_new = _effective_mode(p, new_rules, new_default_for_removing)
                 if eff_new > _PATH_RULE_ORDER["deny"]:
                     raise TemplateWideningError(f"Relaxing denied path rule on {p} widens access")
         else:
-            eff_new = _effective_mode(p, new_rules, new_default)
+            eff_new = _effective_mode(p, new_rules, new_default_for_removing)
             if eff_new > old_mode:
                 raise TemplateWideningError(f"Relaxing path rule on {p} widens access")
 
     for p, new_mode in new_rules.items():
         if p in old_rules:
             continue
-        eff_old = _effective_mode(p, old_rules, old_default)
+        eff_old = _effective_mode(p, old_rules, old_default_for_adding)
         if new_mode > eff_old:
             raise TemplateWideningError(f"Adding looser path rule on {p} widens access")
 
@@ -934,20 +951,30 @@ def _has_signed_widening_authorization(
     new_template: RoleTemplate,
     employee_decisions_path: Path,
     owner_keys_path: Path,
-    now: int | None,
-) -> bool:
-    verifier = DecisionVerifier(owner_keys_path)
+    task_counter: Callable[[str, int], int] | None = None,
+    owner_verified_tasks_completed: int | None = None,
+    owner_verified_suspensions_since_hire: int | None = None,
+    has_post_widening_suspension_or_failed_eval: bool = False,
+    now: int | None = None,
+) -> tuple[bool, bool]:
+    verifier = DecisionVerifier(owner_keys_path, task_counter=task_counter)
     res, envelopes = verifier.load_and_verify_decisions_file(employee_decisions_path, now=now)
     if not res.ok:
-        return False
-    eff = verifier.evaluate_effective_state(envelopes, now=now)
+        return False, False
+    eff = verifier.evaluate_effective_state(
+        envelopes,
+        now=now,
+        owner_verified_tasks_completed=owner_verified_tasks_completed,
+        owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+        has_post_widening_suspension_or_failed_eval=has_post_widening_suspension_or_failed_eval,
+    )
     if not eff.ok or eff.latest_hire is None:
-        return False
+        return False, False
     hire_payload = eff.latest_hire.get("payload") or {}
     if eff.employee != compiled.employee or eff.employee_id != compiled.employee_id:
-        return False
+        return False, False
     if hire_payload.get("config_sha256") == compiled.config_sha256:
-        return True
+        return True, True
     ts = int(now) if now is not None else int(time.time())
     if (
         eff.widening_valid_until is not None
@@ -956,7 +983,7 @@ def _has_signed_widening_authorization(
         and not eff.budget_widening_required
     ):
         if new_template.monthly_budget_usd > eff.monthly_budget_usd:
-            return False
+            return False, False
         budget_neutral = replace(
             new_template,
             monthly_budget_usd=min(old_template.monthly_budget_usd, new_template.monthly_budget_usd),
@@ -964,9 +991,9 @@ def _has_signed_widening_authorization(
         try:
             verify_template_narrowing(old_template, budget_neutral)
         except TemplateWideningError:
-            return False
-        return True
-    return False
+            return False, False
+        return True, False
+    return False, False
 
 
 def apply_template_update(
@@ -983,11 +1010,15 @@ def apply_template_update(
     summary: str = "",
     employee_decisions_path: Path | None = None,
     owner_keys_path: Path | None = None,
+    task_counter: Callable[[str, int], int] | None = None,
+    owner_verified_tasks_completed: int | None = None,
+    owner_verified_suspensions_since_hire: int | None = None,
+    has_post_widening_suspension_or_failed_eval: bool = False,
     now: int | None = None,
     task_dir: Path | None = None,
     canary_paths: Sequence[Path] = (),
 ) -> CompiledEmployeeConfig:
-    """Enforce narrow-only update (unless backed by signed hire/widening), compile, and optionally sign."""
+    """Enforce narrow-only update (unless backed by signed hire/widening), compile, and sign."""
     if old_template.template_id != new_template.template_id:
         raise TemplateCompilationError(
             f"template_id mismatch: {old_template.template_id!r} != {new_template.template_id!r}"
@@ -999,46 +1030,69 @@ def apply_template_update(
     except TemplateWideningError as exc:
         widening_exc = exc
 
+    resolved_keys = owner_keys_path
+    if resolved_keys is None and signer is not None:
+        resolved_keys = getattr(getattr(signer, "_verifier", None), "_keys_path", None)
+
     if widening_exc is not None:
-        resolved_keys = owner_keys_path
-        if resolved_keys is None and signer is not None:
-            resolved_keys = getattr(getattr(signer, "_verifier", None), "_keys_path", None)
         if employee_decisions_path is None or resolved_keys is None:
             raise widening_exc
-        compiled = compile_role_template(
-            new_template,
-            employee=employee,
-            employee_id=employee_id,
-            base_dir=base_dir,
-            output_path=None,
-            task_dir=task_dir,
-            canary_paths=canary_paths,
-        )
-        if not _has_signed_widening_authorization(
+
+    old_compiled = compile_role_template(
+        old_template,
+        employee=employee,
+        employee_id=employee_id,
+        base_dir=base_dir,
+        output_path=None,
+        task_dir=task_dir,
+        canary_paths=canary_paths,
+    )
+    compiled = compile_role_template(
+        new_template,
+        employee=employee,
+        employee_id=employee_id,
+        base_dir=base_dir,
+        output_path=None,
+        task_dir=task_dir,
+        canary_paths=canary_paths,
+    )
+
+    hire_pinned_new_config = False
+    if employee_decisions_path is not None and resolved_keys is not None:
+        authorized, hire_pinned_new_config = _has_signed_widening_authorization(
             compiled=compiled,
             old_template=old_template,
             new_template=new_template,
             employee_decisions_path=employee_decisions_path,
             owner_keys_path=Path(resolved_keys),
+            task_counter=task_counter,
+            owner_verified_tasks_completed=owner_verified_tasks_completed,
+            owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+            has_post_widening_suspension_or_failed_eval=has_post_widening_suspension_or_failed_eval,
             now=now,
-        ):
-            raise widening_exc
-    else:
-        compiled = compile_role_template(
-            new_template,
-            employee=employee,
-            employee_id=employee_id,
-            base_dir=base_dir,
-            output_path=None,
-            task_dir=task_dir,
-            canary_paths=canary_paths,
         )
+        if widening_exc is not None and not authorized:
+            raise widening_exc
+    elif widening_exc is not None:
+        raise widening_exc
 
+    has_change_signer = decisions_path is not None and signer is not None and key_id is not None
     if output_path is not None:
-        _atomic_write_text(output_path, compiled.toml_text, mode=0o640)
-        compiled = replace(compiled, config_path=output_path)
+        if output_path.exists() or output_path.is_symlink():
+            existing_raw = _read_bytes_nofollow(output_path, max_mode=0o640)
+            existing_sha = hashlib.sha256(existing_raw).hexdigest()
+            if existing_sha not in (old_compiled.config_sha256, compiled.config_sha256):
+                raise TemplateCompilationError(
+                    f"Existing {output_path} SHA-256 ({existing_sha}) matches neither old nor new compiled template",
+                    code="config_sha256_mismatch",
+                )
+        if compiled.config_sha256 != old_compiled.config_sha256 and not hire_pinned_new_config and not has_change_signer:
+            raise TemplateCompilationError(
+                "Writing updated config.toml with changed SHA-256 requires signed template_change or new signed hire",
+                code="unsigned_config_update",
+            )
 
-    if decisions_path is not None and signer is not None and key_id is not None:
+    if has_change_signer:
         prev_sha = template_sha256(old_template)
         new_sha = template_sha256(new_template)
         change_spec = TemplateChangeSpec(
@@ -1047,14 +1101,22 @@ def apply_template_update(
             template_sha256=new_sha,
             previous_sha256=prev_sha or GENESIS_PREV_HASH,
             summary=summary or f"Update {new_template.template_id} to {new_template.template_version}",
+            target_employee=employee,
+            target_employee_id=employee_id,
+            previous_config_sha256=old_compiled.config_sha256,
+            config_sha256=compiled.config_sha256,
         )
         sign_template_change(
-            decisions_path=decisions_path,
-            signer=signer,
-            key_id=key_id,
+            decisions_path=decisions_path,  # type: ignore[arg-type]
+            signer=signer,  # type: ignore[arg-type]
+            key_id=key_id,  # type: ignore[arg-type]
             spec=change_spec,
             owner_keys_path=owner_keys_path,
             now=now,
         )
+
+    if output_path is not None:
+        _atomic_write_text(output_path, compiled.toml_text, mode=0o640)
+        compiled = replace(compiled, config_path=output_path)
 
     return compiled

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from ..config import ModelPrice
 from .daemon import _VALID_SLUG_RE
@@ -280,6 +280,10 @@ class TemplateChangeSpec:
     template_sha256: str
     previous_sha256: str
     summary: str
+    target_employee: str | None = None
+    target_employee_id: str | None = None
+    previous_config_sha256: str | None = None
+    config_sha256: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "template_id", _validate_nonempty_clean_str(self.template_id, "template_id"))
@@ -291,6 +295,33 @@ class TemplateChangeSpec:
         object.__setattr__(self, "template_sha256", _validate_sha256_hex(self.template_sha256, "template_sha256"))
         object.__setattr__(self, "previous_sha256", _validate_sha256_hex(self.previous_sha256, "previous_sha256"))
         object.__setattr__(self, "summary", _validate_nonempty_clean_str(self.summary, "summary", allow_spaces=True))
+        cfg_fields = (
+            self.target_employee,
+            self.target_employee_id,
+            self.previous_config_sha256,
+            self.config_sha256,
+        )
+        if any(f is not None for f in cfg_fields):
+            if not all(f is not None for f in cfg_fields):
+                raise HireValidationError(
+                    "TemplateChangeSpec target_employee, target_employee_id, previous_config_sha256, and config_sha256 must all be set together"
+                )
+            if not isinstance(self.target_employee, str) or not _VALID_SLUG_RE.fullmatch(self.target_employee):
+                raise HireValidationError("target_employee slug must match ^[a-z0-9]{1,16}$")
+            try:
+                validate_safe_identifier(self.target_employee_id, "target_employee_id")
+            except SigningError as exc:
+                raise HireValidationError(str(exc), code=exc.code) from exc
+            object.__setattr__(
+                self,
+                "previous_config_sha256",
+                _validate_sha256_hex(self.previous_config_sha256, "previous_config_sha256"),
+            )
+            object.__setattr__(
+                self,
+                "config_sha256",
+                _validate_sha256_hex(self.config_sha256, "config_sha256"),
+            )
 
 
 @dataclass(frozen=True)
@@ -302,6 +333,11 @@ class VerifiedHireRecord:
     effective_state: EffectiveDecisionState
     config_sha256_verified: bool
     armed_seq: int = 1
+    effective_config_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.effective_config_sha256:
+            object.__setattr__(self, "effective_config_sha256", self.spec.config_sha256)
 
 
 def _format_utc(epoch_seconds: int) -> str:
@@ -357,13 +393,19 @@ def build_hire_payload(spec: HireSpec) -> dict[str, Any]:
 
 def build_template_change_payload(spec: TemplateChangeSpec) -> dict[str, Any]:
     """Build canonical unsigned `template_change` payload dict."""
-    return {
+    payload: dict[str, Any] = {
         "template_id": spec.template_id,
         "template_version": spec.template_version,
         "template_sha256": spec.template_sha256,
         "previous_sha256": spec.previous_sha256,
         "summary": spec.summary,
     }
+    if spec.config_sha256 is not None:
+        payload["target_employee"] = spec.target_employee
+        payload["target_employee_id"] = spec.target_employee_id
+        payload["previous_config_sha256"] = spec.previous_config_sha256
+        payload["config_sha256"] = spec.config_sha256
+    return payload
 
 
 def hire_spec_from_envelope(envelope: dict[str, Any]) -> HireSpec:
@@ -539,9 +581,14 @@ def load_and_verify_hire(
     decisions_path: Path | None = None,
     hire_json_path: Path | None = None,
     config_path: Path | None = None,
+    template_decisions_path: Path | None = None,
     offboarded_ids_path: Path | None = None,
     records_dir: Path | None = None,
     expected_owner_uid: int | None = None,
+    task_counter: Callable[[str, int], int] | None = None,
+    owner_verified_tasks_completed: int | None = None,
+    owner_verified_suspensions_since_hire: int | None = None,
+    has_post_widening_suspension_or_failed_eval: bool = False,
     now: int | None = None,
     require_active: bool = True,
     require_config_match: bool = False,
@@ -550,7 +597,7 @@ def load_and_verify_hire(
     d_path = decisions_path if decisions_path is not None else control_dir / "decisions.jsonl"
     h_path = hire_json_path if hire_json_path is not None else control_dir / "hire.json"
 
-    verifier = DecisionVerifier(owner_keys_path)
+    verifier = DecisionVerifier(owner_keys_path, task_counter=task_counter)
     res, envelopes = verifier.load_and_verify_decisions_file(
         d_path,
         now=now,
@@ -564,6 +611,9 @@ def load_and_verify_hire(
         now=now,
         offboarded_ids_path=offboarded_ids_path,
         records_dir=records_dir,
+        owner_verified_tasks_completed=owner_verified_tasks_completed,
+        owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+        has_post_widening_suspension_or_failed_eval=has_post_widening_suspension_or_failed_eval,
     )
     if eff.latest_hire is None:
         raise SigningError("no_hire", "No verified hire decision found in decisions chain")
@@ -591,6 +641,26 @@ def load_and_verify_hire(
 
     spec = hire_spec_from_envelope(hire_doc)
 
+    expected_config_sha256 = spec.config_sha256
+    if template_decisions_path is not None:
+        t_envs = load_and_verify_template_changes(
+            decisions_path=template_decisions_path,
+            owner_keys_path=owner_keys_path,
+            expected_owner_uid=expected_owner_uid,
+            now=now,
+        )
+        for t_env in t_envs:
+            t_issued = int(t_env["issued_at"])
+            t_payload = t_env["payload"]
+            if (
+                t_issued >= spec.issued_at
+                and t_payload.get("target_employee") == spec.employee
+                and t_payload.get("target_employee_id") == spec.employee_id
+                and t_payload.get("config_sha256") is not None
+                and t_payload.get("previous_config_sha256") == expected_config_sha256
+            ):
+                expected_config_sha256 = str(t_payload["config_sha256"])
+
     cfg_verified = False
     c_path = config_path if config_path is not None else (control_dir / "config.toml")
     if require_config_match or config_path is not None:
@@ -599,10 +669,10 @@ def load_and_verify_hire(
         except FileNotFoundError as exc:
             raise SigningError("missing_config_toml", f"Missing {c_path}") from exc
         actual_sha = hashlib.sha256(raw_cfg).hexdigest()
-        if actual_sha != spec.config_sha256:
+        if actual_sha != expected_config_sha256:
             raise SigningError(
                 "config_sha256_mismatch",
-                f"{c_path} SHA-256 ({actual_sha}) does not match signed hire config_sha256 ({spec.config_sha256})",
+                f"{c_path} SHA-256 ({actual_sha}) does not match signed hire config_sha256 ({expected_config_sha256})",
             )
         cfg_verified = True
 
@@ -617,6 +687,7 @@ def load_and_verify_hire(
         effective_state=eff,
         config_sha256_verified=cfg_verified,
         armed_seq=armed_seq,
+        effective_config_sha256=expected_config_sha256,
     )
 
 
@@ -693,6 +764,10 @@ def load_and_verify_template_changes(
             template_sha256=payload["template_sha256"],
             previous_sha256=payload["previous_sha256"],
             summary=payload["summary"],
+            target_employee=payload.get("target_employee"),
+            target_employee_id=payload.get("target_employee_id"),
+            previous_config_sha256=payload.get("previous_config_sha256"),
+            config_sha256=payload.get("config_sha256"),
         )
         if tid in last_sha_by_template and spec.previous_sha256 != last_sha_by_template[tid]:
             raise SigningError(

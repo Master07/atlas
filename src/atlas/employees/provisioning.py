@@ -32,9 +32,9 @@ class ProvisioningError(HireValidationError):
 class ProvisioningAccountIds:
     """Explicit non-admin macOS UIDs/GIDs reserved for employee isolation."""
 
-    employee_uid: int = 351
-    employee_gid: int = 351
-    ctl_gid: int = 352
+    employee_uid: int
+    employee_gid: int
+    ctl_gid: int
     verify_uid: int = 350
     verify_gid: int = 350
 
@@ -43,10 +43,14 @@ class ProvisioningAccountIds:
             val = getattr(self, name)
             if type(val) is not int or val <= 0:
                 raise ProvisioningError(f"{name} must be a positive non-zero integer (got {val!r})")
+            if val in (0, 20, 80):
+                raise ProvisioningError(f"{name} cannot reuse privileged/default system ID {val}")
         if self.employee_uid == self.verify_uid:
             raise ProvisioningError("employee_uid and verify_uid must be distinct")
-        if self.ctl_gid in (0, 20, 80, self.verify_gid):
-            raise ProvisioningError("ctl_gid must be distinct from system/verify GIDs")
+        if self.employee_gid == self.verify_gid:
+            raise ProvisioningError("employee_gid and verify_gid must be distinct")
+        if self.ctl_gid in (self.employee_gid, self.verify_gid):
+            raise ProvisioningError("ctl_gid must be distinct from employee_gid and verify_gid")
 
 
 @dataclass(frozen=True)
@@ -115,16 +119,129 @@ def _validate_base_dir(base_dir: Path) -> Path:
     return resolved
 
 
+def allocate_account_ids(
+    *,
+    employee: str,
+    existing_users: Sequence[SystemAccountRecord] | None = None,
+    existing_groups: Sequence[SystemGroupRecord] | None = None,
+    verify_uid: int = 350,
+    verify_gid: int = 350,
+    id_range: range = range(351, 499),
+) -> ProvisioningAccountIds:
+    """Allocate non-colliding UIDs/GIDs for an employee outside existing OS accounts/groups."""
+    if not isinstance(employee, str) or not _VALID_SLUG_RE.fullmatch(employee):
+        raise ProvisioningError(f"Unsafe employee slug: {employee!r}")
+
+    users = list(existing_users) if existing_users is not None else _default_all_users()
+    groups = list(existing_groups) if existing_groups is not None else _default_all_groups()
+
+    emp_user_name = f"_atlas_{employee}"
+    ctl_group_name = f"_atlas_ctl_{employee}"
+    verify_name = "_atlas_verify"
+
+    verify_user = next((u for u in users if u.name == verify_name), None)
+    eff_verify_uid = verify_user.uid if verify_user is not None else verify_uid
+    verify_grp = next((g for g in groups if g.name == verify_name), None)
+    eff_verify_gid = verify_grp.gid if verify_grp is not None else verify_gid
+
+    other_uids = {u.uid for u in users if u.name != verify_name}
+    other_gids = {g.gid for g in groups if g.name != verify_name}
+    if eff_verify_uid in other_uids:
+        raise ProvisioningError(f"verify_uid {eff_verify_uid} collides with another account")
+    if eff_verify_gid in other_gids:
+        raise ProvisioningError(f"verify_gid {eff_verify_gid} collides with another group")
+
+    reserved_uids = {u.uid for u in users if u.name != emp_user_name} | {0, 20, 80, eff_verify_uid}
+    reserved_gids = {g.gid for g in groups if g.name not in (emp_user_name, ctl_group_name)} | {
+        0,
+        20,
+        80,
+        eff_verify_gid,
+    }
+
+    emp_uid = next((cand for cand in id_range if cand not in reserved_uids), None)
+    if emp_uid is None:
+        raise ProvisioningError("Exhausted free UIDs in range for employee allocation")
+
+    if emp_uid not in reserved_gids:
+        emp_gid = emp_uid
+    else:
+        emp_gid = next((cand for cand in id_range if cand not in reserved_gids), None)
+        if emp_gid is None:
+            raise ProvisioningError("Exhausted free GIDs in range for employee allocation")
+
+    ctl_gid = next((cand for cand in id_range if cand not in reserved_gids and cand != emp_gid), None)
+    if ctl_gid is None:
+        raise ProvisioningError("Exhausted free GIDs in range for control group allocation")
+
+    return ProvisioningAccountIds(
+        employee_uid=emp_uid,
+        employee_gid=emp_gid,
+        ctl_gid=ctl_gid,
+        verify_uid=eff_verify_uid,
+        verify_gid=eff_verify_gid,
+    )
+
+
+def _check_id_collisions(
+    *,
+    employee: str,
+    ids: ProvisioningAccountIds,
+    existing_users: Sequence[SystemAccountRecord] | None,
+    existing_groups: Sequence[SystemGroupRecord] | None,
+) -> None:
+    emp_user_name = f"_atlas_{employee}"
+    ctl_group_name = f"_atlas_ctl_{employee}"
+    verify_name = "_atlas_verify"
+    if existing_users is not None:
+        for u in existing_users:
+            if u.uid == ids.employee_uid and u.name != emp_user_name:
+                raise ProvisioningError(
+                    f"employee_uid {ids.employee_uid} collision with existing user {u.name!r}",
+                    code="id_collision",
+                )
+            if u.uid == ids.verify_uid and u.name != verify_name:
+                raise ProvisioningError(
+                    f"verify_uid {ids.verify_uid} collision with existing user {u.name!r}",
+                    code="id_collision",
+                )
+    if existing_groups is not None:
+        for g in existing_groups:
+            if g.gid == ids.employee_gid and g.name != emp_user_name:
+                raise ProvisioningError(
+                    f"employee_gid {ids.employee_gid} collision with existing group {g.name!r}",
+                    code="id_collision",
+                )
+            if g.gid == ids.ctl_gid and g.name != ctl_group_name:
+                raise ProvisioningError(
+                    f"ctl_gid {ids.ctl_gid} collision with existing group {g.name!r}",
+                    code="id_collision",
+                )
+            if g.gid == ids.verify_gid and g.name != verify_name:
+                raise ProvisioningError(
+                    f"verify_gid {ids.verify_gid} collision with existing group {g.name!r}",
+                    code="id_collision",
+                )
+
+
 def prepare_provision_commands(
     *,
     employee: str,
     owner: str,
+    ids: ProvisioningAccountIds,
     base_dir: Path = Path("/Library/Atlas"),
-    ids: ProvisioningAccountIds = ProvisioningAccountIds(),
+    existing_users: Sequence[SystemAccountRecord] | None = None,
+    existing_groups: Sequence[SystemGroupRecord] | None = None,
 ) -> tuple[str, ...]:
     """Generate ordered macOS admin provisioning commands for employee accounts, groups, and folders."""
     _validate_employee_and_owner(employee, owner)
     bdir = _validate_base_dir(base_dir)
+    _check_id_collisions(
+        employee=employee,
+        ids=ids,
+        existing_users=existing_users,
+        existing_groups=existing_groups,
+    )
 
     emp_user = f"_atlas_{employee}"
     ctl_group = f"_atlas_ctl_{employee}"
@@ -230,6 +347,22 @@ def _default_user_resolver(username: str) -> SystemAccountRecord | None:
     )
 
 
+def _default_all_users() -> list[SystemAccountRecord]:
+    import pwd
+
+    return [
+        SystemAccountRecord(
+            name=pw.pw_name,
+            uid=pw.pw_uid,
+            gid=pw.pw_gid,
+            shell=pw.pw_shell,
+            home=pw.pw_dir,
+            is_hidden=False,
+        )
+        for pw in pwd.getpwall()
+    ]
+
+
 def _default_group_resolver(groupname: str) -> SystemGroupRecord | None:
     import grp
 
@@ -257,6 +390,7 @@ def verify_isolation(
     user_resolver: Callable[[str], SystemAccountRecord | None] = _default_user_resolver,
     group_resolver: Callable[[str], SystemGroupRecord | None] = _default_group_resolver,
     all_groups_provider: Callable[[], Sequence[SystemGroupRecord]] = _default_all_groups,
+    all_users_provider: Callable[[], Sequence[SystemAccountRecord]] | None = None,
     lstat_fn: Callable[[Path], Any] = os.lstat,
     check_root_ownership: bool = True,
     check_distinct_uids: bool = True,
@@ -304,14 +438,38 @@ def verify_isolation(
             )
 
     _check_service_account(emp_user_name, emp_rec, emp_grp)
-    _check_service_account(verify_user_name, verify_rec, group_resolver(verify_user_name))
+    verify_grp = group_resolver(verify_user_name)
+    _check_service_account(verify_user_name, verify_rec, verify_grp)
 
-    if check_distinct_uids and emp_rec is not None and owner_rec is not None and verify_rec is not None:
-        _add(
-            "distinct_service_uids",
-            len({owner_rec.uid, emp_rec.uid, verify_rec.uid}) == 3,
-            f"owner={owner_rec.uid} emp={emp_rec.uid} verify={verify_rec.uid}",
-        )
+    eff_users_provider = (
+        all_users_provider
+        if all_users_provider is not None
+        else (_default_all_users if user_resolver is _default_user_resolver else None)
+    )
+    if check_distinct_uids:
+        if emp_rec is not None and owner_rec is not None and verify_rec is not None:
+            _add(
+                "distinct_service_uids",
+                len({owner_rec.uid, emp_rec.uid, verify_rec.uid}) == 3,
+                f"owner={owner_rec.uid} emp={emp_rec.uid} verify={verify_rec.uid}",
+            )
+        if eff_users_provider is not None:
+            all_users = list(eff_users_provider())
+            if emp_rec is not None:
+                uid_dups = [u.name for u in all_users if u.uid == emp_rec.uid and u.name != emp_user_name]
+                _add(f"{emp_user_name}_uid_unique", len(uid_dups) == 0, f"colliding_users={uid_dups}")
+            if verify_rec is not None:
+                v_dups = [u.name for u in all_users if u.uid == verify_rec.uid and u.name != verify_user_name]
+                _add(f"{verify_user_name}_uid_unique", len(v_dups) == 0, f"colliding_users={v_dups}")
+        if emp_grp is not None:
+            eg_dups = [g.name for g in all_groups if g.gid == emp_grp.gid and g.name != emp_user_name]
+            _add(f"{emp_user_name}_gid_unique", len(eg_dups) == 0, f"colliding_groups={eg_dups}")
+        if ctl_grp is not None:
+            cg_dups = [g.name for g in all_groups if g.gid == ctl_grp.gid and g.name != ctl_group_name]
+            _add(f"{ctl_group_name}_gid_unique", len(cg_dups) == 0, f"colliding_groups={cg_dups}")
+        if verify_grp is not None:
+            vg_dups = [g.name for g in all_groups if g.gid == verify_grp.gid and g.name != verify_user_name]
+            _add(f"{verify_user_name}_gid_unique", len(vg_dups) == 0, f"colliding_groups={vg_dups}")
 
     for priv_name in _PRIVILEGED_GROUPS:
         g = group_resolver(priv_name)

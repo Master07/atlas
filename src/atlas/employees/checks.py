@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Callable
+from urllib.parse import unquote, urlsplit
 
 from ..config import Settings
 from ..safety.policy import _host_allowed, tool_allowed
@@ -56,16 +59,86 @@ class PreActionCheckResult:
     monthly_budget_usd: Decimal | None = None
 
 
-def _target_in_scope(target: str, approved_targets: tuple[str, ...]) -> bool:
-    norm = target.strip().lower().rstrip("/")
-    if not norm:
-        return False
-    approved_norm = {t.strip().lower().rstrip("/") for t in approved_targets if t.strip()}
-    if norm in approved_norm:
+def _has_dot_or_bad_segments(path_str: str) -> bool:
+    if "\\" in path_str:
         return True
-    # Allow explicit sub-resource URL/ref ONLY when prefixed cleanly with repo slug + separator
-    for base in approved_norm:
-        if norm.startswith(base + "/") or norm.startswith(base + "#") or norm.startswith(base + ":"):
+    decoded = unquote(unquote(path_str))
+    for variant in (path_str, decoded):
+        for seg in variant.split("/"):
+            if seg in (".", ".."):
+                return True
+    return False
+
+
+def _parse_http_url_target(raw: str) -> tuple[str, str, int, str] | None:
+    text = raw.strip()
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    raw_path = parsed.path or "/"
+    if _has_dot_or_bad_segments(raw_path):
+        return None
+    decoded_path = unquote(raw_path)
+    norm_path = posixpath.normpath(decoded_path)
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+    if len(norm_path) > 1:
+        norm_path = norm_path.rstrip("/")
+    return (scheme, host, eff_port, norm_path.lower())
+
+
+def _target_in_scope(target: str, approved_targets: tuple[str, ...]) -> bool:
+    raw = target.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or "\\" in raw:
+        return False
+
+    if "://" in raw:
+        parsed_t = _parse_http_url_target(raw)
+        if parsed_t is None:
+            return False
+        t_scheme, t_host, t_port, t_path = parsed_t
+        for approved in approved_targets:
+            if "://" not in approved:
+                continue
+            parsed_b = _parse_http_url_target(approved)
+            if parsed_b is None:
+                continue
+            b_scheme, b_host, b_port, b_path = parsed_b
+            if (t_scheme, t_host, t_port) != (b_scheme, b_host, b_port):
+                continue
+            if b_path == "/":
+                return True
+            if t_path == b_path or t_path.startswith(b_path + "/"):
+                return True
+        return False
+
+    base_part = raw.split("#", 1)[0].split(":", 1)[0]
+    if _has_dot_or_bad_segments(base_part):
+        return False
+    norm = raw.lower().rstrip("/")
+    for approved in approved_targets:
+        if "://" in approved:
+            continue
+        base = approved.strip().lower().rstrip("/")
+        if not base:
+            continue
+        if norm == base or norm.startswith(base + "/") or norm.startswith(base + "#") or norm.startswith(base + ":"):
             return True
     return False
 
@@ -84,10 +157,15 @@ def check_employee_action(
     decisions_path: Path | None = None,
     hire_json_path: Path | None = None,
     config_path: Path | None = None,
+    template_decisions_path: Path | None = None,
     require_config_match: bool = False,
     expected_owner_uid: int | None = None,
     owner_arm_state_path: Path | None = None,
     verify_tripwire: bool = True,
+    task_counter: Callable[[str, int], int] | None = None,
+    owner_verified_tasks_completed: int | None = None,
+    owner_verified_suspensions_since_hire: int | None = None,
+    has_post_widening_suspension_or_failed_eval: bool = False,
     tool_name: str | None = None,
     target: str | None = None,
     scheduled_job_name: str | None = None,
@@ -139,9 +217,14 @@ def check_employee_action(
             decisions_path=d_path,
             hire_json_path=hire_json_path,
             config_path=config_path,
+            template_decisions_path=template_decisions_path,
             offboarded_ids_path=offboarded_ids_path,
             records_dir=records_dir,
             expected_owner_uid=expected_owner_uid,
+            task_counter=task_counter,
+            owner_verified_tasks_completed=owner_verified_tasks_completed,
+            owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+            has_post_widening_suspension_or_failed_eval=has_post_widening_suspension_or_failed_eval,
             now=ts,
             require_active=True,
             require_config_match=require_config_match,
