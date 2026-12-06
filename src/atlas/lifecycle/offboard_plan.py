@@ -374,17 +374,23 @@ def freeze_plan(
     # Write per-ID pointer in default records root when using a custom records root,
     # plus a small marker in state_dir so single-install resume() always detects active offboarding
     # even before settings/state are wiped or if offboarding.json is later deleted.
+    ptr_payload = {
+        "target_id": target_id,
+        "plan_path": str(plan_path),
+        "records_dir": str(rec_dir),
+        "state_dir": plan["state_dir"],
+    }
     default_root = settings.records_root
     if Path(records_root).resolve(strict=False) != Path(default_root).resolve(strict=False):
         try:
             ensure_records_dir(default_root)
             ptr = pointer_path_for(default_root, target_id)
-            _atomic_write_json(ptr, {"target_id": target_id, "plan_path": str(plan_path), "records_dir": str(rec_dir)})
+            _atomic_write_json(ptr, ptr_payload)
         except OSError:
             pass
     else:
         ptr = pointer_path_for(records_root, target_id)
-        _atomic_write_json(ptr, {"target_id": target_id, "plan_path": str(plan_path), "records_dir": str(rec_dir)})
+        _atomic_write_json(ptr, ptr_payload)
 
     if not managed:
         _atomic_write_json(state_marker_path(settings), {
@@ -480,6 +486,8 @@ def offboarding_block_reason(
     ident = read_install_identity(settings)
     target_id = employee_id or (ident.install_id if ident is not None else "")
     rec_root = settings.records_root
+    resolved_state = str(Path(settings.state_dir).resolve(strict=False))
+
     if target_id:
         ptr = pointer_path_for(rec_root, target_id)
         if ptr.exists():
@@ -498,6 +506,25 @@ def offboarding_block_reason(
         direct = rec_root / target_id / OFFBOARDING_FILENAME
         if direct.exists() and direct not in candidate_plans:
             candidate_plans.append(direct)
+
+    # After Step 6 wipes state_dir (including install.json), match any pointer in records_root
+    # created for this state_dir so resume stays refused even if Step 7 failed after wipe.
+    if rec_root.is_dir():
+        for ptr in sorted(rec_root.glob(f"{POINTER_PREFIX}*")):
+            if not ptr.is_file():
+                continue
+            try:
+                pdata = json.loads(ptr.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(pdata, dict):
+                continue
+            if pdata.get("state_dir") == resolved_state:
+                marker_present = True
+                if pdata.get("plan_path"):
+                    p = Path(pdata["plan_path"])
+                    if p not in candidate_plans:
+                        candidate_plans.append(p)
 
     if marker_present and not candidate_plans:
         return "Offboarding was started, but its record is missing; Atlas cannot be resumed."

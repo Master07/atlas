@@ -236,7 +236,13 @@ def build_app(
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     def lifecycle_state() -> dict:
-        return redact_payload({**suspension.status(settings).public(), "budget": budget_status(settings)})
+        from ..lifecycle.offboard import offboarding_status
+
+        return redact_payload({
+            **suspension.status(settings).public(),
+            "budget": budget_status(settings),
+            "offboarding": offboarding_status(settings),
+        })
 
     def _reason(body: dict | None) -> str:
         reason = (body or {}).get("reason")

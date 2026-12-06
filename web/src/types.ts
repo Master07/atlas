@@ -183,7 +183,13 @@ export interface Task {
   outside: boolean;
 }
 
-// Suspend (lifecycle L1).
+// Suspend (lifecycle L1) and read-only offboarding status (lifecycle L2).
+export interface OffboardingStatus {
+  active: boolean;
+  complete: boolean;
+  status: string;
+  reason: string;
+}
 export interface LifecycleState {
   suspended: boolean;
   since: number | null;
@@ -192,4 +198,5 @@ export interface LifecycleState {
   trigger: string;
   budget: { budget_usd: number; spend_usd: number; complete: boolean; warn: boolean; reached: boolean;
     warn_at?: number; warn_usd?: number };
+  offboarding?: OffboardingStatus;
 }

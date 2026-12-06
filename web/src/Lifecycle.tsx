@@ -35,6 +35,23 @@ export function SuspendBanner({ state, onChange }: Props) {
   const [reason, setReason] = useState('');
   const [error, setError] = useState('');
   if (!state) return null;
+  if (state.offboarding?.active) {
+    const heading = state.offboarding.complete
+      ? 'Offboarding is complete.'
+      : 'Offboarding is in progress.';
+    return <div class="banner bad suspend-banner offboarding-banner" role="alert">
+      <Icon name="power" />
+      <div class="grow">
+        <p>
+          <strong>{heading}</strong>{' '}
+          <span class="plain-text">{state.offboarding.reason}</span>
+        </p>
+        <p class="hint">
+          Offboarding is controlled from your terminal only; Atlas cannot be resumed here.
+        </p>
+      </div>
+    </div>;
+  }
   if (state.suspended) {
     return <div class="banner bad suspend-banner" role="alert">
       <Icon name="power" />
