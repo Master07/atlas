@@ -831,6 +831,7 @@ def _check_path_rules_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
     old_rules = {_norm_virtual_folder(p): _PATH_RULE_ORDER[m] for p, m in old.path_rules}
     new_rules = {_norm_virtual_folder(p): _PATH_RULE_ORDER[m] for p, m in new.path_rules}
     new_allowed = [_norm_virtual_folder(f) for f in new.allowed_folders] or [Path(_VIRTUAL_WORK_ANCHOR)]
+    new_denies = [_norm_virtual_folder(f) for f in new.denied_folders]
 
     def _effective_mode(path: Path, rules: dict[Path, int], default_mode: int) -> int:
         best: tuple[int, int] | None = None
@@ -854,11 +855,12 @@ def _check_path_rules_narrowing(old: RoleTemplate, new: RoleTemplate) -> None:
 
     for p, old_mode in old_rules.items():
         if old_mode == _PATH_RULE_ORDER["deny"]:
-            # Once explicitly denied, it cannot become ask/auto if still reachable inside allowed folders
+            # Once explicitly denied, it cannot become readable/writable or explicitly downgraded to ask/auto
             if any(p == af or p.is_relative_to(af) or af.is_relative_to(p) for af in new_allowed):
-                eff_new = _effective_mode(p, new_rules, new_default_for_removing)
-                if eff_new > _PATH_RULE_ORDER["deny"]:
-                    raise TemplateWideningError(f"Relaxing denied path rule on {p} widens access")
+                in_new_denies = any(p == nd or p.is_relative_to(nd) for nd in new_denies)
+                eff_new_for_deny = _effective_mode(p, new_rules, _PATH_RULE_ORDER["ask"])
+                if eff_new_for_deny > _PATH_RULE_ORDER["deny"] and not (p not in new_rules and in_new_denies):
+                    raise TemplateWideningError(f"Relaxing denied path rule on {p} widens read/write access")
         else:
             eff_new = _effective_mode(p, new_rules, new_default_for_removing)
             if eff_new > old_mode:

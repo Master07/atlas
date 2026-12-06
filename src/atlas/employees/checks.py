@@ -100,7 +100,7 @@ def _parse_http_url_target(raw: str) -> tuple[str, str, int, str] | None:
         norm_path = "/" + norm_path
     if len(norm_path) > 1:
         norm_path = norm_path.rstrip("/")
-    return (scheme, host, eff_port, norm_path.lower())
+    return (scheme, host, eff_port, norm_path)
 
 
 def _target_in_scope(target: str, approved_targets: tuple[str, ...]) -> bool:

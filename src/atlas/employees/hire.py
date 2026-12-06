@@ -713,11 +713,26 @@ def sign_template_change(
             expected_owner_uid=expected_owner_uid,
             now=now,
         )
-        if existing:
-            prev_sha = existing[-1]["payload"]["template_sha256"]
+        scoped = [
+            e
+            for e in existing
+            if e["payload"].get("target_employee_id") == spec.target_employee_id
+        ]
+        if scoped:
+            prev_payload = scoped[-1]["payload"]
+            prev_sha = prev_payload["template_sha256"]
             if spec.previous_sha256 != prev_sha:
                 raise HireValidationError(
                     f"previous_sha256 ({spec.previous_sha256}) does not match latest {spec.template_id!r} template_sha256 ({prev_sha})",
+                    code="template_chain_mismatch",
+                )
+            if (
+                spec.config_sha256 is not None
+                and prev_payload.get("config_sha256") is not None
+                and spec.previous_config_sha256 != prev_payload["config_sha256"]
+            ):
+                raise HireValidationError(
+                    f"previous_config_sha256 ({spec.previous_config_sha256}) does not match latest {spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
                     code="template_chain_mismatch",
                 )
 
@@ -751,7 +766,8 @@ def load_and_verify_template_changes(
     if not res.ok:
         raise SigningError(res.code, res.detail)
 
-    last_sha_by_template: dict[str, str] = {}
+    last_sha_by_key: dict[tuple[str, str | None], str] = {}
+    last_cfg_by_key: dict[tuple[str, str | None], str] = {}
     changes: list[dict[str, Any]] = []
     for env in envelopes:
         if env.get("kind") != "template_change":
@@ -769,12 +785,20 @@ def load_and_verify_template_changes(
             previous_config_sha256=payload.get("previous_config_sha256"),
             config_sha256=payload.get("config_sha256"),
         )
-        if tid in last_sha_by_template and spec.previous_sha256 != last_sha_by_template[tid]:
+        chain_key = (tid, spec.target_employee_id)
+        if chain_key in last_sha_by_key and spec.previous_sha256 != last_sha_by_key[chain_key]:
             raise SigningError(
                 "template_chain_mismatch",
                 f"Broken template previous_sha256 at seq {env['seq']} for {tid!r}",
             )
-        last_sha_by_template[tid] = spec.template_sha256
+        if spec.config_sha256 is not None:
+            if chain_key in last_cfg_by_key and spec.previous_config_sha256 != last_cfg_by_key[chain_key]:
+                raise SigningError(
+                    "template_chain_mismatch",
+                    f"Broken template previous_config_sha256 at seq {env['seq']} for {tid!r}",
+                )
+            last_cfg_by_key[chain_key] = spec.config_sha256
+        last_sha_by_key[chain_key] = spec.template_sha256
         if template_id is None or tid == template_id:
             changes.append(env)
     return changes

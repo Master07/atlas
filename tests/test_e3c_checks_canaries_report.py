@@ -920,3 +920,118 @@ def test_url_target_traversal_widening_budget_and_narrowed_config_in_pre_action(
     assert res_with_counter.allowed is True
     assert res_with_counter.autonomy_level == "earned"
     assert res_with_counter.monthly_budget_usd == Decimal("40.00")
+
+
+def test_url_target_preserves_path_case_while_normalizing_scheme_and_host(tmp_path: Path) -> None:
+    ks = InMemoryKeyStore()
+    base = tmp_path / "atlas_case"
+    keys_path = base / "trust" / "owner-keys.json"
+    pub = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    emp_root = base / "employees" / "juno"
+    ctrl = emp_root / "control"
+    work = emp_root / "work"
+    tripwire_dir = emp_root / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    state_dir = emp_root / "state"
+    owner_susp_dir = base / "control" / "suspensions"
+    owner_arm_state = base / "control" / "tripwire-arm" / "emp_juno_case.json"
+
+    for d in (ctrl, work, tripwire_dir, armed_dir, state_dir, owner_susp_dir, owner_arm_state.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(tripwire_dir / "events.jsonl", set_uappnd=False)
+
+    tpl = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "allowed_hosts": ("example.com",)})
+    cfg_path = ctrl / "config.toml"
+    compiled = compile_role_template(
+        tpl,
+        employee="juno",
+        employee_id="emp_juno_case",
+        base_dir=base,
+        output_path=cfg_path,
+    )
+    now = int(time.time())
+    hire_spec = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_case",
+        role=tpl.role,
+        client="acme",
+        owner="alice",
+        listed_people=(123456,),
+        targets=("https://example.com/Private",),
+        model=tpl.model,
+        model_price_usd=tpl.model_price_usd,
+        monthly_budget_usd=tpl.monthly_budget_usd,
+        tool_allowlist=tpl.tool_allowlist,
+        config_sha256=compiled.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now - 60,
+        valid_until=now + 86400 * 30,
+    )
+    hire_rec = sign_and_write_hire(
+        control_dir=ctrl,
+        decisions_path=ctrl / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=hire_spec,
+        compiled_config_path=cfg_path,
+    )
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_susp_dir,
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    susp_store.write_state(
+        employee="juno",
+        employee_id="emp_juno_case",
+        employee_suspension_path=ctrl / "suspension.json",
+        suspended=False,
+        reason="Active",
+        by="owner",
+        trigger="hire",
+        count=0,
+        decision_seq=int(hire_rec.envelope["seq"]),
+    )
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=pub.key_id,
+        employee_id="emp_juno_case",
+        armed_for_seq=int(hire_rec.envelope["seq"]),
+        armed_for_suspension_count=0,
+        issued_at=now - 60,
+        owner_arm_state_path=owner_arm_state,
+    )
+
+    for ok_url in ("https://example.com/Private", "HTTPS://EXAMPLE.COM/Private/doc"):
+        res = check_employee_action(
+            surface="outbound",
+            settings=compiled.settings,
+            control_dir=ctrl,
+            owner_keys_path=keys_path,
+            tripwire_dir=tripwire_dir,
+            work_dir=work,
+            owner_arm_state_path=owner_arm_state,
+            target=ok_url,
+            now=now,
+        )
+        assert res.allowed is True, f"expected {ok_url!r} allowed, got {res}"
+
+    for bad_url in ("https://example.com/private", "https://example.com/private/doc"):
+        res = check_employee_action(
+            surface="outbound",
+            settings=compiled.settings,
+            control_dir=ctrl,
+            owner_keys_path=keys_path,
+            tripwire_dir=tripwire_dir,
+            work_dir=work,
+            owner_arm_state_path=owner_arm_state,
+            target=bad_url,
+            now=now,
+        )
+        assert res.allowed is False
+        assert res.code == "target_out_of_scope"

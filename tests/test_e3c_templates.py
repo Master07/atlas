@@ -737,3 +737,140 @@ def test_task_defaults_allowed_folders_policy_and_narrow_config_pinning(tmp_path
             require_config_match=True,
             now=now + 20,
         )
+
+
+def test_readonly_deny_rule_preservation_and_multi_employee_shared_rollout(tmp_path: Path) -> None:
+    from atlas.employees.hire import HireValidationError, load_and_verify_hire
+
+    # [P1] Readonly mode still allows safe reads, so removing ('repos/private', 'deny') MUST fail unless moved to denied_folders
+    ro_with_deny = RoleTemplate(
+        **{
+            **_base_tpl().__dict__,
+            "policy_mode": "readonly",
+            "allowed_folders": ("repos",),
+            "denied_folders": (),
+            "path_rules": (("repos/private", "deny"),),
+        }
+    )
+    ro_removed_deny = RoleTemplate(
+        **{
+            **ro_with_deny.__dict__,
+            "template_version": "2",
+            "path_rules": (),
+        }
+    )
+    with pytest.raises(TemplateWideningError, match="deny|denied"):
+        verify_template_narrowing(ro_with_deny, ro_removed_deny)
+
+    normal_with_deny = RoleTemplate(
+        **{
+            **_base_tpl().__dict__,
+            "policy_mode": "normal",
+            "allowed_folders": ("repos",),
+            "denied_folders": (),
+            "path_rules": (("repos/private", "deny"),),
+        }
+    )
+    with pytest.raises(TemplateWideningError, match="deny|denied"):
+        verify_template_narrowing(normal_with_deny, ro_removed_deny)
+
+    ro_moved_to_denied_folders = RoleTemplate(
+        **{
+            **ro_with_deny.__dict__,
+            "template_version": "2",
+            "path_rules": (),
+            "denied_folders": ("repos/private",),
+        }
+    )
+    verify_template_narrowing(ro_with_deny, ro_moved_to_denied_folders)
+
+    # [P2] Two employees sharing one template and one shared/decisions.jsonl can BOTH roll v1 -> v2
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_multi"
+    shared_decisions = base_dir / "shared" / "decisions.jsonl"
+    now = int(time.time())
+
+    v1 = JUNO_PILOT_TEMPLATE
+    v2 = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "template_version": "2",
+            "tool_allowlist": ("fs_list", "fs_read", "shell_run"),
+        }
+    )
+
+    state_by_emp = {}
+    for slug, eid in (("juno", "emp_juno_m1"), ("wren", "emp_wren_m2")):
+        ectrl = base_dir / "employees" / slug / "control"
+        ectrl.mkdir(parents=True, exist_ok=True)
+        cfg = ectrl / "config.toml"
+        c1 = compile_role_template(v1, employee=slug, employee_id=eid, base_dir=base_dir, output_path=cfg)
+        hspec = HireSpec(
+            employee=slug,
+            employee_id=eid,
+            role=v1.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v1.model,
+            model_price_usd=v1.model_price_usd,
+            monthly_budget_usd=v1.monthly_budget_usd,
+            tool_allowlist=v1.tool_allowlist,
+            config_sha256=c1.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=now,
+            valid_until=now + 86400 * 30,
+        )
+        sign_and_write_hire(
+            control_dir=ectrl,
+            decisions_path=ectrl / "decisions.jsonl",
+            signer=signer,
+            key_id=pub.key_id,
+            spec=hspec,
+            compiled_config_path=cfg,
+        )
+        state_by_emp[slug] = (eid, ectrl, cfg)
+
+    # Roll v1 -> v2 to juno first, then to wren against same shared_decisions
+    for idx, slug in enumerate(("juno", "wren"), start=1):
+        eid, ectrl, cfg = state_by_emp[slug]
+        c2 = apply_template_update(
+            old_template=v1,
+            new_template=v2,
+            employee=slug,
+            employee_id=eid,
+            base_dir=base_dir,
+            output_path=cfg,
+            decisions_path=shared_decisions,
+            signer=signer,
+            key_id=pub.key_id,
+            summary=f"Roll out v2 to {slug}",
+            now=now + idx * 10,
+        )
+        verified = load_and_verify_hire(
+            control_dir=ectrl,
+            owner_keys_path=keys_path,
+            config_path=cfg,
+            template_decisions_path=shared_decisions,
+            require_config_match=True,
+            now=now + 50,
+        )
+        assert verified.effective_config_sha256 == c2.config_sha256
+        assert verified.config_sha256_verified is True
+
+    # Re-applying v1 -> v2 a second time to juno (stale previous_sha256) must still fail closed
+    j_eid, _, j_cfg = state_by_emp["juno"]
+    with pytest.raises(HireValidationError, match="previous_sha256|template_chain_mismatch"):
+        apply_template_update(
+            old_template=v1,
+            new_template=v2,
+            employee="juno",
+            employee_id=j_eid,
+            base_dir=base_dir,
+            decisions_path=shared_decisions,
+            signer=signer,
+            key_id=pub.key_id,
+            summary="Duplicate stale v1->v2 rollout for juno",
+            now=now + 60,
+        )
