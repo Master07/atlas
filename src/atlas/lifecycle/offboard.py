@@ -182,6 +182,44 @@ def single_install_hooks(settings, *, runner=None, home: Path | None = None, pla
     )
 
 
+def managed_employee_hooks(
+    *,
+    broker: Any = None,
+    signer: Any = None,
+    key_id: str | None = None,
+    offboarded_ids_path: Path | None = None,
+    decisions_path_for_employee: Callable[[str], Path] | None = None,
+    records_dir: Path | None = None,
+    service_hook: Any = None,
+    account_hook: Any = None,
+) -> OffboardHooks:
+    """Return ``OffboardHooks`` wired to concrete E3b/E3c service, broker, signing, and account hooks."""
+    from ..employees.daemon import EmployeeServiceHook
+    from ..employees.provisioning import EmployeeAccountHook
+    from ..employees.signing import EmployeeSigningHook
+
+    base = OffboardHooks.noop()
+    eff_service = service_hook if service_hook is not None else EmployeeServiceHook()
+    eff_broker = broker if broker is not None else base.broker_hook
+    if signer is not None and key_id and offboarded_ids_path is not None and decisions_path_for_employee is not None:
+        eff_signing: Any = EmployeeSigningHook(
+            signer=signer,
+            key_id=key_id,
+            decisions_path_for_employee=decisions_path_for_employee,
+            offboarded_ids_path=offboarded_ids_path,
+            records_dir=records_dir,
+        )
+    else:
+        eff_signing = base.signing_hook
+    eff_account = account_hook if account_hook is not None else EmployeeAccountHook()
+    return OffboardHooks(
+        service_hook=eff_service,
+        broker_hook=eff_broker,
+        signing_hook=eff_signing,
+        account_hook=eff_account,
+    )
+
+
 @dataclass
 class OffboardResult:
     ok: bool

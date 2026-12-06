@@ -205,9 +205,160 @@ phone_app = typer.Typer(help="Reach Atlas from your phone over your private netw
 app.add_typer(phone_app, name="phone")
 records_app = typer.Typer(help="Manage retained offboarding records and purge expired ones.")
 app.add_typer(records_app, name="records")
+emp_app = typer.Typer(help="Manage isolated Atlas employees (owner only).")
+app.add_typer(emp_app, name="emp")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
+
+
+@emp_app.command("status")
+def emp_status_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), help="Atlas root directory."),
+) -> None:
+    """Show owner-verified employee hire, decision, and runtime status."""
+    from atlas.employees.cli_ops import emp_status
+
+    try:
+        info = emp_status(employee=name, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(json.dumps(info, indent=2, default=str))
+
+
+@emp_app.command("open")
+def emp_open_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), help="Atlas root directory."),
+) -> None:
+    """Print the owner-accessible employee work folder path."""
+    from atlas.employees.cli_ops import emp_open
+
+    try:
+        work_dir = emp_open(employee=name, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(str(work_dir))
+
+
+@emp_app.command("hire")
+def emp_hire_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    client: str = typer.Option(..., "--client", help="Client identifier."),
+    role: str = typer.Option("swe", "--role", help="Role template identifier."),
+    listed_person: list[int] = typer.Option([], "--listed-person", help="Numeric user ID allowed to assign work."),
+    target: list[str] = typer.Option([], "--target", help="Approved repo or URL target."),
+    days: int = typer.Option(30, "--days", help="Hire validity window in days."),
+    key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+    report: bool = typer.Option(False, "--report", help="Also build and write provisioning report."),
+) -> None:
+    """Compile employee role settings and sign the initial hire record."""
+    from atlas.employees.cli_ops import emp_hire
+
+    try:
+        out = emp_hire(
+            employee=name,
+            client=client,
+            role=role,
+            listed_people=tuple(listed_person),
+            targets=tuple(target),
+            duration_days=days,
+            key_id=key_id,
+            base_dir=base_dir,
+            apply_provisioning_report=report,
+        )
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(json.dumps(out, indent=2, default=str))
+
+
+@emp_app.command("suspend")
+def emp_suspend_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    reason: str = typer.Option("Owner suspended employee via CLI", "--reason", help="Suspension reason."),
+    key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+) -> None:
+    """Suspend an employee immediately (signed L1 record)."""
+    from atlas.employees.cli_ops import emp_suspend
+
+    try:
+        out = emp_suspend(employee=name, reason=reason, key_id=key_id, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(json.dumps(out, indent=2, default=str))
+
+
+@emp_app.command("resume")
+def emp_resume_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    reason: str = typer.Option(..., "--reason", help="Why the employee is resuming."),
+    ttl_seconds: int = typer.Option(3600, "--ttl-seconds", "--seconds", help="Resume decision window in seconds (max 3600)."),
+    key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+) -> None:
+    """Sign a resume decision and clear suspension state (owner terminal only)."""
+    from atlas.employees.cli_ops import emp_resume
+
+    try:
+        out = emp_resume(employee=name, reason=reason, duration_seconds=ttl_seconds, key_id=key_id, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(json.dumps(out, indent=2, default=str))
+
+
+@emp_app.command("offboard")
+def emp_offboard_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    reason: str = typer.Option("offboarding", "--reason", help="Offboarding reason."),
+    attested_by: str = typer.Option("", "--attested-by", help="Owner attestation name."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+) -> None:
+    """Run staged L2 offboarding (Steps 1-8) for a managed employee."""
+    from atlas.employees.cli_ops import emp_offboard
+
+    try:
+        out = emp_offboard(employee=name, reason=reason, attested_by=attested_by, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    console.print(json.dumps(out, indent=2, default=str))
+    if not out.get("ok"):
+        raise typer.Exit(1)
+
+
+@app.command("emp-worker")
+def emp_worker_cmd(
+    employee: str = typer.Option(..., "--employee", help="Employee slug."),
+    employee_id: str = typer.Option(..., "--employee-id", help="Employee immutable ID."),
+    role: str = typer.Option("swe", "--role", help="Role identifier."),
+    employee_root: Path = typer.Option(..., "--employee-root", help="Employee root directory."),
+    owner_uid: int = typer.Option(..., "--owner-uid", help="Owner POSIX UID."),
+    owner_keys_path: Path = typer.Option(..., "--owner-keys", help="Owner public keys JSON path."),
+    socket_path: Path = typer.Option(..., "--socket", help="Control Unix socket path."),
+    max_iterations: int | None = typer.Option(None, "--max-iterations", help="Optional bounded loop iterations."),
+) -> None:
+    """Run the headless resident employee daemon worker."""
+    from atlas.employees.cli_ops import run_emp_worker
+
+    code = run_emp_worker(
+        employee=employee,
+        employee_id=employee_id,
+        role=role,
+        employee_root=employee_root,
+        owner_uid=owner_uid,
+        owner_keys_path=owner_keys_path,
+        socket_path=socket_path,
+        max_iterations=max_iterations,
+    )
+    raise typer.Exit(code)
 
 
 def _build(provider: str | None, model: str | None):

@@ -80,7 +80,9 @@ class Agent:
         on_event: Callable[[str, dict], None] | None = None,
         surface: str = "cli",
         stream_output: Callable[[str, str], None] | None = None,
+        employee_guard: Any = None,
     ) -> None:
+        self.employee_guard = employee_guard
         self.on_event = on_event or (lambda kind, data: None)
         # Live command output for a terminal: (stream, line), already held back and masked.
         self.stream_output = stream_output
@@ -317,6 +319,43 @@ class Agent:
         """True when Atlas is suspended (L1), employee budget/usage fails closed (A4), or a task limit says stop."""
         reason = self._suspended()
         if reason is None and getattr(getattr(self.settings, "employee", None), "enabled", False):
+            from ..employees.runtime_guard import enforce_employee_pre_action
+
+            if what in ("model", AFTER_APPROVAL):
+                emp_surface = "task" if (self.task_id is not None or not self.interactive) else "interactive"
+                gate = enforce_employee_pre_action(
+                    surface=emp_surface,
+                    settings=self.settings,
+                    guard=self.employee_guard,
+                    session_id=self.session_id,
+                )
+                if gate is not None and not gate.allowed:
+                    reason = gate.detail
+            else:
+                gate = enforce_employee_pre_action(
+                    surface="tool",
+                    settings=self.settings,
+                    guard=self.employee_guard,
+                    tool_name=what,
+                    session_id=self.session_id,
+                )
+                if gate is not None and not gate.allowed and gate.code in {
+                    "hire_expired",
+                    "suspended",
+                    "budget_exhausted",
+                    "task_budget_exhausted",
+                    "budget_widening_required",
+                    "tripwire_failed",
+                    "offboarding_sealed",
+                    "invalid_signature",
+                    "employee_mode_disabled",
+                    "owner_keys_missing",
+                    "identity_mismatch",
+                    "model_mismatch",
+                    "invalid_settings",
+                }:
+                    reason = gate.detail
+        if reason is None and getattr(getattr(self.settings, "employee", None), "enabled", False):
             check = what == "model" or what == AFTER_APPROVAL
             if not check:
                 tool_obj = self._find_tool(what)
@@ -346,7 +385,12 @@ class Agent:
 
     def _emit(self, kind: str, **data) -> None:
         try:
-            self.on_event(kind, redact_payload(data))
+            payload = redact_payload(data)
+            if getattr(getattr(self.settings, "employee", None), "enabled", False):
+                from ..employees.runtime_guard import redact_canary_payload
+
+                payload = redact_canary_payload(payload, self.settings, self.employee_guard)
+            self.on_event(kind, payload)
         except Exception:
             pass
 
@@ -544,6 +588,24 @@ class Agent:
         finally:
             live.close()  # everything streamed is sent before tool_end
             self._audit_stack.pop()
+        audit_args = args
+        if getattr(getattr(self.settings, "employee", None), "enabled", False):
+            from ..employees.runtime_guard import redact_canary_payload, scan_and_trigger_canary
+
+            out_det = scan_and_trigger_canary(
+                settings=self.settings,
+                guard=self.employee_guard,
+                tool_name=name,
+                output=result,
+            )
+            if out_det.hit:
+                self.stop_reason = out_det.redacted_detail or "Canary detected in tool output"
+                if self.stop_event is None:
+                    self.stop_event = threading.Event()
+                self.stop_event.set()
+                record.update(verdict="deny", reason=out_det.redacted_detail)
+                result = f"STOPPED: {out_det.redacted_detail}"
+            audit_args = redact_canary_payload(args, self.settings, self.employee_guard)
         if stream.sandbox is not None:
             record["shell_sandbox"] = stream.sandbox
             from ..lifecycle.triggers import note_blocked, sandbox_refused
@@ -564,7 +626,7 @@ class Agent:
                       error=("tool_error" if result.startswith("ERROR") else None),
                       duration_ms=round((time.monotonic() - started) * 1000))
         from ..audit import write
-        write(self.settings, record, args)
+        write(self.settings, record, audit_args)
         self._tool_result_record = (self._tool_result_record + result).encode("utf-8")[-65536:].decode("utf-8", errors="ignore")
         if not result.startswith(NOT_OK) and name not in OWN_RESULTS:
             self._outside_text = (self._outside_text + "\n" + result)[-65536:]
@@ -634,6 +696,52 @@ class Agent:
             or (emp_cfg.task_dir if getattr(emp_cfg, "enabled", False) and emp_cfg.task_dir else self.settings.workspace)
         )
         args = workspace_args(name, args, default_root)
+
+        if getattr(getattr(self.settings, "employee", None), "enabled", False):
+            from ..employees.runtime_guard import (
+                enforce_employee_pre_action,
+                extract_action_target,
+                scan_and_trigger_canary,
+            )
+
+            canary_det = scan_and_trigger_canary(
+                settings=self.settings,
+                guard=self.employee_guard,
+                tool_name=name,
+                args=args,
+            )
+            if canary_det.hit:
+                self.stop_reason = canary_det.redacted_detail or "Canary detected"
+                if self.stop_event is None:
+                    self.stop_event = threading.Event()
+                self.stop_event.set()
+                self._audit_stack[-1].update(verdict="deny", reason=canary_det.redacted_detail)
+                return f"STOPPED: {canary_det.redacted_detail}"
+
+            pre_res = enforce_employee_pre_action(
+                surface="tool",
+                settings=self.settings,
+                guard=self.employee_guard,
+                tool_name=name,
+                target=extract_action_target(name, args),
+                session_id=self.session_id,
+            )
+            if pre_res is not None and not pre_res.allowed:
+                self._audit_stack[-1].update(verdict="deny", reason=pre_res.detail)
+                if pre_res.code in {
+                    "hire_expired",
+                    "suspended",
+                    "budget_exhausted",
+                    "task_budget_exhausted",
+                    "budget_widening_required",
+                    "tripwire_failed",
+                    "offboarding_sealed",
+                }:
+                    self.stop_reason = self.stop_reason or pre_res.detail
+                    if self.stop_event is None:
+                        self.stop_event = threading.Event()
+                    self.stop_event.set()
+                return f"DENIED by employee gate ({pre_res.code}): {pre_res.detail}"
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself

@@ -1,0 +1,466 @@
+"""Owner-only `atlas emp` lifecycle CLI operations and `emp-worker` runner (A2, E1, E3b, E3c)."""
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable
+
+from .hire import HireSpec, ModelPriceSpec, load_and_verify_hire, sign_and_write_hire
+from .protocol import ControlSocketClient
+from .provisioning import EmployeeAccountHook, allocate_account_ids, verify_isolation
+from .registry import EmployeeSuspensionStore, OwnerRegistry
+from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
+from .signing import DecisionSigner, DecisionVerifier, KeyStore, KeychainKeyStore, validate_safe_identifier
+from .templates import JUNO_PILOT_TEMPLATE, compile_role_template
+from .worker import EmployeeWorker
+
+
+def assert_owner_cli_account(*, username: str | None = None, uid: int | None = None) -> str:
+    """Refuse running owner-side `atlas emp` commands from root or any `_atlas_*` service account."""
+    if username is None:
+        try:
+            import pwd
+
+            eff_uid = os.geteuid() if uid is None else int(uid)
+            resolved_user = pwd.getpwuid(eff_uid).pw_name
+        except Exception:  # noqa: BLE001
+            resolved_user = getpass.getuser()
+    else:
+        resolved_user = str(username).strip()
+
+    eff_uid_val = os.geteuid() if uid is None else int(uid)
+    if eff_uid_val == 0 and username is None:
+        raise PermissionError("Owner CLI commands cannot run as root")
+    if resolved_user == "root" or resolved_user.startswith("_atlas_"):
+        raise PermissionError(
+            f"Owner CLI commands must run under the owner account, not {resolved_user!r}"
+        )
+    return resolved_user
+
+
+def _employee_paths(base_dir: Path, employee: str) -> dict[str, Path]:
+    validate_safe_identifier(employee, "employee")
+    base = Path(base_dir)
+    emp_root = base / "employees" / employee
+    return {
+        "base": base,
+        "trust_keys": base / "trust" / "owner-keys.json",
+        "owner_control": base / "control",
+        "owner_suspensions": base / "control" / "suspensions",
+        "owner_keys_dir": base / "control" / "keys",
+        "registry": base / "control" / "employees.json",
+        "offboarded_ids": base / "control" / "offboarded-ids.jsonl",
+        "emp_root": emp_root,
+        "control_dir": emp_root / "control",
+        "decisions": emp_root / "control" / "decisions.jsonl",
+        "hire_json": emp_root / "control" / "hire.json",
+        "config_toml": emp_root / "control" / "config.toml",
+        "suspension": emp_root / "control" / "suspension.json",
+        "tripwire_dir": emp_root / "tripwire",
+        "work_dir": emp_root / "work",
+        "run_dir": base / "run" / employee,
+        "socket": base / "run" / employee / "control.sock",
+        "report": emp_root / "control" / "provisioning-report.json",
+    }
+
+
+def emp_status(
+    *,
+    employee: str,
+    base_dir: Path = Path("/Library/Atlas"),
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """Return owner-verified status of an employee from signed decisions, registry, and live socket if running."""
+    owner_name = assert_owner_cli_account(username=owner)
+    paths = _employee_paths(base_dir, employee)
+    registry = OwnerRegistry(paths["registry"])
+    entry = registry.get(employee)
+    out: dict[str, Any] = {
+        "employee": employee,
+        "owner": owner_name,
+        "registered": entry is not None,
+        "employee_id": entry.employee_id if entry is not None else "",
+        "role": entry.role if entry is not None else "",
+        "status": "unprovisioned",
+    }
+    if paths["trust_keys"].exists() and paths["decisions"].exists():
+        try:
+            hire = load_and_verify_hire(
+                control_dir=paths["control_dir"],
+                owner_keys_path=paths["trust_keys"],
+                decisions_path=paths["decisions"],
+                hire_json_path=paths["hire_json"],
+                config_path=paths["config_toml"],
+                offboarded_ids_path=paths["offboarded_ids"],
+            )
+            out["status"] = hire.effective_state.status
+            out["employee_id"] = out["employee_id"] or hire.spec.employee_id
+            out["role"] = out["role"] or hire.spec.role
+            out["autonomy_level"] = hire.effective_state.autonomy_level
+            out["valid_until"] = hire.spec.valid_until
+            owner_susp_file = paths["owner_suspensions"] / f"{hire.spec.employee_id}.json"
+            if paths["suspension"].exists() or owner_susp_file.exists():
+                susp_store = EmployeeSuspensionStore(
+                    owner_suspensions_dir=paths["owner_suspensions"],
+                    owner_keys_path=paths["trust_keys"],
+                    key_store=KeychainKeyStore(),
+                    key_id="",
+                )
+                susp = susp_store.read_authoritative(
+                    employee=employee,
+                    employee_id=hire.spec.employee_id,
+                    employee_suspension_path=paths["suspension"],
+                )
+                if susp.fail_closed or susp.suspended:
+                    out["status"] = "suspended"
+                    out["suspension_reason"] = susp.reason
+        except Exception as exc:  # noqa: BLE001
+            out["status"] = "invalid"
+            out["detail"] = str(exc)
+    if paths["socket"].exists():
+        try:
+            cli = ControlSocketClient(
+                paths["socket"],
+                employee=employee,
+                employee_id=out["employee_id"] or f"emp_{employee}",
+            )
+            out["live"] = cli.request("status", {}, timeout=2.0)
+        except Exception as exc:  # noqa: BLE001
+            out["live_error"] = str(exc)
+    return out
+
+
+def emp_open(*, employee: str, base_dir: Path = Path("/Library/Atlas")) -> Path:
+    """Resolve and validate the owner-accessible employee work directory path for opening."""
+    assert_owner_cli_account()
+    paths = _employee_paths(base_dir, employee)
+    if not paths["work_dir"].exists():
+        raise FileNotFoundError(f"Employee work directory does not exist: {paths['work_dir']}")
+    return paths["work_dir"]
+
+
+def emp_hire(
+    *,
+    employee: str,
+    client: str,
+    role: str = "swe",
+    listed_people: tuple[int, ...] = (),
+    targets: tuple[str, ...] = (),
+    monthly_budget_usd: Decimal | None = None,
+    duration_days: int = 30,
+    key_id: str | None = None,
+    key_store: KeyStore | None = None,
+    base_dir: Path = Path("/Library/Atlas"),
+    apply_provisioning_report: bool = False,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Compile role settings and sign the initial hire decision in `<owner>`."""
+    owner_name = assert_owner_cli_account()
+    paths = _employee_paths(base_dir, employee)
+    ts = int(time.time()) if now is None else int(now)
+    if role not in ("swe", JUNO_PILOT_TEMPLATE.role):
+        raise ValueError(f"Unsupported employee role template: {role!r}")
+    tpl = JUNO_PILOT_TEMPLATE
+    emp_id = f"emp_{employee}_{ts}"
+    compiled = compile_role_template(
+        tpl,
+        employee=employee,
+        employee_id=emp_id,
+        base_dir=paths["base"],
+        output_path=paths["config_toml"],
+    )
+    verifier = DecisionVerifier(paths["trust_keys"])
+    eff_key_store = key_store if key_store is not None else KeychainKeyStore()
+    signer = DecisionSigner(eff_key_store, verifier)
+    eff_key_id = key_id
+    if not eff_key_id:
+        keys = verifier.load_keys()
+        if not keys:
+            raise ValueError(f"No owner signing keys found in {paths['trust_keys']}")
+        eff_key_id = next(iter(keys.keys()))
+    budget = monthly_budget_usd if monthly_budget_usd is not None else tpl.monthly_budget_usd
+    spec = HireSpec(
+        employee=employee,
+        employee_id=emp_id,
+        role=tpl.role,
+        client=client,
+        owner=owner_name,
+        listed_people=tuple(listed_people) or (1,),
+        targets=tuple(targets) or ("local/practice",),
+        model=tpl.model,
+        model_price_usd=tpl.model_price_usd,
+        monthly_budget_usd=budget,
+        tool_allowlist=tpl.tool_allowlist,
+        config_sha256=compiled.config_sha256,
+        role_pack_sha256=compiled.config_sha256,
+        issued_at=ts,
+        valid_until=ts + int(duration_days) * 86400,
+    )
+    hire_res = sign_and_write_hire(
+        control_dir=paths["control_dir"],
+        decisions_path=paths["decisions"],
+        signer=signer,
+        key_id=eff_key_id,
+        spec=spec,
+        compiled_config_path=paths["config_toml"],
+    )
+    paths["owner_suspensions"].mkdir(parents=True, exist_ok=True)
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=paths["owner_suspensions"],
+        owner_keys_path=paths["trust_keys"],
+        key_store=eff_key_store,
+        key_id=eff_key_id,
+    )
+    susp_store.write_state(
+        employee=employee,
+        employee_id=emp_id,
+        employee_suspension_path=paths["suspension"],
+        suspended=False,
+        reason="Active probation",
+        by="terminal",
+        trigger="hire",
+        count=0,
+        decision_seq=int(hire_res.envelope["seq"]),
+        since=ts,
+    )
+    report_path: Path | None = None
+    if apply_provisioning_report:
+        ids = allocate_account_ids(employee=employee)
+        iso = verify_isolation(employee=employee, owner=owner_name, base_dir=paths["base"])
+        rep = build_provisioning_report(
+            hire=load_and_verify_hire(
+                control_dir=paths["control_dir"],
+                owner_keys_path=paths["trust_keys"],
+                decisions_path=paths["decisions"],
+                hire_json_path=paths["hire_json"],
+                config_path=paths["config_toml"],
+                now=ts,
+            ),
+            compiled=compiled,
+            account_ids=ids,
+            isolation=iso,
+        )
+        write_provisioning_report(rep, json_path=paths["report"], text_path=paths["control_dir"] / "provisioning-report.txt")
+        report_path = paths["report"]
+    return {
+        "employee": employee,
+        "employee_id": emp_id,
+        "seq": int(hire_res.envelope["seq"]),
+        "config_path": str(paths["config_toml"]),
+        "hire_json_path": str(paths["hire_json"]),
+        "report_path": str(report_path) if report_path else None,
+    }
+
+
+def emp_suspend(
+    *,
+    employee: str,
+    reason: str = "Owner suspended employee via CLI",
+    key_id: str | None = None,
+    key_store: KeyStore | None = None,
+    base_dir: Path = Path("/Library/Atlas"),
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Write a signed owner suspension record for an employee."""
+    assert_owner_cli_account()
+    paths = _employee_paths(base_dir, employee)
+    verifier = DecisionVerifier(paths["trust_keys"])
+    hire = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        require_active=False,
+    )
+    eff_key_store = key_store if key_store is not None else KeychainKeyStore()
+    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    store = EmployeeSuspensionStore(
+        owner_suspensions_dir=paths["owner_suspensions"],
+        owner_keys_path=paths["trust_keys"],
+        key_store=eff_key_store,
+        key_id=eff_key_id,
+    )
+    prev = store.read_authoritative(
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        employee_suspension_path=paths["suspension"],
+    )
+    ts = int(time.time()) if now is None else int(now)
+    rec = store.write_state(
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        employee_suspension_path=paths["suspension"],
+        suspended=True,
+        reason=reason,
+        by="terminal",
+        trigger="",
+        count=(0 if prev.fail_closed else prev.count) + 1,
+        decision_seq=int(hire.envelope["seq"]),
+        since=ts,
+    )
+    return rec
+
+
+def emp_resume(
+    *,
+    employee: str,
+    reason: str,
+    duration_seconds: int = 3600,
+    key_id: str | None = None,
+    key_store: KeyStore | None = None,
+    base_dir: Path = Path("/Library/Atlas"),
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Sign a resume decision and clear suspension state on `<owner>` (terminal/computer only)."""
+    assert_owner_cli_account()
+    ttl = int(duration_seconds)
+    if ttl <= 0 or ttl > 3600:
+        raise ValueError("duration_seconds must be between 1 and 3600 seconds")
+    paths = _employee_paths(base_dir, employee)
+    verifier = DecisionVerifier(paths["trust_keys"])
+    hire = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        require_active=False,
+    )
+    eff_key_store = key_store if key_store is not None else KeychainKeyStore()
+    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    signer = DecisionSigner(eff_key_store, verifier)
+    store = EmployeeSuspensionStore(
+        owner_suspensions_dir=paths["owner_suspensions"],
+        owner_keys_path=paths["trust_keys"],
+        key_store=eff_key_store,
+        key_id=eff_key_id,
+    )
+    prev = store.read_authoritative(
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        employee_suspension_path=paths["suspension"],
+    )
+    if prev.fail_closed or int(prev.count) < 1:
+        raise ValueError("Employee has no valid suspension record to resume from")
+    ts = int(time.time()) if now is None else int(now)
+    env = signer.append_decision(
+        paths["decisions"],
+        key_id=eff_key_id,
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        kind="resume",
+        payload={
+            "reason": reason,
+            "resumes_suspension_count": int(prev.count),
+            "resumes_since": int(prev.since if prev.since is not None else ts),
+            "after_trigger": str(prev.trigger or ""),
+        },
+        now=ts,
+        valid_until=ts + ttl,
+    )
+    store.write_state(
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        employee_suspension_path=paths["suspension"],
+        suspended=False,
+        reason="",
+        by="terminal",
+        trigger="",
+        count=int(prev.count),
+        decision_seq=int(env["seq"]),
+        since=None,
+        history=list(prev.history),
+        acknowledged_tripwire_hashes=list(prev.acknowledged_tripwire_hashes),
+    )
+    return env
+
+
+def emp_offboard(
+    *,
+    employee: str,
+    reason: str = "offboarding",
+    attested_by: str = "",
+    broker: Any = None,
+    key_store: KeyStore | None = None,
+    base_dir: Path = Path("/Library/Atlas"),
+) -> dict[str, Any]:
+    """Build managed-employee plan + hooks and return staged offboarding execution result."""
+    from ..config import load_settings
+    from ..lifecycle.offboard import managed_employee_hooks, run_offboard
+    from ..lifecycle.offboard_plan import build_plan
+
+    owner_name = assert_owner_cli_account()
+    paths = _employee_paths(base_dir, employee)
+    hire = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        require_active=False,
+    )
+    settings = load_settings()
+    verifier = DecisionVerifier(paths["trust_keys"])
+    eff_key_store = key_store if key_store is not None else KeychainKeyStore()
+    signer = DecisionSigner(eff_key_store, verifier)
+    key_id = next(iter(verifier.load_keys().keys()))
+    hooks = managed_employee_hooks(
+        broker=broker,
+        signer=signer,
+        key_id=key_id,
+        offboarded_ids_path=paths["offboarded_ids"],
+        decisions_path_for_employee=lambda name: _employee_paths(base_dir, name)["decisions"],
+        account_hook=EmployeeAccountHook(),
+    )
+    plan = build_plan(
+        settings,
+        mode="managed-employee",
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        employee_root=paths["emp_root"],
+        run_dir=paths["run_dir"],
+        base_dir=paths["base"],
+    )
+    res = run_offboard(
+        settings,
+        plan,
+        hooks=hooks,
+        tombstones_path=paths["offboarded_ids"],
+        registry_path=paths["registry"],
+        attested_by=attested_by or owner_name,
+        reason=reason,
+        by="terminal",
+    )
+    return {
+        "ok": res.ok,
+        "stage": res.stage,
+        "detail": res.detail,
+        "plan_path": str(res.plan_path) if res.plan_path else None,
+        "items": list(res.items),
+    }
+
+
+def run_emp_worker(
+    *,
+    employee: str,
+    employee_id: str,
+    role: str,
+    employee_root: Path,
+    owner_uid: int,
+    owner_keys_path: Path,
+    socket_path: Path,
+    max_iterations: int | None = None,
+) -> int:
+    """Launch the resident 3-state `EmployeeWorker` daemon loop."""
+    worker = EmployeeWorker(
+        employee=employee,
+        employee_id=employee_id,
+        role=role,
+        employee_root=employee_root,
+        owner_uid=owner_uid,
+        owner_keys_path=owner_keys_path,
+        socket_path=socket_path,
+    )
+    return worker.run_loop(max_iterations=max_iterations)

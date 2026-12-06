@@ -103,6 +103,14 @@ class EmployeeRuntimeConfig(BaseModel):
     offboarding_sealed: bool = False
     max_output_tokens: int = Field(default=1024, ge=1, le=200_000)
     max_call_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    control_dir: Path | None = None
+    owner_keys_path: Path | None = None
+    tripwire_dir: Path | None = None
+    work_dir: Path | None = None
+    owner_arm_state_path: Path | None = None
+    offboarded_ids_path: Path | None = None
+    records_dir: Path | None = None
+    require_signed_hire: bool = False
 
 
 class PolicyConfig(BaseModel):

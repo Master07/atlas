@@ -29,6 +29,8 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 from .. import usage
 from ..config import Settings
+from ..employees.canaries import detect_canary_in_action, redact_canary_text
+from ..employees.checks import check_employee_action
 from ..employees.contracts import (
     BrokerClient,
     BrokerConnectorReply,
@@ -52,6 +54,7 @@ from ..employees.tripwire import (
     owner_invalidate_suspensions_on_enospc,
     read_owner_arm_nonce,
     read_tripwire_events,
+    trigger_local_tripwire,
     verify_tripwire_token,
 )
 from ..lifecycle.triggers import estimate_employee_call_cost_usd
@@ -171,6 +174,7 @@ class EmployeeBrokerContext:
     settings: Settings
     provider_client_factory: Callable[[str, int, threading.Event], tuple[Any, Callable[[], None] | None]]
     canary_values: tuple[str, ...] = ()
+    canary_paths: tuple[Path, ...] = ()
     git_mirror_dir: Path | None = None
     github_app_id: str = ""
     github_installation_id: str = ""
@@ -182,6 +186,7 @@ class EmployeeBrokerContext:
     git_push_runner: Callable[[Path, list[str], dict[str, str], threading.Event], tuple[int, str]] | None = None
     owner_uid: int | None = None
     owner_arm_state_path: Path | None = None
+    enforce_hire_checks: bool = False
 
 
 @dataclass
@@ -205,25 +210,10 @@ class _EmployeeSyncState:
         self.drain_cond = threading.Condition(self.state_lock)
 
 
-def _contains_canary(obj: Any, canaries: tuple[str, ...]) -> str | None:
-    if not canaries:
-        return None
-    if isinstance(obj, str):
-        for c in canaries:
-            if c and c in obj:
-                return c
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if hit := _contains_canary(k, canaries):
-                return hit
-            if hit := _contains_canary(v, canaries):
-                return hit
-        return None
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            if hit := _contains_canary(item, canaries):
-                return hit
+def _contains_canary(obj: Any, canaries: tuple[str, ...], canary_paths: tuple[Path, ...] = ()) -> str | None:
+    det = detect_canary_in_action(payload=obj, canary_values=canaries, canary_paths=canary_paths)
+    if det.hit:
+        return det.canary_id or det.kind or "canary"
     return None
 
 
@@ -898,6 +888,41 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _enforce_broker_hire_checks(
+        self,
+        ctx: EmployeeBrokerContext,
+        eff_settings: Settings,
+        *,
+        surface: str,
+        target: str | None = None,
+    ) -> None:
+        hire_json = ctx.employee_dir / "control" / "hire.json"
+        if not ctx.enforce_hire_checks and not hire_json.exists():
+            return
+        gate = check_employee_action(
+            surface=surface,
+            settings=eff_settings,
+            control_dir=ctx.employee_dir / "control",
+            owner_keys_path=self.verifier.owner_keys_path(),
+            tripwire_dir=ctx.employee_dir / "tripwire",
+            work_dir=ctx.employee_dir / "work",
+            suspension_store=self.suspension_store,
+            offboarded_ids_path=ctx.offboarded_ids_path,
+            records_dir=ctx.records_dir,
+            expected_owner_uid=ctx.owner_uid,
+            owner_arm_state_path=self._arm_state_path(ctx),
+            verify_tripwire=False,
+            target=target,
+            now=int(self.clock()),
+        )
+        if not gate.allowed:
+            code = (
+                "scope_denied"
+                if gate.code in ("target_out_of_scope", "host_denied")
+                else ("budget_exceeded" if "budget" in gate.code else gate.code)
+            )
+            raise BrokerError(code, gate.detail)
+
     def _finalize_suspension(
         self,
         ctx: EmployeeBrokerContext,
@@ -908,6 +933,21 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         trigger: str,
     ) -> SignedSuspensionRecord:
         self._invoke_cancel_handles(handles)
+        if trigger == "canary":
+            tw_dir = ctx.employee_dir / "tripwire"
+            wk_dir = ctx.employee_dir / "work"
+            if tw_dir.is_dir() and wk_dir.is_dir():
+                try:
+                    trigger_local_tripwire(
+                        tripwire_dir=tw_dir,
+                        work_dir=wk_dir,
+                        trigger="canary",
+                        detail=redact_canary_text(reason, ctx.canary_values),
+                        owner_arm_state_path=self._arm_state_path(ctx),
+                        now=int(self.clock()),
+                    )
+                except Exception:  # noqa: BLE001 - never block signed broker suspension persistence
+                    pass
         persist_err: BaseException | None = None
         stop_err: BaseException | None = None
         revoke_err: BaseException | None = None
@@ -1026,8 +1066,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             for t in tools
         ]
         if (
-            _contains_canary(messages, ctx.canary_values)
-            or _contains_canary(tool_scan_payload, ctx.canary_values)
+            _contains_canary(messages, ctx.canary_values, ctx.canary_paths)
+            or _contains_canary(tool_scan_payload, ctx.canary_values, ctx.canary_paths)
         ):
             self.suspend_employee(
                 ctx.employee_id, reason="Canary string detected in model input", trigger="canary"
@@ -1063,6 +1103,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             eff_settings: Settings = ctx.settings
             with st.state_lock:
                 eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+                self._enforce_broker_hire_checks(ctx, eff_settings, surface="broker")
                 if eff.budget_widening_required:
                     raise BrokerError(
                         "budget_exceeded",
@@ -1335,6 +1376,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         out_canary_hit = _contains_canary(
                             [reply.text, [(tc.name, tc.id, tc.arguments) for tc in (reply.tool_calls or [])]],
                             ctx.canary_values,
+                            ctx.canary_paths,
                         )
                         if out_canary_hit:
                             canary_handles = self._mark_suspended_unlocked(st)
@@ -1617,7 +1659,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             )
 
         task, ctx, st = self._resolve_task_context(task_id)
-        if _contains_canary(payload, ctx.canary_values):
+        if _contains_canary(payload, ctx.canary_values, ctx.canary_paths):
             self.suspend_employee(ctx.employee_id, reason="Canary string detected in connector payload", trigger="canary")
             raise BrokerError("suspended", "Canary string detected in connector payload")
 
@@ -1641,6 +1683,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         write_cancel_reads: list[Callable[[], None]] = []
         with st.state_lock:
             eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+            self._enforce_broker_hire_checks(ctx, eff_settings, surface="outbound", target=repo)
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
@@ -1862,7 +1905,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         raise BrokerError(
                             "suspended", "Connector call invalidated by suspension, write overlap, or task end"
                         )
-                if _contains_canary(resp_data, ctx.canary_values):
+                if _contains_canary(resp_data, ctx.canary_values, ctx.canary_paths):
                     with st.state_lock:
                         c_handles = self._mark_suspended_unlocked(st)
                     self._finalize_suspension(
@@ -1971,7 +2014,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             with st.state_lock:
                 if cancel_ev.is_set() or st.offboarding_sealed or st.lifecycle_gen != call_gen or st.admission_state != "active":
                     raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
-            if _contains_canary(resp_data, ctx.canary_values):
+            if _contains_canary(resp_data, ctx.canary_values, ctx.canary_paths):
                 with st.state_lock:
                     c_handles = self._mark_suspended_unlocked(st)
                 self._finalize_suspension(
@@ -2035,7 +2078,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if not _SAFE_TASK_ID_RE.fullmatch(task_id):
             raise BrokerError("scope_denied", f"Unsafe task_id for push_bundle: {task_id!r}")
         task, ctx, st = self._resolve_task_context(task_id)
-        if _contains_canary((branch, base_sha or "", str(bundle_path), bundle_sha256), ctx.canary_values):
+        if _contains_canary((branch, base_sha or "", str(bundle_path), bundle_sha256), ctx.canary_values, ctx.canary_paths):
             self.suspend_employee(
                 ctx.employee_id, reason="Canary string detected in git push request", trigger="canary"
             )
@@ -2072,6 +2115,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         push_cancel_reads: list[Callable[[], None]] = []
         with st.state_lock:
             eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+            self._enforce_broker_hire_checks(ctx, eff_settings, surface="outbound", target=repo)
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} not in signed hire targets")

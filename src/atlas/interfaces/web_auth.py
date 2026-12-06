@@ -13,6 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 
+import re
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -22,6 +23,7 @@ from ..secrets import get_secret, set_secret
 # writes, and phone administration. Refused by the server, not hidden.
 _PHONE_FORBIDDEN_PREFIXES = (
     "/api/lifecycle/resume",
+    "/api/employees/hire",
     "/api/phone/pairing",
     "/api/phone/phones",
     "/api/reset",
@@ -33,6 +35,28 @@ _PHONE_COMPUTER_ONLY_READS = (
     "/api/audit/export",
 )
 _PHONE_FORBIDDEN_SKILL_SUFFIXES = ("/enable", "/disable", "/test")
+_VALID_EMP_SLUG_RE = re.compile(r"^[a-z0-9]{1,16}$")
+
+
+def _phone_employee_write_forbidden(path: str) -> bool:
+    """Fail closed for phone writes under `/api/employees`: allow only suspend and single approval resolution."""
+    if path != "/api/employees" and not path.startswith("/api/employees/"):
+        return False
+    if "//" in path or "\\" in path or path.endswith("/"):
+        return True
+    parts = path.lstrip("/").split("/")
+    # Exact /api/employees/<slug>/suspend
+    if len(parts) == 4 and _VALID_EMP_SLUG_RE.fullmatch(parts[2]) and parts[3] == "suspend":
+        return False
+    # Exact /api/employees/<slug>/approvals/<id>
+    if (
+        len(parts) == 5
+        and _VALID_EMP_SLUG_RE.fullmatch(parts[2])
+        and parts[3] == "approvals"
+        and parts[4] not in ("", ".", "..")
+    ):
+        return False
+    return True
 
 #: Only the cockpit's own page may use the microphone; no page may use the camera or the location.
 _PERMISSIONS_POLICY = "microphone=(self), camera=(), geolocation=()"
@@ -201,6 +225,7 @@ class WebGuard:
             return 403, 'Do this on your computer'
         if method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
             if (path.startswith(_PHONE_FORBIDDEN_PREFIXES)
+                    or _phone_employee_write_forbidden(path)
                     or (path.startswith('/api/skills/')
                         and path.endswith(_PHONE_FORBIDDEN_SKILL_SUFFIXES))
                     or path.startswith('/api/browser/')

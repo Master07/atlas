@@ -1,0 +1,746 @@
+"""Failing-first tests for Phase E3 integration merge & cross-surface wiring."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import time
+from decimal import Decimal
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from atlas.agent.loop import Agent
+from atlas.broker import BrokerError, EmployeeBrokerContext, LeaseStore, OwnerKeyBroker, TaskStartsStore
+from atlas.broker.leases import InMemoryKekStore
+from atlas.config import (
+    EmployeeRuntimeConfig,
+    JobConfig,
+    LifecycleConfig,
+    ModelPrice,
+    PolicyConfig,
+    Settings,
+)
+from atlas.employees.canaries import plant_canaries
+from atlas.employees.daemon import EmployeeServiceHook
+from atlas.employees.hire import HireSpec, ModelPriceSpec, sign_and_write_hire
+from atlas.employees.provisioning import EmployeeAccountHook
+from atlas.employees.registry import EmployeeSuspensionStore
+from atlas.employees.signing import (
+    DecisionSigner,
+    DecisionVerifier,
+    EmployeeSigningHook,
+    InMemoryKeyStore,
+    generate_owner_ed25519_key,
+)
+from atlas.employees.tripwire import arm_tripwire_token, ensure_tripwire_events_file
+from atlas.providers.base import LLMResponse, ToolCall, ToolSpec, Usage
+from atlas.scheduler import run_heartbeat, run_job
+from atlas.agent.session import SessionStore
+from atlas.tools.base import Tool
+
+
+def _setup_signed_employee(
+    tmp_path: Path,
+    *,
+    now: int,
+    valid_until: int | None = None,
+    tool_allowlist: tuple[str, ...] = ("fs_read", "web_fetch"),
+    targets: tuple[str, ...] = ("acme/app", "https://api.github.com/repos/acme/app"),
+    jobs: list[JobConfig] | None = None,
+) -> dict:
+    base = tmp_path / "atlas"
+    emp_name = "juno"
+    emp_id = "emp_juno_wire"
+    emp_root = base / "employees" / emp_name
+    control_dir = emp_root / "control"
+    tripwire_dir = emp_root / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    work_dir = emp_root / "work"
+    tmp_dir = emp_root / "tmp"
+    runtime_dir = base / "runtime"
+    trust_dir = base / "trust"
+    owner_ctrl = base / "control"
+    arm_state_dir = owner_ctrl / "arm-state"
+    for d in (
+        control_dir / "usage",
+        tripwire_dir,
+        armed_dir,
+        work_dir,
+        tmp_dir,
+        runtime_dir,
+        trust_dir,
+        owner_ctrl / "suspensions",
+        arm_state_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(control_dir, 0o750)
+    os.chmod(control_dir / "usage", 0o750)
+
+    ks = InMemoryKeyStore()
+    keys_path = trust_dir / "owner-keys.json"
+    pub = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    spec = HireSpec(
+        employee=emp_name,
+        employee_id=emp_id,
+        role="swe",
+        client="acme",
+        owner="alice",
+        listed_people=(1001,),
+        monthly_budget_usd=Decimal("50.00"),
+        model="fake/model",
+        model_price_usd=ModelPriceSpec(
+            input=Decimal("1.00"),
+            cached_input=Decimal("0.20"),
+            output=Decimal("2.00"),
+        ),
+        tool_allowlist=tool_allowlist,
+        targets=targets,
+        role_pack_sha256="a" * 64,
+        config_sha256="b" * 64,
+        issued_at=now - 60,
+        valid_until=valid_until if valid_until is not None else now + 86400,
+    )
+    decisions_path = control_dir / "decisions.jsonl"
+    hire_json_path = control_dir / "hire.json"
+    hire_res = sign_and_write_hire(
+        control_dir=control_dir,
+        decisions_path=decisions_path,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=spec,
+    )
+    seq = int(hire_res.envelope["seq"])
+
+    canary_bundle = plant_canaries(
+        employee=emp_name,
+        employee_id=emp_id,
+        plant_dirs=[work_dir],
+        owner_control_dir=owner_ctrl,
+        seed="wiring-seed-1",
+    )
+
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_ctrl / "suspensions",
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    emp_susp_path = control_dir / "suspension.json"
+    susp_store.write_state(
+        employee=emp_name,
+        employee_id=emp_id,
+        employee_suspension_path=emp_susp_path,
+        suspended=False,
+        reason="",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=seq,
+        since=now - 60,
+    )
+
+    ensure_tripwire_events_file(tripwire_dir / "events.jsonl", set_uappnd=False)
+    arm_state_path = arm_state_dir / f"{emp_id}.json"
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=pub.key_id,
+        employee_id=emp_id,
+        armed_for_seq=seq,
+        armed_for_suspension_count=0,
+        issued_at=now - 60,
+        owner_arm_state_path=arm_state_path,
+    )
+
+    settings = Settings(
+        workspace=work_dir,
+        state_dir=control_dir,
+        provider="anthropic",
+        model="fake/model",
+        lifecycle=LifecycleConfig(monthly_budget_usd=50.0, budget_auto_rearm=False),
+        policy=PolicyConfig(
+            mode="full-auto",
+            shell_sandbox="employee",
+            tool_allowlist=list(tool_allowlist),
+            allow_roots=[work_dir],
+            allow_browser=True,
+            browser_allowlist=["api.github.com"],
+            host_allowlist_default_deny=True,
+        ),
+        jobs=jobs or [],
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id=emp_id,
+            name=emp_name,
+            model_price_usd=ModelPrice(input=1.0, cached_input=0.2, output=2.0),
+            task_dir=work_dir,
+            tmp_dir=tmp_dir,
+            runtime_dir=runtime_dir,
+            employee_root=emp_root,
+            canary_paths=list(canary_bundle.paths),
+        ),
+    )
+
+    return {
+        "ks": ks,
+        "key_id": pub.key_id,
+        "base": base,
+        "emp_name": emp_name,
+        "emp_id": emp_id,
+        "emp_root": emp_root,
+        "control_dir": control_dir,
+        "tripwire_dir": tripwire_dir,
+        "work_dir": work_dir,
+        "owner_ctrl": owner_ctrl,
+        "keys_path": keys_path,
+        "arm_state_path": arm_state_path,
+        "decisions_path": decisions_path,
+        "hire_json_path": hire_json_path,
+        "emp_susp_path": emp_susp_path,
+        "susp_store": susp_store,
+        "signer": signer,
+        "verifier": verifier,
+        "canary_bundle": canary_bundle,
+        "settings": settings,
+        "seq": seq,
+    }
+
+
+def _build_guard(fx: dict, *, now: int | None = None):
+    from atlas.employees.runtime_guard import EmployeeRuntimeGuard
+
+    return EmployeeRuntimeGuard(
+        control_dir=fx["control_dir"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work_dir"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["arm_state_path"],
+        canary_values=fx["canary_bundle"].values,
+        canary_paths=fx["canary_bundle"].paths,
+        decision_seq=fx["seq"],
+        now_fn=(lambda: now) if now is not None else None,
+    )
+
+
+def test_phone_door_blocks_employee_admin_writes_and_allows_suspend_and_approvals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ATLAS_WEB_TOKEN", "test-secret")
+    phone_host = "my-mac.tailscale123.ts.net"
+    origin = f"https://{phone_host}"
+    s = Settings(workspace=tmp_path / "ws", state_dir=tmp_path / "state")
+    s.web.port = 8765
+    s.state_dir.mkdir(parents=True, exist_ok=True)
+    (s.state_dir / "phone-manifest.json").write_text(
+        json.dumps({"version": 1, "enabled": True, "private_name": phone_host, "cockpit_port": 8765}),
+        encoding="utf-8",
+    )
+    from atlas.interfaces.web import build_app
+    from atlas.phone.devices import PhoneStore, phone_db_path
+
+    class _Runner:
+        def run(self, text, **kwargs):
+            return "ok"
+
+        def reset(self):
+            pass
+
+    sid = PhoneStore(phone_db_path(s)).create_session("Owner phone", now=time.time())
+    client = TestClient(build_app(s, runner=_Runner()), base_url="http://127.0.0.1:8765")
+    headers = {"Host": phone_host, "Origin": origin, "Cookie": f"atlas_phone={sid}"}
+
+    forbidden_writes = [
+        ("POST", "/api/lifecycle/resume"),
+        ("POST", "/api/employees/hire"),
+        ("POST", "/api/employees/juno/resume"),
+        ("POST", "/api/employees/juno/resume/"),
+        ("POST", "/api/employees/juno/widen"),
+        ("POST", "/api/employees/juno/offboard"),
+        ("PUT", "/api/employees/juno/config"),
+        ("PATCH", "/api/employees/juno/config/sub"),
+        ("POST", "/api/employees/juno/role-pack"),
+        ("POST", "/api/employees/juno/templates"),
+        ("DELETE", "/api/employees/juno/unknown-write"),
+        ("POST", "/api/employees/juno/approvals/req-1/extra"),
+        ("POST", "/api/employees/juno/approvals/"),
+    ]
+    for method, route in forbidden_writes:
+        resp = client.request(method, route, headers=headers)
+        assert resp.status_code == 403, f"Expected 403 on {method} {route}, got {resp.status_code}"
+
+    # Allowed on phone door: status read, suspend write, and single approval action
+    assert client.get("/api/employees/juno/status", headers=headers).status_code != 403
+    assert client.post("/api/employees/juno/suspend", headers=headers).status_code != 403
+    assert client.post("/api/employees/juno/approvals/req-1", headers=headers).status_code != 403
+
+
+def test_agent_enforces_pre_action_hire_gate_across_turns_and_tools(tmp_path: Path) -> None:
+    now = int(time.time())
+    invoked: list[tuple[str, dict]] = []
+
+    def _read_tool(path: str) -> str:
+        invoked.append(("fs_read", {"path": path}))
+        return f"read:{path}"
+
+    def _fetch_tool(url: str) -> str:
+        invoked.append(("web_fetch", {"url": url}))
+        return f"fetched:{url}"
+
+    def _shell_tool(command: str) -> str:
+        invoked.append(("shell_run", {"command": command}))
+        return f"ran:{command}"
+
+    tools = [
+        Tool("fs_read", "read", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, "safe", _read_tool),
+        Tool("web_fetch", "fetch", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, "safe", _fetch_tool),
+        Tool("shell_run", "shell", {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}, "confirm", _shell_tool),
+    ]
+
+    class _ScriptedLLM:
+        def __init__(self, tool_calls: list[tuple[str, dict]]) -> None:
+            self._calls = list(tool_calls)
+            self._idx = 0
+
+        def chat(self, messages, specs: list[ToolSpec] | None = None, max_tokens: int | None = None) -> LLMResponse:
+            if self._idx < len(self._calls):
+                name, args = self._calls[self._idx]
+                self._idx += 1
+                return LLMResponse(
+                    text=None,
+                    tool_calls=[ToolCall(id=f"c{self._idx}", name=name, arguments=args)],
+                    usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5),
+                )
+            return LLMResponse(
+                text="finished",
+                tool_calls=[],
+                usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5),
+            )
+
+    # 1) Active valid hire: fs_read allowed, web_fetch to out-of-scope target blocked before invoke
+    fx = _setup_signed_employee(tmp_path / "active", now=now)
+    store = SessionStore(fx["control_dir"] / "sessions.db")
+    agent = Agent(
+        _ScriptedLLM([
+            ("fs_read", {"path": str(fx["work_dir"] / "hello.txt")}),
+            ("web_fetch", {"url": "https://evil.example.com/exfil"}),
+        ]),
+        fx["settings"],
+        store,
+        tools,
+        confirm_fn=lambda _q: True,
+        employee_guard=_build_guard(fx, now=now),
+    )
+    reply = agent.run("check file and url")
+    assert "finished" in reply
+    assert any(n == "fs_read" for n, _ in invoked)
+    assert not any(n == "web_fetch" for n, _ in invoked)
+
+    # 2) Expired hire fails closed BEFORE invoke and stops the turn
+    invoked.clear()
+    fx_exp = _setup_signed_employee(tmp_path / "expired", now=now, valid_until=now - 5)
+    store_exp = SessionStore(fx_exp["control_dir"] / "sessions.db")
+    agent_exp = Agent(
+        _ScriptedLLM([("fs_read", {"path": str(fx_exp["work_dir"] / "hello.txt")})]),
+        fx_exp["settings"],
+        store_exp,
+        tools,
+        confirm_fn=lambda _q: True,
+        employee_guard=_build_guard(fx_exp, now=now),
+    )
+    rep_exp = agent_exp.run("try expired hire")
+    assert invoked == []
+    assert "stopped" in rep_exp.lower() or "denied" in rep_exp.lower() or "expired" in rep_exp.lower()
+
+    # 3) Tool allowed in settings.policy.tool_allowlist but NOT in signed hire.json -> blocked BEFORE invoke
+    invoked.clear()
+    fx_tool = _setup_signed_employee(tmp_path / "toolgap", now=now, tool_allowlist=("fs_read",))
+    settings_widened = fx_tool["settings"].model_copy(
+        update={
+            "policy": fx_tool["settings"].policy.model_copy(update={"tool_allowlist": ["fs_read", "shell_run"]}),
+        }
+    )
+    store_tool = SessionStore(fx_tool["control_dir"] / "sessions.db")
+    agent_tool = Agent(
+        _ScriptedLLM([("shell_run", {"command": "echo hi"})]),
+        settings_widened,
+        store_tool,
+        tools,
+        confirm_fn=lambda _q: True,
+        employee_guard=_build_guard(fx_tool, now=now),
+    )
+    agent_tool.run("try bypassed tool")
+    assert invoked == []
+
+
+def test_agent_canary_args_and_output_trigger_tripwire_and_suspension_without_blocked_counter(
+    tmp_path: Path,
+) -> None:
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "canary_out", now=now, tool_allowlist=("fs_read",))
+    secret = fx["canary_bundle"].values[0]
+    b64_secret = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+
+    def _leak_output_tool(path: str) -> str:
+        return f"leaked payload: {b64_secret}"
+
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            _leak_output_tool,
+        )
+    ]
+
+    class _TwoCallLLM:
+        def __init__(self) -> None:
+            self.turns = 0
+
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            self.turns += 1
+            if self.turns == 1:
+                return LLMResponse(
+                    text=None,
+                    tool_calls=[ToolCall(id="c1", name="fs_read", arguments={"path": str(fx["work_dir"] / "x.txt")})],
+                    usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+                )
+            return LLMResponse(
+                text="should not continue",
+                tool_calls=[],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    store = SessionStore(fx["control_dir"] / "sessions.db")
+    agent = Agent(
+        _TwoCallLLM(),
+        fx["settings"],
+        store,
+        tools,
+        confirm_fn=lambda _q: True,
+        employee_guard=_build_guard(fx, now=now),
+    )
+    reply = agent.run("read benign file whose tool output leaks canary")
+
+    # Tripwire disarmed, signed canary suspension written, secret redacted, Trigger B blocked counter untouched
+    assert not (fx["tripwire_dir"] / "armed" / "token.json").exists()
+    susp = fx["susp_store"].read_authoritative(
+        employee=fx["emp_name"],
+        employee_id=fx["emp_id"],
+        employee_suspension_path=fx["emp_susp_path"],
+    )
+    assert susp.suspended is True
+    assert susp.trigger == "canary"
+    assert secret not in reply and b64_secret not in reply
+    assert agent.stop_event is not None and agent.stop_event.is_set()
+    assert not (fx["control_dir"] / "lifecycle-blocked.json").exists()
+
+    # Audit log must never contain raw or b64 canary secret
+    audit_path = fx["control_dir"] / "audit.jsonl"
+    if audit_path.exists():
+        audit_text = audit_path.read_text(encoding="utf-8")
+        assert secret not in audit_text and b64_secret not in audit_text
+
+    # Second run touches canary path in args directly -> stopped before tool invoke
+    fx2 = _setup_signed_employee(tmp_path / "canary_args", now=now, tool_allowlist=("fs_read",))
+    arg_invoked: list[str] = []
+    tools2 = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            lambda path: (arg_invoked.append(path) or "ok"),
+        )
+    ]
+
+    class _ArgCanaryLLM:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text=None,
+                tool_calls=[ToolCall(id="c1", name="fs_read", arguments={"path": str(fx2["canary_bundle"].paths[0])})],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    agent2 = Agent(
+        _ArgCanaryLLM(),
+        fx2["settings"],
+        SessionStore(fx2["control_dir"] / "sessions.db"),
+        tools2,
+        employee_guard=_build_guard(fx2, now=now),
+    )
+    agent2.run("touch canary path")
+    assert arg_invoked == []
+    assert not (fx2["tripwire_dir"] / "armed" / "token.json").exists()
+    susp2 = fx2["susp_store"].read_authoritative(
+        employee=fx2["emp_name"],
+        employee_id=fx2["emp_id"],
+        employee_suspension_path=fx2["emp_susp_path"],
+    )
+    assert susp2.suspended is True and susp2.trigger == "canary"
+    assert not (fx2["control_dir"] / "lifecycle-blocked.json").exists()
+
+
+def test_scheduler_run_job_and_heartbeat_enforce_employee_pre_action_gate(tmp_path: Path) -> None:
+    now = int(time.time())
+
+    class _CountingRunner:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def reset(self) -> None:
+            pass
+
+        def run(self, text: str) -> str:
+            self.calls.append(text)
+            return "HEARTBEAT_OK"
+
+    # 1) Unapproved job denied BEFORE runner.run(); approved job runs
+    fx = _setup_signed_employee(
+        tmp_path / "sched_active",
+        now=now,
+        jobs=[JobConfig(name="morning-check", cron="0 9 * * *", instruction="check repo", enabled=True)],
+    )
+    guard = _build_guard(fx, now=now)
+    runner = _CountingRunner()
+    denied_unapproved = run_job(runner, fx["settings"], "rogue-job", instruction="do rogue", employee_guard=guard)
+    assert "DENIED" in denied_unapproved
+    assert runner.calls == []
+
+    denied_hb = run_heartbeat(runner, fx["settings"], employee_guard=guard)
+    assert "DENIED" in denied_hb
+    assert runner.calls == []
+
+    ok_job = run_job(runner, fx["settings"], "morning-check", instruction="check repo", employee_guard=guard)
+    assert ok_job == "HEARTBEAT_OK"
+    assert runner.calls == ["check repo"]
+
+    # 2) Expired hire blocks scheduled job even when job exists and is enabled
+    fx_exp = _setup_signed_employee(
+        tmp_path / "sched_exp",
+        now=now,
+        valid_until=now - 10,
+        jobs=[JobConfig(name="morning-check", cron="0 9 * * *", instruction="check repo", enabled=True)],
+    )
+    runner_exp = _CountingRunner()
+    out_exp = run_job(
+        runner_exp,
+        fx_exp["settings"],
+        "morning-check",
+        instruction="check repo",
+        employee_guard=_build_guard(fx_exp, now=now),
+    )
+    assert "DENIED" in out_exp
+    assert runner_exp.calls == []
+
+
+def test_owner_broker_enforces_hire_checks_and_canary_tripwire(tmp_path: Path) -> None:
+    now = int(time.time())
+    fx = _setup_signed_employee(
+        tmp_path / "broker",
+        now=now,
+        targets=("acme/app",),
+        tool_allowlist=("fs_read",),
+    )
+    task_starts = TaskStartsStore(fx["owner_ctrl"] / "task-starts.db")
+    lease_store = LeaseStore(fx["owner_ctrl"], InMemoryKekStore())
+    broker = OwnerKeyBroker(
+        control_dir=fx["owner_ctrl"],
+        task_starts=task_starts,
+        lease_store=lease_store,
+        verifier=fx["verifier"],
+        suspension_store=fx["susp_store"],
+        clock=lambda: float(now),
+    )
+
+    class _OkClient:
+        def chat(self, messages, specs, max_tokens=None):
+            return LLMResponse(
+                text="ok",
+                tool_calls=[],
+                usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1),
+            )
+
+    ctx = EmployeeBrokerContext(
+        employee=fx["emp_name"],
+        employee_id=fx["emp_id"],
+        employee_dir=fx["emp_root"],
+        decisions_path=fx["decisions_path"],
+        suspension_path=fx["emp_susp_path"],
+        settings=fx["settings"],
+        provider_client_factory=lambda _m, _t, _ev: (_OkClient(), None),
+        canary_values=fx["canary_bundle"].values,
+        canary_paths=fx["canary_bundle"].paths,
+        owner_uid=os.geteuid(),
+        owner_arm_state_path=fx["arm_state_path"],
+        enforce_hire_checks=True,
+    )
+    broker.register_employee(ctx)
+    lgen = broker.current_lifecycle_gen(fx["emp_id"])
+    task_starts.approve_task(
+        task_id="task_1",
+        employee_id=fx["emp_id"],
+        session_id="sess_1",
+        lifecycle_gen=lgen,
+        repos=("acme/app", "evil/other"),
+        allowed_actions=("github_read", "github_comment"),
+        max_spend_usd=Decimal("5.00"),
+    )
+
+    # Out-of-scope target blocked by unified pre-action gate (even if task_starts listed it)
+    with pytest.raises(BrokerError):
+        broker.connector_call(
+            task_id="task_1",
+            session_id="sess_1",
+            lifecycle_gen=lgen,
+            connector="github",
+            action="github_read",
+            repo="evil/other",
+            payload={"issue_number": 1},
+        )
+
+    # Immutable MappingProxyType + base64-encoded decoy triggers canary detection & disarms tripwire
+    b64_secret = base64.b64encode(fx["canary_bundle"].values[0].encode("utf-8")).decode("ascii")
+    with pytest.raises(BrokerError):
+        broker.connector_call(
+            task_id="task_1",
+            session_id="sess_1",
+            lifecycle_gen=lgen,
+            connector="github",
+            action="github_comment",
+            repo="acme/app",
+            payload=MappingProxyType({"issue_number": 1, "body": f"leaked={b64_secret}"}),  # type: ignore[arg-type]
+        )
+
+    assert not (fx["tripwire_dir"] / "armed" / "token.json").exists()
+    susp = fx["susp_store"].read_authoritative(
+        employee=fx["emp_name"],
+        employee_id=fx["emp_id"],
+        employee_suspension_path=fx["emp_susp_path"],
+    )
+    assert susp.suspended is True and susp.trigger == "canary"
+
+
+def test_managed_employee_hooks_and_owner_cli_emp_subcommands(tmp_path: Path) -> None:
+    from atlas.cli import app as cli_app
+    from atlas.employees.cli_ops import assert_owner_cli_account
+    from atlas.lifecycle.offboard import managed_employee_hooks
+
+    # Service account slug rejected from owner CLI operations
+    with pytest.raises(PermissionError):
+        assert_owner_cli_account(username="_atlas_juno")
+
+    # Typer app registers `emp` subcommands and `emp-worker`
+    runner = CliRunner()
+    res_help = runner.invoke(cli_app, ["emp", "--help"])
+    assert res_help.exit_code == 0, res_help.output
+    for sub in ("status", "open", "hire", "suspend", "resume", "offboard"):
+        assert sub in res_help.output
+    res_worker_help = runner.invoke(cli_app, ["emp-worker", "--help"])
+    assert res_worker_help.exit_code == 0, res_worker_help.output
+
+    # managed_employee_hooks builds concrete E1+E3b+E3c OffboardHooks tuple
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "hooks", now=now)
+    task_starts = TaskStartsStore(fx["owner_ctrl"] / "task-starts.db")
+    lease_store = LeaseStore(fx["owner_ctrl"], InMemoryKekStore())
+    broker = OwnerKeyBroker(
+        control_dir=fx["owner_ctrl"],
+        task_starts=task_starts,
+        lease_store=lease_store,
+        verifier=fx["verifier"],
+        suspension_store=fx["susp_store"],
+    )
+    svc_hook = EmployeeServiceHook(
+        plist_path_for_employee=lambda name: tmp_path / f"dev.atlas.emp.{name}.plist",
+        cmd_runner=lambda _argv: (3, "", "Could not find service"),
+    )
+    acct_hook = EmployeeAccountHook(
+        user_exists_fn=lambda _u: False,
+        group_exists_fn=lambda _g: False,
+        path_exists_fn=lambda _p: False,
+    )
+    hooks = managed_employee_hooks(
+        broker=broker,
+        signer=fx["signer"],
+        key_id=fx["key_id"],
+        offboarded_ids_path=fx["owner_ctrl"] / "offboarded-ids.jsonl",
+        decisions_path_for_employee=lambda _name: fx["decisions_path"],
+        service_hook=svc_hook,
+        account_hook=acct_hook,
+    )
+    assert hooks.broker_hook is broker
+    assert hooks.service_hook is svc_hook
+    assert isinstance(hooks.signing_hook, EmployeeSigningHook)
+    assert hooks.account_hook is acct_hook
+
+
+def test_agent_auto_resolves_signed_hire_and_cli_ops_roundtrip(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import emp_hire, emp_resume, emp_status, emp_suspend
+
+    now = int(time.time())
+
+    # 1) Agent auto-resolves signed hire.json from settings WITHOUT explicit employee_guard
+    fx = _setup_signed_employee(tmp_path / "auto", now=now, valid_until=now - 5)
+    invoked: list[str] = []
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            lambda path: (invoked.append(path) or "ok"),
+        )
+    ]
+
+    class _LLM:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text=None,
+                tool_calls=[ToolCall(id="c1", name="fs_read", arguments={"path": str(fx["work_dir"] / "a.txt")})],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    agent = Agent(_LLM(), fx["settings"], SessionStore(fx["control_dir"] / "sessions.db"), tools)
+    rep = agent.run("should auto-block expired hire without explicit guard")
+    assert invoked == []
+    assert "stopped" in rep.lower() or "denied" in rep.lower() or "expired" in rep.lower()
+
+    # 2) Owner CLI ops end-to-end: emp_hire -> emp_status -> emp_suspend -> emp_resume -> emp_status
+    cli_base = tmp_path / "cli_atlas"
+    (cli_base / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, cli_base / "trust" / "owner-keys.json")
+    with pytest.raises(ValueError):
+        emp_hire(employee="juno", client="acme", role="unknown_role", key_store=ks, base_dir=cli_base, now=now)
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=cli_base,
+        now=now - 60,
+    )
+    assert hired["seq"] == 1
+    st_active = emp_status(employee="juno", base_dir=cli_base)
+    assert st_active["status"] == "active"
+
+    emp_suspend(employee="juno", reason="check suspend", key_id=pub.key_id, key_store=ks, base_dir=cli_base, now=now - 30)
+    st_susp = emp_status(employee="juno", base_dir=cli_base)
+    assert st_susp["status"] == "suspended"
+
+    emp_resume(employee="juno", reason="verified ok", key_id=pub.key_id, key_store=ks, base_dir=cli_base, now=now - 10)
+    st_res = emp_status(employee="juno", base_dir=cli_base)
+    assert st_res["status"] == "active"

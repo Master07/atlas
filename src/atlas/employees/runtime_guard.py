@@ -1,0 +1,364 @@
+"""Cross-surface employee runtime pre-action gate and canary detection helpers."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from .canaries import CanaryDetection, detect_canary_in_action, handle_canary_trigger, redact_canary_text
+from .checks import PreActionCheckResult, check_employee_action
+from .registry import EmployeeSuspensionStore
+
+_OUTBOUND_TARGET_TOOLS_PREFIXES = ("web_", "browser_", "github_", "git_", "http_", "connector_")
+_OUTBOUND_TARGET_TOOLS_EXACT = frozenset({"fetch", "curl"})
+
+
+@dataclass(frozen=True)
+class EmployeeRuntimeGuard:
+    """Resolved owner-controlled paths, tripwire, suspension store, and canary material for an employee."""
+
+    control_dir: Path
+    owner_keys_path: Path | None = None
+    tripwire_dir: Path | None = None
+    work_dir: Path | None = None
+    suspension_store: EmployeeSuspensionStore | None = None
+    owner_arm_state_path: Path | None = None
+    offboarded_ids_path: Path | None = None
+    records_dir: Path | None = None
+    canary_values: tuple[str, ...] = ()
+    canary_paths: tuple[Path, ...] = ()
+    worker: Any = None
+    decision_seq: int | None = None
+    require_config_match: bool = False
+    expected_owner_uid: int | None = None
+    verify_tripwire: bool = True
+    now_fn: Callable[[], int] | None = None
+
+
+def _first_existing(candidates: tuple[Path, ...]) -> Path | None:
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def _has_signed_suspension(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and isinstance(doc.get("signature"), str) and bool(doc["signature"])
+
+
+def resolve_employee_guard(
+    settings: Settings,
+    explicit_guard: EmployeeRuntimeGuard | None = None,
+) -> EmployeeRuntimeGuard | None:
+    """Resolve effective `EmployeeRuntimeGuard` from an explicit guard or configured employee settings."""
+    emp = getattr(settings, "employee", None)
+    if explicit_guard is not None:
+        cfg_canaries = tuple(getattr(emp, "canary_paths", ()) or ()) if emp is not None else ()
+        if cfg_canaries and not explicit_guard.canary_paths:
+            return EmployeeRuntimeGuard(
+                control_dir=explicit_guard.control_dir,
+                owner_keys_path=explicit_guard.owner_keys_path,
+                tripwire_dir=explicit_guard.tripwire_dir,
+                work_dir=explicit_guard.work_dir,
+                suspension_store=explicit_guard.suspension_store,
+                owner_arm_state_path=explicit_guard.owner_arm_state_path,
+                offboarded_ids_path=explicit_guard.offboarded_ids_path,
+                records_dir=explicit_guard.records_dir,
+                canary_values=explicit_guard.canary_values,
+                canary_paths=cfg_canaries,
+                worker=explicit_guard.worker,
+                decision_seq=explicit_guard.decision_seq,
+                require_config_match=explicit_guard.require_config_match,
+                expected_owner_uid=explicit_guard.expected_owner_uid,
+                verify_tripwire=explicit_guard.verify_tripwire,
+                now_fn=explicit_guard.now_fn,
+            )
+        return explicit_guard
+
+    if emp is None or not getattr(emp, "enabled", False):
+        return None
+
+    emp_root = Path(emp.employee_root) if getattr(emp, "employee_root", None) else None
+    raw_ctrl = getattr(emp, "control_dir", None)
+    if raw_ctrl is not None:
+        control_dir = Path(raw_ctrl)
+    elif emp_root is not None:
+        control_dir = emp_root / "control"
+    else:
+        control_dir = Path(settings.state_dir)
+
+    if emp_root is None and control_dir.name == "control":
+        emp_root = control_dir.parent
+
+    atlas_base: Path | None = None
+    if emp_root is not None and emp_root.parent.name == "employees":
+        atlas_base = emp_root.parent.parent
+    elif emp_root is not None:
+        atlas_base = emp_root.parent
+
+    raw_keys = getattr(emp, "owner_keys_path", None)
+    if raw_keys is not None:
+        owner_keys_path: Path | None = Path(raw_keys)
+    elif atlas_base is not None:
+        owner_keys_path = _first_existing(
+            (
+                atlas_base / "trust" / "owner-keys.json",
+                atlas_base / "control" / "owner_keys.json",
+                atlas_base / "control" / "owner-keys.json",
+                control_dir / "owner_keys.json",
+            )
+        )
+    else:
+        owner_keys_path = _first_existing((control_dir / "owner_keys.json",))
+
+    raw_tw = getattr(emp, "tripwire_dir", None)
+    tripwire_dir = Path(raw_tw) if raw_tw is not None else (emp_root / "tripwire" if emp_root else None)
+
+    raw_work = getattr(emp, "work_dir", None) or getattr(emp, "task_dir", None)
+    work_dir = Path(raw_work) if raw_work is not None else (emp_root / "work" if emp_root else None)
+
+    raw_arm = getattr(emp, "owner_arm_state_path", None)
+    emp_id = str(getattr(emp, "employee_id", "") or "")
+    if raw_arm is not None:
+        owner_arm_state_path: Path | None = Path(raw_arm)
+    elif atlas_base is not None and emp_id:
+        owner_arm_state_path = _first_existing(
+            (
+                atlas_base / "control" / "arm-state" / f"{emp_id}.json",
+                atlas_base / "control" / "tripwire-arm" / f"{emp_id}.json",
+            )
+        )
+    else:
+        owner_arm_state_path = None
+
+    raw_off = getattr(emp, "offboarded_ids_path", None)
+    if raw_off is not None:
+        offboarded_ids_path: Path | None = Path(raw_off)
+    elif atlas_base is not None:
+        offboarded_ids_path = _first_existing((atlas_base / "control" / "offboarded-ids.jsonl",))
+    else:
+        offboarded_ids_path = None
+
+    raw_rec = getattr(emp, "records_dir", None)
+    records_dir = Path(raw_rec) if raw_rec is not None else None
+    canary_paths = tuple(Path(p) for p in (getattr(emp, "canary_paths", ()) or ()))
+
+    return EmployeeRuntimeGuard(
+        control_dir=control_dir,
+        owner_keys_path=owner_keys_path,
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_arm_state_path=owner_arm_state_path,
+        offboarded_ids_path=offboarded_ids_path,
+        records_dir=records_dir,
+        canary_paths=canary_paths,
+    )
+
+
+def should_enforce_signed_hire(
+    settings: Settings,
+    explicit_guard: EmployeeRuntimeGuard | None = None,
+) -> bool:
+    """True when signed-hire verification must fail closed for this employee runtime."""
+    emp = getattr(settings, "employee", None)
+    if emp is None or not getattr(emp, "enabled", False):
+        return False
+    if explicit_guard is not None:
+        return True
+    if getattr(emp, "require_signed_hire", False):
+        return True
+    if getattr(emp, "owner_keys_path", None) is not None:
+        return True
+    raw_ctrl = getattr(emp, "control_dir", None)
+    if raw_ctrl is not None:
+        return True
+    state_dir = getattr(settings, "state_dir", None)
+    if state_dir is not None and (Path(state_dir) / "hire.json").exists():
+        return True
+    emp_root = getattr(emp, "employee_root", None)
+    if emp_root is not None and (Path(emp_root) / "control" / "hire.json").exists():
+        return True
+    return False
+
+
+def extract_action_target(tool_name: str, args: Mapping[str, Any] | None) -> str | None:
+    """Extract URL/repository/target string for pre-action scope enforcement when relevant."""
+    if not isinstance(args, Mapping):
+        return None
+    for key in ("repo", "target"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    is_net_or_repo = tool_name in _OUTBOUND_TARGET_TOOLS_EXACT or tool_name.startswith(_OUTBOUND_TARGET_TOOLS_PREFIXES)
+    if is_net_or_repo:
+        for key in ("url", "uri", "host", "domain", "site"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def enforce_employee_pre_action(
+    *,
+    surface: str,
+    settings: Settings,
+    guard: EmployeeRuntimeGuard | None = None,
+    tool_name: str | None = None,
+    target: str | None = None,
+    scheduled_job_name: str | None = None,
+    session_id: str | None = None,
+    now: int | None = None,
+) -> PreActionCheckResult | None:
+    """Run `check_employee_action` when signed-hire enforcement is active for this employee runtime."""
+    if not should_enforce_signed_hire(settings, guard):
+        return None
+    eff_guard = resolve_employee_guard(settings, guard)
+    if eff_guard is None:
+        return PreActionCheckResult(
+            allowed=False,
+            code="employee_mode_disabled",
+            detail="Employee runtime mode is not enabled",
+            surface=surface,
+        )
+    if eff_guard.owner_keys_path is None:
+        return PreActionCheckResult(
+            allowed=False,
+            code="owner_keys_missing",
+            detail="Employee mode requires owner_keys_path to verify signed hire records",
+            surface=surface,
+        )
+    ts = int(now) if now is not None else (eff_guard.now_fn() if eff_guard.now_fn is not None else int(time.time()))
+    return check_employee_action(
+        surface=surface,
+        settings=settings,
+        control_dir=eff_guard.control_dir,
+        owner_keys_path=eff_guard.owner_keys_path,
+        tripwire_dir=eff_guard.tripwire_dir,
+        work_dir=eff_guard.work_dir,
+        suspension_store=eff_guard.suspension_store,
+        offboarded_ids_path=eff_guard.offboarded_ids_path,
+        records_dir=eff_guard.records_dir,
+        require_config_match=eff_guard.require_config_match,
+        expected_owner_uid=eff_guard.expected_owner_uid,
+        owner_arm_state_path=eff_guard.owner_arm_state_path,
+        verify_tripwire=eff_guard.verify_tripwire,
+        tool_name=tool_name,
+        target=target,
+        scheduled_job_name=scheduled_job_name,
+        session_id=session_id,
+        now=ts,
+    )
+
+
+def scan_and_trigger_canary(
+    *,
+    settings: Settings,
+    guard: EmployeeRuntimeGuard | None = None,
+    tool_name: str = "",
+    args: Any = None,
+    payload: Any = None,
+    output: Any = None,
+) -> CanaryDetection:
+    """Scan tool args/payload/output for canaries in employee mode and fire L1 canary suspension on hit."""
+    emp = getattr(settings, "employee", None)
+    if emp is None or not getattr(emp, "enabled", False):
+        return CanaryDetection(hit=False)
+
+    eff_guard = resolve_employee_guard(settings, guard)
+    canary_values = eff_guard.canary_values if eff_guard is not None else ()
+    canary_paths = eff_guard.canary_paths if eff_guard is not None else tuple(getattr(emp, "canary_paths", ()) or ())
+    det = detect_canary_in_action(
+        tool_name=tool_name,
+        args=args,
+        payload=payload,
+        output=output,
+        canary_values=canary_values,
+        canary_paths=canary_paths,
+    )
+    if not det.hit:
+        return det
+
+    safe_detail = redact_canary_text(
+        det.redacted_detail or f"Canary trigger fired ({det.kind or 'canary'})",
+        canary_values,
+    )
+    det = CanaryDetection(
+        hit=True,
+        kind=det.kind,
+        canary_id=det.canary_id,
+        redacted_detail=safe_detail,
+    )
+
+    ctrl_dir = eff_guard.control_dir if eff_guard is not None else Path(settings.state_dir)
+    emp_susp_path = ctrl_dir / "suspension.json"
+    ts = eff_guard.now_fn() if (eff_guard is not None and eff_guard.now_fn is not None) else int(time.time())
+    has_tripwire = bool(
+        eff_guard is not None
+        and (
+            eff_guard.worker is not None
+            or (
+                eff_guard.tripwire_dir is not None
+                and eff_guard.work_dir is not None
+                and eff_guard.tripwire_dir.exists()
+            )
+        )
+    )
+    if has_tripwire and eff_guard is not None:
+        handle_canary_trigger(
+            detection=det,
+            tripwire_dir=eff_guard.tripwire_dir or (ctrl_dir.parent / "tripwire"),
+            work_dir=eff_guard.work_dir or (ctrl_dir.parent / "work"),
+            owner_arm_state_path=eff_guard.owner_arm_state_path,
+            suspension_store=eff_guard.suspension_store,
+            employee=str(getattr(emp, "name", "") or "") or None,
+            employee_id=str(getattr(emp, "employee_id", "") or "") or None,
+            employee_suspension_path=emp_susp_path,
+            decision_seq=eff_guard.decision_seq,
+            now=ts,
+            canary_values=canary_values,
+            worker=eff_guard.worker,
+        )
+    elif eff_guard is not None and eff_guard.suspension_store is not None and eff_guard.decision_seq is not None:
+        eff_guard.suspension_store.write_state(
+            employee=str(getattr(emp, "name", "") or "unknown"),
+            employee_id=str(getattr(emp, "employee_id", "") or "emp_unknown"),
+            employee_suspension_path=emp_susp_path,
+            suspended=True,
+            reason=safe_detail,
+            by="trigger",
+            trigger="canary",
+            count=1,
+            decision_seq=eff_guard.decision_seq,
+            since=ts,
+        )
+    elif not _has_signed_suspension(emp_susp_path):
+        from ..lifecycle.suspension import suspend
+
+        suspend(settings, safe_detail, by="trigger", trigger="canary")
+    return det
+
+
+def redact_canary_payload(obj: Any, settings: Settings, guard: EmployeeRuntimeGuard | None = None) -> Any:
+    """Recursively scrub canary secrets from audit/event mappings in employee mode."""
+    eff_guard = resolve_employee_guard(settings, guard)
+    canary_values = eff_guard.canary_values if eff_guard is not None else ()
+    if isinstance(obj, str):
+        return redact_canary_text(obj, canary_values)
+    if isinstance(obj, os.PathLike):
+        return redact_canary_text(str(obj), canary_values)
+    if isinstance(obj, Mapping):
+        return {k: redact_canary_payload(v, settings, eff_guard) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [redact_canary_payload(x, settings, eff_guard) for x in obj]
+    return obj

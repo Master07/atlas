@@ -207,11 +207,24 @@ def run_job(
     instruction: str | None = None,
     skill: str | None = None,
     inputs: dict | None = None,
+    *,
+    employee_guard: Any = None,
 ) -> str:
     from .lifecycle.suspension import is_suspended, message, status
     began = status(settings).count
     if is_suspended(settings):
         return message(settings)  # skipped while suspended (L1): nothing runs, logs or sends
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        from .employees.runtime_guard import enforce_employee_pre_action
+
+        gate = enforce_employee_pre_action(
+            surface="scheduled_job",
+            settings=settings,
+            guard=employee_guard,
+            scheduled_job_name=name,
+        )
+        if gate is not None and not gate.allowed:
+            return f"DENIED by employee gate ({gate.code}): {gate.detail}"
     runner.reset()  # fresh context per scheduled run → bounded prompt, no cross-run drift
     if skill is not None:
         reply = _run_skill_job(runner, settings, name, skill, inputs or {})
@@ -225,11 +238,22 @@ def run_job(
     return reply
 
 
-def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
+def run_heartbeat(runner: AgentRunner, settings: Settings, *, employee_guard: Any = None) -> str:
     from .lifecycle.suspension import is_suspended, message, status
     began = status(settings).count
     if is_suspended(settings):
         return message(settings)  # skipped while suspended (L1)
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        from .employees.runtime_guard import enforce_employee_pre_action
+
+        gate = enforce_employee_pre_action(
+            surface="scheduled_job",
+            settings=settings,
+            guard=employee_guard,
+            scheduled_job_name="heartbeat",
+        )
+        if gate is not None and not gate.allowed:
+            return f"DENIED by employee gate ({gate.code}): {gate.detail}"
     runner.reset()
     reply = redact_secrets(runner.run(heartbeat_prompt(settings)))
     if is_suspended(settings) or status(settings).count != began:
