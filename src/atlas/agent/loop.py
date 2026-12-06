@@ -151,42 +151,42 @@ class Agent:
         settings, client, session_id = self.settings, self.client, self.session_id
         call_id = f"chat-{uuid.uuid4().hex[:12]}"
         est = estimate_employee_call_cost_usd(settings, messages)
-        with _call_serial_lock(settings):
-            if self._stopped():
-                return ("stopped", self.stop_reason or STOPPED_REPLY)
-            reason = check_budget_before_action(settings)
-            if reason is not None:
-                return ("stopped", reason)
-            budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+        try:
+            with _call_serial_lock(settings):
+                if self._stopped():
+                    return ("stopped", self.stop_reason or STOPPED_REPLY)
+                reason = check_budget_before_action(settings)
+                if reason is not None:
+                    return ("stopped", reason)
+                budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+                try:
+                    current = usage.employee_month_spend(settings)
+                except usage.UsageIntegrityError as exc:
+                    reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                    suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                    return ("stopped", reason)
+                if budget <= 0 or current + est > budget:
+                    reason = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
+                    suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                    return ("stopped", reason)
+                try:
+                    usage.begin_pending_call(
+                        settings,
+                        call_id=call_id,
+                        estimated_max_cost_usd=est,
+                        session_id=session_id,
+                    )
+                except usage.UsageIntegrityError as exc:
+                    reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                    suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                    return ("stopped", reason)
+                usage.register_active_call(settings, call_id, est)
+
+            reply = client.chat(messages, specs)
             try:
-                current = usage.employee_month_spend(settings)
-            except usage.UsageIntegrityError as exc:
-                reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
-                suspension.suspend(settings, reason, by="trigger", trigger="budget")
-                return ("stopped", reason)
-            if budget <= 0 or current + est > budget:
-                reason = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
-                suspension.suspend(settings, reason, by="trigger", trigger="budget")
-                return ("stopped", reason)
-            try:
-                usage.begin_pending_call(
-                    settings,
-                    call_id=call_id,
-                    estimated_max_cost_usd=est,
-                    session_id=session_id,
-                )
-            except usage.UsageIntegrityError as exc:
-                reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
-                suspension.suspend(settings, reason, by="trigger", trigger="budget")
-                return ("stopped", reason)
-            usage.register_active_call(settings, call_id, est)
-            try:
-                reply = client.chat(messages, specs)
-            finally:
-                usage.unregister_active_call(settings, call_id)
-            try:
-                record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)
-                check_budget(settings, client, reply)
+                with _call_serial_lock(settings):
+                    record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)
+                    check_budget(settings, client, reply)
             except usage.UsageIntegrityError as exc:
                 reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 suspension.suspend(settings, reason, by="trigger", trigger="budget")
@@ -194,6 +194,8 @@ class Agent:
             if getattr(reply, "usage", None) is None:
                 return ("stopped", "Model response omitted usage counts; failing closed")
             return ("ok", reply)
+        finally:
+            usage.unregister_active_call(settings, call_id)
 
     def _chat(self, messages, specs):
         """One model call. With a stop signal, it runs in a helper thread so Stop (or a suspension) ends the run at
@@ -385,15 +387,19 @@ class Agent:
                     break
         except Exception:  # noqa: BLE001 - session resume must fall back to message marker check
             pass
-        if not self.task_outside:
+        if self.task_outside:
+            for msg in messages:
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if msg.get("role") == "user" and isinstance(content, str) and "[BEGIN UNTRUSTED TASK DATA]" in content:
+                    self._task_outside_text = self._task_outside_text or content
+                    break
+        else:
             for msg in messages:
                 content = msg.get("content") if isinstance(msg, dict) else None
                 if msg.get("role") == "user" and isinstance(content, str) and "[BEGIN UNTRUSTED TASK DATA]" in content:
                     self.task_outside = True
                     self._task_outside_text = content
                     break
-        if self._task_outside_text:
-            self._outside_text = self._task_outside_text[-65536:]
         self.restore_loaded_groups()
 
     def restore_loaded_groups(self) -> None:
@@ -502,10 +508,12 @@ class Agent:
             from ..browser.actions import using_settings
             from ..tasks.context import CallPlace, at
             # Outside text from the whole conversation, not just this turn: a page read earlier still counts.
+            conv_outside = self._conversation_outside()
+            tail_outside = (self._outside_text + "\n" + self._tool_result_record)[-131072:]
+            full_outside = f"{self._task_outside_text}\n{tail_outside}".strip() if self._task_outside_text else tail_outside
             place = CallPlace(session_id=self.session_id, surface=self.surface, task_id=self.task_id,
                               unattended=not self.interactive,
-                              outside_record=(self._conversation_outside() + "\n"
-                                              + self._tool_result_record)[-131072:])
+                              outside_record=full_outside or conv_outside)
             with call_stream(stream), using_settings(self.settings), at(place):
                 if stream.stopped() or self._guard_stops(name):
                     # Stop was pressed: nothing new starts, skill steps included.
@@ -601,7 +609,12 @@ class Agent:
             self._audit_stack[-1].update(verdict="deny", reason="deny: offered on request, group not loaded")
             return f"DENIED: {name} isn't offered yet. Call tools_more with group \"{_group}\" first, then call {name} again."
         from ..tools.paths import workspace_args
-        args = workspace_args(name, args, self.home_dir or self.settings.workspace)
+        emp_cfg = getattr(self.settings, "employee", None)
+        default_root = (
+            self.home_dir
+            or (emp_cfg.task_dir if getattr(emp_cfg, "enabled", False) and emp_cfg.task_dir else self.settings.workspace)
+        )
+        args = workspace_args(name, args, default_root)
 
         # Narrowing: while a skill is active the model only sees allowed_tools,
         # and a hidden tool cannot be called by name either. skill_use itself
@@ -747,12 +760,7 @@ class Agent:
                     # Site names are short, so the 12-character overlap check misses them, and it also
                     # counts Atlas's own "not allowed to use <site>" message. A site counts as coming from
                     # outside when a page, file or command output (not Atlas's own refusal) named it.
-                    site_corpus = (
-                        f"{self._task_outside_text}\n{self._outside_text}"
-                        if self._task_outside_text
-                        else self._outside_text
-                    )
-                    from_outside = _names_site(site_corpus, browser_review.site)
+                    from_outside = _names_site(self._conversation_outside(), browser_review.site)
                     taint = dict(tainted=from_outside, tainted_args=["site"] if from_outside else [],
                                  query_has_tainted_text=False)
                 confirmation = Confirmation(
@@ -831,7 +839,12 @@ class Agent:
                             # A capped runner preview can be incomplete JSON. Keep the
                             # text for review and conservatively retain untrusted status.
                             runner_flags = {'tainted': True}
-                        taint = flags(review_args, self._tool_result_record)
+                        inner_corpus = (
+                            f"{self._task_outside_text}\n{self._tool_result_record}"
+                            if self._task_outside_text
+                            else self._tool_result_record
+                        )
+                        taint = flags(review_args, inner_corpus)
                         for key in ('tainted', 'query_has_tainted_text'):
                             taint[key] |= runner_flags.get(key) is True
                         inner_names = runner_flags.get('tainted_args', [])
@@ -1111,8 +1124,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = self._task_outside_text
-        if self._task_outside_text and self._task_outside_text not in self._outside_text:
-            self._outside_text = (self._task_outside_text + "\n" + self._outside_text)[-65536:]
+        self._conversation_outside()
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None
@@ -1142,8 +1154,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         self.store.save(self.session_id, self.messages)
         self._tool_result_record = self._task_outside_text
-        if self._task_outside_text and self._task_outside_text not in self._outside_text:
-            self._outside_text = (self._task_outside_text + "\n" + self._outside_text)[-65536:]
+        self._conversation_outside()
         self._turn_tools = []
         self._narrowed = None
         self._active_skill = None

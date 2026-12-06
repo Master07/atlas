@@ -230,7 +230,7 @@ def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | 
     else:
         kind = None if mode == "off" else _capability(name, has_exec, has_wrap)
     wrapped = kind is not None
-    label = {"standard": "Standard", "strict": "Strict", "off": "Off"}.get(mode, mode)
+    label = {"standard": "Standard", "strict": "Strict", "employee": "Employee", "off": "Off"}.get(mode, mode)
     if wrapped:
         sentence = (f"Programs run in a sandbox ({label}): they can't read Atlas's config and state folders, "
                     "and they can't change its protected files")

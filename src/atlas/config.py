@@ -101,6 +101,8 @@ class EmployeeRuntimeConfig(BaseModel):
     allowed_exec_paths: list[str] = Field(default_factory=list)
     canary_paths: list[Path] = Field(default_factory=list)
     offboarding_sealed: bool = False
+    max_output_tokens: int = Field(default=1024, ge=1, le=200_000)
+    max_call_cost_usd: float | None = Field(default=None, gt=0)
 
 
 class PolicyConfig(BaseModel):

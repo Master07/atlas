@@ -147,6 +147,8 @@ def estimate_employee_call_cost_usd(settings, messages: list[dict]) -> Decimal:
     emp = getattr(settings, "employee", None)
     if not getattr(emp, "enabled", False) or emp.model_price_usd is None:
         return Decimal("0")
+    if getattr(emp, "max_call_cost_usd", None) is not None:
+        return Decimal(str(emp.max_call_cost_usd))
     chars = 0
     for msg in messages:
         if not isinstance(msg, dict):
@@ -155,7 +157,8 @@ def estimate_employee_call_cost_usd(settings, messages: list[dict]) -> Decimal:
         if msg.get("tool_calls"):
             chars += len(str(msg["tool_calls"]))
     est_in = max(1, chars // 3)
-    est = usage.decimal_cost(emp.model_price_usd, est_in, 0, 256)
+    est_out = int(getattr(emp, "max_output_tokens", 1024) or 1024)
+    est = usage.decimal_cost(emp.model_price_usd, est_in, 0, est_out)
     return est if est > Decimal("0") else Decimal("0.0001")
 
 
@@ -170,14 +173,14 @@ def serialized_employee_model_call(
     source: str = "chat",
     local: bool = False,
 ) -> Any:
-    """Serialize admission, pending_call journaling, provider execution, and commit for employee calls."""
+    """Serialize admission & commit (never holding lock across I/O) for employee model calls."""
+    est = Decimal(str(estimated_max_cost_usd))
     with _call_serial_lock(settings):
         reason = check_budget_before_action(settings)
         if reason is not None:
             raise BudgetExceededError(reason)
         budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
         current = usage.employee_month_spend(settings)
-        est = Decimal(str(estimated_max_cost_usd))
         if budget <= 0 or current + est > budget:
             msg = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
             suspension.suspend(settings, msg, by="trigger", trigger="budget")
@@ -189,20 +192,23 @@ def serialized_employee_model_call(
             session_id=session_id,
         )
         usage.register_active_call(settings, call_id, est)
-        try:
-            reply = fn()
-        finally:
-            usage.unregister_active_call(settings, call_id)
-        class _ClientStub:
-            pass
-        stub = _ClientStub()
-        stub.model = model
-        stub.base_url = "http://127.0.0.1" if local else None
-        usage.record(settings, stub, reply, source=source, session_id=session_id, call_id=call_id)
-        check_budget(settings, stub, reply)
-        if getattr(reply, "usage", None) is None:
-            raise BudgetExceededError("Model response omitted usage counts; failing closed")
-        return reply
+
+    class _ClientStub:
+        pass
+
+    stub = _ClientStub()
+    stub.model = model
+    stub.base_url = "http://127.0.0.1" if local else None
+    try:
+        reply = fn()
+        with _call_serial_lock(settings):
+            usage.record(settings, stub, reply, source=source, session_id=session_id, call_id=call_id)
+            check_budget(settings, stub, reply)
+    finally:
+        usage.unregister_active_call(settings, call_id)
+    if getattr(reply, "usage", None) is None:
+        raise BudgetExceededError("Model response omitted usage counts; failing closed")
+    return reply
 
 
 def check_budget(settings, client=None, response=None) -> bool:

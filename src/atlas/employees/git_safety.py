@@ -114,21 +114,47 @@ def create_outbound_bundle(
     base_sha: str,
     branch: str,
 ) -> tuple[Path, str]:
-    """Create ``.outbound/<task_id>.bundle`` covering ``base_sha..refs/heads/<branch>`` and return its SHA-256."""
-    outbound_dir = Path(task_dir) / ".outbound"
+    """Create ``.outbound/<task_id>.bundle`` inside an employee repo (sandbox-side helper only).
+
+    Validates single-segment ``task_id``, SHA format, branch name, and non-symlink ``.git`` /
+    ``.outbound`` directories; must never be invoked unsandboxed by owner code on untrusted repos.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task_id):
+        raise BundleRejectionError("invalid_task_id", f"Invalid task_id: {task_id!r}")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha):
+        raise BundleRejectionError("invalid_base_sha", f"Invalid base SHA format: {base_sha!r}")
+    if not branch or branch.startswith("-") or ".." in branch or any(ord(c) < 0x20 for c in branch):
+        raise BundleRejectionError("invalid_branch", f"Invalid branch name: {branch!r}")
+
+    task_path = Path(task_dir)
+    dotgit = task_path / ".git"
+    if dotgit.is_symlink() or not dotgit.is_dir():
+        raise BundleRejectionError("invalid_git_dir", f"Task repo .git must be a real directory: {dotgit}")
+
+    outbound_dir = task_path / ".outbound"
+    if outbound_dir.is_symlink():
+        raise BundleRejectionError(
+            "symlink_or_access_denied", f"Outbound directory cannot be a symlink: {outbound_dir}"
+        )
     outbound_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = outbound_dir / f"{task_id}.bundle"
+    env = {**clean_git_env(), "HOME": str(outbound_dir), "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0"}
     proc = subprocess.run(
-        [
-            "/usr/bin/git",
-            "-C",
-            str(task_dir),
+        hardened_git_argv(
+            task_path,
+            f"--git-dir={dotgit}",
+            f"--work-tree={task_path}",
+            "-c",
+            "alias.bundle=",
+            "-c",
+            "uploadpack.packObjectsHook=false",
             "bundle",
             "create",
+            "--",
             str(bundle_path),
             f"{base_sha}..refs/heads/{branch}",
-        ],
-        env={**clean_git_env(), "HOME": str(outbound_dir)},
+        ),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -138,8 +164,15 @@ def create_outbound_bundle(
     )
     if proc.returncode != 0:
         raise BundleRejectionError("bundle_create_failed", proc.stderr.strip() or "git bundle create failed")
-    digest = hashlib.sha256(bundle_path.read_bytes()).hexdigest()
-    return bundle_path, digest
+    fd = _open_nofollow_relative(Path(os.path.realpath(task_path)), Path(".outbound") / f"{task_id}.bundle")
+    hasher = hashlib.sha256()
+    with os.fdopen(fd, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return bundle_path, hasher.hexdigest()
 
 
 def _open_nofollow_relative(root_dir: Path, rel_path: Path) -> int:

@@ -474,3 +474,62 @@ def test_inflight_call_unbilled_refusal_and_task_runner_final_employee_cost(tmp_
     assert done_task.cost_complete is True
     # 10 * 1000 / 1e6 + 5 * 2000 / 1e6 = 0.01 + 0.01 = 0.02 USD (not $0 from loopback session_cost)
     assert done_task.cost_usd == pytest.approx(0.02)
+
+
+def test_concurrent_calls_run_without_holding_lock_across_io_and_prior_month_delete_fails_closed(tmp_path: Path) -> None:
+    from atlas import usage
+
+    # 1. With ample budget, two concurrent calls execute provider I/O simultaneously (Barrier proves lock isn't held!)
+    settings = _emp_settings(
+        tmp_path / "conc_io",
+        budget=1.00,
+        price=ModelPrice(input=5.0, cached_input=0.5, output=20.0),
+    )
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _ConcurrentClient(LLMClient):
+        model = "gpt-5-mini"
+        base_url = None
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+            barrier.wait()
+            return LLMResponse(text="ok", usage=Usage(input_tokens=100, cached_input_tokens=0, output_tokens=50))
+
+    c = _ConcurrentClient()
+    a1 = Agent(c, settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+    a2 = Agent(c, settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+    out: list[str] = []
+    t1 = threading.Thread(target=lambda: out.append(a1.run("one")))
+    t2 = threading.Thread(target=lambda: out.append(a2.run("two")))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert out == ["ok", "ok"]
+    assert suspension.is_suspended(settings) is False
+
+    # 2. estimate_employee_call_cost_usd honors max_output_tokens & max_call_cost_usd
+    s_ceil = settings.model_copy(
+        update={"employee": settings.employee.model_copy(update={"max_output_tokens": 4096})}
+    )
+    est_4k = triggers.estimate_employee_call_cost_usd(s_ceil, [{"role": "user", "content": "hi"}])
+    est_1k = triggers.estimate_employee_call_cost_usd(settings, [{"role": "user", "content": "hi"}])
+    assert est_4k > est_1k
+    s_fixed = settings.model_copy(
+        update={"employee": settings.employee.model_copy(update={"max_call_cost_usd": 0.42})}
+    )
+    assert triggers.estimate_employee_call_cost_usd(s_fixed, [{"role": "user", "content": "hi"}]) == Decimal("0.42")
+
+    # 3. employee_task_spend fails closed if a previously recorded month file in state['months'] is missing on disk
+    s_hist = _emp_settings(tmp_path / "hist_del", budget=10.0)
+    folder = s_hist.state_dir / "usage"
+    folder.mkdir(parents=True, exist_ok=True)
+    prior_ym = "2025-11"
+    (folder / f"{prior_ym}.jsonl").write_text("", encoding="utf-8")
+    state = usage._empty_state()
+    state["months"][prior_ym] = {"lines": 1, "chain_sha256": "abc"}
+    usage._atomic_write_json(usage.usage_state_path(s_hist), state)
+    (folder / f"{prior_ym}.jsonl").unlink()
+    with pytest.raises(usage.UsageIntegrityError) as exc_m:
+        usage.employee_task_spend(s_hist, "s1", since=1730419200.0)
+    assert exc_m.value.code == "usage_corrupt"

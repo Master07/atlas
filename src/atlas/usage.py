@@ -169,7 +169,14 @@ def _read_text_nofollow(path: Path) -> str:
 
 
 def _empty_state() -> dict[str, Any]:
-    return {"version": 1, "sealed": False, "months": {}, "pending_call": None, "reconciled_calls": []}
+    return {
+        "version": 1,
+        "sealed": False,
+        "months": {},
+        "pending_call": None,
+        "pending_calls": {},
+        "reconciled_calls": [],
+    }
 
 
 def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
@@ -184,11 +191,17 @@ def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
         raise UsageIntegrityError("usage_corrupt", f"malformed usage-state.json: {exc}") from exc
     if not isinstance(data, dict) or data.get("version") != 1:
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json schema")
+    raw_pending_calls = data.get("pending_calls")
+    pending_calls = dict(raw_pending_calls) if isinstance(raw_pending_calls, dict) else {}
+    legacy_pending = data.get("pending_call")
+    if isinstance(legacy_pending, dict) and legacy_pending.get("call_id"):
+        pending_calls.setdefault(str(legacy_pending["call_id"]), legacy_pending)
     return {
         "version": 1,
         "sealed": bool(data.get("sealed", False)),
         "months": dict(data.get("months") or {}),
-        "pending_call": data.get("pending_call"),
+        "pending_call": legacy_pending,
+        "pending_calls": pending_calls,
         "reconciled_calls": list(data.get("reconciled_calls") or []),
     }
 
@@ -269,12 +282,20 @@ def begin_pending_call(
         with exclusive_lock(folder / ".lock"):
             state = _read_state_checked(settings) or _empty_state()
             _ensure_not_sealed(settings, state)
-            if state.get("pending_call") is not None:
-                # Re-validate via strict spend check in case jsonl already received it
-                employee_month_spend(settings, now=ts)
-                state = _read_state_checked(settings) or _empty_state()
-                if state.get("pending_call") is not None:
-                    raise UsageIntegrityError("unreconciled_call", "previous call awaits reconciliation")
+            existing_pending = dict(state.get("pending_calls") or {})
+            for p_cid, p_entry in list(existing_pending.items()):
+                p_ym = str((p_entry or {}).get("ym") or ym)
+                p_file = folder / f"{p_ym}.jsonl"
+                p_rows = (
+                    _strict_parse_month_file(p_file, expected_month_state=state["months"].get(p_ym))[0]
+                    if p_file.exists()
+                    else []
+                )
+                if any(r.get("call_id") == p_cid for r in p_rows):
+                    state["pending_calls"].pop(p_cid, None)
+                    continue
+                if active_call_cost(settings, p_cid) is None:
+                    raise UsageIntegrityError("unreconciled_call", f"previous call {p_cid} awaits reconciliation")
             month_file = folder / f"{ym}.jsonl"
             if month_file.exists():
                 _rows, count, digest = _strict_parse_month_file(
@@ -283,13 +304,16 @@ def begin_pending_call(
                 state["months"][ym] = {"lines": count, "chain_sha256": digest}
             else:
                 state["months"].setdefault(ym, {"lines": 0, "chain_sha256": ""})
-            state["pending_call"] = {
+            entry = {
                 "call_id": call_id,
                 "ts": ts,
                 "ym": ym,
                 "session_id": session_id,
                 "estimated_max_cost_usd": str(_to_decimal(estimated_max_cost_usd, "estimated_max_cost_usd")),
             }
+            state.setdefault("pending_calls", {})[call_id] = entry
+            if state.get("pending_call") is None:
+                state["pending_call"] = entry
             _atomic_write_json(usage_state_path(settings), state)
 
 
@@ -305,8 +329,9 @@ def reconcile_pending_call(
         state = _read_state_checked(settings)
         if state is None:
             raise UsageIntegrityError("usage_corrupt", "usage-state.json missing during reconciliation")
-        pending = state.get("pending_call")
-        if not pending or pending.get("call_id") != call_id:
+        pending_calls = dict(state.get("pending_calls") or {})
+        pending = pending_calls.pop(call_id, None)
+        if pending is None:
             raise UsageIntegrityError("unreconciled_call", f"no matching pending_call for {call_id}")
         ym = str(pending.get("ym") or time.strftime("%Y-%m", time.localtime(float(pending.get("ts") or time.time()))))
         month_file = folder / f"{ym}.jsonl"
@@ -325,7 +350,8 @@ def reconcile_pending_call(
                 "session_id": pending.get("session_id"),
                 "cost_usd": str(_to_decimal(pending.get("estimated_max_cost_usd", "0"), "estimated_max_cost_usd")),
             })
-        state["pending_call"] = None
+        state["pending_calls"] = pending_calls
+        state["pending_call"] = next(iter(pending_calls.values()), None)
         _atomic_write_json(usage_state_path(settings), state)
 
 
@@ -371,9 +397,13 @@ def commit_employee_usage(settings: Settings, row: dict[str, Any], *, call_id: s
                 raise UsageIntegrityError("usage_write_failed", str(exc)) from exc
             new_hex = _chain_step(prev_hex, raw_line.encode("utf-8"))
             state["months"][ym] = {"lines": count + 1, "chain_sha256": new_hex}
-            pending = state.get("pending_call")
-            if pending is not None and (call_id is None or pending.get("call_id") == call_id):
-                state["pending_call"] = None
+            pending_calls = dict(state.get("pending_calls") or {})
+            if call_id is not None:
+                pending_calls.pop(call_id, None)
+            elif len(pending_calls) <= 1:
+                pending_calls.clear()
+            state["pending_calls"] = pending_calls
+            state["pending_call"] = next(iter(pending_calls.values()), None)
             _atomic_write_json(usage_state_path(settings), state)
 
 
@@ -408,9 +438,8 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
         rows, _count, _digest = _strict_parse_month_file(month_file, expected_month_state=month_state)
 
     reconciled = [r for r in (state or {}).get("reconciled_calls", []) if r.get("ym") == ym]
-    pending = (state or {}).get("pending_call")
-    if pending is not None:
-        p_call_id = pending.get("call_id")
+    pending_map = dict((state or {}).get("pending_calls") or {})
+    for p_call_id, pending in pending_map.items():
         p_ym = str(pending.get("ym") or ym)
         p_rows = rows
         if p_ym != ym:
@@ -450,31 +479,38 @@ def employee_task_spend(settings: Settings, session_id: str, since: float) -> De
     folder = _folder(settings)
     state = _read_state_checked(settings)
     if not folder.exists():
+        if state is not None:
+            raise UsageIntegrityError("usage_corrupt", "usage directory missing despite recorded state")
         return Decimal("0")
+    if not folder.is_dir():
+        raise UsageIntegrityError("usage_corrupt", "usage path is not a directory")
     start = time.localtime(since)
     year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
     first_month = f"{year:04d}-{month:02d}"
+    for m_name, m_meta in (state or {}).get("months", {}).items():
+        if m_name >= first_month and int((m_meta or {}).get("lines", 0)) > 0:
+            if not (folder / f"{m_name}.jsonl").exists():
+                raise UsageIntegrityError("usage_corrupt", f"missing usage file {m_name}.jsonl")
     total = Decimal("0")
-    pending = (state or {}).get("pending_call")
-    seen_pending = pending is None
+    pending_map = dict((state or {}).get("pending_calls") or {})
+    seen_pending: set[str] = set()
     for path in sorted(folder.glob("*.jsonl")):
         if path.stem < first_month:
             continue
         m_state = (state or {}).get("months", {}).get(path.stem)
         rows, _c, _d = _strict_parse_month_file(path, expected_month_state=m_state)
         for row in rows:
-            if (
-                pending is not None
-                and path.stem == str(pending.get("ym") or "")
-                and row.get("call_id") == pending.get("call_id")
-            ):
-                seen_pending = True
+            cid = row.get("call_id")
+            if cid and cid in pending_map and path.stem == str(pending_map[cid].get("ym") or ""):
+                seen_pending.add(cid)
             if row.get("session_id") == session_id and row["ts"] >= since:
                 total += decimal_cost(price, row["input"], row["cached"], row["output"], cache_write_count(row))
-    if pending is not None and not seen_pending:
-        est_active = active_call_cost(settings, pending.get("call_id"))
+    for p_call_id, pending in pending_map.items():
+        if p_call_id in seen_pending:
+            continue
+        est_active = active_call_cost(settings, p_call_id)
         if est_active is None:
-            raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {pending.get('call_id')}")
+            raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {p_call_id}")
         if pending.get("session_id") == session_id and float(pending.get("ts", 0.0)) >= since:
             total += _to_decimal(
                 pending.get("estimated_max_cost_usd", str(est_active)),

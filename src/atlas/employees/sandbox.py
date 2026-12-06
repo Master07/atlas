@@ -293,6 +293,7 @@ def build_a3_sbpl_profile(
                 '(deny file-write* process-exec (regex #"^.*/\\.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss](/.*)?$"))',
                 '(deny file-write* (regex #"^.*/\\.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg](\\..*)?$"))',
                 '(deny file-write-unlink (regex #"^.*/\\.[Gg][Ii][Tt]$"))',
+                '(deny file-write* (require-all (require-any (vnode-type REGULAR-FILE) (vnode-type SYMLINK)) (regex #"^.*/\\.[Gg][Ii][Tt]$")))',
             ]
         )
         for canary in cfg.canary_paths:
@@ -366,6 +367,8 @@ def is_forbidden_in_task_path(
         if _CANARY_NAME_RE.match(name):
             return f"canary file is forbidden: {path}"
         parts_lower = [part.lower() for part in cand.parts]
+        if write and cand.name.lower() == ".git":
+            return f"writing .git directly is forbidden in employee mode: {path}"
         for idx in range(len(parts_lower) - 1):
             if parts_lower[idx] == ".git":
                 nxt = parts_lower[idx + 1]
@@ -381,7 +384,7 @@ def build_a3_config_from_settings(settings: Settings, cwd: str | Path | None = N
     if emp.task_dir is None:
         raise ValueError("employee mode requires employee.task_dir to be set to the active task folder")
     task_dir = Path(emp.task_dir)
-    tmp_dir = emp.tmp_dir or (settings.state_dir / "tmp")
+    tmp_dir = emp.tmp_dir or (settings.state_dir / "tmp" / task_dir.name)
     Path(tmp_dir).mkdir(parents=True, exist_ok=True)
     emp_root = emp.employee_root or (task_dir.parent.parent if task_dir.parent.name == "tasks" else None)
     return A3SandboxConfig(

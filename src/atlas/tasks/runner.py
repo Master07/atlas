@@ -231,7 +231,9 @@ class TaskRunner:
         task_root = home_dir(self.settings, task)
         if getattr(getattr(scoped, "employee", None), "enabled", False):
             task_root.mkdir(parents=True, exist_ok=True)
-            emp_tmp = scoped.employee.tmp_dir or (scoped.state_dir / "tmp")
+            base_tmp = scoped.employee.tmp_dir or (scoped.state_dir / "tmp")
+            emp_tmp = base_tmp / task.id
+            emp_tmp.mkdir(parents=True, exist_ok=True)
             emp_root = scoped.employee.employee_root
             if emp_root is None and task_root.parent.name == "tasks":
                 emp_root = task_root.parent.parent
@@ -254,7 +256,7 @@ class TaskRunner:
             agent.task_outside = True
             agent._task_outside_text = seed
             agent._tool_result_record = seed
-            agent._outside_text = (seed + "\n" + agent._outside_text)[-65536:]
+            agent._conversation_outside()
         # Only the tools a task can use, in its tool list and its instructions: a prompt that describes tools or
         # routines the task can't call sends the model looking for them (seen in live runs).
         from ..agent.loop import TASK_FORBIDDEN

@@ -772,3 +772,58 @@ def test_case_insensitive_canary_parent_rename_dirfd_delete_shell_cwd_and_config
                 allowed_exec_paths=["/Users/alice/bin"],
             ),
         )
+
+
+def test_create_outbound_bundle_rejects_escape_gitfile_and_sandbox_blocks_gitfile(tmp_path: Path) -> None:
+    task_work = tmp_path / "task_gitfile"
+    task_work.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    subprocess.check_call(["/usr/bin/git", "init", "-q"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "e@example.test"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Emp"], cwd=task_work, env=env)
+    (task_work / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "a.txt"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "init"], cwd=task_work, env=env)
+    sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=task_work, text=True, env=env).strip()
+    branch = subprocess.check_output(["/usr/bin/git", "branch", "--show-current"], cwd=task_work, text=True, env=env).strip()
+
+    with pytest.raises(BundleRejectionError) as exc_tid:
+        create_outbound_bundle(task_work, task_id="../escape", base_sha=sha, branch=branch)
+    assert exc_tid.value.code == "invalid_task_id"
+
+    # Symlinked .outbound rejected
+    outside = tmp_path / "outside_b"
+    outside.mkdir()
+    (task_work / ".outbound").symlink_to(outside)
+    with pytest.raises(BundleRejectionError) as exc_out:
+        create_outbound_bundle(task_work, task_id="42", base_sha=sha, branch=branch)
+    assert exc_out.value.code == "symlink_or_access_denied"
+    (task_work / ".outbound").unlink()
+
+    # Replace .git dir with a .git gitfile pointing elsewhere -> create_outbound_bundle rejects
+    sep_task = tmp_path / "sep_task"
+    sep_git = tmp_path / "sep_git"
+    sep_task.mkdir()
+    subprocess.check_call(
+        ["/usr/bin/git", "init", "-q", "--separate-git-dir", str(sep_git)],
+        cwd=sep_task,
+        env=env,
+    )
+    with pytest.raises(BundleRejectionError) as exc_gf:
+        create_outbound_bundle(sep_task, task_id="42", base_sha=sha, branch="main")
+    assert exc_gf.value.code == "invalid_git_dir"
+
+    # Real macOS SBPL blocks writing a .git gitfile (and --separate-git-dir), while allowing normal git init
+    emp_root = tmp_path / "emp_gf"
+    sb_task = emp_root / "tasks" / "t_gf"
+    sb_tmp = emp_root / "tmp" / "t_gf"
+    sb_task.mkdir(parents=True)
+    sb_tmp.mkdir(parents=True)
+    emp = _emp_settings(emp_root, task_dir=sb_task, tmp_dir=sb_tmp)
+    with using_settings(emp):
+        gitfile_write = shell_run('echo "gitdir: $TMPDIR/evil" > .git', cwd=str(sb_task))
+        assert "not permitted" in gitfile_write.lower()
+        assert not (sb_task / ".git").exists()
+        ok_init = shell_run("mkdir sub_repo && cd sub_repo && git init -q && echo ok", cwd=str(sb_task))
+        assert "ok" in ok_init
+        assert (sb_task / "sub_repo" / ".git").is_dir()
