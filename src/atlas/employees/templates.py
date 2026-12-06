@@ -834,10 +834,16 @@ def _host_covered(old_hosts: tuple[str, ...], new_host: str) -> bool:
     if new_host.startswith("*."):
         suffix = new_host[2:]
         for oh in old_hosts:
-            if oh.startswith("*."):
-                osuf = oh[2:]
-                if suffix == osuf or suffix.endswith("." + osuf):
-                    return True
+            if "/" in oh:
+                continue
+            osuf = oh[2:] if oh.startswith("*.") else oh
+            try:
+                ipaddress.ip_address(osuf)
+                continue
+            except ValueError:
+                pass
+            if suffix == osuf or suffix.endswith("." + osuf):
+                return True
         return False
     if "/" in new_host:
         try:
@@ -1171,12 +1177,20 @@ def apply_template_update(
             previous_config_sha256=old_compiled.config_sha256,
             config_sha256=compiled.config_sha256,
         )
+        eff_emp_decisions = employee_decisions_path
+        if (
+            eff_emp_decisions is None
+            and output_path is not None
+            and (output_path.parent / "decisions.jsonl").is_file()
+        ):
+            eff_emp_decisions = output_path.parent / "decisions.jsonl"
         sign_template_change(
             decisions_path=decisions_path,  # type: ignore[arg-type]
             signer=signer,  # type: ignore[arg-type]
             key_id=key_id,  # type: ignore[arg-type]
             spec=change_spec,
             owner_keys_path=owner_keys_path,
+            employee_decisions_path=eff_emp_decisions,
             now=now,
         )
 

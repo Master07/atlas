@@ -5,6 +5,7 @@ import hashlib
 import os
 import time
 import tomllib
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,8 +14,10 @@ import pytest
 from atlas.config import Settings
 from atlas.employees.hire import (
     HireSpec,
+    HireValidationError,
     ModelPriceSpec,
     TemplateChangeSpec,
+    load_and_verify_hire,
     load_and_verify_template_changes,
     sign_and_write_hire,
 )
@@ -975,4 +978,178 @@ def test_symlink_folder_cannot_widen_access_in_compile_or_template_update(tmp_pa
             employee="juno",
             employee_id="emp_juno_sym2",
             base_dir=base_dir2,
+        )
+
+
+def test_verify_template_narrowing_allows_bare_domain_to_narrower_wildcard() -> None:
+    old = replace(JUNO_PILOT_TEMPLATE, allowed_hosts=("example.com",))
+    verify_template_narrowing(old, replace(old, allowed_hosts=("*.api.example.com",)))
+    verify_template_narrowing(old, replace(old, allowed_hosts=("*.example.com",)))
+
+    # Widening cases must still fail closed
+    with pytest.raises(TemplateWideningError):
+        verify_template_narrowing(
+            replace(JUNO_PILOT_TEMPLATE, allowed_hosts=("api.example.com",)),
+            replace(JUNO_PILOT_TEMPLATE, allowed_hosts=("*.example.com",)),
+        )
+    with pytest.raises(TemplateWideningError):
+        verify_template_narrowing(old, replace(old, allowed_hosts=("*.notexample.com",)))
+    with pytest.raises(TemplateWideningError):
+        verify_template_narrowing(
+            replace(JUNO_PILOT_TEMPLATE, allowed_hosts=("10.0.0.1",)),
+            replace(JUNO_PILOT_TEMPLATE, allowed_hosts=("*.10.0.0.1",)),
+        )
+
+
+def test_new_signed_hire_resets_template_change_config_linkage(tmp_path: Path) -> None:
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_reset"
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    shared_decisions = base_dir / "control" / "template-decisions.jsonl"
+    cfg_path = emp_ctrl / "config.toml"
+    now = int(time.time())
+
+    # Initial hire v1 ($25) -> narrow to v2 ($20)
+    v1 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "template_version": "1", "monthly_budget_usd": Decimal("25.00")})
+    v2 = RoleTemplate(**{**v1.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("20.00")})
+    c1 = compile_role_template(v1, employee="juno", employee_id="emp_juno_reset", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id="emp_juno_reset",
+            role=v1.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v1.model,
+            model_price_usd=v1.model_price_usd,
+            monthly_budget_usd=v1.monthly_budget_usd,
+            tool_allowlist=v1.tool_allowlist,
+            config_sha256=c1.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=now,
+            valid_until=now + 86400 * 30,
+        ),
+        compiled_config_path=cfg_path,
+    )
+    c2 = apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="juno",
+        employee_id="emp_juno_reset",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow v1 -> v2",
+        now=now + 5,
+    )
+    assert c2.config_sha256 != c1.config_sha256
+
+    # Second signed hire v3 ($35) resets baseline config_sha256
+    v3 = RoleTemplate(**{**v1.__dict__, "template_version": "3", "monthly_budget_usd": Decimal("35.00")})
+    c3 = compile_role_template(v3, employee="juno", employee_id="emp_juno_reset", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id="emp_juno_reset",
+            role=v3.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v3.model,
+            model_price_usd=v3.model_price_usd,
+            monthly_budget_usd=v3.monthly_budget_usd,
+            tool_allowlist=v3.tool_allowlist,
+            config_sha256=c3.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=now + 20,
+            valid_until=now + 86400 * 30,
+        ),
+        compiled_config_path=cfg_path,
+    )
+
+    # Subsequent narrowing v3 -> v4 ($30) on same shared_decisions MUST succeed from v3 baseline
+    v4 = RoleTemplate(**{**v3.__dict__, "template_version": "4", "monthly_budget_usd": Decimal("30.00")})
+    c4 = apply_template_update(
+        old_template=v3,
+        new_template=v4,
+        employee="juno",
+        employee_id="emp_juno_reset",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow v3 -> v4 after new signed hire",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 30,
+    )
+    loaded4 = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 35,
+    )
+    assert loaded4.effective_config_sha256 == c4.config_sha256
+    assert loaded4.config_sha256_verified is True
+
+    # Next narrowing v4 -> v5 ($25) continues cleanly from c4
+    v5 = RoleTemplate(**{**v4.__dict__, "template_version": "5", "monthly_budget_usd": Decimal("25.00")})
+    c5 = apply_template_update(
+        old_template=v4,
+        new_template=v5,
+        employee="juno",
+        employee_id="emp_juno_reset",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Narrow v4 -> v5",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 40,
+    )
+    loaded5 = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 45,
+    )
+    assert loaded5.effective_config_sha256 == c5.config_sha256
+
+    # Replaying stale v3 -> v4 transition a second time MUST still fail closed
+    with pytest.raises(HireValidationError, match="template_chain_mismatch|previous_"):
+        apply_template_update(
+            old_template=v3,
+            new_template=v4,
+            employee="juno",
+            employee_id="emp_juno_reset",
+            base_dir=base_dir,
+            decisions_path=shared_decisions,
+            signer=signer,
+            key_id=pub.key_id,
+            summary="Replay v3 -> v4 must fail",
+            employee_decisions_path=emp_decisions,
+            owner_keys_path=keys_path,
+            now=now + 50,
         )

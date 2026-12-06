@@ -644,10 +644,18 @@ def load_and_verify_hire(
 
     expected_config_sha256 = spec.config_sha256
     if template_decisions_path is not None:
+        hire_cfgs = {
+            str(e["payload"]["config_sha256"])
+            for e in envelopes
+            if e.get("kind") == "hire"
+            and isinstance(e.get("payload"), dict)
+            and e["payload"].get("config_sha256")
+        }
         t_envs = load_and_verify_template_changes(
             decisions_path=template_decisions_path,
             owner_keys_path=owner_keys_path,
             expected_owner_uid=expected_owner_uid,
+            valid_hire_config_sha256s={spec.employee_id: hire_cfgs},
             now=now,
         )
         for t_env in t_envs:
@@ -697,6 +705,32 @@ def load_and_verify_hire(
     )
 
 
+def _verified_hire_config_baselines(
+    employee_decisions_path: Path,
+    *,
+    owner_keys_path: Path,
+    expected_owner_uid: int | None = None,
+    now: int | None = None,
+) -> dict[str, set[str]]:
+    verifier = DecisionVerifier(owner_keys_path)
+    res, envs = verifier.load_and_verify_decisions_file(
+        employee_decisions_path,
+        now=now,
+        expected_owner_uid=expected_owner_uid,
+    )
+    if not res.ok:
+        raise SigningError(res.code, res.detail)
+    baselines: dict[str, set[str]] = {}
+    for env in envs:
+        if env.get("kind") != "hire":
+            continue
+        emp_id = env.get("employee_id")
+        payload = env.get("payload")
+        if isinstance(emp_id, str) and isinstance(payload, dict) and payload.get("config_sha256"):
+            baselines.setdefault(emp_id, set()).add(str(payload["config_sha256"]))
+    return baselines
+
+
 def sign_template_change(
     *,
     decisions_path: Path,
@@ -704,6 +738,8 @@ def sign_template_change(
     key_id: str,
     spec: TemplateChangeSpec,
     owner_keys_path: Path | None = None,
+    employee_decisions_path: Path | None = None,
+    valid_hire_config_sha256s: dict[str, set[str]] | None = None,
     now: int | None = None,
     expected_owner_uid: int | None = None,
 ) -> dict[str, Any]:
@@ -711,12 +747,29 @@ def sign_template_change(
     resolved_keys_path = _resolve_owner_keys_path(signer, owner_keys_path)
     if resolved_keys_path is None:
         raise HireValidationError("owner_keys_path is required to verify template_change chain")
+
+    eff_reset_map: dict[str, set[str]] = {
+        k: set(v) for k, v in (valid_hire_config_sha256s or {}).items()
+    }
+    if employee_decisions_path is not None and (
+        employee_decisions_path.exists() or employee_decisions_path.is_symlink()
+    ):
+        emp_baselines = _verified_hire_config_baselines(
+            employee_decisions_path,
+            owner_keys_path=resolved_keys_path,
+            expected_owner_uid=expected_owner_uid,
+            now=now,
+        )
+        for k, vals in emp_baselines.items():
+            eff_reset_map.setdefault(k, set()).update(vals)
+
     if decisions_path.exists() or decisions_path.is_symlink():
         existing = load_and_verify_template_changes(
             decisions_path=decisions_path,
             owner_keys_path=resolved_keys_path,
             template_id=spec.template_id,
             expected_owner_uid=expected_owner_uid,
+            valid_hire_config_sha256s=eff_reset_map,
             now=now,
         )
         scoped = [
@@ -727,7 +780,19 @@ def sign_template_change(
         if scoped:
             prev_payload = scoped[-1]["payload"]
             prev_sha = prev_payload["template_sha256"]
-            if spec.previous_sha256 != prev_sha:
+            seen_starts = {
+                str(e["payload"]["previous_config_sha256"])
+                for e in scoped
+                if isinstance(e.get("payload"), dict) and e["payload"].get("previous_config_sha256")
+            }
+            reset_set = eff_reset_map.get(spec.target_employee_id or "", set())
+            is_fresh_hire_reset = (
+                spec.config_sha256 is not None
+                and spec.previous_config_sha256 is not None
+                and spec.previous_config_sha256 in reset_set
+                and spec.previous_config_sha256 not in seen_starts
+            )
+            if spec.previous_sha256 != prev_sha and not is_fresh_hire_reset:
                 raise HireValidationError(
                     f"previous_sha256 ({spec.previous_sha256}) does not match latest {spec.template_id!r} template_sha256 ({prev_sha})",
                     code="template_chain_mismatch",
@@ -736,6 +801,7 @@ def sign_template_change(
                 spec.config_sha256 is not None
                 and prev_payload.get("config_sha256") is not None
                 and spec.previous_config_sha256 != prev_payload["config_sha256"]
+                and not is_fresh_hire_reset
             ):
                 raise HireValidationError(
                     f"previous_config_sha256 ({spec.previous_config_sha256}) does not match latest {spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
@@ -760,6 +826,7 @@ def load_and_verify_template_changes(
     owner_keys_path: Path,
     template_id: str | None = None,
     expected_owner_uid: int | None = None,
+    valid_hire_config_sha256s: dict[str, set[str]] | None = None,
     now: int | None = None,
 ) -> list[dict[str, Any]]:
     """Fail-closed verifier for signed shared `template_change` decisions and hash linkage."""
@@ -774,6 +841,7 @@ def load_and_verify_template_changes(
 
     last_sha_by_key: dict[tuple[str, str | None], str] = {}
     last_cfg_by_key: dict[tuple[str, str | None], str] = {}
+    seen_start_cfgs_by_key: dict[tuple[str, str | None], set[str]] = {}
     changes: list[dict[str, Any]] = []
     for env in envelopes:
         if env.get("kind") != "template_change":
@@ -792,17 +860,34 @@ def load_and_verify_template_changes(
             config_sha256=payload.get("config_sha256"),
         )
         chain_key = (tid, spec.target_employee_id)
-        if chain_key in last_sha_by_key and spec.previous_sha256 != last_sha_by_key[chain_key]:
+        seen_starts = seen_start_cfgs_by_key.setdefault(chain_key, set())
+        reset_set = (valid_hire_config_sha256s or {}).get(spec.target_employee_id or "", set())
+        is_fresh_hire_reset = (
+            spec.config_sha256 is not None
+            and spec.previous_config_sha256 is not None
+            and spec.previous_config_sha256 in reset_set
+            and spec.previous_config_sha256 not in seen_starts
+        )
+        if (
+            chain_key in last_sha_by_key
+            and spec.previous_sha256 != last_sha_by_key[chain_key]
+            and not is_fresh_hire_reset
+        ):
             raise SigningError(
                 "template_chain_mismatch",
                 f"Broken template previous_sha256 at seq {env['seq']} for {tid!r}",
             )
         if spec.config_sha256 is not None:
-            if chain_key in last_cfg_by_key and spec.previous_config_sha256 != last_cfg_by_key[chain_key]:
+            if (
+                chain_key in last_cfg_by_key
+                and spec.previous_config_sha256 != last_cfg_by_key[chain_key]
+                and not is_fresh_hire_reset
+            ):
                 raise SigningError(
                     "template_chain_mismatch",
                     f"Broken template previous_config_sha256 at seq {env['seq']} for {tid!r}",
                 )
+            seen_starts.add(spec.previous_config_sha256)
             last_cfg_by_key[chain_key] = spec.config_sha256
         last_sha_by_key[chain_key] = spec.template_sha256
         if template_id is None or tid == template_id:
