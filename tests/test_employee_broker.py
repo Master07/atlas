@@ -3434,7 +3434,10 @@ def test_broker_round13_regressions(tmp_path: Path) -> None:
         assert brk4._get_state("emp_1").admission_state == "suspended"
 
         # 5. P3 checks: github_pat_ masking, non-redirecting UrllibRevocationHttpClient, and accurate verified_401 on ephemeral read
+        from atlas.providers.errors import redact_secrets
+
         assert mask_everything("pat=github_pat_11ABCDEF0123456789abcdef") != "pat=github_pat_11ABCDEF0123456789abcdef"
+        assert redact_secrets("github_pat_11ABCDEF0123456789abcdef") != "github_pat_11ABCDEF0123456789abcdef"
 
         class _RedirHandler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -3471,7 +3474,7 @@ def test_broker_round13_regressions(tmp_path: Path) -> None:
             session_id="s1",
             lifecycle_gen=1,
             repos=["owner/repo-a"],
-            allowed_actions=["github_read"],
+            allowed_actions=["github_read", "github_pr"],
             max_spend_usd="5.00",
             started_at=clock_box[0],
         )
@@ -3485,6 +3488,17 @@ def test_broker_round13_regressions(tmp_path: Path) -> None:
             st5.active_writes.pop("t1", None)
         assert ephem_rep.ok is True and ephem_rep.verified_401 is True
         assert ls5.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        ok_pr = brk5.connector_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            connector="github",
+            action="github_pr",
+            repo="owner/repo-a",
+            payload={"head": "atlas/juno/fix-issue-123", "base": "release/2026-12-hardening", "title": "Fix 123"},
+        )
+        assert ok_pr.ok is True
     finally:
         srv.shutdown()
         srv.server_close()

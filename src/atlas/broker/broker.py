@@ -56,7 +56,7 @@ from ..employees.tripwire import (
 )
 from ..lifecycle.triggers import estimate_employee_call_cost_usd
 from ..providers.base import LLMResponse, ToolSpec
-from ..providers.errors import mask_everything, redact_messages
+from ..providers.errors import mask_everything, redact_messages, redact_secrets
 from .leases import (
     LeaseRecoveryError,
     LeaseStore,
@@ -1025,7 +1025,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             }
             for t in tools
         ]
-        if hit := (
+        if (
             _contains_canary(messages, ctx.canary_values)
             or _contains_canary(tool_scan_payload, ctx.canary_values)
         ):
@@ -1115,7 +1115,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         except Exception as exc:  # noqa: BLE001
                             pre_suspend_info = (
                                 "internal_error",
-                                f"Failed stopping capped task {task_id}: {exc}",
+                                f"Failed stopping capped task {task_id}: {mask_everything(str(exc))}",
                                 "budget",
                                 self._mark_suspended_unlocked(st),
                             )
@@ -1238,7 +1238,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                             )
                                         except Exception as exc:  # noqa: BLE001
                                             post_suspend_info = (
-                                                f"Failed stopping capped task {task_id}: {exc}",
+                                                f"Failed stopping capped task {task_id}: {mask_everything(str(exc))}",
                                                 "budget",
                                                 self._mark_suspended_unlocked(st),
                                             )
@@ -1285,7 +1285,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                             )
                                         except Exception as exc:  # noqa: BLE001
                                             post_suspend_info = (
-                                                f"Failed stopping capped task {task_id}: {exc}",
+                                                f"Failed stopping capped task {task_id}: {mask_everything(str(exc))}",
                                                 "budget",
                                                 self._mark_suspended_unlocked(st),
                                             )
@@ -1509,7 +1509,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             except Exception as exc:  # noqa: BLE001
                 return (
                     "internal_error",
-                    f"Failed stopping capped task {task.task_id}: {exc}",
+                    f"Failed stopping capped task {task.task_id}: {mask_everything(str(exc))}",
                     "budget",
                     self._mark_suspended_unlocked(st),
                 )
@@ -1901,8 +1901,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if not _is_safe_branch_name(write_base_branch):
                     raise BrokerError("scope_denied", "Invalid PR base branch name")
                 if (
-                    mask_everything(write_head_branch) != write_head_branch
-                    or mask_everything(write_base_branch) != write_base_branch
+                    redact_secrets(write_head_branch) != write_head_branch
+                    or redact_secrets(write_base_branch) != write_base_branch
                 ):
                     raise BrokerError("scope_denied", "Potential secret detected in PR branch name")
 
@@ -2043,7 +2043,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         expected_prefix = f"atlas/{ctx.employee}/"
         if not branch.startswith(expected_prefix) or not _is_safe_branch_name(branch):
             raise BrokerError("scope_denied", f"Refusing push outside {expected_prefix!r}: {branch!r}")
-        if mask_everything(branch) != branch:
+        if redact_secrets(branch) != branch:
             raise BrokerError("scope_denied", "Potential secret detected in git branch name")
 
         call_id = f"push-{uuid.uuid4().hex[:12]}"

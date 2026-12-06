@@ -145,7 +145,7 @@ class UrllibRevocationHttpClient:
                 },
             )
             resp = conn.getresponse()
-            resp.read()
+            resp.read(4096)
             return int(resp.status)
         finally:
             try:
