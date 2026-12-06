@@ -191,18 +191,32 @@ def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
         raise UsageIntegrityError("usage_corrupt", f"malformed usage-state.json: {exc}") from exc
     if not isinstance(data, dict) or data.get("version") != 1:
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json schema")
+    months = data.get("months")
+    if months is None:
+        months = {}
+    elif not isinstance(months, dict):
+        raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json months field")
     raw_pending_calls = data.get("pending_calls")
-    pending_calls = dict(raw_pending_calls) if isinstance(raw_pending_calls, dict) else {}
+    if raw_pending_calls is not None and not isinstance(raw_pending_calls, dict):
+        raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json pending_calls field")
+    pending_calls = dict(raw_pending_calls or {})
     legacy_pending = data.get("pending_call")
+    if legacy_pending is not None and not isinstance(legacy_pending, dict):
+        raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json pending_call field")
     if isinstance(legacy_pending, dict) and legacy_pending.get("call_id"):
         pending_calls.setdefault(str(legacy_pending["call_id"]), legacy_pending)
+    reconciled_calls = data.get("reconciled_calls")
+    if reconciled_calls is None:
+        reconciled_calls = []
+    elif not isinstance(reconciled_calls, list):
+        raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json reconciled_calls field")
     return {
         "version": 1,
         "sealed": bool(data.get("sealed", False)),
-        "months": dict(data.get("months") or {}),
+        "months": dict(months),
         "pending_call": legacy_pending,
         "pending_calls": pending_calls,
-        "reconciled_calls": list(data.get("reconciled_calls") or []),
+        "reconciled_calls": list(reconciled_calls),
     }
 
 
@@ -286,8 +300,11 @@ def begin_pending_call(
             for p_cid, p_entry in list(existing_pending.items()):
                 p_ym = str((p_entry or {}).get("ym") or ym)
                 p_file = folder / f"{p_ym}.jsonl"
+                p_state = state["months"].get(p_ym)
+                if p_state and int(p_state.get("lines", 0)) > 0 and not p_file.exists():
+                    raise UsageIntegrityError("usage_corrupt", f"missing usage file {p_file.name}")
                 p_rows = (
-                    _strict_parse_month_file(p_file, expected_month_state=state["months"].get(p_ym))[0]
+                    _strict_parse_month_file(p_file, expected_month_state=p_state)[0]
                     if p_file.exists()
                     else []
                 )
@@ -312,8 +329,7 @@ def begin_pending_call(
                 "estimated_max_cost_usd": str(_to_decimal(estimated_max_cost_usd, "estimated_max_cost_usd")),
             }
             state.setdefault("pending_calls", {})[call_id] = entry
-            if state.get("pending_call") is None:
-                state["pending_call"] = entry
+            state["pending_call"] = next(iter(state["pending_calls"].values()), None)
             _atomic_write_json(usage_state_path(settings), state)
 
 
@@ -426,8 +442,8 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
         if state is not None:
             raise UsageIntegrityError("usage_corrupt", "usage directory missing despite recorded state")
         return [], []
-    if not folder.is_dir():
-        raise UsageIntegrityError("usage_corrupt", "usage path is not a directory")
+    if folder.is_symlink() or not folder.is_dir():
+        raise UsageIntegrityError("usage_corrupt", "usage path is not a regular directory")
     month_file = folder / f"{ym}.jsonl"
     month_state = (state or {}).get("months", {}).get(ym)
     if month_state and int(month_state.get("lines", 0)) > 0 and not month_file.exists():
@@ -445,6 +461,8 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
         if p_ym != ym:
             p_file = folder / f"{p_ym}.jsonl"
             p_state = (state or {}).get("months", {}).get(p_ym)
+            if p_state and int(p_state.get("lines", 0)) > 0 and not p_file.exists():
+                raise UsageIntegrityError("usage_corrupt", f"missing usage file {p_file.name}")
             p_rows = _strict_parse_month_file(p_file, expected_month_state=p_state)[0] if p_file.exists() else []
         if not any(r.get("call_id") == p_call_id for r in p_rows):
             est_active = active_call_cost(settings, p_call_id)
@@ -482,8 +500,8 @@ def employee_task_spend(settings: Settings, session_id: str, since: float) -> De
         if state is not None:
             raise UsageIntegrityError("usage_corrupt", "usage directory missing despite recorded state")
         return Decimal("0")
-    if not folder.is_dir():
-        raise UsageIntegrityError("usage_corrupt", "usage path is not a directory")
+    if folder.is_symlink() or not folder.is_dir():
+        raise UsageIntegrityError("usage_corrupt", "usage path is not a regular directory")
     start = time.localtime(since)
     year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
     first_month = f"{year:04d}-{month:02d}"

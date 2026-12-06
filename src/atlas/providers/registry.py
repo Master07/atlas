@@ -62,6 +62,7 @@ def build_client(
     temperature: float | None = None,
     client: httpx.Client | None = None,
     reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> LLMClient:
     if provider not in PROVIDERS:
         raise ProviderError(
@@ -79,6 +80,7 @@ def build_client(
             )
 
     if spec["kind"] == "anthropic":
+        kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         return AnthropicClient(
             model=model,
             api_key=api_key,
@@ -87,6 +89,7 @@ def build_client(
             client=client,
             key_hint=spec.get("api_key_env"),
             reasoning_effort=reasoning_effort,
+            **kwargs,
         )
     return OpenAICompatClient(
         model=model,
@@ -98,4 +101,5 @@ def build_client(
         unreachable_hint=_LOCAL_START_HINT.get(provider),
         reasoning_effort=reasoning_effort,
         provider_name=provider,
+        max_tokens=max_tokens,
     )

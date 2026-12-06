@@ -827,3 +827,14 @@ def test_create_outbound_bundle_rejects_escape_gitfile_and_sandbox_blocks_gitfil
         ok_init = shell_run("mkdir sub_repo && cd sub_repo && git init -q && echo ok", cwd=str(sb_task))
         assert "ok" in ok_init
         assert (sb_task / "sub_repo" / ".git").is_dir()
+
+
+def test_create_outbound_bundle_rejects_invalid_branch_refnames(tmp_path: Path) -> None:
+    task_work = tmp_path / "task_badref"
+    task_work.mkdir()
+    (task_work / ".git").mkdir()
+    sha = "a" * 40
+    for bad_branch in ("bad~1", "bad branch", "a.lock", "bad:ref", "bad@{1}", "bad..ref"):
+        with pytest.raises(BundleRejectionError) as exc:
+            create_outbound_bundle(task_work, task_id="42", base_sha=sha, branch=bad_branch)
+        assert exc.value.code == "invalid_branch"

@@ -142,13 +142,15 @@ def check_budget_before_action(settings) -> str | None:
     return None
 
 
-def estimate_employee_call_cost_usd(settings, messages: list[dict]) -> Decimal:
-    """Conservative non-zero projected call cost for serialized admission in employee mode."""
+def estimate_employee_call_cost_usd(
+    settings, messages: list[dict], specs: list[Any] | None = None
+) -> Decimal:
+    """Conservative non-zero projected call cost (prompt + tool schemas + output ceiling) in employee mode."""
+    import json
+
     emp = getattr(settings, "employee", None)
     if not getattr(emp, "enabled", False) or emp.model_price_usd is None:
         return Decimal("0")
-    if getattr(emp, "max_call_cost_usd", None) is not None:
-        return Decimal(str(emp.max_call_cost_usd))
     chars = 0
     for msg in messages:
         if not isinstance(msg, dict):
@@ -156,10 +158,21 @@ def estimate_employee_call_cost_usd(settings, messages: list[dict]) -> Decimal:
         chars += len(str(msg.get("content") or ""))
         if msg.get("tool_calls"):
             chars += len(str(msg["tool_calls"]))
+    if specs:
+        for sp in specs:
+            if isinstance(sp, dict):
+                chars += len(json.dumps(sp, default=str))
+            else:
+                chars += len(str(getattr(sp, "name", "") or ""))
+                chars += len(str(getattr(sp, "description", "") or ""))
+                chars += len(json.dumps(getattr(sp, "parameters", None) or {}, default=str))
     est_in = max(1, chars // 3)
     est_out = int(getattr(emp, "max_output_tokens", 1024) or 1024)
     est = usage.decimal_cost(emp.model_price_usd, est_in, 0, est_out)
-    return est if est > Decimal("0") else Decimal("0.0001")
+    est = est if est > Decimal("0") else Decimal("0.0001")
+    if getattr(emp, "max_call_cost_usd", None) is not None:
+        return max(est, Decimal(str(emp.max_call_cost_usd)))
+    return est
 
 
 def serialized_employee_model_call(

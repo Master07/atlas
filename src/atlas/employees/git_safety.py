@@ -123,7 +123,16 @@ def create_outbound_bundle(
         raise BundleRejectionError("invalid_task_id", f"Invalid task_id: {task_id!r}")
     if not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha):
         raise BundleRejectionError("invalid_base_sha", f"Invalid base SHA format: {base_sha!r}")
-    if not branch or branch.startswith("-") or ".." in branch or any(ord(c) < 0x20 for c in branch):
+    if (
+        not branch
+        or branch.startswith(("-", "/", "."))
+        or branch.endswith((".", "/"))
+        or branch.endswith(".lock")
+        or ".." in branch
+        or "//" in branch
+        or "@{" in branch
+        or any(ord(c) <= 0x20 or c in ":~^?*[]\\" for c in branch)
+    ):
         raise BundleRejectionError("invalid_branch", f"Invalid branch name: {branch!r}")
 
     task_path = Path(task_dir)

@@ -94,12 +94,19 @@ class AnthropicClient:
         flush_results()
         return system_parts, out
 
-    def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
+    def _payload(
+        self,
+        messages: list[dict],
+        tools: list[ToolSpec],
+        include_temperature: bool,
+        *,
+        max_tokens: int | None = None,
+    ) -> dict:
         # Every caller (agent, skills, memory, triage): no registered secret goes out.
         system_parts, wire_messages = self._convert(redact_messages(messages))
         payload: dict = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": int(max_tokens) if max_tokens is not None else self.max_tokens,
             "messages": wire_messages,
             # T1 rule 4: cache the stable prefix (tools, system, earlier messages).
             "cache_control": {"type": "ephemeral"},
@@ -121,11 +128,13 @@ class AnthropicClient:
             ]
         return payload
 
-    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+    def chat(
+        self, messages: list[dict], tools: list[ToolSpec], *, max_tokens: int | None = None
+    ) -> LLMResponse:
         # F2: once this provider+model has rejected temperature, never send
         # it again for the rest of the process.
         include_temperature = not temperature_unsupported(self.kind, self.base_url, self.model)
-        payload = self._payload(messages, tools, include_temperature)
+        payload = self._payload(messages, tools, include_temperature, max_tokens=max_tokens)
         try:
             return self._send(payload)
         except ModelError as exc:
@@ -138,7 +147,9 @@ class AnthropicClient:
                         f"atlas: {self.model} rejected the temperature setting; retrying without it",
                         file=sys.stderr,
                     )
-                return self._send(self._payload(messages, tools, include_temperature=False))
+                return self._send(
+                    self._payload(messages, tools, include_temperature=False, max_tokens=max_tokens)
+                )
             raise
 
     def _send(self, payload: dict) -> LLMResponse:

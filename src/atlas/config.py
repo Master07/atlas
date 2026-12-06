@@ -102,7 +102,7 @@ class EmployeeRuntimeConfig(BaseModel):
     canary_paths: list[Path] = Field(default_factory=list)
     offboarding_sealed: bool = False
     max_output_tokens: int = Field(default=1024, ge=1, le=200_000)
-    max_call_cost_usd: float | None = Field(default=None, gt=0)
+    max_call_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class PolicyConfig(BaseModel):
@@ -220,10 +220,10 @@ class BrowserConfig(BaseModel):
 
 class ModelPrice(BaseModel):
     """US dollars per million tokens."""
-    input: float = Field(ge=0)
-    cached_input: float = Field(ge=0)
-    output: float = Field(ge=0)
-    cache_write: float | None = Field(default=None, ge=0)  # None -> 1.25x input (T1 rule 4)
+    input: float = Field(ge=0, allow_inf_nan=False)
+    cached_input: float = Field(ge=0, allow_inf_nan=False)
+    output: float = Field(ge=0, allow_inf_nan=False)
+    cache_write: float | None = Field(default=None, ge=0, allow_inf_nan=False)  # None -> 1.25x input (T1 rule 4)
 
 
 class ModelConfig(BaseModel):
@@ -275,7 +275,7 @@ class TaskLimits(BaseModel):
 
 class LifecycleConfig(BaseModel):
     """Suspend (lifecycle L1): the automatic triggers."""
-    monthly_budget_usd: float = 20.0   # trigger A: this month's estimated spend; 0 turns it off
+    monthly_budget_usd: float = Field(default=20.0, allow_inf_nan=False)  # trigger A: this month's estimated spend; 0 turns it off
     budget_warn_at: float = 0.8        # a warning at this share of the budget
     budget_auto_rearm: bool = True     # False in employee mode: resuming past cap never adds +budget/4
     blocked_limit: int = 5             # trigger B: refusals by the policy or the shell sandbox…

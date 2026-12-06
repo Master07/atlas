@@ -40,6 +40,7 @@ class OpenAICompatClient:
         unreachable_hint: str | None = None,
         reasoning_effort: str | None = None,
         provider_name: str | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         self.kind = "openai"
         self.provider_name = provider_name
@@ -48,6 +49,7 @@ class OpenAICompatClient:
         register_model_name(model)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
+        self.max_tokens = max_tokens
         self._client = client or httpx.Client(timeout=timeout)
         self._headers = {"Content-Type": "application/json"}
         if api_key:
@@ -91,7 +93,14 @@ class OpenAICompatClient:
                 out.append({"role": role, "content": m.get("content") or ""})
         return out
 
-    def _payload(self, messages: list[dict], tools: list[ToolSpec], include_temperature: bool) -> dict:
+    def _payload(
+        self,
+        messages: list[dict],
+        tools: list[ToolSpec],
+        include_temperature: bool,
+        *,
+        max_tokens: int | None = None,
+    ) -> dict:
         payload: dict = {
             "model": self.model,
             # Every caller (agent, skills, memory, triage): no registered secret goes out.
@@ -99,6 +108,10 @@ class OpenAICompatClient:
         }
         if include_temperature and self.temperature is not None:
             payload["temperature"] = self.temperature
+        limit = max_tokens if max_tokens is not None else self.max_tokens
+        if limit is not None:
+            key = "max_completion_tokens" if self.provider_name == "openai" else "max_tokens"
+            payload[key] = int(limit)
         # T1 rule 5: only the `openai` provider sends reasoning_effort; others ignore it.
         if self.reasoning_effort is not None and self.provider_name == "openai":
             payload["reasoning_effort"] = self.reasoning_effort
@@ -116,11 +129,13 @@ class OpenAICompatClient:
             ]
         return payload
 
-    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+    def chat(
+        self, messages: list[dict], tools: list[ToolSpec], *, max_tokens: int | None = None
+    ) -> LLMResponse:
         # F2: once this provider+model has rejected temperature, never send
         # it again for the rest of the process.
         include_temperature = not temperature_unsupported(self.kind, self.base_url, self.model)
-        payload = self._payload(messages, tools, include_temperature)
+        payload = self._payload(messages, tools, include_temperature, max_tokens=max_tokens)
         try:
             return self._send(payload)
         except ModelError as exc:
@@ -133,7 +148,9 @@ class OpenAICompatClient:
                         f"atlas: {self.model} rejected the temperature setting; retrying without it",
                         file=sys.stderr,
                     )
-                return self._send(self._payload(messages, tools, include_temperature=False))
+                return self._send(
+                    self._payload(messages, tools, include_temperature=False, max_tokens=max_tokens)
+                )
             raise
 
     def _send(self, payload: dict) -> LLMResponse:

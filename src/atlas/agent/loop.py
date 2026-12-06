@@ -139,6 +139,7 @@ class Agent:
     def _employee_chat_call(self, messages, specs):
         """Serialize, budget-gate, journal pending_call, execute, and commit usage under employee lock."""
         from decimal import Decimal
+        import inspect
         from .. import usage
         from ..lifecycle import suspension
         from ..lifecycle.triggers import (
@@ -150,7 +151,8 @@ class Agent:
 
         settings, client, session_id = self.settings, self.client, self.session_id
         call_id = f"chat-{uuid.uuid4().hex[:12]}"
-        est = estimate_employee_call_cost_usd(settings, messages)
+        est = estimate_employee_call_cost_usd(settings, messages, specs=specs)
+        max_out = int(getattr(settings.employee, "max_output_tokens", 1024) or 1024)
         try:
             with _call_serial_lock(settings):
                 if self._stopped():
@@ -182,7 +184,11 @@ class Agent:
                     return ("stopped", reason)
                 usage.register_active_call(settings, call_id, est)
 
-            reply = client.chat(messages, specs)
+            sig = inspect.signature(client.chat)
+            accepts_max = "max_tokens" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            reply = client.chat(messages, specs, max_tokens=max_out) if accepts_max else client.chat(messages, specs)
             try:
                 with _call_serial_lock(settings):
                     record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)

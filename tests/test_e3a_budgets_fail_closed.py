@@ -533,3 +533,100 @@ def test_concurrent_calls_run_without_holding_lock_across_io_and_prior_month_del
     with pytest.raises(usage.UsageIntegrityError) as exc_m:
         usage.employee_task_spend(s_hist, "s1", since=1730419200.0)
     assert exc_m.value.code == "usage_corrupt"
+
+
+def test_provider_payload_caps_employee_max_output_tokens_and_validates_schema(tmp_path: Path) -> None:
+    import json
+    import httpx
+    from atlas import usage
+    from atlas.providers.anthropic import AnthropicClient
+    from atlas.providers.openai_compat import OpenAICompatClient
+
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 5, "output_tokens": 2}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    hx = httpx.Client(transport=transport)
+
+    emp = _emp_settings(tmp_path / "cap_wire", budget=5.0)
+    emp = emp.model_copy(update={"employee": emp.employee.model_copy(update={"max_output_tokens": 777})})
+
+    # OpenAI endpoint sends max_completion_tokens; Ollama endpoint sends max_tokens; Anthropic overrides max_tokens
+    oa_client = OpenAICompatClient(
+        model="gpt-5-mini", base_url="https://api.openai.com/v1", client=hx, provider_name="openai"
+    )
+    ol_client = OpenAICompatClient(
+        model="llama3.1", base_url="http://127.0.0.1:11434/v1", client=hx, provider_name="ollama"
+    )
+    an_client = AnthropicClient(model="claude-sonnet-4-6", api_key="k", client=hx)
+
+    for cl in (oa_client, ol_client, an_client):
+        Agent(cl, emp, SessionStore(emp.db_path), all_tools(), confirm_fn=lambda _: True).run("hi")
+
+    assert seen_payloads[0]["max_completion_tokens"] == 777
+    assert seen_payloads[1]["max_tokens"] == 777
+    assert seen_payloads[2]["max_tokens"] == 777
+
+    # Personal mode OpenAICompatClient omits max_tokens / max_completion_tokens by default
+    pers = Settings(workspace=tmp_path / "p_ws", state_dir=tmp_path / "p_st")
+    pers.workspace.mkdir()
+    pers.state_dir.mkdir()
+    seen_payloads.clear()
+    Agent(oa_client, pers, SessionStore(pers.db_path), all_tools(), confirm_fn=lambda _: True).run("hi")
+    assert "max_tokens" not in seen_payloads[0]
+    assert "max_completion_tokens" not in seen_payloads[0]
+
+    # Estimator counts specs and floors at max(est, max_call_cost_usd)
+    from atlas.providers.base import ToolSpec
+
+    small_est = triggers.estimate_employee_call_cost_usd(emp, [{"role": "user", "content": "hi"}], specs=[])
+    big_spec = ToolSpec(name="big", description="x" * 6000, parameters={"type": "object", "properties": {}})
+    big_est = triggers.estimate_employee_call_cost_usd(emp, [{"role": "user", "content": "hi"}], specs=[big_spec])
+    assert big_est > small_est
+
+    capped = emp.model_copy(
+        update={
+            "employee": emp.employee.model_copy(
+                update={"max_call_cost_usd": 0.01, "model_price_usd": ModelPrice(input=1000.0, cached_input=0.0, output=1000.0)}
+            )
+        }
+    )
+    assert triggers.estimate_employee_call_cost_usd(capped, [{"role": "user", "content": "hi"}], specs=[big_spec]) > Decimal("0.01")
+
+    # Symlinked usage dir and malformed usage-state.json fields rejected; float('inf') config rejected
+    s_sym = _emp_settings(tmp_path / "sym_usage", budget=5.0)
+    real_u = tmp_path / "real_usage_target"
+    real_u.mkdir()
+    (s_sym.state_dir / "usage").symlink_to(real_u)
+    with pytest.raises(usage.UsageIntegrityError):
+        usage.employee_month_spend(s_sym)
+
+    s_bad = _emp_settings(tmp_path / "bad_state", budget=5.0)
+    (s_bad.state_dir / "usage").mkdir(parents=True)
+    usage.usage_state_path(s_bad).write_text('{"version":1,"pending_calls":[],"months":{}}', encoding="utf-8")
+    with pytest.raises(usage.UsageIntegrityError):
+        usage.employee_month_spend(s_bad)
+
+    with pytest.raises(Exception):
+        EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="e1",
+            name="juno",
+            model_price_usd=ModelPrice(input=1.0, cached_input=0.0, output=1.0),
+            max_call_cost_usd=float("inf"),
+        )
