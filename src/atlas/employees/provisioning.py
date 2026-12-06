@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -835,14 +836,38 @@ class EmployeeAccountHook:
             raw_s = str(raw_staging)
             if any(ch in raw_s for ch in ("\n", "\r", "\x00")) or raw_s.startswith("~"):
                 raise ProvisioningError("staging_dir contains disallowed characters")
-            staging_dir = Path(raw_s)
+            raw_path = Path(raw_s)
+            if not raw_path.is_absolute() or ".." in raw_path.parts:
+                raise ProvisioningError(f"Unsafe staging_dir in frozen_plan: {raw_s}")
+            staging_dir = Path(posixpath.normpath(raw_s))
             if (
                 not staging_dir.is_absolute()
                 or ".." in staging_dir.parts
                 or len(staging_dir.parts) < 3
-                or staging_dir == base_dir
+                or staging_dir.is_symlink()
             ):
                 raise ProvisioningError(f"Unsafe staging_dir in frozen_plan: {staging_dir}")
+            staging_resolved = staging_dir.resolve(strict=False)
+            base_resolved = base_dir.resolve(strict=False)
+            if (
+                staging_dir in (base_dir, base_dir / "employees", base_dir / "run")
+                or base_dir.is_relative_to(staging_dir)
+                or staging_resolved in (base_resolved, base_resolved / "employees", base_resolved / "run")
+                or base_resolved.is_relative_to(staging_resolved)
+            ):
+                raise ProvisioningError(f"Unsafe staging_dir in frozen_plan: {staging_dir}")
+            emp_resolved = emp_root.resolve(strict=False)
+            run_resolved = run_dir.resolve(strict=False)
+            for cand, target in (
+                (staging_dir, emp_root),
+                (staging_dir, run_dir),
+                (staging_resolved, emp_resolved),
+                (staging_resolved, run_resolved),
+            ):
+                if cand == target or cand.is_relative_to(target) or target.is_relative_to(cand):
+                    raise ProvisioningError(
+                        f"staging_dir {staging_dir} cannot overlap removal target {target}"
+                    )
 
         owner = str(frozen_plan.get("owner", "root") or "root")
         if owner != "root" and not _OWNER_NAME_RE.fullmatch(owner):

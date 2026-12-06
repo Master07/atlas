@@ -921,3 +921,57 @@ def test_compile_role_template_round_trips_supplementary_unicode_and_control_cha
     # Lone Unicode surrogate fails closed cleanly
     with pytest.raises(TemplateCompilationError, match="surrogate"):
         _toml_value("bad-\ud800")
+
+
+def test_symlink_folder_cannot_widen_access_in_compile_or_template_update(tmp_path: Path) -> None:
+    base_dir = tmp_path / "atlas_sym"
+    work_dir = base_dir / "employees" / "juno" / "work"
+    (work_dir / "repos").mkdir(parents=True)
+    (work_dir / "private").mkdir(parents=True)
+    (work_dir / "repos" / "link").symlink_to(work_dir / "private")
+
+    old_tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "allowed_folders": ("repos",),
+        }
+    )
+    new_tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "template_version": "2",
+            "allowed_folders": ("repos/link",),
+        }
+    )
+
+    with pytest.raises(TemplateCompilationError, match="symlink"):
+        compile_role_template(
+            new_tpl,
+            employee="juno",
+            employee_id="emp_juno_sym",
+            base_dir=base_dir,
+        )
+
+    with pytest.raises((TemplateCompilationError, TemplateWideningError)):
+        apply_template_update(
+            old_template=old_tpl,
+            new_template=new_tpl,
+            employee="juno",
+            employee_id="emp_juno_sym",
+            base_dir=base_dir,
+        )
+
+    # Symlinked work_dir itself must also fail closed
+    base_dir2 = tmp_path / "atlas_sym2"
+    emp_dir2 = base_dir2 / "employees" / "juno"
+    emp_dir2.mkdir(parents=True)
+    outside = tmp_path / "outside_target"
+    outside.mkdir(parents=True)
+    (emp_dir2 / "work").symlink_to(outside)
+    with pytest.raises(TemplateCompilationError, match="symlink"):
+        compile_role_template(
+            old_tpl,
+            employee="juno",
+            employee_id="emp_juno_sym2",
+            base_dir=base_dir2,
+        )

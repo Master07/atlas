@@ -769,3 +769,53 @@ def test_allocate_and_prepare_preserve_existing_employee_ids_and_reject_rewrites
             existing_groups=existing_groups,
         )
     assert exc_skew.value.code == "id_mismatch"
+
+
+def test_account_hook_rejects_staging_dir_overlapping_removal_targets(tmp_path: Path) -> None:
+    hook = EmployeeAccountHook()
+    for bad_staging in (
+        "/Library/Atlas/employees/juno/export",
+        "/Library/Atlas/employees/juno",
+        "/Library/Atlas/employees/juno/work/export",
+        "/Library/Atlas/run/juno/export",
+        "/Library/Atlas/run/juno",
+        "/Library/Atlas/employees",
+        "/Library/Atlas/run",
+        "/Library/Atlas/employees/juno/work/../export",
+    ):
+        with pytest.raises(ProvisioningError):
+            hook.prepare_removal_commands(
+                {
+                    "employee": "juno",
+                    "owner": "alice",
+                    "base_dir": "/Library/Atlas",
+                    "staging_dir": bad_staging,
+                }
+            )
+
+    # Symlinked staging directory resolving into emp_root must fail closed
+    base = tmp_path / "atlas_stage"
+    emp_root = base / "employees" / "juno"
+    emp_root.mkdir(parents=True)
+    stage_link = tmp_path / "stage_link"
+    stage_link.symlink_to(emp_root)
+    with pytest.raises(ProvisioningError):
+        hook.prepare_removal_commands(
+            {
+                "employee": "juno",
+                "owner": "alice",
+                "base_dir": str(base),
+                "staging_dir": str(stage_link / "export"),
+            }
+        )
+
+    # Valid non-overlapping staging directories still succeed
+    cmds = hook.prepare_removal_commands(
+        {
+            "employee": "juno",
+            "owner": "alice",
+            "base_dir": str(base),
+            "staging_dir": str(base / "control" / "offboard-staging-juno"),
+        }
+    )
+    assert cmds

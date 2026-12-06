@@ -511,13 +511,49 @@ def role_template_from_toml(path: Path) -> RoleTemplate:
 
 
 def _resolve_folder(folder: str, work_dir: Path) -> Path:
+    if work_dir.is_symlink():
+        raise TemplateCompilationError(
+            f"Employee work_dir cannot be a symlink: {work_dir}",
+            code="symlink_not_allowed",
+        )
+    work_resolved = work_dir.resolve(strict=False)
+
+    def _reject_symlink_components(anchor: Path, rel_parts: tuple[str, ...]) -> None:
+        cur = anchor
+        for part in rel_parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                raise TemplateCompilationError(
+                    f"Employee folder cannot traverse symlink component: {cur}",
+                    code="symlink_not_allowed",
+                )
+
     p = PurePosixPath(folder)
     if p.is_absolute():
-        resolved = Path(posixpath.normpath(folder))
+        norm = Path(posixpath.normpath(folder))
+        if norm.is_symlink():
+            raise TemplateCompilationError(
+                f"Employee folder cannot be a symlink: {norm}",
+                code="symlink_not_allowed",
+            )
+        if norm.is_relative_to(work_dir):
+            _reject_symlink_components(work_dir, norm.relative_to(work_dir).parts)
+        elif norm.is_relative_to(work_resolved):
+            _reject_symlink_components(work_resolved, norm.relative_to(work_resolved).parts)
+        resolved = norm
+        real_target = norm.resolve(strict=False)
+        if _is_under_user_or_volume(real_target):
+            raise TemplateCompilationError(f"Employee folder resolves under /Users or /Volumes: {real_target}")
     else:
-        joined = (work_dir / folder).resolve(strict=False)
-        work_resolved = work_dir.resolve(strict=False)
-        if not joined.is_relative_to(work_resolved):
+        rel_norm = posixpath.normpath(folder)
+        rel_parts = PurePosixPath(rel_norm).parts
+        _reject_symlink_components(work_dir, rel_parts)
+        _reject_symlink_components(work_resolved, rel_parts)
+        joined = (work_resolved / rel_norm).resolve(strict=False)
+        lex_target = work_resolved / rel_norm if rel_norm != "." else work_resolved
+        if joined != lex_target or not joined.is_relative_to(work_resolved):
             raise TemplateCompilationError(f"Relative folder escapes employee work_dir: {folder!r}")
         resolved = joined
     if _is_under_user_or_volume(resolved):
@@ -1066,6 +1102,25 @@ def apply_template_update(
         task_dir=task_dir,
         canary_paths=canary_paths,
     )
+
+    if widening_exc is None:
+        old_resolved_roots = [Path(f).resolve(strict=False) for f in old_compiled.folders]
+        new_resolved_roots = [Path(f).resolve(strict=False) for f in compiled.folders]
+        for nr in new_resolved_roots:
+            if not any(nr == oroot or nr.is_relative_to(oroot) for oroot in old_resolved_roots):
+                widening_exc = TemplateWideningError(
+                    f"Resolved folder grant {nr} widens compiled allow_roots"
+                )
+                break
+        if widening_exc is None:
+            new_resolved_denies = [Path(p).resolve(strict=False) for p in compiled.settings.policy.deny_paths]
+            for raw_od in old_compiled.settings.policy.deny_paths:
+                od = Path(raw_od).resolve(strict=False)
+                if not any(od == nd or od.is_relative_to(nd) for nd in new_resolved_denies):
+                    widening_exc = TemplateWideningError(
+                        f"Resolved deny path {od} weakens compiled deny_paths"
+                    )
+                    break
 
     hire_pinned_new_config = False
     if employee_decisions_path is not None and resolved_keys is not None:
