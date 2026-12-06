@@ -76,9 +76,11 @@ from .signing import (
     SigningError,
     assert_owner_owned_fd,
     check_first_widening_gate,
+    fsync_parent_dir,
     generate_owner_ed25519_key,
     load_owner_keys,
     save_owner_keys,
+    validate_safe_identifier,
 )
 from .tripwire import (
     TripwireDisarmError,
@@ -160,6 +162,7 @@ __all__ = [
     "employee_shell_argv",
     "encode_frame",
     "ensure_tripwire_events_file",
+    "fsync_parent_dir",
     "generate_owner_ed25519_key",
     "get_peer_uid",
     "hardened_git_argv",
@@ -182,6 +185,7 @@ __all__ = [
     "startup_tripwire_check",
     "trigger_local_tripwire",
     "validate_a3_paths",
+    "validate_safe_identifier",
     "verify_suspension_doc",
     "verify_tripwire_token",
 ]

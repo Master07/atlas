@@ -65,14 +65,26 @@ def _atomic_write_owner_nonce(owner_nonce_path: Path, doc: dict[str, Any]) -> No
     owner_nonce_path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
     fd, tmp = tempfile.mkstemp(prefix=f".{owner_nonce_path.name}.", suffix=".tmp", dir=owner_nonce_path.parent)
+    wrapped = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as fh:
+            wrapped = True
             fh.write(raw)
             fh.flush()
             full_fsync(fh.fileno())
         os.replace(tmp, owner_nonce_path)
+        dfd = os.open(owner_nonce_path.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        try:
+            full_fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:
@@ -128,10 +140,10 @@ def arm_tripwire_token(
     armed_for_seq: int,
     armed_for_suspension_count: int,
     issued_at: int | None = None,
-    mode: int = 0o640,
+    mode: int = 0o660,
     owner_arm_state_path: Path | None = None,
 ) -> Path:
-    """Atomically create an owner-signed `tripwire/armed/token.json` (`0640` default) via `renameat` semantics."""
+    """Atomically create an owner-signed `tripwire/armed/token.json` (`0660` default) via `renameat` semantics."""
     keys = load_owner_keys(owner_keys_path)
     rec = keys.get(key_id)
     if rec is None or rec.algorithm != "ed25519":
@@ -209,6 +221,7 @@ def verify_tripwire_token(
     expected_suspension_count: int,
     expected_arm_nonce: str | None = None,
     owner_arm_state_path: Path | None = None,
+    require_arm_state: bool = False,
 ) -> VerificationResult:
     """Strictly verify `token.json`: `st_nlink == 1`, `st_uid == owner`, zero world bits, sig, bindings, and nonce."""
     try:
@@ -288,6 +301,10 @@ def verify_tripwire_token(
                 return VerificationResult(
                     ok=False, code="disarmed", detail="Owner arm-state binding missing or disarmed"
                 )
+        elif bound_nonce is None and require_arm_state:
+            return VerificationResult(
+                ok=False, code="disarmed", detail="Owner arm-state path required but not configured"
+            )
         if bound_nonce is not None and token_nonce != bound_nonce:
             return VerificationResult(
                 ok=False,
@@ -296,7 +313,7 @@ def verify_tripwire_token(
             )
 
         kid = str(doc.get("key_id") or "")
-        keys = load_owner_keys(owner_keys_path)
+        keys = load_owner_keys(owner_keys_path, expected_owner_uid=expected_owner_uid)
         rec = keys.get(kid)
         if rec is None or rec.algorithm != "ed25519":
             return VerificationResult(ok=False, code="unknown_key", detail=f"Unknown key_id {kid}")
@@ -319,7 +336,7 @@ def disarm_tripwire_token(
     ftruncate_fn: Callable[[int, int], None] = os.ftruncate,
     full_fsync_fn: Callable[[int], None] = full_fsync,
 ) -> bool:
-    """Disarm `tripwire/armed/token.json` with ENOSPC-safe checked unlinkat + F_FULLFSYNC (and ftruncate fallback)."""
+    """Disarm `tripwire/armed/token.json`: zero inode (defeating hardlinks) then unlinkat + F_FULLFSYNC."""
     if owner_arm_state_path is not None and owner_arm_state_path.exists():
         try:
             owner_invalidate_suspensions_on_enospc([owner_arm_state_path])
@@ -330,6 +347,28 @@ def disarm_tripwire_token(
     except OSError as exc:
         raise TripwireDisarmError(f"Cannot open tripwire/armed dir to disarm: {exc}") from exc
     try:
+        truncated_and_synced = False
+        truncate_err: Exception | None = None
+        try:
+            tfd = open_fn(TOKEN_FILENAME, os.O_WRONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            tfd = None
+        except OSError as open_exc:
+            truncate_err = open_exc
+            tfd = None
+        if tfd is not None:
+            try:
+                ftruncate_fn(tfd, 0)
+                full_fsync_fn(tfd)
+                truncated_and_synced = True
+            except OSError as trunc_exc:
+                truncate_err = trunc_exc
+            finally:
+                try:
+                    os.close(tfd)
+                except OSError:
+                    pass
+
         try:
             try:
                 unlink_fn(TOKEN_FILENAME, dir_fd=dir_fd)
@@ -338,41 +377,35 @@ def disarm_tripwire_token(
             full_fsync_fn(dir_fd)
             return True
         except OSError as unlink_exc:
-            try:
-                tfd = open_fn(TOKEN_FILENAME, os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError as trunc_open_exc:
-                raise TripwireDisarmError(
-                    f"Disarm failed on unlink ({unlink_exc}) and fallback open ({trunc_open_exc})"
-                ) from trunc_open_exc
-            try:
-                ftruncate_fn(tfd, 0)
-                full_fsync_fn(tfd)
+            if truncated_and_synced:
                 return True
-            except OSError as trunc_exc:
-                raise TripwireDisarmError(
-                    f"Disarm failed on unlink ({unlink_exc}) and ftruncate/sync ({trunc_exc})"
-                ) from trunc_exc
-            finally:
-                os.close(tfd)
+            raise TripwireDisarmError(
+                f"Disarm failed on unlink ({unlink_exc}) and ftruncate/sync ({truncate_err})"
+            ) from unlink_exc
     finally:
         os.close(dir_fd)
 
 
 def ensure_tripwire_events_file(events_path: Path, *, set_uappnd: bool = True) -> None:
-    """Ensure owner-owned `tripwire/events.jsonl` (`0660`, `UF_APPEND` on macOS) exists."""
+    """Ensure owner-owned `tripwire/events.jsonl` (`0660`, `UF_APPEND` on macOS) exists without TOCTOU."""
     events_path.parent.mkdir(parents=True, exist_ok=True)
-    if not events_path.exists():
+    try:
         fd = os.open(events_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, 0o660)
-        try:
-            os.fchmod(fd, 0o660)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    else:
-        os.chmod(events_path, 0o660)
-    if set_uappnd and sys.platform == "darwin" and hasattr(stat, "UF_APPEND"):
-        st = os.lstat(events_path)
-        os.chflags(events_path, st.st_flags | stat.UF_APPEND)
+    except FileExistsError:
+        fd = os.open(events_path, os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file for tripwire events: {events_path}")
+        os.fchmod(fd, 0o660)
+        os.fsync(fd)
+        if set_uappnd and sys.platform == "darwin" and hasattr(stat, "UF_APPEND"):
+            if hasattr(os, "fchflags"):
+                os.fchflags(fd, st.st_flags | stat.UF_APPEND)
+            else:
+                os.chflags(events_path, st.st_flags | stat.UF_APPEND)
+    finally:
+        os.close(fd)
 
 
 def clear_tripwire_append_flag(events_path: Path) -> None:
@@ -651,7 +684,10 @@ def owner_invalidate_suspensions_on_enospc(
                 try:
                     fd = open_fn(p.name, os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, dir_fd=dir_fd)
                 except FileNotFoundError:
-                    full_fsync_fn(dir_fd)
+                    try:
+                        full_fsync_fn(dir_fd)
+                    except OSError as sync_exc:
+                        failures.append(f"{p}: parent sync after unlink failed ({sync_exc})")
                 except OSError as open_exc:
                     failures.append(f"{p}: unlink ({unlink_exc}) and fallback open ({open_exc})")
                     continue

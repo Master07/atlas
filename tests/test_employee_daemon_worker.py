@@ -455,6 +455,64 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         t_stop.start()
         rc_loop = worker.run_loop(poll_interval_s=0.03, heartbeat_interval_s=0.03, stop_event=stop_ev, max_iterations=10)
         assert rc_loop == 0 and hb_count[0] >= 1
+
+        # Round-2 regressions: mismatched service_label / pinned spec identity rejected; disconnect kills children; mid-gate suspend blocks start_work
+        with pytest.raises(ValueError, match="pinned"):
+            render_launchd_plist(EmployeeDaemonSpec(employee="juno", label="com.apple.auditd"))
+        bad_lbl = hook.stop_and_unload({"employee": "juno", "service_label": "com.apple.auditd", "plist_path": str(plist_root / "com.apple.auditd.plist")})
+        assert bad_lbl.ok is False and "service_label" in bad_lbl.detail
+
+        # Disconnect kills tracked child process group (without killing worker itself!)
+        child2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        worker.register_child_proc(child2)
+        worker._on_socket_disconnect()
+        assert child2.wait(timeout=2.0) is not None
+
+        # Non-persisted resume rejected by handle_resume -> startup_safety_gate
+        worker.suspension_count = 1
+        worker.suspension_since = now_box[0] - 5
+        bad_unpersisted = signer.sign_envelope(
+            kind="resume",
+            employee="juno",
+            employee_id="emp_1",
+            seq=2,
+            prev_hash=worker.last_line_sha256,
+            issued_at=now_box[0] + 5,
+            valid_until=now_box[0] + 600,
+            payload={"reason": "unpersisted", "resumes_suspension_count": 1, "resumes_since": now_box[0] - 5, "after_trigger": ""},
+            key_id=rec.key_id,
+        )
+        ok_unp, msg_unp = worker.handle_resume(bad_unpersisted)
+        assert ok_unp is False and "tip" in msg_unp
+
+        # Mid-startup-gate suspend push prevents on_start_work from running
+        mid_started: list[str] = []
+        worker_race = EmployeeWorker(
+            employee="juno",
+            employee_id="emp_1",
+            role="software_engineer",
+            employee_root=emp_root,
+            owner_uid=os.geteuid(),
+            owner_keys_path=keys_path,
+            socket_path=sock_path,
+            on_start_work=lambda eff: mid_started.append(eff.autonomy_level),
+            clock=lambda: now_box[0],
+            owner_arm_state_path=owner_arm_state,
+        )
+        orig_connect = None
+        srv_race_hook = [False]
+        old_on_hello = srv.on_hello
+
+        def _suspend_during_hello(b):
+            rep = old_on_hello(b)
+            if not srv_race_hook[0]:
+                srv_race_hook[0] = True
+                worker_race.handle_suspend({})
+            return rep
+
+        srv.on_hello = _suspend_during_hello
+        ok_race, msg_race = worker_race.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_race is False and "Suspended" in msg_race and mid_started == [] and worker_race.state == "suspended-idle"
     finally:
         worker._close_client()
         srv.close()

@@ -621,3 +621,78 @@ def test_signing_round1_revocation_monotonic_hire_cap_and_offboard_idempotency(t
     first_cert = hook.sign_offboard_certificate("emp_1", plan)
     second_cert = hook.sign_offboard_certificate("emp_1", plan)
     assert first_cert.ok is True and second_cert.ok is True
+
+    # Round-2 regressions: conflicting retry plan_sha256 rejected; fake unsigned cert ignored; widened budget resets on resume
+    conflict = dict(plan, plan_sha256="f" * 64)
+    assert hook.sign_offboard_certificate("emp_1", conflict).ok is False
+    assert hook.sign_offboard_certificate("emp_1", {**plan, "checks_passed": ["lint: FAILED"]}).ok is False
+
+    # Widened budget resets back to hire baseline after resume
+    wb_dir = tmp_path / "wb"
+    dec_wb = wb_dir / "employees" / "juno" / "control" / "decisions.jsonl"
+    e_wh = signer.append_decision(dec_wb, kind="hire", employee="juno", employee_id="emp_w", valid_until=now + 86400 * 30, payload=_hire_payload(), key_id=key_id, now=now)
+    e_ww = signer.append_decision(
+        dec_wb,
+        kind="widening",
+        employee="juno",
+        employee_id="emp_w",
+        valid_until=now + 86400 * 10,
+        payload={"autonomy_level": "earned", "tasks_completed": 20, "suspensions_since_hire": 0, "budget_usd": "500.00", "reason": "scale"},
+        key_id=key_id,
+        now=now + 10,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+    )
+    e_wr = signer.append_decision(
+        dec_wb,
+        kind="resume",
+        employee="juno",
+        employee_id="emp_w",
+        valid_until=now + 600,
+        payload={"reason": "reset", "resumes_suspension_count": 1, "resumes_since": now + 15, "after_trigger": "canary"},
+        key_id=key_id,
+        now=now + 20,
+    )
+    eff_wb = verifier.evaluate_effective_state([e_wh, e_ww, e_wr], now=now + 30, owner_verified_tasks_completed=20)
+    assert eff_wb.autonomy_level == "probation"
+    assert eff_wb.monthly_budget_usd == Decimal("20.00")
+
+    # check_first_widening_gate fails closed when no owner_verified_tasks_completed or task_counter is passed
+    eff_no_counter = verifier.evaluate_effective_state([e_wh, e_ww], now=now + 15)
+    assert eff_no_counter.autonomy_level == "probation"
+
+    # Concurrent append_decision serialized cleanly via exclusive_lock
+    import threading as _th
+
+    dec_conc = wb_dir / "conc" / "decisions.jsonl"
+    signer.append_decision(dec_conc, kind="hire", employee="juno", employee_id="emp_c", valid_until=now + 86400 * 30, payload=_hire_payload(), key_id=key_id, now=now)
+
+    def _w(idx: int) -> None:
+        signer.append_decision(
+            dec_conc,
+            kind="widening",
+            employee="juno",
+            employee_id="emp_c",
+            valid_until=now + 86400 * 10,
+            payload={"autonomy_level": "probation", "tasks_completed": idx, "suspensions_since_hire": 0, "reason": "conc"},
+            key_id=key_id,
+            now=now + 50,
+        )
+
+    ths = [_th.Thread(target=_w, args=(i,)) for i in range(4)]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    ok_conc, conc_chain = verifier.load_and_verify_decisions_file(dec_conc, now=now + 100)
+    assert ok_conc.ok is True and len(conc_chain) == 5
+
+    # Traversal employee_id rejected
+    with pytest.raises(Exception, match="identifier"):
+        signer.sign_envelope(kind="hire", employee="juno", employee_id="../evil", seq=1, prev_hash=GENESIS_PREV_HASH, issued_at=now, valid_until=now + 86400, payload=_hire_payload(), key_id=key_id)
+
+    # Unsigned fake offboard.cert.json ignored by _record_has_offboard_cert
+    fake_rec = wb_dir / "records" / "juno" / "emp_w"
+    fake_rec.mkdir(parents=True)
+    (fake_rec / "offboard.cert.json").write_text('{"decision":{"kind":"offboard","employee":"juno","employee_id":"emp_w","signature":"bad"}}', encoding="utf-8")
+    assert verifier.evaluate_effective_state([e_wh], now=now + 15, records_dir=wb_dir / "records").status == "active"

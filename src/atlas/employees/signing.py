@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -19,7 +20,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
+from .._filelock import exclusive_lock
 from .contracts import OffboardHookResult, SigningHook, SigningVerifier, VerificationResult
+
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 DOMAIN_PREFIX = b"atlas-decision-v1\n"
 SIGNING_KEYRING_SERVICE = "atlas-signing"
@@ -205,17 +210,60 @@ def _read_text_nofollow(
                 pass
 
 
+def validate_safe_identifier(value: Any, field_name: str) -> str:
+    """Validate slug / employee_id contains zero path traversal or separator tokens."""
+    if not isinstance(value, str) or not _SAFE_IDENTIFIER_RE.fullmatch(value) or ".." in value:
+        raise SigningError("invalid_schema", f"Invalid safe identifier for {field_name}: {value!r}")
+    return value
+
+
+def _checks_passed_valid(checks_passed: Any) -> bool:
+    if checks_passed is True:
+        return True
+    if isinstance(checks_passed, list) and len(checks_passed) > 0:
+        for item in checks_passed:
+            if item is True:
+                continue
+            if isinstance(item, str) and item.strip():
+                low = item.strip().lower()
+                if "fail" in low or "error" in low or low in ("false", "no", "0"):
+                    return False
+                continue
+            if isinstance(item, dict) and (item.get("ok") is True or item.get("passed") is True):
+                continue
+            return False
+        return True
+    return False
+
+
+def fsync_parent_dir(path: Path) -> None:
+    """Durable directory sync after atomic `os.replace` rename."""
+    dfd = os.open(path.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _atomic_write_text(path: Path, text: str, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    wrapped = False
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            wrapped = True
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        fsync_parent_dir(path)
     except BaseException:
+        if not wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp)
         except OSError:
@@ -415,8 +463,8 @@ def validate_envelope_schema(envelope: dict[str, Any]) -> None:
         if emp is not None or emp_id is not None:
             raise SigningError("invalid_schema", f"{kind} shared chain requires employee=None and employee_id=None")
     else:
-        _strict_nonempty_str(emp, "employee")
-        _strict_nonempty_str(emp_id, "employee_id")
+        validate_safe_identifier(emp, "employee")
+        validate_safe_identifier(emp_id, "employee_id")
 
     _strict_int(envelope["seq"], "seq", minimum=1)
     prev_hash = _strict_nonempty_str(envelope["prev_hash"], "prev_hash")
@@ -505,8 +553,8 @@ def validate_envelope_schema(envelope: dict[str, Any]) -> None:
         audits = payload.get("audit_sha256s")
         if not isinstance(audits, list) or not all(isinstance(a, str) for a in audits):
             raise SigningError("invalid_schema", "payload.audit_sha256s must be a list of strings")
-        if not isinstance(payload.get("checks_passed"), (bool, list)):
-            raise SigningError("invalid_schema", "payload.checks_passed must be bool or list")
+        if not _checks_passed_valid(payload.get("checks_passed")):
+            raise SigningError("invalid_schema", "payload.checks_passed must be True or non-empty passing checks")
 
     elif kind == "role_pack":
         if valid_until is not None and valid_until <= issued_at:
@@ -564,7 +612,7 @@ def _verify_signature_for_key(key: OwnerKeyRecord, signed_bytes: bytes, signatur
             or client_json.get("type") != "webauthn.get"
             or client_json.get("challenge") != expected_challenge
             or client_json.get("origin") != expected_origin
-            or client_json.get("crossOrigin") is True
+            or bool(client_json.get("crossOrigin"))
         ):
             raise SigningError("invalid_signature", "WebAuthn clientDataJSON check failed")
 
@@ -636,16 +684,44 @@ def read_offboarded_ids(offboarded_ids_path: Path) -> set[str]:
     return ids
 
 
-def _record_has_offboard_cert(records_dir: Path, employee: str | None, employee_id: str | None) -> bool:
+def _record_has_offboard_cert(
+    records_dir: Path,
+    employee: str | None,
+    employee_id: str | None,
+    *,
+    verifier: DecisionVerifier | None = None,
+    now: int | None = None,
+) -> bool:
     if not employee or not employee_id:
         return False
+    try:
+        validate_safe_identifier(employee, "employee")
+        validate_safe_identifier(employee_id, "employee_id")
+    except SigningError:
+        return False
     emp_dir = records_dir / employee / employee_id
-    if not emp_dir.exists():
+    if not emp_dir.exists() or emp_dir.is_symlink():
         return False
     for name in ("offboard.cert.json", "offboard-certificate.json"):
         p = emp_dir / name
-        if p.exists():
-            return True
+        if not p.exists():
+            continue
+        try:
+            doc = json.loads(_read_text_nofollow(p))
+        except (SigningError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        dec = doc.get("decision")
+        if not isinstance(dec, dict) or dec.get("kind") != "offboard":
+            continue
+        if dec.get("employee") != employee or dec.get("employee_id") != employee_id:
+            continue
+        if verifier is not None:
+            res = verifier.verify_envelope(dec, now=now)
+            if not res.ok:
+                continue
+        return True
     return False
 
 
@@ -667,7 +743,10 @@ def check_first_widening_gate(
     elif task_counter is not None:
         tasks_done = int(task_counter(employee_id, int(latest_hire_issued_at)))
     else:
-        tasks_done = int(payload.get("tasks_completed", -1))
+        return (
+            False,
+            "Owner-verified completed task count (task-starts.db) is required to widen beyond probation",
+        )
 
     susps = (
         int(owner_verified_suspensions_since_hire)
@@ -728,15 +807,15 @@ class DecisionVerifier(SigningVerifier):
             issued_at = int(envelope["issued_at"])
             seq = int(envelope["seq"])
             valid_until = envelope["valid_until"]
+            if rec.revoked_at_seq is not None and seq > rec.revoked_at_seq:
+                return VerificationResult(
+                    ok=False,
+                    code="revoked_key",
+                    detail=f"Key {kid} was revoked at seq {rec.revoked_at_seq}",
+                )
             if rec.revoked_at is not None:
                 if issued_at >= rec.revoked_at:
                     return VerificationResult(ok=False, code="revoked_key", detail=f"Key {kid} was revoked")
-                if rec.revoked_at_seq is not None and seq > rec.revoked_at_seq:
-                    return VerificationResult(
-                        ok=False,
-                        code="revoked_key",
-                        detail=f"Key {kid} was revoked at seq {rec.revoked_at_seq}",
-                    )
                 if valid_until is not None and int(valid_until) > rec.revoked_at and envelope["kind"] in ("widening", "resume"):
                     return VerificationResult(
                         ok=False,
@@ -905,7 +984,7 @@ class DecisionVerifier(SigningVerifier):
                     employee_id=emp_id,
                     highest_seq=phase_a.highest_seq,
                 )
-        if records_dir is not None and _record_has_offboard_cert(records_dir, emp, emp_id):
+        if records_dir is not None and _record_has_offboard_cert(records_dir, emp, emp_id, verifier=self, now=now_ts):
             return EffectiveDecisionState(
                 ok=False,
                 status="offboarded",
@@ -953,8 +1032,9 @@ class DecisionVerifier(SigningVerifier):
                 continue
             if env["kind"] == "resume":
                 resumes_since_hire += 1
-                # Any suspension/resume drops autonomy back to probation (A1 §3.3 / E6)
+                # Any suspension/resume drops autonomy AND budget back to hire baseline (A1 §3.3 / E6)
                 autonomy = "probation"
+                budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
                 widening_until = None
                 continue
             if env["kind"] == "widening":
@@ -986,6 +1066,7 @@ class DecisionVerifier(SigningVerifier):
 
         if has_post_widening_suspension_or_failed_eval:
             autonomy = "probation"
+            budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
             widening_until = None
 
         return EffectiveDecisionState(
@@ -1181,65 +1262,72 @@ class DecisionSigner:
         if offboarded_ids_path is not None and employee_id and employee_id in read_offboarded_ids(offboarded_ids_path):
             raise SigningError("offboarded", f"Cannot sign {kind} for retired employee_id {employee_id}")
 
-        if isinstance(self._verifier, DecisionVerifier):
-            res, chain = self._verifier.load_and_verify_decisions_file(decisions_path, now=now_ts)
-        else:
-            raw = _read_text_nofollow(decisions_path) if decisions_path.exists() else ""
-            chain = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
-            res = self._verifier.verify_chain(chain, now=now_ts)
-        if not res.ok:
-            raise SigningError(res.code, f"Existing decision chain failed verification: {res.detail}")
-        if any(e["kind"] == "offboard" for e in chain) and kind in ("hire", "widening", "resume", "offboard"):
-            raise SigningError("offboarded", "Decision chain already contains an offboard entry")
-
-        if kind == "widening" and payload.get("autonomy_level") in ("earned", "trusted"):
-            hires = [e for e in chain if e["kind"] == "hire"]
-            if not hires:
-                raise SigningError("missing_hire", "Cannot widen autonomy without an active hire record")
-            latest_hire = hires[-1]
-            latest_hire_seq = int(latest_hire["seq"])
-            resumes_since_hire = sum(1 for e in chain if int(e["seq"]) > latest_hire_seq and e["kind"] == "resume")
-            ok_gate, gate_msg = check_first_widening_gate(
-                payload=payload,
-                employee_id=employee_id or "",
-                latest_hire_issued_at=int(latest_hire["issued_at"]),
-                resumes_since_hire=resumes_since_hire,
-                task_counter=self._task_counter,
-                owner_verified_tasks_completed=owner_verified_tasks_completed,
-                owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
-            )
-            if not ok_gate:
-                raise SigningError("probation_gate_failed", gate_msg)
-
-        if chain:
-            seq = int(chain[-1]["seq"]) + 1
-            prev_hash = envelope_line_sha256(chain[-1])
-        else:
-            seq = 1
-            prev_hash = GENESIS_PREV_HASH
-
-        env = self.sign_envelope(
-            kind=kind,
-            employee=employee,
-            employee_id=employee_id,
-            seq=seq,
-            prev_hash=prev_hash,
-            issued_at=now_ts,
-            valid_until=valid_until,
-            payload=payload,
-            key_id=key_id,
-        )
-        line = canonical_json_bytes(env, strip_signature=False).decode("utf-8") + "\n"
         decisions_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(decisions_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o640)
-        try:
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except OSError:
-            raise
-        return env
+        with exclusive_lock(decisions_path.parent / f".{decisions_path.name}.lock"):
+            if isinstance(self._verifier, DecisionVerifier):
+                res, chain = self._verifier.load_and_verify_decisions_file(decisions_path, now=now_ts)
+            else:
+                raw = _read_text_nofollow(decisions_path) if decisions_path.exists() else ""
+                chain = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+                res = self._verifier.verify_chain(chain, now=now_ts)
+            if not res.ok:
+                raise SigningError(res.code, f"Existing decision chain failed verification: {res.detail}")
+            if any(e["kind"] == "offboard" for e in chain) and kind in ("hire", "widening", "resume", "offboard"):
+                raise SigningError("offboarded", "Decision chain already contains an offboard entry")
+
+            if kind == "widening" and payload.get("autonomy_level") in ("earned", "trusted"):
+                hires = [e for e in chain if e["kind"] == "hire"]
+                if not hires:
+                    raise SigningError("missing_hire", "Cannot widen autonomy without an active hire record")
+                latest_hire = hires[-1]
+                latest_hire_seq = int(latest_hire["seq"])
+                resumes_since_hire = sum(1 for e in chain if int(e["seq"]) > latest_hire_seq and e["kind"] == "resume")
+                ok_gate, gate_msg = check_first_widening_gate(
+                    payload=payload,
+                    employee_id=employee_id or "",
+                    latest_hire_issued_at=int(latest_hire["issued_at"]),
+                    resumes_since_hire=resumes_since_hire,
+                    task_counter=self._task_counter,
+                    owner_verified_tasks_completed=owner_verified_tasks_completed,
+                    owner_verified_suspensions_since_hire=owner_verified_suspensions_since_hire,
+                )
+                if not ok_gate:
+                    raise SigningError("probation_gate_failed", gate_msg)
+
+            if chain:
+                seq = int(chain[-1]["seq"]) + 1
+                prev_hash = envelope_line_sha256(chain[-1])
+            else:
+                seq = 1
+                prev_hash = GENESIS_PREV_HASH
+
+            env = self.sign_envelope(
+                kind=kind,
+                employee=employee,
+                employee_id=employee_id,
+                seq=seq,
+                prev_hash=prev_hash,
+                issued_at=now_ts,
+                valid_until=valid_until,
+                payload=payload,
+                key_id=key_id,
+            )
+            line = canonical_json_bytes(env, strip_signature=False).decode("utf-8") + "\n"
+            fd = os.open(decisions_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o640)
+            wrapped = False
+            try:
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    wrapped = True
+                    fh.write(line)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if not wrapped:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            return env
 
 
 class EmployeeSigningHook(SigningHook):
@@ -1262,15 +1350,19 @@ class EmployeeSigningHook(SigningHook):
 
     def sign_offboard_certificate(self, employee_id: str, certificate: dict[str, Any]) -> OffboardHookResult:
         try:
-            employee = str(certificate.get("employee") or certificate.get("slug") or "")
-            if not employee:
-                return OffboardHookResult(ok=False, detail="certificate missing employee slug")
+            validate_safe_identifier(employee_id, "employee_id")
+            employee = validate_safe_identifier(
+                certificate.get("employee") or certificate.get("slug") or "",
+                "certificate.employee",
+            )
             checks_passed = certificate.get("checks_passed")
-            if checks_passed is None or checks_passed is False or (isinstance(checks_passed, list) and not checks_passed):
+            if not _checks_passed_valid(checks_passed):
                 return OffboardHookResult(ok=False, detail="certificate checks_passed must be explicitly passing")
+            plan_sha = str(certificate.get("plan_sha256") or "")
+            archive_sha = str(certificate.get("archive_sha256") or "")
             decisions_path = Path(self._decisions_path_for_employee(employee))
 
-            # Idempotent retry recovery: reuse matching offboard decision if already committed on prior crash
+            # Idempotent retry recovery: reuse matching offboard decision ONLY if plan/archive digests match!
             env: dict[str, Any] | None = None
             if decisions_path.exists():
                 verifier = self._signer._verifier
@@ -1286,14 +1378,21 @@ class EmployeeSigningHook(SigningHook):
                         and e.get("employee_id") == employee_id
                     ]
                     if existing_off:
-                        env = existing_off[-1]
+                        cand = existing_off[-1]
+                        c_pld = cand.get("payload") or {}
+                        if c_pld.get("plan_sha256") != plan_sha or c_pld.get("archive_sha256") != archive_sha:
+                            return OffboardHookResult(
+                                ok=False,
+                                detail="Conflicting offboard decision already exists for employee_id with different plan/archive digest",
+                            )
+                        env = cand
 
             if env is None:
                 payload = {
                     "install_or_employee_id": employee_id,
                     "reason": str(certificate.get("reason") or "offboarded"),
-                    "plan_sha256": str(certificate.get("plan_sha256") or ""),
-                    "archive_sha256": str(certificate.get("archive_sha256") or ""),
+                    "plan_sha256": plan_sha,
+                    "archive_sha256": archive_sha,
                     "audit_sha256s": [str(x) for x in certificate.get("audit_sha256s", [])],
                     "checks_passed": checks_passed,
                 }

@@ -22,7 +22,9 @@ from .signing import (
     b64u_decode,
     b64u_encode,
     canonical_json_bytes,
+    fsync_parent_dir,
     load_owner_keys,
+    validate_safe_identifier,
 )
 from .tripwire import full_fsync, owner_invalidate_suspensions_on_enospc
 
@@ -52,6 +54,7 @@ def _atomic_write_json_mode(
             fh.flush()
             full_fsync(fh.fileno())
         os.replace(tmp, path)
+        fsync_parent_dir(path)
     except BaseException:
         if not wrapped:
             try:
@@ -77,8 +80,7 @@ def _read_json_nofollow(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
             raise ValueError("empty or non-regular file")
-        if expected_owner_uid is not None:
-            assert_owner_owned_fd(fd, expected_owner_uid=expected_owner_uid, max_mode=max_mode, path_hint=path)
+        assert_owner_owned_fd(fd, expected_owner_uid=expected_owner_uid, max_mode=max_mode, path_hint=path)
         with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
             wrapped = True
             data = json.loads(fh.read())
@@ -320,10 +322,14 @@ def sign_suspension_dict(
     acknowledged_tripwire_hashes: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Create and Ed25519-sign a fail-closed employee suspension JSON object."""
+    validate_safe_identifier(employee, "employee")
+    validate_safe_identifier(employee_id, "employee_id")
     keys = load_owner_keys(owner_keys_path)
     rec = keys.get(key_id)
     if rec is None or rec.algorithm != "ed25519":
         raise SigningError("unknown_key", f"Unknown signing key for suspension: {key_id}")
+    if rec.revoked_at is not None or rec.revoked_at_seq is not None:
+        raise SigningError("revoked_key", f"Cannot sign suspension record with revoked key {key_id}")
     raw_priv = key_store.get_private_key(key_id)
     if not raw_priv:
         raise SigningError("key_unavailable", f"Missing private key for {key_id}")
@@ -380,6 +386,7 @@ def verify_suspension_doc(
     owner_keys_path: Path,
     expected_employee_id: str | None = None,
     expected_employee: str | None = None,
+    expected_owner_uid: int | None = None,
 ) -> SignedSuspensionRecord:
     """Verify an in-memory or on-disk signed suspension dictionary; invalid returns `fail_closed=True`."""
     try:
@@ -389,8 +396,8 @@ def verify_suspension_doc(
                 employee_id=expected_employee_id or "",
                 reason="Invalid suspension record version",
             )
-        emp = str(doc["employee"])
-        emp_id = str(doc["employee_id"])
+        emp = validate_safe_identifier(doc["employee"], "employee")
+        emp_id = validate_safe_identifier(doc["employee_id"], "employee_id")
         if expected_employee_id and emp_id != expected_employee_id:
             return _make_fail_closed_record(
                 employee=expected_employee or "",
@@ -414,12 +421,16 @@ def verify_suspension_doc(
             return _make_fail_closed_record(
                 employee=emp, employee_id=emp_id, reason="Invalid acknowledged_tripwire_hashes field"
             )
-        keys = load_owner_keys(owner_keys_path)
+        keys = load_owner_keys(owner_keys_path, expected_owner_uid=expected_owner_uid)
         kid = str(doc.get("key_id") or "")
         rec = keys.get(kid)
         if rec is None or rec.algorithm != "ed25519":
             return _make_fail_closed_record(
                 employee=emp, employee_id=emp_id, reason="Unknown signing key on suspension record"
+            )
+        if rec.revoked_at is not None or rec.revoked_at_seq is not None:
+            return _make_fail_closed_record(
+                employee=emp, employee_id=emp_id, reason="Suspension signing key is revoked"
             )
         pub = ed25519.Ed25519PublicKey.from_public_bytes(b64u_decode(rec.public_key))
         pub.verify(b64u_decode(str(doc.get("signature") or "")), _suspension_signed_bytes(doc))
@@ -471,6 +482,7 @@ def read_verified_suspension(
         owner_keys_path=owner_keys_path,
         expected_employee_id=expected_employee_id,
         expected_employee=expected_employee,
+        expected_owner_uid=expected_owner_uid,
     )
 
 
@@ -546,12 +558,14 @@ class EmployeeSuspensionStore:
         )
 
     def owner_path(self, employee_id: str) -> Path:
-        return self.owner_suspensions_dir / f"{employee_id}.json"
+        safe_id = validate_safe_identifier(employee_id, "employee_id")
+        return self.owner_suspensions_dir / f"{safe_id}.json"
 
     def external_path(self, employee_id: str) -> Path | None:
         if self.external_suspensions_dir is None:
             return None
-        return self.external_suspensions_dir / f"{employee_id}.json"
+        safe_id = validate_safe_identifier(employee_id, "employee_id")
+        return self.external_suspensions_dir / f"{safe_id}.json"
 
     def read_authoritative(
         self,

@@ -43,10 +43,16 @@ from ..employees.git_safety import (
     inspect_and_unbundle,
     stage_and_verify_bundle,
 )
-from ..employees.protocol import get_peer_uid
+from ..employees.protocol import _UMASK_LOCK, get_peer_uid
 from ..employees.registry import EmployeeSuspensionStore, SignedSuspensionRecord
 from ..employees.signing import DecisionVerifier, EffectiveDecisionState
-from ..employees.tripwire import verify_tripwire_token
+from ..employees.tripwire import (
+    EVENTS_FILENAME,
+    LATCH_FILENAME,
+    owner_invalidate_suspensions_on_enospc,
+    read_tripwire_events,
+    verify_tripwire_token,
+)
 from ..lifecycle.triggers import estimate_employee_call_cost_usd
 from ..providers.base import LLMResponse, ToolSpec
 from ..providers.errors import redact_messages
@@ -61,6 +67,16 @@ from .task_starts import TaskStartRecord, TaskStartsStore, UnapprovedTaskError
 _ALLOWED_GITHUB_ACTIONS = frozenset({"github_read", "github_comment", "github_pr", "git_push"})
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+
+
+def _is_safe_branch_name(branch: str) -> bool:
+    return (
+        bool(_SAFE_BRANCH_NAME_RE.fullmatch(branch))
+        and ".." not in branch
+        and not branch.startswith("/")
+        and not branch.endswith("/")
+        and "//" not in branch
+    )
 
 
 class BrokerError(RuntimeError):
@@ -275,11 +291,12 @@ class _OneShotAskpassServer:
         self.sock_path = self._dir / "ask.sock"
         self.script_path = self._dir / "askpass.py"
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        prev_umask = os.umask(0o177)
-        try:
-            self._sock.bind(str(self.sock_path))
-        finally:
-            os.umask(prev_umask)
+        with _UMASK_LOCK:
+            prev_umask = os.umask(0o177)
+            try:
+                self._sock.bind(str(self.sock_path))
+            finally:
+                os.umask(prev_umask)
         os.chmod(self.sock_path, 0o600)
         self._sock.listen(1)
         self._sock.settimeout(0.2)
@@ -391,6 +408,50 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("unapproved_task", f"Unknown or unapproved task_id: {task_id!r}")
         return task, self._get_context(task.employee_id), self._get_state(task.employee_id)
 
+    def _arm_state_path(self, ctx: EmployeeBrokerContext) -> Path:
+        return ctx.owner_arm_state_path or (self.control_dir / "arm-state" / f"{ctx.employee_id}.json")
+
+    def _verify_broker_tripwire_state(
+        self, ctx: EmployeeBrokerContext, susp: SignedSuspensionRecord, armed_seq: int
+    ) -> None:
+        """Enforce fail-closed tripwire token (with owner arm_nonce), latch, and events.jsonl checks."""
+        latch = ctx.employee_dir / "work" / LATCH_FILENAME
+        try:
+            os.lstat(latch)
+            raise BrokerError("suspended", f"Unacknowledged tripwire latch present: {latch}")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise BrokerError("suspended", f"Cannot check tripwire latch: {exc}") from exc
+
+        owner_uid = os.geteuid() if ctx.owner_uid is None else int(ctx.owner_uid)
+        tw_res = verify_tripwire_token(
+            ctx.employee_dir / "tripwire" / "armed",
+            owner_keys_path=self.verifier.owner_keys_path(),
+            expected_owner_uid=owner_uid,
+            employee_id=ctx.employee_id,
+            expected_seq=armed_seq,
+            expected_suspension_count=susp.count,
+            owner_arm_state_path=self._arm_state_path(ctx),
+            require_arm_state=True,
+        )
+        if not tw_res.ok:
+            raise BrokerError("suspended", f"Tripwire arm token check failed ({tw_res.code}): {tw_res.detail}")
+
+        events_path = ctx.employee_dir / "tripwire" / EVENTS_FILENAME
+        try:
+            scan = read_tripwire_events(
+                events_path,
+                acknowledged_hashes=frozenset(susp.acknowledged_tripwire_hashes),
+            )
+        except OSError as exc:
+            raise BrokerError("suspended", f"Cannot read tripwire events: {exc}") from exc
+        if scan.triggered:
+            raise BrokerError(
+                "suspended",
+                f"Unacknowledged tripwire events detected (tripwires={len(scan.tripwires)} malformed={len(scan.malformed)})",
+            )
+
     def _verify_active_decisions_and_suspension(
         self, ctx: EmployeeBrokerContext, st: _EmployeeSyncState
     ) -> tuple[EffectiveDecisionState, Settings, Decimal]:
@@ -428,18 +489,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
             default=int(eff.latest_hire["seq"]),
         )
-        owner_uid = os.geteuid() if ctx.owner_uid is None else int(ctx.owner_uid)
-        tw_res = verify_tripwire_token(
-            ctx.employee_dir / "tripwire" / "armed",
-            owner_keys_path=self.verifier.owner_keys_path(),
-            expected_owner_uid=owner_uid,
-            employee_id=ctx.employee_id,
-            expected_seq=armed_seq,
-            expected_suspension_count=susp.count,
-            owner_arm_state_path=ctx.owner_arm_state_path,
-        )
-        if not tw_res.ok:
-            raise BrokerError("suspended", f"Tripwire arm token check failed ({tw_res.code}): {tw_res.detail}")
+        self._verify_broker_tripwire_state(ctx, susp, armed_seq)
 
         eff_settings, signed_budget_dec = _effective_settings_from_hire(ctx.settings, eff.latest_hire)
         budget_cap = eff.monthly_budget_usd if eff.monthly_budget_usd > Decimal("0") else signed_budget_dec
@@ -462,6 +512,12 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         self, ctx: EmployeeBrokerContext, st: _EmployeeSyncState, *, reason: str, trigger: str
     ) -> SignedSuspensionRecord:
         with st.susp_write_lock:
+            arm_path = self._arm_state_path(ctx)
+            if arm_path.exists() or arm_path.is_symlink():
+                try:
+                    owner_invalidate_suspensions_on_enospc([arm_path])
+                except OSError:
+                    pass
             current = self.suspension_store.read_authoritative(
                 employee=ctx.employee,
                 employee_id=ctx.employee_id,
@@ -584,18 +640,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
                     default=int(eff.latest_hire["seq"]),
                 )
-                owner_uid = os.geteuid() if ctx.owner_uid is None else int(ctx.owner_uid)
-                tw_res = verify_tripwire_token(
-                    ctx.employee_dir / "tripwire" / "armed",
-                    owner_keys_path=self.verifier.owner_keys_path(),
-                    expected_owner_uid=owner_uid,
-                    employee_id=ctx.employee_id,
-                    expected_seq=armed_seq,
-                    expected_suspension_count=susp.count,
-                    owner_arm_state_path=ctx.owner_arm_state_path,
-                )
-                if not tw_res.ok:
-                    reason = f"Tripwire token invalid ({tw_res.code}): {tw_res.detail}"
+                try:
+                    self._verify_broker_tripwire_state(ctx, susp, armed_seq)
+                except BrokerError as exc:
+                    reason = str(exc)
             if reason:
                 with st.state_lock:
                     handles = self._mark_suspended_unlocked(st)
@@ -609,6 +657,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             "protocol_version": 1,
             "employee": ctx.employee,
             "employee_id": ctx.employee_id,
+            "autonomy_level": eff.autonomy_level if (not susp.suspended and eff.ok) else "probation",
             "signed_state": susp.to_dict(),
         }
 
@@ -667,22 +716,26 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if not eff.ok or eff.status != "active" or eff.latest_hire is None:
             raise BrokerError("suspended", eff.detail or f"Employee status is {eff.status}")
 
+        if susp.count > 0:
+            hire_seq = int(eff.latest_hire["seq"])
+            resumes = [e for e in chain if int(e["seq"]) > hire_seq and e["kind"] == "resume"]
+            if not resumes:
+                raise BrokerError("suspended", "Post-suspension resume requires a signed resume decision envelope")
+            latest_resume = resumes[-1]
+            res_count = int((latest_resume.get("payload") or {}).get("resumes_suspension_count", -1))
+            if res_count != susp.count:
+                raise BrokerError(
+                    "stale_resume",
+                    f"Latest resume decision targets suspension count {res_count}, expected {susp.count}",
+                )
+            if latest_resume.get("valid_until") is None or now_int >= int(latest_resume["valid_until"]):
+                raise BrokerError("suspended", "Latest resume decision envelope has expired")
+
         armed_seq = max(
             (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
             default=int(eff.latest_hire["seq"]),
         )
-        owner_uid = os.geteuid() if ctx.owner_uid is None else int(ctx.owner_uid)
-        tw_res = verify_tripwire_token(
-            ctx.employee_dir / "tripwire" / "armed",
-            owner_keys_path=self.verifier.owner_keys_path(),
-            expected_owner_uid=owner_uid,
-            employee_id=ctx.employee_id,
-            expected_seq=armed_seq,
-            expected_suspension_count=susp.count,
-            owner_arm_state_path=ctx.owner_arm_state_path,
-        )
-        if not tw_res.ok:
-            raise BrokerError("suspended", f"Cannot resume with invalid tripwire token ({tw_res.code}): {tw_res.detail}")
+        self._verify_broker_tripwire_state(ctx, susp, armed_seq)
 
         with st.state_lock:
             if st.offboarding_sealed or st.admission_state in ("offboarding", "offboarded"):
@@ -860,6 +913,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                 }
                                 usage.commit_employee_usage(eff_settings, row, call_id=call_id)
                                 new_month = usage.employee_month_spend(eff_settings, now=self.clock())
+                                new_task = usage.employee_task_spend(
+                                    eff_settings, session_id=session_id, since=task.started_at
+                                )
+                                if new_task >= task.max_spend_usd:
+                                    try:
+                                        self.task_starts.set_status(
+                                            task_id, "stopped", finished_at=self.clock()
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
                                 if new_month >= budget_cap:
                                     post_suspend_info = (
                                         f"Month spend ${new_month:.4f} reached budget ${budget_cap}",
@@ -1184,10 +1247,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     )
                 else:  # github_pr (draft pull request only!)
                     head_branch = str(payload.get("head") or "")
-                    if not head_branch.startswith(f"atlas/{ctx.employee}/") or not _SAFE_BRANCH_NAME_RE.fullmatch(head_branch):
+                    if not head_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(head_branch):
                         raise BrokerError("scope_denied", "PR head branch must start with atlas/<employee>/")
                     base_branch = str(payload.get("base") or "main")
-                    if not _SAFE_BRANCH_NAME_RE.fullmatch(base_branch):
+                    if not _is_safe_branch_name(base_branch):
                         raise BrokerError("scope_denied", "Invalid PR base branch name")
                     resp_data = self._github_api_call(
                         ctx,
@@ -1244,7 +1307,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("scope_denied", f"Unsafe task_id for push_bundle: {task_id!r}")
         task, ctx, st = self._resolve_task_context(task_id)
         expected_prefix = f"atlas/{ctx.employee}/"
-        if not branch.startswith(expected_prefix) or not _SAFE_BRANCH_NAME_RE.fullmatch(branch):
+        if not branch.startswith(expected_prefix) or not _is_safe_branch_name(branch):
             raise BrokerError("scope_denied", f"Refusing push outside {expected_prefix!r}: {branch!r}")
 
         call_id = f"push-{uuid.uuid4().hex[:12]}"

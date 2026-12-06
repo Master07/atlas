@@ -60,8 +60,17 @@ def _is_same_or_child(path: Path, parent: Path) -> bool:
 
 def build_launchd_plist_dict(spec: EmployeeDaemonSpec) -> dict[str, Any]:
     """Validate §4.1 LaunchDaemon invariants and return plist dictionary."""
-    if not _VALID_SLUG_RE.match(spec.employee):
+    if not _VALID_SLUG_RE.fullmatch(spec.employee):
         raise ValueError(f"Invalid employee slug: {spec.employee!r}")
+    expected_label = f"dev.atlas.emp.{spec.employee}"
+    expected_user = f"_atlas_{spec.employee}"
+    expected_group = f"_atlas_ctl_{spec.employee}"
+    if spec.resolved_label() != expected_label:
+        raise ValueError(f"LaunchDaemon label must be pinned to {expected_label!r}")
+    if spec.resolved_user() != expected_user:
+        raise ValueError(f"LaunchDaemon UserName must be pinned to {expected_user!r}")
+    if spec.resolved_group() != expected_group:
+        raise ValueError(f"LaunchDaemon GroupName must be pinned to {expected_group!r}")
     work_dir = spec.resolved_working_dir()
     logs_path = spec.resolved_logs_path()
     control_dir = spec.resolved_control_dir()
@@ -136,9 +145,12 @@ class EmployeeServiceHook(ServiceHook):
         if not _VALID_SLUG_RE.fullmatch(emp):
             raise ValueError(f"Invalid employee slug in offboard plan: {emp!r}")
         expected_label = self._label_for_employee(emp)
-        label = str(frozen_plan.get("service_label") or expected_label)
-        if not label or "/" in label or "\\" in label or ".." in label:
-            raise ValueError(f"Invalid service_label in offboard plan: {label!r}")
+        raw_label = frozen_plan.get("service_label")
+        if raw_label is not None and str(raw_label) != expected_label:
+            raise ValueError(
+                f"Untrusted service_label in offboard plan: {raw_label!r} != {expected_label!r}"
+            )
+        label = expected_label
         default_plist = self._plist_path_for_employee(emp)
         plist_raw = frozen_plan.get("plist_path")
         if plist_raw:

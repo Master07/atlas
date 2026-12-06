@@ -284,5 +284,31 @@ def test_protocol_round1_socketpair_103path_recursion_and_umask() -> None:
         )
         with pytest.raises(ValueError, match="103"):
             srv_bad.start()
+
+        # 4. Non-ProtocolError (e.g., BrokerError-shaped exception with .code) in on_hello returns proper error frame
+        class _HelloErr(RuntimeError):
+            code = "suspended"
+
+        sock_err = d / "err.sock"
+        srv_err = ControlSocketServer(
+            sock_err,
+            employee="juno",
+            employee_id="emp_1",
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda _b: (_ for _ in ()).throw(_HelloErr("broker refused")),
+        )
+        srv_err.start()
+        try:
+            cli_err = ControlSocketClient(
+                sock_err,
+                employee="juno",
+                employee_id="emp_1",
+                expected_owner_uid=os.geteuid(),
+            )
+            with pytest.raises(ProtocolError) as exc_h:
+                cli_err.connect(highest_seq=0, worker_state="initializing", timeout=1.5)
+            assert exc_h.value.code == "suspended"
+        finally:
+            srv_err.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)

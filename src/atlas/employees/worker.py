@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import os
 import signal
@@ -156,7 +157,9 @@ class EmployeeWorker:
         self.clock = clock or (lambda: int(time.time()))
 
         self._lock = threading.Lock()
-        self._procs: set[Any] = set()
+        self._procs: dict[Any, int | None] = {}
+        self._suspend_epoch: int = 0
+        self._connecting_client: ControlSocketClient | None = None
         self.state: str = "initializing"
         self.work_active: bool = False
         self.highest_seq: int = 0
@@ -169,48 +172,48 @@ class EmployeeWorker:
         self.exit_code: int | None = None
 
     def register_child_proc(self, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        pgid: int | None = None
+        if isinstance(pid, int) and pid > 0:
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
         with self._lock:
-            self._procs.add(proc)
+            self._procs[proc] = pgid
 
     def unregister_child_proc(self, proc: Any) -> None:
         with self._lock:
-            self._procs.discard(proc)
+            self._procs.pop(proc, None)
 
     def _kill_tracked_children(self) -> None:
+        own_pgid = os.getpgrp()
         with self._lock:
-            procs = list(self._procs)
+            items = list(self._procs.items())
             self._procs.clear()
-        for proc in procs:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int) and pid > 0:
+        for proc, pgid in items:
+            if pgid is not None and pgid != own_pgid:
                 try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except Exception:  # noqa: BLE001
-                    try:
-                        proc.terminate()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
             else:
                 try:
                     proc.terminate()
                 except Exception:  # noqa: BLE001
                     pass
-        for proc in procs:
+        for proc, pgid in items:
             poll_fn = getattr(proc, "poll", None)
             wait_fn = getattr(proc, "wait", None)
             if callable(poll_fn) and poll_fn() is None and callable(wait_fn):
                 try:
                     wait_fn(timeout=1.0)
                 except Exception:  # noqa: BLE001
-                    pid = getattr(proc, "pid", None)
-                    if isinstance(pid, int) and pid > 0:
+                    if pgid is not None and pgid != own_pgid:
                         try:
-                            os.killpg(os.getpgid(pid), signal.SIGKILL)
-                        except Exception:  # noqa: BLE001
-                            try:
-                                proc.kill()
-                            except Exception:  # noqa: BLE001
-                                pass
+                            os.killpg(pgid, signal.SIGKILL)
+                        except OSError:
+                            pass
                     else:
                         try:
                             proc.kill()
@@ -227,23 +230,29 @@ class EmployeeWorker:
         return self.control_dir / "hire.json"
 
     def _close_client(self) -> None:
-        cli = self.client
-        self.client = None
-        if cli is not None:
-            try:
-                cli.close()
-            except Exception:  # noqa: BLE001
-                pass
+        with self._lock:
+            cli = self.client
+            conn_cli = self._connecting_client
+            self.client = None
+            self._connecting_client = None
+        for target in (cli, conn_cli):
+            if target is not None and target is not None:
+                try:
+                    target.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def startup_safety_gate(
         self,
         *,
         acknowledged_tripwire_hashes: set[str] | frozenset[str] = frozenset(),
+        expected_resume_envelope: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         """Run the mandatory 4-step startup safety gate; ANY failure keeps worker in `suspended-idle`."""
         now_ts = int(self.clock())
         with self._lock:
             self.work_active = False
+            gate_epoch = self._suspend_epoch
 
         # Step 1: Verify decisions.jsonl chain, hire.json (if present), and local signed suspension.json
         dec_res, chain = self.verifier.load_and_verify_decisions_file(self._decisions_path(), now=now_ts)
@@ -251,6 +260,12 @@ class EmployeeWorker:
             return self._park_suspended(f"Decision chain verification failed ({dec_res.code}): {dec_res.detail}")
         if not chain:
             return self._park_suspended("Decision chain is empty")
+        if expected_resume_envelope is not None:
+            if (
+                chain[-1].get("seq") != expected_resume_envelope.get("seq")
+                or envelope_line_sha256(chain[-1]) != envelope_line_sha256(expected_resume_envelope)
+            ):
+                return self._park_suspended("Resume decision is not persisted at decisions.jsonl chain tip")
         with self._lock:
             self.highest_seq = int(dec_res.highest_seq)
             self.last_line_sha256 = envelope_line_sha256(chain[-1])
@@ -322,9 +337,16 @@ class EmployeeWorker:
             on_disconnect=self._on_socket_disconnect,
             peer_uid_getter=self.peer_uid_getter,
         )
+        with self._lock:
+            if self._suspend_epoch != gate_epoch:
+                return self._park_suspended("Suspended prior to owner handshake")
+            self._connecting_client = cli
         try:
             ack = cli.connect(highest_seq=self.highest_seq, worker_state="initializing", timeout=3.0)
         except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                if self._connecting_client is cli:
+                    self._connecting_client = None
             return self._park_suspended(f"Control process offline or handshake failed: {exc}")
 
         owner_susp = verify_suspension_doc(
@@ -332,6 +354,7 @@ class EmployeeWorker:
             owner_keys_path=self.owner_keys_path,
             expected_employee_id=self.employee_id,
             expected_employee=self.employee,
+            expected_owner_uid=self.owner_uid,
         )
         if owner_susp.fail_closed:
             cli.close()
@@ -361,18 +384,46 @@ class EmployeeWorker:
                 cli.close()
                 return self._park_suspended(f"Tripwire recheck failed ({tw_recheck.code}): {tw_recheck.detail}")
 
+        # Respect owner DB-verified autonomy ceiling (`task-starts.db`); keep local worker at probation unless owner confirms
+        ack_autonomy = ack.get("autonomy_level")
+        eff_for_work = eff
+        if ack_autonomy in ("earned", "trusted") and eff.latest_hire is not None:
+            hire_seq = int(eff.latest_hire["seq"])
+            has_resume_after_hire = any(int(e["seq"]) > hire_seq and e["kind"] == "resume" for e in chain)
+            has_live_widening = any(
+                int(e["seq"]) > hire_seq
+                and e["kind"] == "widening"
+                and (e.get("payload") or {}).get("autonomy_level") == ack_autonomy
+                and e.get("valid_until") is not None
+                and now_ts < int(e["valid_until"])
+                for e in chain
+            )
+            if has_live_widening and not has_resume_after_hire and owner_susp.count == 0:
+                eff_for_work = dataclasses.replace(eff, autonomy_level=ack_autonomy)
+        elif eff.autonomy_level != "probation":
+            eff_for_work = dataclasses.replace(eff, autonomy_level="probation")
+
         with self._lock:
-            self.client = cli
-            self.suspension_count = owner_susp.count
-            self.suspension_since = owner_susp.since
-            self.state = "running"
-            self.work_active = True
-            self.gate_error = ""
+            self._connecting_client = None
+            if self._suspend_epoch != gate_epoch or self.state == "offboarding":
+                aborted = True
+            else:
+                aborted = False
+                self.client = cli
+                self.suspension_count = owner_susp.count
+                self.suspension_since = owner_susp.since
+                self.state = "running"
+                self.work_active = True
+                self.gate_error = ""
+        if aborted:
+            cli.close()
+            return self._park_suspended("Suspended during startup gate handshake")
         if self.on_start_work is not None:
-            self.on_start_work(eff)
+            self.on_start_work(eff_for_work)
         return True, "ok"
 
     def _park_suspended(self, reason: str) -> tuple[bool, str]:
+        self._kill_tracked_children()
         self._close_client()
         with self._lock:
             if self.state != "offboarding":
@@ -382,6 +433,9 @@ class EmployeeWorker:
         return False, reason
 
     def _on_socket_disconnect(self) -> None:
+        with self._lock:
+            self._suspend_epoch += 1
+        self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
@@ -421,6 +475,8 @@ class EmployeeWorker:
     def handle_suspend(self, body: dict[str, Any] | None = None) -> int:
         """Stop all running work immediately and prepare clean exit `0` so launchd respawns into `suspended-idle`."""
         del body
+        with self._lock:
+            self._suspend_epoch += 1
         self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
@@ -462,7 +518,10 @@ class EmployeeWorker:
         if signed_resume.get("kind") != "resume":
             return False, "Expected kind='resume'"
 
-        return self.startup_safety_gate(acknowledged_tripwire_hashes=acknowledged_tripwire_hashes)
+        return self.startup_safety_gate(
+            acknowledged_tripwire_hashes=acknowledged_tripwire_hashes,
+            expected_resume_envelope=signed_resume,
+        )
 
     def trigger_canary_or_safety_trip(
         self,
@@ -473,6 +532,8 @@ class EmployeeWorker:
         latch_write_fn: Any = None,
     ) -> int:
         """Cancel all running work, fire ENOSPC-safe tripwire, and return exit code (`0` clean, `1` double write fail)."""
+        with self._lock:
+            self._suspend_epoch += 1
         self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
@@ -494,6 +555,7 @@ class EmployeeWorker:
             "work_dir": self.work_dir,
             "trigger": trigger,
             "detail": detail,
+            "owner_arm_state_path": self.owner_arm_state_path,
             "now": int(self.clock()),
             "socket_notify": _sock_notify,
         }

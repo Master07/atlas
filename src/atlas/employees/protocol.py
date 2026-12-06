@@ -417,6 +417,11 @@ class ControlSocketServer:
             except ProtocolError as exc:
                 self._send_error(conn, first["id"], exc.code, str(exc))
                 return
+            except Exception as exc:  # noqa: BLE001
+                err_code = getattr(exc, "code", None)
+                mapped = err_code if isinstance(err_code, str) and err_code in ERROR_CODES else "internal_error"
+                self._send_error(conn, first["id"], mapped, str(exc))
+                return
             self._send_envelope(conn, make_envelope("hello_ack", ack_body, msg_id=first["id"]))
             authenticated = True
             with self._conn_lock:

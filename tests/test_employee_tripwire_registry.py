@@ -422,6 +422,8 @@ def test_registry_approval_ledger_and_remount_reconciliation(tmp_path: Path) -> 
     p_ext = tmp_path / "ext.json"
     p_int.write_text(json.dumps(active_doc), encoding="utf-8")
     p_ext.write_text(json.dumps(susp_higher_doc), encoding="utf-8")
+    os.chmod(p_int, 0o600)
+    os.chmod(p_ext, 0o600)
     r_int = read_verified_suspension(p_int, owner_keys_path=keys_path)
     r_ext = read_verified_suspension(p_ext, owner_keys_path=keys_path)
     assert reconcile_external_suspension(r_int, r_ext).suspended is True
@@ -588,3 +590,64 @@ def test_tripwire_hardlink_nonce_hashes_enospc_isolation_and_fail_closed_reconci
     assert reconcile_external_suspension(r_corrupt, r_ext_active).suspended is True
     assert reconcile_external_suspension(r_corrupt, r_ext_active).fail_closed is True
     assert reconcile_external_suspension(r_int_susp, r_ext_active).suspended is True
+
+    # 5. Round-2 regressions: hardlink+rename-back defeated by inode truncate in disarm_tripwire_token; revoked suspension key rejected
+    hl_dir = tmp_path / "hl_disarm" / "armed"
+    arm_state_2 = tmp_path / "control" / "arm_hl.json"
+    tok_main = arm_tripwire_token(
+        hl_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=arm_state_2,
+    )
+    backup_hl = hl_dir / "backup_token.json"
+    os.link(tok_main, backup_hl)
+    assert disarm_tripwire_token(hl_dir, owner_arm_state_path=arm_state_2) is True
+    assert backup_hl.stat().st_size == 0
+    backup_hl.rename(tok_main)
+    assert (
+        verify_tripwire_token(
+            hl_dir,
+            owner_keys_path=keys_path,
+            expected_owner_uid=uid,
+            employee_id="emp_1",
+            expected_seq=1,
+            expected_suspension_count=0,
+            require_arm_state=True,
+        ).ok
+        is False
+    )
+
+    from atlas.employees.signing import OwnerKeyRecord, load_owner_keys, save_owner_keys
+
+    loaded_k = load_owner_keys(keys_path)
+    orig_k = loaded_k[key_id]
+    loaded_k[key_id] = OwnerKeyRecord(
+        key_id=orig_k.key_id,
+        algorithm=orig_k.algorithm,
+        public_key=orig_k.public_key,
+        signer_kind=orig_k.signer_kind,
+        allowed_kinds=orig_k.allowed_kinds,
+        revoked_at=100,
+    )
+    save_owner_keys(keys_path, loaded_k)
+    assert verify_suspension_doc(r_ext_active.to_dict(), owner_keys_path=keys_path).fail_closed is True
+    with pytest.raises(Exception, match="revoked"):
+        sign_suspension_dict(
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=key_id,
+            employee="juno",
+            employee_id="emp_1",
+            suspended=False,
+            since=None,
+            reason="evil",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=2,
+        )

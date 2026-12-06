@@ -186,6 +186,11 @@ def _atomic_write_json_0600(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        dfd = os.open(path.parent, os.O_RDONLY | _O_NOFOLLOW)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     except BaseException:
         if not wrapped:
             try:
@@ -497,10 +502,24 @@ class LeaseStore:
         employee_id: str | None = None,
         task_id: str | None = None,
     ) -> list[str]:
-        """Revoke & 401-verify every unrevoked lease (startup crash recovery / suspend / offboard)."""
+        """Revoke & 401-verify every unrevoked lease without aborting on first failure."""
         lids = self.unrevoked_lease_ids(employee_id=employee_id, task_id=task_id)
         revoked: list[str] = []
+        first_err: Exception | None = None
+        failed_details: list[str] = []
         for lid in lids:
-            self.revoke_lease_verified_401(lid, revocation_client=revocation_client)
-            revoked.append(lid)
+            try:
+                self.revoke_lease_verified_401(lid, revocation_client=revocation_client)
+                revoked.append(lid)
+            except Exception as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+                failed_details.append(f"{lid}: {exc}")
+        if first_err is not None:
+            if len(failed_details) == 1:
+                raise first_err
+            raise type(first_err)(
+                lids[0] if isinstance(first_err, LeaseRevocationError) else "<multiple>",
+                "Failed revoking one or more leases: " + "; ".join(failed_details),
+            ) from first_err
         return revoked

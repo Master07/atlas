@@ -29,7 +29,7 @@ from atlas.employees.contracts import BrokerClient, BrokerHook
 from atlas.employees.git_safety import create_outbound_bundle
 from atlas.employees.registry import EmployeeSuspensionStore
 from atlas.employees.signing import DecisionSigner, DecisionVerifier, InMemoryKeyStore, generate_owner_ed25519_key
-from atlas.employees.tripwire import TOKEN_FILENAME, arm_tripwire_token
+from atlas.employees.tripwire import EVENTS_FILENAME, TOKEN_FILENAME, arm_tripwire_token, ensure_tripwire_events_file
 from atlas.providers.base import LLMResponse, Usage
 
 
@@ -190,6 +190,7 @@ def _build_env(tmp_path: Path, *, budget: float = 10.0, clock_box=None, provider
         armed_for_suspension_count=0,
         owner_arm_state_path=owner_arm_state,
     )
+    ensure_tripwire_events_file(emp_dir / "tripwire" / EVENTS_FILENAME, set_uappnd=False)
 
     rsa_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = rsa_priv.private_bytes(
@@ -666,7 +667,7 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
         with pytest.raises(BrokerError, match="Cannot resume"):
             broker.resume_employee("emp_1")
 
-        # Restore armed token without re-arming for count=1 -> count_mismatch fails resume_employee
+        # Restore armed token without a signed resume decision -> refused cleanly
         susp_store.write_state(
             employee="juno",
             employee_id="emp_1",
@@ -679,8 +680,8 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
             decision_seq=1,
         )
         tok_file.write_bytes(saved_tok)
-        os.chmod(tok_file, 0o640)
-        with pytest.raises(BrokerError, match="count_mismatch"):
+        os.chmod(tok_file, 0o660)
+        with pytest.raises(BrokerError, match="resume decision"):
             broker.resume_employee("emp_1")
 
         # Happy-path resume_employee & task-starts.db 19 vs 20 probation gate
@@ -761,6 +762,7 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
             armed_for_suspension_count=0,
             owner_arm_state_path=arm_r,
         )
+        ensure_tripwire_events_file(emp_r / "tripwire" / EVENTS_FILENAME, set_uappnd=False)
         ts_r = TaskStartsStore(r_dir / "control" / "task-starts.db")
         brk_r = OwnerKeyBroker(
             control_dir=r_dir / "control",
@@ -826,6 +828,17 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
         assert eff_20.autonomy_level == "earned"
 
         brk_r.suspend_employee("emp_1", reason="test", trigger="owner")
+        assert not arm_r.exists() or arm_r.stat().st_size == 0
+        e_res = s_r.append_decision(
+            dec_r,
+            kind="resume",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now_r + 600,
+            payload={"reason": "resumed", "resumes_suspension_count": 1, "resumes_since": now_r + 30, "after_trigger": "owner"},
+            key_id=rec_r.key_id,
+            now=now_r + 30,
+        )
         ss_r.write_state(
             employee="juno",
             employee_id="emp_1",
@@ -835,7 +848,7 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
             by="cockpit",
             trigger="",
             count=1,
-            decision_seq=1,
+            decision_seq=e_res["seq"],
         )
         arm_tripwire_token(
             emp_r / "tripwire" / "armed",
@@ -843,12 +856,17 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
             owner_keys_path=keys_r,
             key_id=rec_r.key_id,
             employee_id="emp_1",
-            armed_for_seq=1,
+            armed_for_seq=e_res["seq"],
             armed_for_suspension_count=1,
             owner_arm_state_path=arm_r,
         )
         res_susp = brk_r.resume_employee("emp_1")
         assert res_susp.suspended is False and brk_r._get_state("emp_1").admission_state == "active"
+
+        with open(emp_r / "tripwire" / EVENTS_FILENAME, "a", encoding="utf-8") as fh:
+            fh.write('{"kind":"tripwire","trigger":"canary","ts":1796500000}\n')
+        with pytest.raises(BrokerError, match="Unacknowledged tripwire"):
+            brk_r._verify_active_decisions_and_suspension(ctx_r, brk_r._get_state("emp_1"))
 
         # Re-build fresh env to test suspend_employee surfacing LeaseRecoveryError cleanly
         b2, ctx2, t2, ls2, ss2, kek2 = _build_env(tmp_path / "b2", api_base=api_base)
@@ -984,6 +1002,47 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
         ctx4_bad.git_mirror_dir = saved_mirror
         rm_res = b4.remove_mirrors("emp_1", {})
         assert rm_res.ok is True and not staging_emp.exists()
+
+        # 6. recover_and_revoke_all continues revoking healthy leases even if one earlier lease fails
+        ls4 = LeaseStore(tmp_path / "l_multi", InMemoryKekStore())
+        srv.state["probe_status_override"] = None
+        srv.state["active_tokens"]["ghs_good_second"] = {}
+        ls4.record_minted_lease(
+            lease_id="lease_bad_first",
+            employee="juno",
+            employee_id="emp_1",
+            task_id="tm",
+            session_id="sm",
+            lifecycle_gen=1,
+            connector="github",
+            repos=["owner/repo-a"],
+            permissions={"contents": "read"},
+            token="ghs_unknown_bad",
+            issued_at=time.time(),
+            expires_at=time.time() + 3600.0,
+        )
+        ls4.record_minted_lease(
+            lease_id="lease_good_second",
+            employee="juno",
+            employee_id="emp_1",
+            task_id="tm",
+            session_id="sm",
+            lifecycle_gen=1,
+            connector="github",
+            repos=["owner/repo-a"],
+            permissions={"contents": "read"},
+            token="ghs_good_second",
+            issued_at=time.time(),
+            expires_at=time.time() + 3600.0,
+        )
+        srv.state["active_tokens"]["ghs_unknown_bad"] = {}
+        srv.state["leave_token_active"] = False
+        enc_doc = json.loads(ls4.enc_path.read_text(encoding="utf-8"))["leases"]
+        enc_doc["lease_bad_first"]["nonce"] = "AAAA"
+        ls4._save_enc_unlocked(enc_doc)
+        with pytest.raises(LeaseRecoveryError, match="lease_bad_first"):
+            ls4.recover_and_revoke_all(revocation_client=UrllibRevocationHttpClient(api_base), employee_id="emp_1")
+        assert "ghs_good_second" in srv.state["revoked"]
     finally:
         srv.shutdown()
         srv.server_close()
