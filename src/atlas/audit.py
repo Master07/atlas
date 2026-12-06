@@ -43,21 +43,43 @@ def _canonical_entry_hash(entry: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _last_hash_in_file(path: Path) -> str:
+def _last_hash_in_file(path: Path, *, chunk_size: int = 8192) -> str:
+    """Find the last hashed audit entry by scanning backward in bounded chunks."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
+        size = path.stat().st_size
+    except OSError:
         return ""
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-            if isinstance(row, dict) and isinstance(row.get("hash"), str):
-                return row["hash"]
-        except ValueError:
-            continue
+    if size <= 0:
+        return ""
+    try:
+        with path.open("rb") as fh:
+            pos = size
+            carry = b""
+            while pos > 0:
+                read_len = min(chunk_size, pos)
+                pos -= read_len
+                fh.seek(pos)
+                buf = fh.read(read_len) + carry
+                parts = buf.split(b"\n")
+                # If not at BOF, parts[0] may be a partial line; carry it to the next backward chunk.
+                if pos > 0:
+                    carry = parts[0]
+                    candidates = parts[1:]
+                else:
+                    carry = b""
+                    candidates = parts
+                for raw in reversed(candidates):
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line.decode("utf-8"))
+                        if isinstance(row, dict) and isinstance(row.get("hash"), str) and row["hash"]:
+                            return row["hash"]
+                    except (ValueError, UnicodeError):
+                        continue
+    except OSError:
+        return ""
     return ""
 
 

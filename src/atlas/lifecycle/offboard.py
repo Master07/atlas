@@ -25,7 +25,7 @@ from .offboard_plan import (
     state_marker_path,
     target_offboard_lock,
 )
-from .records_volume import VolumeProbeInfo
+from .records_volume import VolumeProbeInfo, check_records_volume
 from .startup_record import read_startup_records
 
 
@@ -64,9 +64,18 @@ class SingleInstallServiceHook:
                 platform_name=self._platform_name,
             )
             details.extend(lines)
-            return OffboardHookResult(ok=True, detail="; ".join(details))
         except ServiceError as exc:
             return OffboardHookResult(ok=False, detail=str(exc))
+
+        # Confirm the OS service registration is actually gone BEFORE advancing to key revocation or wipe.
+        verify_res = self.verify_removed(frozen_plan)
+        if not verify_res.ok:
+            return OffboardHookResult(
+                ok=False,
+                detail=f"service unload could not be confirmed before wipe: {verify_res.detail}",
+                items=verify_res.items,
+            )
+        return OffboardHookResult(ok=True, detail="; ".join(details))
 
     def _query_service_manager(self, argv: list[str]) -> tuple[int, str, str]:
         """Run a service-manager query while preserving stderr and distinguishing exec/timeout failures."""
@@ -178,12 +187,17 @@ def offboarding_status(settings) -> dict[str, Any]:
         if p.is_file():
             try:
                 m = json.loads(p.read_text(encoding="utf-8"))
-                pp = Path(m.get("plan_path", ""))
+                if not isinstance(m, dict) or not isinstance(m.get("plan_path"), str) or not m["plan_path"]:
+                    status_val = "damaged"
+                    continue
+                pp = Path(m["plan_path"])
                 if pp.is_file():
                     data = json.loads(pp.read_text(encoding="utf-8"))
                     if isinstance(data, dict) and data.get("status") in ("in progress", "complete"):
                         status_val = data["status"]
-            except (OSError, ValueError):
+                    else:
+                        status_val = "damaged"
+            except (OSError, ValueError, TypeError):
                 status_val = "damaged"
     if "complete" in reason.lower():
         status_val = "complete"
@@ -219,9 +233,22 @@ def run_offboard(
     """Execute staged L2 offboarding (Steps 1–8), resuming cleanly from the first unfinished stage."""
     effective_hooks = hooks if hooks is not None else single_install_hooks(settings)
 
-    # Serialize concurrent offboarding runs for the same target outside the wipe tree.
+    # Validate the planned records mount BEFORE creating/chmoding any lock directory on it.
     managed = plan.get("mode") == "managed-employee"
     lock_records_root = Path(plan["records_root"]).expanduser().resolve(strict=False)
+    pre_pin = (
+        pin_path
+        or (Path(plan["records_volume_pin"]) if plan.get("records_volume_pin") else None)
+        or (Path(settings.lifecycle.records_volume_pin) if settings.lifecycle.records_volume_pin else None)
+    )
+    check_records_volume(
+        lock_records_root,
+        pin_path=pre_pin.expanduser().resolve(strict=False) if pre_pin is not None else None,
+        require_external_check=require_external_check,
+        probe_fn=probe_fn,
+    )
+
+    # Serialize concurrent offboarding runs for the same target outside the wipe tree.
     with target_offboard_lock(
         lock_records_root,
         employee_id=plan.get("employee_id") if managed else None,

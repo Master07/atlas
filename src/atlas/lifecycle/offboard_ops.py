@@ -23,7 +23,8 @@ from .file_record import matches_recorded_identity
 from .offboard_plan import (
     OFFBOARDING_FILENAME,
     PURGE_LEDGER_FILENAME,
-    is_id_offboarded,
+    check_id_offboarded,
+    discover_target_temp_paths,
     record_offboarded_id,
     save_frozen_plan,
 )
@@ -178,6 +179,59 @@ def _cmdline_is_atlas_process(
     return False
 
 
+def _cmdline_matches_managed_employee(
+    cmdline: list[str],
+    *,
+    employee: str,
+    user: str,
+    browser_dir: str,
+    browser_dir_resolved: str,
+    state_dir: str,
+) -> bool:
+    """Strictly match a managed employee's processes using exact account, label, and path boundaries.
+
+    Never matches another employee whose name shares a prefix (e.g. ``sam`` vs ``samira``).
+    """
+    if employee and user == f"_atlas_{employee}":
+        return True
+    if not cmdline:
+        return False
+
+    exact_label = f"dev.atlas.emp.{employee}".lower() if employee else ""
+    label_targets = (exact_label, f"{exact_label}.plist") if exact_label else ()
+
+    norm_dirs: list[str] = []
+    for d in (browser_dir, browser_dir_resolved, state_dir):
+        if d:
+            for variant in (os.path.abspath(d), os.path.realpath(d)):
+                norm = os.path.normcase(variant).rstrip(os.sep)
+                if norm and norm not in norm_dirs:
+                    norm_dirs.append(norm)
+
+    for arg in cmdline:
+        if not arg:
+            continue
+        candidates = [arg]
+        if "=" in arg:
+            candidates.append(arg.split("=", 1)[1])
+        for cand in candidates:
+            low = cand.lower()
+            if label_targets:
+                base = os.path.basename(low)
+                if low in label_targets or base in label_targets:
+                    return True
+                # Launchd domain/label form: gui/501/dev.atlas.emp.sam or system/dev.atlas.emp.sam
+                if any(low.endswith("/" + lt) for lt in label_targets):
+                    return True
+            if norm_dirs and (os.sep in cand or (os.altsep and os.altsep in cand)):
+                for variant in (os.path.abspath(cand), os.path.realpath(cand)):
+                    norm_c = os.path.normcase(variant).rstrip(os.sep)
+                    for norm_d in norm_dirs:
+                        if norm_c == norm_d or norm_c.startswith(norm_d + os.sep):
+                            return True
+    return False
+
+
 def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
     """Find running Atlas processes and their descendants (excluding current PID and ancestors)."""
     try:
@@ -225,14 +279,15 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
             joined = " ".join(cmdline)
             user = proc.info.get("username") or ""
             if managed:
-                # Strictly scope to this employee's OS account or explicit runtime paths/daemon label;
-                # never fall through to the generic single-install Atlas matcher.
-                if (
-                    (employee and user == f"_atlas_{employee}")
-                    or (browser_dir and browser_dir in joined)
-                    or (browser_dir_resolved and browser_dir_resolved in joined)
-                    or (state_dir and state_dir in joined)
-                    or (employee and f"dev.atlas.emp.{employee}" in joined)
+                # Strictly scope to this employee's OS account or exact runtime paths/daemon label;
+                # never fall through to the generic single-install Atlas matcher or match prefix-sharing names.
+                if _cmdline_matches_managed_employee(
+                    cmdline,
+                    employee=employee,
+                    user=user,
+                    browser_dir=browser_dir,
+                    browser_dir_resolved=browser_dir_resolved,
+                    state_dir=state_dir,
                 ):
                     _add_with_children(proc)
                 continue
@@ -325,10 +380,11 @@ def stop_everything(
             save_frozen_plan(plan_path, plan)
             return OffboardHookResult(ok=False, detail=detail, items=(f"{host}:{port}",))
 
-    # Capture final settled audit chain anchor now that suspension & process shutdown stopped writers.
+    # Capture final settled audit chain anchor now that suspension & process shutdown stopped writers
+    # (honoring no-follow semantics when state_dir itself is a symlink/junction).
     from .. import audit as audit_mod
     state_p = Path(plan["state_dir"])
-    if state_p.is_dir():
+    if state_p.is_dir() and not _is_link_or_junction(state_p):
         c_ok, c_detail, c_count, first_h, last_h = audit_mod.verify_chain(state_p)
         plan["audit_anchor"] = {
             "ok": c_ok,
@@ -681,12 +737,12 @@ def export_archive(
                 if staging_retry and os.path.lexists(staging_retry):
                     _safe_unlink_or_rmdir(Path(staging_retry))
                 return OffboardHookResult(ok=True, detail="already exported")
-        if wipe_status in ("done", "failed"):
+        if wipe_status in ("started", "done", "failed"):
             detail = "Original export archive is missing or modified after wipe started; refusing to regenerate."
             _log_offboard_error(plan, detail)
             return OffboardHookResult(ok=False, detail=detail)
 
-    if wipe_status in ("done", "failed"):
+    if wipe_status in ("started", "done", "failed"):
         detail = "Wipe has already started; refusing to rebuild export archive from wiped sources."
         _log_offboard_error(plan, detail)
         return OffboardHookResult(ok=False, detail=detail)
@@ -971,6 +1027,18 @@ def _unlink_link_or_junction(path: Path) -> None:
         os.rmdir(path)
 
 
+def _maybe_secure_delete_sqlite(path: Path) -> None:
+    """Secure-delete SQLite only when unshared (`st_nlink == 1`) so hard-linked external DBs aren't rewritten."""
+    if path.suffix not in (".db", ".sqlite", ".sqlite3"):
+        return
+    try:
+        if os.lstat(path).st_nlink > 1:
+            return
+    except OSError:
+        return
+    _secure_delete_sqlite(path)
+
+
 def _safe_unlink_or_rmdir(path: Path) -> bool:
     """Remove a file, symlink/junction, or directory without ever following a link/junction."""
     if not os.path.lexists(path):
@@ -981,8 +1049,7 @@ def _safe_unlink_or_rmdir(path: Path) -> bool:
     if path.is_dir():
         _safe_remove_tree(path)
         return True
-    if path.suffix in (".db", ".sqlite", ".sqlite3"):
-        _secure_delete_sqlite(path)
+    _maybe_secure_delete_sqlite(path)
     os.unlink(path)
     return True
 
@@ -995,13 +1062,38 @@ def _safe_remove_tree(root: Path) -> None:
         _unlink_link_or_junction(root)
         return
     if not root.is_dir():
-        if root.suffix in (".db", ".sqlite", ".sqlite3"):
-            _secure_delete_sqlite(root)
+        _maybe_secure_delete_sqlite(root)
         os.unlink(root)
         return
     for entry in list(root.iterdir()):
         _safe_remove_tree(entry)
     os.rmdir(root)
+
+
+def _safe_remove_tree_preserving(root: Path, preserve: set[str]) -> bool:
+    """Recursively delete ``root`` without following links, preserving any files in ``preserve`` and their ancestors."""
+    if not os.path.lexists(root):
+        return False
+    if _is_link_or_junction(root):
+        _unlink_link_or_junction(root)
+        return True
+    if not root.is_dir():
+        if str(root) in preserve or str(root.resolve(strict=False)) in preserve:
+            return False
+        _maybe_secure_delete_sqlite(root)
+        os.unlink(root)
+        return True
+    removed_any = False
+    for entry in list(root.iterdir()):
+        if _safe_remove_tree_preserving(entry, preserve):
+            removed_any = True
+    try:
+        if not any(root.iterdir()):
+            os.rmdir(root)
+            removed_any = True
+    except OSError:
+        pass
+    return removed_any
 
 
 def _clear_uf_append(path: Path) -> None:
@@ -1048,10 +1140,14 @@ def wipe_targets(
         save_frozen_plan(plan_path, plan)
         return OffboardHookResult(ok=False, detail=detail)
 
-    # 1b. Verify audit chain BEFORE wiping anything so a corrupt/tampered audit log halts before deletion!
+    # 1b. Verify audit chain BEFORE wiping anything (respecting no-follow on state_dir and audit files!).
     from .. import audit as audit_mod
     state_p = Path(plan["state_dir"])
-    if state_p.is_dir() and ((state_p / "audit.jsonl").is_file() or (state_p / "audit.jsonl.1").is_file()):
+    state_is_real_dir = state_p.is_dir() and not _is_link_or_junction(state_p)
+    if state_is_real_dir and (
+        ((state_p / "audit.jsonl").is_file() and not _is_link_or_junction(state_p / "audit.jsonl"))
+        or ((state_p / "audit.jsonl.1").is_file() and not _is_link_or_junction(state_p / "audit.jsonl.1"))
+    ):
         ok_chain, chain_detail, *_ = audit_mod.verify_chain(state_p)
         if not ok_chain:
             detail = f"Audit log failed chain verification before wipe: {chain_detail}"
@@ -1060,30 +1156,46 @@ def wipe_targets(
             save_frozen_plan(plan_path, plan)
             return OffboardHookResult(ok=False, detail=detail)
 
+    # 1c. Validate tombstones ledger before starting destructive deletions if managed employee.
+    emp_id = plan.get("employee_id") or plan.get("target_id", "")
+    if tombstones_path is not None and emp_id:
+        ok_tomb, _tomb_found, tomb_detail = check_id_offboarded(tombstones_path, emp_id)
+        if not ok_tomb:
+            detail = f"Tombstones ledger invalid before wipe: {tomb_detail}"
+            _log_offboard_error(plan, detail)
+            plan["stages"]["wipe"] = {"status": "failed", "detail": detail, "at": time.time()}
+            save_frozen_plan(plan_path, plan)
+            return OffboardHookResult(ok=False, detail=detail)
+
+    # Persist `wipe: started` checkpoint BEFORE the very first destructive operation so any retry after
+    # an interruption requires the original verified export archive and never rebuilds a partial export!
+    plan["stages"]["wipe"] = {"status": "started", "at": time.time()}
+    save_frozen_plan(plan_path, plan)
+
     rec_dir = Path(plan["records_dir"])
     rec_dir.mkdir(parents=True, exist_ok=True)
     deleted_count = 0
 
-    # 2. Move both audit logs to records_dir and record their full SHA-256 checksums (idempotent).
+    # 2. Move both audit logs to records_dir and record their full SHA-256 checksums (idempotent, no-follow).
     audit_checksums = dict(plan.get("audit_checksums") or {})
-    for fname in ("audit.jsonl", "audit.jsonl.1"):
-        src = state_p / fname
-        dst = rec_dir / fname
-        if src.is_file():
-            shutil.copy2(src, dst)
-            if os.name != "nt":
-                try:
-                    os.chmod(dst, 0o600)
-                except OSError:
-                    pass
-            audit_checksums[fname] = _sha256_file(dst)
-            src.unlink()
-        elif dst.is_file() and fname not in audit_checksums:
-            audit_checksums[fname] = _sha256_file(dst)
+    if state_is_real_dir:
+        for fname in ("audit.jsonl", "audit.jsonl.1"):
+            src = state_p / fname
+            dst = rec_dir / fname
+            if src.is_file() and not _is_link_or_junction(src):
+                shutil.copy2(src, dst)
+                if os.name != "nt":
+                    try:
+                        os.chmod(dst, 0o600)
+                    except OSError:
+                        pass
+                audit_checksums[fname] = _sha256_file(dst)
+                src.unlink()
+            elif dst.is_file() and fname not in audit_checksums:
+                audit_checksums[fname] = _sha256_file(dst)
     plan["audit_checksums"] = audit_checksums
 
     # 3. Managed employee broker mirror cleanup.
-    emp_id = plan.get("employee_id") or plan.get("target_id", "")
     m_res = hooks.broker_hook.remove_mirrors(emp_id, plan)
     if not m_res.ok:
         _log_offboard_error(plan, f"Step 6 broker remove_mirrors failed: {m_res.detail}")
@@ -1115,18 +1227,21 @@ def wipe_targets(
     if _safe_unlink_or_rmdir(browser_p):
         deleted_count += 1
 
-    # 6. Remove Atlas-owned workspace control files/folders.
+    # 6. Remove Atlas-owned workspace control files/folders, preserving any binary deliverables omitted from export!
     ws_p = Path(plan["workspace"])
+    omitted_binaries = set(plan.get("omitted_binary_files") or [])
     for ctrl in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "MEMORY.proposed.md",
                  "HEARTBEAT.md", "scope.txt", "memory", "skills", "tasks"):
-        if _safe_unlink_or_rmdir(ws_p / ctrl):
+        if omitted_binaries:
+            if _safe_remove_tree_preserving(ws_p / ctrl, omitted_binaries):
+                deleted_count += 1
+        elif _safe_unlink_or_rmdir(ws_p / ctrl):
             deleted_count += 1
 
     # 7. Remove individually verified Atlas-created files (rechecking identity immediately before unlink!).
     ws_files = plan.get("workspace_files") or {}
     identities = ws_files.get("atlas_created_identities") or {}
     skipped_replaced: list[str] = list(plan.get("skipped_replaced_files") or [])
-    omitted_binaries = set(plan.get("omitted_binary_files") or [])
 
     for created in ws_files.get("atlas_created") or []:
         cp = Path(created)
@@ -1184,17 +1299,20 @@ def wipe_targets(
             if _safe_unlink_or_rmdir(Path(item)):
                 deleted_count += 1
 
-    tmp_root = Path(tempfile.gettempdir())
-    try:
-        for entry in tmp_root.iterdir():
-            if any(entry.name.startswith(pfx) for pfx in _TEMP_PREFIXES):
-                if _safe_unlink_or_rmdir(entry):
-                    deleted_count += 1
-    except OSError:
-        pass
+    # Delete ONLY target-scoped temp paths recorded in the frozen plan (never blindly wipe shared /tmp!).
+    for tpath in plan.get("temp_paths") or []:
+        if _safe_unlink_or_rmdir(Path(tpath)):
+            deleted_count += 1
 
     if tombstones_path is not None and emp_id:
-        if not is_id_offboarded(tombstones_path, emp_id):
+        ok_tomb, tomb_found, tomb_detail = check_id_offboarded(tombstones_path, emp_id)
+        if not ok_tomb:
+            detail = f"Tombstones ledger unreadable or corrupt during wipe: {tomb_detail}"
+            _log_offboard_error(plan, detail)
+            plan["stages"]["wipe"] = {"status": "failed", "detail": detail, "at": time.time()}
+            save_frozen_plan(plan_path, plan)
+            return OffboardHookResult(ok=False, detail=detail)
+        if not tomb_found:
             record_offboarded_id(
                 tombstones_path,
                 employee_id=emp_id,
@@ -1401,8 +1519,12 @@ def verify_nothing_left(
 
     emp_id = plan.get("employee_id")
     if plan.get("mode") == "managed-employee" and emp_id:
-        if tombstones_path is not None and not is_id_offboarded(tombstones_path, emp_id):
-            leftovers.append(f"employee_id {emp_id} not recorded in offboarded-ids.jsonl")
+        if tombstones_path is not None:
+            ok_tomb, tomb_found, tomb_detail = check_id_offboarded(tombstones_path, emp_id)
+            if not ok_tomb:
+                leftovers.append(f"offboarded-ids.jsonl could not be validated: {tomb_detail}")
+            elif not tomb_found:
+                leftovers.append(f"employee_id {emp_id} not recorded in offboarded-ids.jsonl")
         if registry_path is not None and Path(registry_path).is_file():
             try:
                 reg = json.loads(Path(registry_path).read_text(encoding="utf-8"))
@@ -1478,15 +1600,24 @@ def verify_nothing_left(
                     leftovers.append(msg)
                 break
 
-    # 8. Atlas temp folders
-    troot = temp_root if temp_root is not None else Path(tempfile.gettempdir())
-    if troot.is_dir():
-        try:
-            for entry in troot.iterdir():
-                if any(entry.name.startswith(pfx) for pfx in _TEMP_PREFIXES):
-                    leftovers.append(f"temporary Atlas folder still exists: {entry}")
-        except OSError:
-            pass
+    # 8. Target-scoped Atlas temp folders (frozen temp_paths + target-owned entries under temp_root)
+    seen_tmp: set[str] = set()
+    for tpath in plan.get("temp_paths") or []:
+        if os.path.lexists(tpath):
+            leftovers.append(f"temporary Atlas folder still exists: {tpath}")
+            seen_tmp.add(tpath)
+    troot = temp_root if temp_root is not None else (
+        Path(plan["managed"]["temp_dir"]) if (plan.get("managed") or {}).get("temp_dir") else Path(tempfile.gettempdir())
+    )
+    for found_tmp in discover_target_temp_paths(
+        managed=plan.get("mode") == "managed-employee",
+        employee=plan.get("employee", ""),
+        temp_root=troot,
+        prefixes=_TEMP_PREFIXES,
+    ):
+        if found_tmp not in seen_tmp:
+            leftovers.append(f"temporary Atlas folder still exists: {found_tmp}")
+            seen_tmp.add(found_tmp)
 
     if leftovers:
         detail = "Leftovers remain: " + "; ".join(leftovers)

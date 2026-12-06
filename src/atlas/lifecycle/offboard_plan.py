@@ -170,26 +170,86 @@ def record_offboarded_id(
                 pass
 
 
-def is_id_offboarded(tombstones_path: Path, target_id: str) -> bool:
-    """True if ``target_id`` appears in ``offboarded-ids.jsonl``; fails closed on corrupt file."""
+def check_id_offboarded(tombstones_path: Path, target_id: str) -> tuple[bool, bool, str]:
+    """Validate ``offboarded-ids.jsonl`` and report ``(ledger_ok, found, detail)``.
+
+    Separates "ID was found" from "ledger could not be read or parsed" so:
+    - admission checks can fail closed (`not ledger_ok or found`), while
+    - Step 6/7 offboarding halts cleanly on a damaged/unreadable ledger instead of assuming retirement.
+    """
     p = Path(tombstones_path)
     if not p.exists():
-        return False
+        return True, False, "tombstones ledger not created yet"
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return True
-    for line in lines:
+    except (OSError, UnicodeError) as exc:
+        return False, False, f"could not read tombstones ledger {p}: {exc}"
+    found = False
+    for idx, line in enumerate(lines, start=1):
         line = line.strip()
         if not line:
             continue
         try:
             row = json.loads(line)
-        except ValueError:
-            return True
-        if isinstance(row, dict) and row.get("employee_id") == target_id:
-            return True
-    return False
+        except ValueError as exc:
+            return False, False, f"corrupt JSON in tombstones ledger {p}:{idx}: {exc}"
+        if not isinstance(row, dict):
+            return False, False, f"non-object entry in tombstones ledger {p}:{idx}"
+        if row.get("employee_id") == target_id:
+            found = True
+    return True, found, "found" if found else "not found"
+
+
+def is_id_offboarded(tombstones_path: Path, target_id: str) -> bool:
+    """True if ``target_id`` appears in ``offboarded-ids.jsonl``; fails closed on corrupt/unreadable file."""
+    ok_ledger, found, _detail = check_id_offboarded(tombstones_path, target_id)
+    return (not ok_ledger) or found
+
+
+def _target_temp_uid(*, managed: bool, employee: str = "") -> int | None:
+    """Return the POSIX UID that owns temp entries for this offboarding target, or None on Windows/missing user."""
+    if os.name == "nt":
+        return None
+    if managed:
+        if not employee:
+            return None
+        try:
+            import pwd
+            return pwd.getpwnam(f"_atlas_{employee}").pw_uid
+        except (ImportError, KeyError):
+            return -1  # Employee OS user does not exist -> matches no temp entries
+    return os.getuid() if hasattr(os, "getuid") else None
+
+
+def discover_target_temp_paths(
+    *,
+    managed: bool,
+    employee: str = "",
+    temp_root: Path | None = None,
+    prefixes: tuple[str, ...] = ("atlas-tool-", "atlas-voice-", "atlas-stt-"),
+) -> list[str]:
+    """Discover temporary Atlas paths belonging specifically to this offboarding target."""
+    troot = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    if not troot.is_dir():
+        return []
+    want_uid = _target_temp_uid(managed=managed, employee=employee)
+    if want_uid == -1:
+        return []
+    found: list[str] = []
+    try:
+        for entry in sorted(troot.iterdir(), key=lambda x: x.name):
+            if not any(entry.name.startswith(pfx) for pfx in prefixes):
+                continue
+            if want_uid is not None:
+                try:
+                    if os.lstat(entry).st_uid != want_uid:
+                        continue
+                except OSError:
+                    continue
+            found.append(str(entry))
+    except OSError:
+        return []
+    return found
 
 
 def _platform_default_records_root() -> Path:
@@ -409,7 +469,7 @@ def build_plan(
             added_kept = [k for k in req_kept if k not in existing_kept]
             if added_kept:
                 wipe_status = (existing.get("stages") or {}).get("wipe", {}).get("status", "pending")
-                if wipe_status in ("done", "failed"):
+                if wipe_status in ("started", "done", "failed"):
                     raise OffboardError(
                         "Cannot change --keep-key after wipe has started; re-run `atlas offboard` without changing --keep-key."
                     )
@@ -474,20 +534,31 @@ def build_plan(
             "not_atlas": [],
         }
 
-    # Capture audit chain anchor for Step 7 verification before certifying.
+    # Capture audit chain anchor for Step 7 verification before certifying (respecting no-follow on state_dir).
     from .. import audit as audit_mod
-    chain_ok, chain_detail, chain_count, first_h, last_h = audit_mod.verify_chain(settings)
-    audit_anchor = {
-        "ok": chain_ok,
-        "detail": chain_detail,
-        "count": chain_count,
-        "first_hash": first_h,
-        "last_hash": last_h,
-    }
+    state_dir_leaf = Path(_preserve_leaf_path(Path(settings.state_dir)))
+    state_is_link = os.path.islink(state_dir_leaf) or bool(getattr(os.path, "isjunction", lambda _p: False)(state_dir_leaf))
+    if state_is_link:
+        audit_anchor = {"ok": True, "detail": "state_dir is a link", "count": 0, "first_hash": "", "last_hash": ""}
+    else:
+        chain_ok, chain_detail, chain_count, first_h, last_h = audit_mod.verify_chain(settings)
+        audit_anchor = {
+            "ok": chain_ok,
+            "detail": chain_detail,
+            "count": chain_count,
+            "first_hash": first_h,
+            "last_hash": last_h,
+        }
 
     days = retention_days if retention_days is not None else settings.lifecycle.retention_days
     now = time.time()
     delete_by = (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=days)).date().isoformat()
+
+    temp_paths = discover_target_temp_paths(
+        managed=managed,
+        employee=employee or "",
+        temp_root=Path(managed_paths["temp_dir"]) if managed and (managed_paths or {}).get("temp_dir") else None,
+    )
 
     plan: dict[str, Any] = {
         "schema_version": 1,
@@ -513,6 +584,7 @@ def build_plan(
         "cockpit_host": settings.web.host,
         "cockpit_port": settings.web.port,
         "locations": locations,
+        "temp_paths": temp_paths,
         "key_names": key_names,
         "key_roles": key_roles,
         "kept_keys": kept,
@@ -575,7 +647,7 @@ def freeze_plan(
         if not pending_keep:
             return
         wipe_status = (existing_plan.get("stages") or {}).get("wipe", {}).get("status", "pending")
-        if wipe_status in ("done", "failed"):
+        if wipe_status in ("started", "done", "failed"):
             raise OffboardError("Cannot change --keep-key after wipe has started.")
         cur_kept = list(existing_plan.get("kept_keys") or [])
         changed = False
@@ -695,12 +767,18 @@ def freeze_plan(
         with suspension._lock_file(settings):
             _atomic_write_json(plan_path, plan)
 
-            ptr_payload = {
+            from ..platform import current as current_platform
+
+            ptr_payload: dict[str, Any] = {
                 "target_id": target_id,
+                "mode": plan.get("mode", "single-install"),
                 "plan_path": str(plan_path),
                 "records_dir": str(rec_dir),
                 "state_dir": plan["state_dir"],
+                "workspace": plan["workspace"],
             }
+            if not managed:
+                ptr_payload["default_state_dir"] = str(current_platform().state_dir().resolve(strict=False))
             ptr_roots: list[Path] = [Path(records_root).resolve(strict=False)]
             for extra_root in (settings.records_root, _platform_default_records_root()):
                 er = Path(extra_root).resolve(strict=False)
@@ -810,6 +888,7 @@ def offboarding_block_reason(
         else os.path.realpath(os.path.join(os.path.expanduser("~"), "AtlasRecords"))
     )
     resolved_state = os.path.realpath(state_str)
+    resolved_workspace = os.path.realpath(os.path.abspath(os.path.expanduser(str(settings.workspace))))
 
     if target_id:
         ptr_str = os.path.join(rec_root_str, f"{POINTER_PREFIX}{target_id}")
@@ -844,7 +923,31 @@ def offboarding_block_reason(
                         continue
                     if not isinstance(pdata, dict):
                         continue
-                    if pdata.get("state_dir") == resolved_state:
+                    ptr_state = pdata.get("state_dir")
+                    ptr_state_real = os.path.realpath(ptr_state) if isinstance(ptr_state, str) and ptr_state else ""
+                    exact_match = ptr_state in (resolved_state, state_str) or (ptr_state_real and ptr_state_real == resolved_state)
+                    # Fallback for single-install whose config was wiped (selecting a custom state_dir):
+                    # only match when the loaded state_dir has no install.json of its own AND the frozen
+                    # offboarding.json still exists, avoiding false positives on unrelated installs.
+                    fallback_match = False
+                    if (
+                        not exact_match
+                        and not employee_id
+                        and ident is None
+                        and pdata.get("mode", "single-install") == "single-install"
+                        and isinstance(pdata.get("plan_path"), str)
+                        and os.path.exists(pdata["plan_path"])
+                    ):
+                        ptr_def_state = pdata.get("default_state_dir") or ""
+                        ptr_ws = pdata.get("workspace") or ""
+                        if ptr_def_state and (
+                            ptr_def_state in (resolved_state, state_str)
+                            or os.path.realpath(ptr_def_state) == resolved_state
+                        ):
+                            fallback_match = True
+                        elif ptr_ws and os.path.realpath(ptr_ws) == resolved_workspace:
+                            fallback_match = True
+                    if exact_match or fallback_match:
                         marker_present = True
                         if pdata.get("plan_path"):
                             p = str(pdata["plan_path"])

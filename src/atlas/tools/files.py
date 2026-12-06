@@ -168,6 +168,7 @@ def fs_move(src: str, dst: str) -> str:
             prev_id, prev_sha = capture_file_identity(s)
             final_dst = (d / s.name) if d.is_dir() else d
             dst_existed = os.path.lexists(final_dst)
+            dst_prev_id, dst_prev_sha = capture_file_identity(final_dst) if dst_existed else (None, "")
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
             record_file_move(
@@ -177,6 +178,8 @@ def fs_move(src: str, dst: str) -> str:
                 dst_existed_before=dst_existed,
                 prev_file_id=prev_id,
                 prev_sha256=prev_sha,
+                dst_prev_file_id=dst_prev_id,
+                dst_prev_sha256=dst_prev_sha,
             )
     except Stopped as exc:
         return str(exc)

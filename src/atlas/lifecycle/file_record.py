@@ -135,6 +135,8 @@ def record_file_move(
     dst_existed_before: bool = False,
     prev_file_id: list[int] | None = None,
     prev_sha256: str = "",
+    dst_prev_file_id: list[int] | None = None,
+    dst_prev_sha256: str = "",
 ) -> None:
     """Record a move/rename so history follows the moved path."""
     if settings is None:
@@ -155,6 +157,10 @@ def record_file_move(
         entry["prev_file_id"] = prev_file_id
     if prev_sha256:
         entry["prev_sha256"] = prev_sha256
+    if dst_prev_file_id is not None:
+        entry["dst_prev_file_id"] = dst_prev_file_id
+    if dst_prev_sha256:
+        entry["dst_prev_sha256"] = dst_prev_sha256
     _append(settings, entry)
 
 
@@ -219,10 +225,16 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
     # Track per-path provenance state: {origin: "atlas"|"user", file_id, sha256, deleted}
     tracked: dict[str, dict[str, Any]] = {}
 
-    def _prev_matches_recorded(prev_state: dict[str, Any], row: dict[str, Any]) -> bool:
+    def _prev_matches_recorded(
+        prev_state: dict[str, Any],
+        row: dict[str, Any],
+        *,
+        id_key: str = "prev_file_id",
+        sha_key: str = "prev_sha256",
+    ) -> bool:
         """True if pre-operation identity matches previously recorded Atlas file (or wasn't captured)."""
-        p_id = row.get("prev_file_id")
-        p_sha = row.get("prev_sha256") or ""
+        p_id = row.get(id_key)
+        p_sha = row.get(sha_key) or ""
         if p_id is None and not p_sha:
             return True
         r_id = prev_state.get("file_id")
@@ -267,10 +279,19 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
             else:
                 # Moving an untracked file means it existed before Atlas moved it -> user's file.
                 origin = "user"
-            # Preserve the user's destination: overwriting an existing user file (tracked or untracked)
-            # makes the destination `changed_by_atlas` (origin="user"), never `atlas_created`.
+            # Preserve the user's destination: overwriting an existing user file (tracked, untracked,
+            # or an Atlas-created destination that the user replaced before the move) makes the
+            # destination `changed_by_atlas` (origin="user"), never `atlas_created`.
             if row.get("existed_before"):
-                if not (prev_dst is not None and not prev_dst.get("deleted") and prev_dst["origin"] == "atlas"):
+                dst_still_atlas = (
+                    prev_dst is not None
+                    and not prev_dst.get("deleted")
+                    and prev_dst["origin"] == "atlas"
+                    and _prev_matches_recorded(
+                        prev_dst, row, id_key="dst_prev_file_id", sha_key="dst_prev_sha256"
+                    )
+                )
+                if not dst_still_atlas:
                     origin = "user"
             elif prev_dst is not None and not prev_dst.get("deleted") and prev_dst["origin"] == "user":
                 origin = "user"

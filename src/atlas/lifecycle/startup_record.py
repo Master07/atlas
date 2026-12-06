@@ -93,7 +93,7 @@ def _file_fingerprint(path: Path) -> str:
 
 
 def default_scheduler_reader() -> dict[str, str]:
-    """Read current POSIX crontab / atq entries, flagging real query errors distinctly."""
+    """Read current POSIX crontab and queued ``at`` job command bodies, flagging real query errors."""
     out: dict[str, str] = {"crontab": "", "atq": ""}
     if os.name == "nt":
         return out
@@ -121,6 +121,35 @@ def default_scheduler_reader() -> dict[str, str]:
             pass
         except (OSError, subprocess.SubprocessError) as exc:
             out[f"{key}_error"] = str(exc)
+
+    # `atq` lists job IDs/timestamps, not command bodies: inspect each queued job via `at -c <id>`.
+    atq_lines = [ln.strip() for ln in (out.get("atq") or "").splitlines() if ln.strip()]
+    if atq_lines:
+        bodies: list[str] = [out["atq"]]
+        at_errors: list[str] = []
+        for ln in atq_lines:
+            job_id = ln.split()[0]
+            if not job_id.isdigit():
+                continue
+            try:
+                cat = subprocess.run(
+                    ["at", "-c", job_id],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                    check=False,
+                )
+                if cat.returncode == 0:
+                    bodies.append(f"--- at job {job_id} ---\n{cat.stdout or ''}")
+                else:
+                    at_errors.append(f"at -c {job_id}: {(cat.stderr or f'exit {cat.returncode}').strip()}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                at_errors.append(f"at -c {job_id}: {exc}")
+        out["atq"] = "\n".join(bodies)
+        if at_errors and not out.get("atq_error"):
+            out["atq_error"] = "; ".join(at_errors)
     return out
 
 
