@@ -43,6 +43,7 @@ PROTECTED_LABELS = {
     "MEMORY.proposed.md": "a suggested memory update",
     "HEARTBEAT.md": "Atlas's regular check-in notes",
     "skills": "Atlas's skills folder",
+    "approvals.db": "the unified approvals queue",
     "approvals.log": "the record of approvals",
     "audit.jsonl": "the activity log",
     "audit.jsonl.1": "the older activity log",

@@ -18,5 +18,5 @@ def test_known_limits_records_the_notification_limits() -> None:
     limits = (ROOT / "docs" / "KNOWN_LIMITS.md").read_text(encoding="utf-8")
     assert "notification settings" in limits  # macOS visibility depends on them
     assert "Windows desktop notifications aren't there yet" in limits
-    assert "Approvals are still per component" in limits
+    assert "Unified single-install approvals store" in limits
     assert "external drive" in limits

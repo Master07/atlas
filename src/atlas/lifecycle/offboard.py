@@ -68,7 +68,25 @@ class SingleInstallServiceHook:
             return OffboardHookResult(ok=False, detail=str(exc))
 
         # Confirm the OS service registration is actually gone BEFORE advancing to key revocation or wipe.
+        # On macOS/Linux/Windows, if a previous attempt deleted the plist/unit/task on disk before unloading,
+        # run the unload command once more against any orphaned manager entry before failing.
         verify_res = self.verify_removed(frozen_plan)
+        if not verify_res.ok:
+            from ..platform.base import effective_platform
+            from ..service.common import LABEL, TASK_NAME, UNIT_NAME, current_uid, default_runner
+
+            name = self._platform_name or effective_platform()
+            run_fn = self._runner or default_runner
+            if name == "darwin":
+                run_fn(["launchctl", "bootout", f"gui/{current_uid()}/{LABEL}"])
+                verify_res = self.verify_removed(frozen_plan)
+            elif name == "linux":
+                run_fn(["systemctl", "--user", "disable", "--now", UNIT_NAME])
+                verify_res = self.verify_removed(frozen_plan)
+            elif name == "win32":
+                run_fn(["schtasks", "/End", "/TN", TASK_NAME])
+                run_fn(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
+                verify_res = self.verify_removed(frozen_plan)
         if not verify_res.ok:
             return OffboardHookResult(
                 ok=False,

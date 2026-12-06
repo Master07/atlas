@@ -16,6 +16,7 @@ from ..approvals import (
 )
 from ..config import Settings, default_config_dir
 from ..job_approvals import UNREADABLE as JOB_APPROVALS_UNREADABLE
+from ..job_approvals import get as get_job_approval
 from ..job_approvals import read_pending as read_job_approvals
 from ..memory_maintenance import resolve_proposal_approval
 from ..providers import build_client
@@ -506,7 +507,7 @@ def skills_command(store: SkillStore, args: list[str]) -> str:
     return f"{'enabled' if action == 'enable' else 'disabled'} {name}"
 
 
-def build_application(settings: Settings):
+def build_application(settings: Settings, broker: ApprovalBroker | None = None):
     # Lazy import so the rest of the CLI works without the telegram package.
     from telegram.ext import (
         Application,
@@ -522,12 +523,13 @@ def build_application(settings: Settings):
     agent.new_session()
     runner = AgentRunner(agent)
     skill_store = SkillStore(settings)
-    broker = ApprovalBroker(
+    broker = broker if broker is not None else ApprovalBroker(
         timeout=settings.approval_timeout,
         log_path=settings.state_dir / "approvals.log",
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,
+        settings=settings,
     )
 
     from ..tasks.store import TaskStore
@@ -670,13 +672,38 @@ def build_application(settings: Settings):
             return
         await _send(update.message, RESUME_REFUSAL)
 
+    def _telegram_surface_allowed(rec: dict, *, decision: str = "allow") -> bool:
+        if decision == "deny" or not rec.get("live"):
+            return True
+        tool = str(rec.get("tool") or "")
+        allow_security = set(getattr(broker, "allow_security", settings.surfaces.allow_security))
+        allow_mutations = set(getattr(broker, "allow_mutations", settings.surfaces.allow_mutations))
+        if tool.startswith("security_"):
+            return "telegram" in allow_security and "telegram" in settings.surfaces.allow_security
+        return "telegram" in allow_mutations and "telegram" in settings.surfaces.allow_mutations
+
     async def on_pending(update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await _authorized(update):
             return
+        chat = getattr(update, "effective_chat", None)
+        chat_id_str = str(chat.id) if chat is not None and getattr(chat, "id", None) is not None else None
         items, ok = await asyncio.to_thread(read_job_approvals, settings)
         if not ok:
             await _send(update.message, JOB_APPROVALS_UNREADABLE)
             return
+        items = [
+            r for r in items
+            if r.get("requester") is None or str(r.get("requester")) == chat_id_str
+        ]
+        seen_ids = {str(r.get("id")) for r in items if r.get("id")}
+        for live_item in broker.list_pending():
+            req = live_item.get("requester")
+            if req is not None and str(req) != chat_id_str:
+                continue
+            if not _telegram_surface_allowed(live_item):
+                continue
+            if str(live_item.get("id")) not in seen_ids:
+                items.append(live_item)
         if not items:
             await _send(update.message, "No pending job approvals.")
             return
@@ -689,7 +716,29 @@ def build_application(settings: Settings):
                 f"Usage: /{'approve' if decision == 'allow' else 'deny'} <id>"
             )
             return
+        chat = getattr(update, "effective_chat", None)
+        chat_id_str = str(chat.id) if chat is not None and getattr(chat, "id", None) is not None else None
         try:
+            rec = await asyncio.to_thread(get_job_approval, settings, context_args[0])
+            if rec is not None:
+                req = rec.get("requester")
+                if req is not None and str(req) != chat_id_str:
+                    await _send(update.message, "No such pending approval.")
+                    return
+                if not _telegram_surface_allowed(rec, decision=decision):
+                    await _send(update.message, "This approval cannot be allowed from Telegram.")
+                    return
+            else:
+                for live_item in broker.list_pending():
+                    if str(live_item.get("id")) == str(context_args[0]):
+                        req = live_item.get("requester")
+                        if req is not None and str(req) != chat_id_str:
+                            await _send(update.message, "No such pending approval.")
+                            return
+                        if not _telegram_surface_allowed(live_item, decision=decision):
+                            await _send(update.message, "This approval cannot be allowed from Telegram.")
+                            return
+                        break
             resolved, refusal = await asyncio.to_thread(
                 resolve_proposal_approval, settings, context_args[0], decision
             )
@@ -788,13 +837,25 @@ def build_application(settings: Settings):
         decision = {"a": "allow", "s": "session", "d": "deny"}.get(parts[2], "deny")
         chat = update.effective_chat
         requester = str(chat.id) if chat is not None else None
+        decided_by = f"telegram:{user.id}" if user is not None else "telegram"
         try:
-            resolved = broker.resolve(parts[1], decision, requester=requester)
+            resolved, code_or_msg, _rec = broker.resolve_detailed(
+                parts[1],
+                decision,
+                requester=requester,
+                enforce_requester=True,
+                decided_by=decided_by,
+            )
         except ValueError as exc:
             await query.answer(str(exc), show_alert=True)
             return
         if not resolved:
-            await query.answer("Not allowed for this approval.", show_alert=True)
+            if "suspend" in code_or_msg.lower():
+                await query.answer(code_or_msg, show_alert=True)
+            elif code_or_msg in {"already_resolved", "expired"}:
+                await query.answer("Already resolved.", show_alert=True)
+            else:
+                await query.answer("Not allowed for this approval.", show_alert=True)
             return
         await query.answer(
             {"allow": "Approved", "session": "Approved for this session", "deny": "Denied"}[decision]
@@ -820,6 +881,7 @@ def build_application(settings: Settings):
     # Updates are handled side by side, so /suspend and the approval buttons are never held up by a command that
     # waits (a long run, or /reset waiting for one) (L1).
     app = Application.builder().token(token).concurrent_updates(True).build()
+    app.bot_data["broker"] = broker
     app.add_handler(CommandHandler("skills", on_skills))
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("reset", on_reset))

@@ -342,6 +342,11 @@ class Settings(BaseModel):
         return self.state_dir / "tasks.db"
 
     @property
+    def approvals_db(self) -> Path:
+        """Unified approvals store (E2a): cockpit, scheduler, Telegram and CLI share this queue."""
+        return self.state_dir / "approvals.db"
+
+    @property
     def tasks_dir(self) -> Path:
         """Where each task writes by default: workspace/tasks/<id>/ (P5a)."""
         return self.workspace / "tasks"

@@ -335,10 +335,8 @@ def test_an_expired_approval_does_not_save_a_line(tmp_path, monkeypatch):
     settings.memory_file.write_text(HEADER + "\n", encoding="utf-8")
     _note(settings, "a note")
     approval = propose_unattended(settings, prepare_proposal(HEADER + "\n- keep the window open\n"))
-    path = settings.state_dir / "job_approvals.json"
-    records = json.loads(path.read_text(encoding="utf-8"))
-    records[0]["expires"] = 0
-    path.write_text(json.dumps(records), encoding="utf-8")
+    from atlas import job_approvals
+    job_approvals._mutate(settings, lambda rows: [r.update(expires=0) for r in rows])
     client, auth = _client(settings, monkeypatch)
     refused = client.post(
         f"/api/approvals/{approval}", headers=auth,
@@ -391,6 +389,7 @@ def test_never_on_a_missing_approval_writes_nothing(tmp_path, monkeypatch):
         json={"decision": "never", "lines": ["keep the window open"]})
     assert refused.status_code == 400
     assert entries(settings) == []
+    assert not (settings.state_dir / "approvals.db").exists()
     assert not (settings.state_dir / "job_approvals.json").exists()
     assert not list_path(settings).exists()
 

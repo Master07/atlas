@@ -1595,12 +1595,21 @@ def _say_queue_unreadable() -> None:
 
 @approvals_app.command("list")
 def approvals_list() -> None:
-    """List pending scheduled-job approvals."""
+    """List pending approvals across cockpit, tasks, Telegram, memory and scheduler."""
+    from atlas.approvals import ApprovalStore
     from atlas.job_approvals import read_pending
 
-    pending, ok = read_pending(load_settings())
+    settings = load_settings()
+    pending, ok = read_pending(settings)
     if not ok:
         _say_queue_unreadable()
+    live_pending, live_ok = ApprovalStore(settings).read_pending(live_only=True)
+    if not live_ok:
+        _say_queue_unreadable()
+    seen = {str(r.get("id")) for r in pending if r.get("id")}
+    for rec in live_pending:
+        if str(rec.get("id")) not in seen:
+            pending.append(rec)
     if not pending:
         console.print("No pending approvals.")
         return

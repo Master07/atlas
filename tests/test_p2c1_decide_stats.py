@@ -63,13 +63,14 @@ def test_decide_populates_counters(dws: Settings, monkeypatch) -> None:
     assert stats["fs"] > 0
     assert stats["fs_ms"] >= 0.0
     if sys.platform == "darwin":
+        # +4 E2a unified approval store (approvals.db and -wal/-shm/-journal).
         # +6 L2 offboarding (records_root + install.json, file-record.jsonl,
         # key-names.json, startup-record.jsonl, offboarding-pointer.json).
         # Earlier pins: +1 memory-never.json; +2 tasks.db and blocked-actions;
         # audit log + backup; +1 browser folder (P4e); +1 HEARTBEAT.md; +1 L1.
-        assert stats["norm"] == 57
+        assert stats["norm"] == 61
         assert stats["hits"] == 3
-        assert stats["fs"] == 71
+        assert stats["fs"] == 75
 
 
 @pytest.mark.parametrize(

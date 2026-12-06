@@ -49,7 +49,7 @@ _DEFAULT_ALLOWLIST = [
 
 _PROTECTED_NAMES = (
     "MEMORY.md", "MEMORY.proposed.md", "IDENTITY.md", "SOUL.md",
-    "USER.md", "SKILL.md", "scope.txt", "skills.json", "job_approvals.json",
+    "USER.md", "SKILL.md", "scope.txt", "skills.json", "approvals.db", "job_approvals.json",
 )
 
 

@@ -180,8 +180,10 @@ Last updated 2026-12-04.
   it can't tell whether it appeared.
 - **Windows desktop notifications aren't there yet:** the background service runs, but its notifications are
   skipped with one line in the log. Closes when: Windows toast notifications are built.
-- **Approvals are still per component:** the cockpit, the scheduler and the Telegram bot each keep their own
-  approval store in the one background process; merging them is the employee plan's remaining E2a work.
+- **Unified single-install approvals store (E2a):** the cockpit, background tasks, scheduler, Telegram bot
+  and CLI share one unified SQLite store (`state/approvals.db`) within the supervised service; `atlas service run`
+  also exposes the supervised connector-check hook, while per-employee multi-user daemons (`atlas emp ...`) and
+  full connector runtime wiring remain E2b/E3b work.
 - **A notification that fails to show isn't retried:** each event is recorded before it's handed to the
   system, so a restart never repeats one, and a failed hand-off is skipped with one line in the log.
 - **Notifications come only from the background service** (`atlas service run`), not from a hand-started
