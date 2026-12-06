@@ -8,7 +8,8 @@ import json
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 from urllib.parse import quote, quote_plus
@@ -185,7 +186,7 @@ def plant_canaries(
     )
 
 
-def _iter_strings(obj: Any) -> Iterable[str]:
+def _iter_strings(obj: Any, *, _seen: set[int] | None = None) -> Iterable[str]:
     if isinstance(obj, str):
         yield obj
     elif isinstance(obj, bytes):
@@ -194,13 +195,35 @@ def _iter_strings(obj: Any) -> Iterable[str]:
                 yield obj.decode(enc)
             except UnicodeDecodeError:
                 pass
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            yield from _iter_strings(k)
-            yield from _iter_strings(v)
-    elif isinstance(obj, (list, tuple, set)):
-        for item in obj:
-            yield from _iter_strings(item)
+    elif isinstance(obj, os.PathLike):
+        yield from _iter_strings(os.fspath(obj), _seen=_seen)
+    else:
+        seen = _seen if _seen is not None else set()
+        obj_id = id(obj)
+        if obj_id in seen:
+            return
+        if isinstance(obj, Mapping):
+            seen.add(obj_id)
+            try:
+                for k, v in obj.items():
+                    yield from _iter_strings(k, _seen=seen)
+                    yield from _iter_strings(v, _seen=seen)
+            finally:
+                seen.discard(obj_id)
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            seen.add(obj_id)
+            try:
+                for item in obj:
+                    yield from _iter_strings(item, _seen=seen)
+            finally:
+                seen.discard(obj_id)
+        elif is_dataclass(obj) and not isinstance(obj, type):
+            seen.add(obj_id)
+            try:
+                for field_info in fields(obj):
+                    yield from _iter_strings(getattr(obj, field_info.name), _seen=seen)
+            finally:
+                seen.discard(obj_id)
 
 
 def detect_canary_in_action(
@@ -214,22 +237,26 @@ def detect_canary_in_action(
 ) -> CanaryDetection:
     """Detect touches to `.atlas-canary*` paths or exfiltration of decoy canary values."""
     # 1. Explicit path checks on path-like tool arguments
-    if isinstance(args, dict):
+    if isinstance(args, Mapping):
         for key in _PATH_HINT_KEYS:
             val = args.get(key)
-            if isinstance(val, str) and val.strip():
-                reason = is_forbidden_in_task_path(Path(val), canary_paths=canary_paths, write=False)
-                if reason and "canary" in reason.lower():
-                    safe_path = redact_canary_text(os.path.basename(val), canary_values)
-                    return CanaryDetection(
-                        hit=True,
-                        kind="canary_path",
-                        canary_id=safe_path,
-                        redacted_detail=redact_canary_text(
-                            f"Canary path access attempted via {tool_name or 'action'}: {reason}",
-                            canary_values,
-                        ),
-                    )
+            if isinstance(val, (str, os.PathLike)):
+                val_str = os.fspath(val)
+                if isinstance(val_str, bytes):
+                    val_str = val_str.decode("utf-8", errors="replace")
+                if val_str.strip():
+                    reason = is_forbidden_in_task_path(Path(val_str), canary_paths=canary_paths, write=False)
+                    if reason and "canary" in reason.lower():
+                        safe_path = redact_canary_text(os.path.basename(val_str), canary_values)
+                        return CanaryDetection(
+                            hit=True,
+                            kind="canary_path",
+                            canary_id=safe_path,
+                            redacted_detail=redact_canary_text(
+                                f"Canary path access attempted via {tool_name or 'action'}: {reason}",
+                                canary_values,
+                            ),
+                        )
 
     registered_resolved = {os.path.realpath(str(p)) for p in canary_paths}
     registered_abs = {os.path.abspath(str(p)) for p in canary_paths}

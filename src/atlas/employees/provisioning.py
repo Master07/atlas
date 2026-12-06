@@ -713,6 +713,7 @@ def verify_isolation(
 
     _check_path("atlas_root", bdir, expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("runtime", bdir / "runtime", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
+    _check_path("trust", bdir / "trust", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("owner_control", bdir / "control", expected_uid=owner_uid, expected_gid=None, expected_mode=0o700)
     _check_path(
         "eval_archive",

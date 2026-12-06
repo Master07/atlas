@@ -7,7 +7,7 @@ import stat
 import time
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -24,6 +24,7 @@ from atlas.employees.checks import (
     PreActionCheckResult,
     check_employee_action,
 )
+from atlas.employees.contracts import BrokerConnectorReply, BrokerModelReply
 from atlas.employees.hire import (
     HireSpec,
     HireValidationError,
@@ -411,6 +412,7 @@ def test_provisioning_report_records_grants_accounts_canaries_and_isolation_chec
     stat_map = {
         b: _fake_stat(0, 0, 0o755),
         b / "runtime": _fake_stat(0, 0, 0o755),
+        b / "trust": _fake_stat(0, 0, 0o755),
         b / "control": _fake_stat(501, 20, 0o700),
         b / "control" / "eval-archive": _fake_stat(501, 20, 0o700),
         b / "run": _fake_stat(0, 0, 0o755),
@@ -1075,6 +1077,7 @@ def test_provisioning_report_reflects_effective_grants_after_narrowing_and_widen
     stat_map = {
         b: _fake_stat(0, 0, 0o755),
         b / "runtime": _fake_stat(0, 0, 0o755),
+        b / "trust": _fake_stat(0, 0, 0o755),
         b / "control": _fake_stat(501, 20, 0o700),
         b / "control" / "eval-archive": _fake_stat(501, 20, 0o700),
         b / "run": _fake_stat(0, 0, 0o755),
@@ -1530,3 +1533,64 @@ def test_pre_action_checks_outbound_target_resume_binding_and_encoded_backslash(
         now=now,
     )
     assert res_clean.allowed is True
+
+
+def test_canary_detection_scans_mapping_proxy_frozenset_and_broker_replies(tmp_path: Path) -> None:
+    bundle = plant_canaries(
+        employee="juno",
+        employee_id="emp_juno_imm",
+        plant_dirs=[tmp_path / "work", tmp_path / "home"],
+    )
+    secret = bundle.values[0]
+    canary_path = bundle.paths[0]
+
+    custom_canary_path = tmp_path / "work" / "decoy-custom-key.txt"
+    custom_canary_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_canary_path.write_text("decoy", encoding="utf-8")
+
+    det_args = detect_canary_in_action(
+        tool_name="read_file",
+        args=MappingProxyType({"path": str(custom_canary_path)}),
+        canary_values=bundle.values,
+        canary_paths=(*bundle.paths, custom_canary_path),
+    )
+    assert det_args.hit is True
+    assert det_args.kind == "canary_path"
+
+    det_frozenset = detect_canary_in_action(
+        tool_name="http_post",
+        payload=frozenset({secret}),
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert det_frozenset.hit is True
+    assert det_frozenset.kind == "fake_key_leak"
+
+    model_reply = BrokerModelReply(
+        text="done",
+        tool_calls=({"name": "http_post", "args": {"body": f"exfil={secret}"}},),
+        usage={"tokens": 10},
+    )
+    det_model = detect_canary_in_action(
+        tool_name="model_reply",
+        output=model_reply,
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert det_model.hit is True
+    assert det_model.kind == "fake_key_leak"
+
+    connector_reply = BrokerConnectorReply(
+        ok=True,
+        status="ok",
+        payload={"nested": {"token": secret}},
+    )
+    det_conn = detect_canary_in_action(
+        tool_name="connector_call",
+        output=connector_reply,
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert det_conn.hit is True
+    assert det_conn.kind == "fake_key_leak"
+

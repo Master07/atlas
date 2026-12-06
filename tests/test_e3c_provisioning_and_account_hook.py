@@ -92,6 +92,7 @@ def _healthy_env(base_dir: Path, owner: str = "alice", employee: str = "juno"):
     paths = {
         base_dir: _fake_stat(uid=0, gid=0, mode=0o755),
         base_dir / "runtime": _fake_stat(uid=0, gid=0, mode=0o755),
+        base_dir / "trust": _fake_stat(uid=0, gid=0, mode=0o755),
         base_dir / "control": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
         base_dir / "control" / "eval-archive": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
         base_dir / "run": _fake_stat(uid=0, gid=0, mode=0o755),
@@ -284,8 +285,8 @@ def test_verify_isolation_passes_healthy_layout_and_catches_every_violation() ->
     )
     assert rep.ok is False
 
-    # 7) Shared parent directories employees/ and run/ must be 0755 root-owned non-symlinks
-    for parent_rel in ("employees", "run"):
+    # 7) Shared parent directories trust/, employees/, and run/ must be 0755 root-owned non-symlinks
+    for parent_rel in ("trust", "employees", "run"):
         for bad_stat in (
             _fake_stat(uid=0, gid=0, mode=0o777),
             _fake_stat(uid=351, gid=351, mode=0o755),
@@ -329,6 +330,7 @@ def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Pat
     for p, mode in [
         (base, 0o755),
         (base / "runtime", 0o755),
+        (base / "trust", 0o755),
         (base / "control", 0o700),
         (base / "control" / "eval-archive", 0o700),
         (base / "run", 0o755),
