@@ -164,6 +164,13 @@ class GitHubConnector:
             target_repo=repo,
             push_only_forks=self.push_only_forks,
         )
+        mirror_root = Path(source_mirror_dir)
+        if mirror_root.is_symlink() or not mirror_root.is_dir():
+            raise ScopeDeniedError(
+                "invalid_mirror_dir",
+                f"Source mirror must be a non-symlink directory: {source_mirror_dir}",
+                target=repo,
+            )
         task_root = Path(task_dir)
         task_root.mkdir(parents=True, exist_ok=True)
         dest_dir = task_root / "repo"
@@ -350,6 +357,33 @@ class GitHubConnector:
             action="github_read",
             repo=repo,
             payload={target_key: int(number), "comments": True},
+        )
+        items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
+        if not isinstance(items, (list, tuple)):
+            return None
+        for item in items:
+            if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
+                return dict(item)
+        return None
+
+    def _find_pr_by_head_and_marker(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        head: str,
+        marker: str,
+    ) -> dict[str, Any] | None:
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            payload={"pulls_head": head},
         )
         items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
         if not isinstance(items, (list, tuple)):
@@ -546,7 +580,7 @@ class GitHubConnector:
     ) -> ConnectorActionResult:
         enforce_connector_scope(
             hire_spec=self.hire_spec,
-            action="git_push",
+            action="github_pr",
             target_repo=repo,
             branch=head,
             expected_issue_number=issue_number,
@@ -556,7 +590,62 @@ class GitHubConnector:
         op_id = operation_id or compute_operation_id(
             task_id, "github_pr", repo, head, {"base": base, "title": title, "body": body}
         )
-        marked_body = f"{body.rstrip()}\n\n{_op_marker(op_id)}"
+        marker = _op_marker(op_id)
+        existing = self.op_ledger.get(op_id)
+        if existing is not None:
+            if existing.status == "completed":
+                pr_num_val: int | str = int(existing.remote_id) if existing.remote_id.isdigit() else existing.remote_id
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_pr",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={"number": pr_num_val, "html_url": existing.remote_url, "reconciled": True},
+                )
+            remote_hit = self._find_pr_by_head_and_marker(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                repo=repo,
+                head=head,
+                marker=marker,
+            )
+            if remote_hit is not None:
+                self.op_ledger.put(
+                    OperationIdempotencyRecord(
+                        operation_id=op_id,
+                        connector="github",
+                        action="github_pr",
+                        repo=repo,
+                        task_id=task_id,
+                        status="completed",
+                        remote_id=str(remote_hit.get("number") or ""),
+                        remote_url=str(remote_hit.get("html_url") or ""),
+                        recorded_at=int(self.clock()),
+                    )
+                )
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_pr",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={**remote_hit, "reconciled": True},
+                )
+
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_pr",
+                repo=repo,
+                task_id=task_id,
+                status="pending",
+                recorded_at=int(self.clock()),
+            )
+        )
+        marked_body = f"{body.rstrip()}\n\n{marker}"
         reply = self.broker.connector_call(
             task_id=task_id,
             session_id=session_id,
@@ -591,7 +680,7 @@ class GitHubConnector:
             action="github_pr",
             repo=repo,
             operation_id=op_id,
-            data=dict(reply.payload),
+            data={**dict(reply.payload), "reconciled": False},
         )
 
     def request_review(
@@ -645,25 +734,95 @@ class GitHubConnector:
         repo: str,
         pr_number: int,
         body: str,
-        employee_actor_id: object,
-        pr_author_id: object,
-        pr_is_draft: bool,
+        employee_actor_id: object = None,
+        pr_author_id: object = None,
+        pr_is_draft: bool | None = None,
         operation_id: str | None = None,
     ) -> ConnectorActionResult:
-        enforce_connector_scope(
-            hire_spec=self.hire_spec,
-            action="github_pr_reply",
-            target_repo=repo,
-            pr_author_id=pr_author_id,
-            employee_actor_id=employee_actor_id,
-            pr_is_draft=pr_is_draft,
-            push_only_forks=self.push_only_forks,
-        )
+        if any(val is not None for val in (employee_actor_id, pr_author_id, pr_is_draft)):
+            enforce_connector_scope(
+                hire_spec=self.hire_spec,
+                action="github_pr_reply",
+                target_repo=repo,
+                pr_author_id=pr_author_id,
+                employee_actor_id=employee_actor_id,
+                pr_is_draft=bool(pr_is_draft),
+                push_only_forks=self.push_only_forks,
+            )
+        else:
+            enforce_connector_scope(
+                hire_spec=self.hire_spec,
+                action="github_read",
+                target_repo=repo,
+                push_only_forks=self.push_only_forks,
+            )
         self._scan_outbound({"pr_number": pr_number, "body": body}, tool_name="gh_reply_pr_comment")
         op_id = operation_id or compute_operation_id(
             task_id, "github_pr_reply", repo, f"pr:{int(pr_number)}", {"body": body}
         )
-        marked_body = f"{body.rstrip()}\n\n{_op_marker(op_id)}"
+        marker = _op_marker(op_id)
+        existing = self.op_ledger.get(op_id)
+        if existing is not None:
+            if existing.status == "completed":
+                cid_val: int | str = int(existing.remote_id) if existing.remote_id.isdigit() else existing.remote_id
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_pr_reply",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={"id": cid_val, "html_url": existing.remote_url, "reconciled": True},
+                )
+            remote_hit = self._find_comment_by_marker(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                repo=repo,
+                target_key="pr_number",
+                number=int(pr_number),
+                marker=marker,
+            )
+            if remote_hit is not None:
+                self.op_ledger.put(
+                    OperationIdempotencyRecord(
+                        operation_id=op_id,
+                        connector="github",
+                        action="github_pr_reply",
+                        repo=repo,
+                        task_id=task_id,
+                        status="completed",
+                        remote_id=str(remote_hit.get("id") or ""),
+                        remote_url=str(remote_hit.get("html_url") or ""),
+                        recorded_at=int(self.clock()),
+                    )
+                )
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_pr_reply",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={**remote_hit, "reconciled": True},
+                )
+
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_pr_reply",
+                repo=repo,
+                task_id=task_id,
+                status="pending",
+                recorded_at=int(self.clock()),
+            )
+        )
+        marked_body = f"{body.rstrip()}\n\n{marker}"
+        broker_payload: dict[str, Any] = {
+            "pr_number": int(pr_number),
+            "body": marked_body,
+        }
+        if employee_actor_id is not None:
+            broker_payload["employee_actor_id"] = int(employee_actor_id)  # type: ignore[arg-type]
         reply = self.broker.connector_call(
             task_id=task_id,
             session_id=session_id,
@@ -671,11 +830,7 @@ class GitHubConnector:
             connector="github",
             action="github_pr_reply",
             repo=repo,
-            payload={
-                "pr_number": int(pr_number),
-                "employee_actor_id": int(employee_actor_id),  # type: ignore[arg-type]
-                "body": marked_body,
-            },
+            payload=broker_payload,
         )
         self.op_ledger.put(
             OperationIdempotencyRecord(
@@ -696,5 +851,5 @@ class GitHubConnector:
             action="github_pr_reply",
             repo=repo,
             operation_id=op_id,
-            data=dict(reply.payload),
+            data={**dict(reply.payload), "reconciled": False},
         )

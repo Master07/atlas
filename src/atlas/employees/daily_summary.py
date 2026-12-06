@@ -91,9 +91,33 @@ def _count_tasks(
     return completed, active, stopped_or_failed
 
 
+def _employee_task_and_session_ids(
+    task_starts_db: Path,
+    *,
+    employee_id: str,
+) -> tuple[set[str], set[str]]:
+    if not task_starts_db.is_file() or task_starts_db.is_symlink():
+        return set(), set()
+    conn = sqlite3.connect(f"file:{task_starts_db}?mode=ro", uri=True, timeout=5.0)
+    try:
+        rows = conn.execute(
+            "SELECT task_id, session_id FROM task_starts WHERE employee_id = ?",
+            (employee_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    task_ids = {str(r[0]) for r in rows if r[0]}
+    session_ids = {str(r[1]) for r in rows if r[1]}
+    return task_ids, session_ids
+
+
 def _count_approvals(
     approvals_db: Path,
     *,
+    employee: str,
+    employee_id: str,
+    task_ids: set[str],
+    session_ids: set[str],
     window_start: int,
     window_end: int,
 ) -> tuple[int, int, int, int]:
@@ -101,7 +125,9 @@ def _count_approvals(
         return 0, 0, 0, 0
     conn = sqlite3.connect(f"file:{approvals_db}?mode=ro", uri=True, timeout=5.0)
     try:
-        rows = conn.execute("SELECT status, decision, created, decided_at FROM approvals").fetchall()
+        rows = conn.execute(
+            "SELECT task_id, session_id, requester, status, decision, created, decided_at FROM approvals"
+        ).fetchall()
     finally:
         conn.close()
 
@@ -109,7 +135,13 @@ def _count_approvals(
     allowed = 0
     denied = 0
     pending = 0
-    for status, decision, created, decided_at in rows:
+    emp_identifiers = {employee, employee_id}
+    for row_task_id, row_session_id, row_requester, status, decision, created, decided_at in rows:
+        tid = str(row_task_id or "")
+        sid = str(row_session_id or "")
+        req = str(row_requester or "")
+        if not ((tid and tid in task_ids) or (sid and sid in session_ids) or (req and req in emp_identifiers)):
+            continue
         st = str(status or "")
         dec = str(decision or "")
         created_ts = float(created or 0.0)
@@ -138,10 +170,11 @@ def _count_audit_refusals(
     employee_id: str,
     window_start: int,
     window_end: int,
+    expected_owner_uid: int | None = None,
 ) -> dict[str, int]:
     if not audit_path.is_file() or audit_path.is_symlink():
         return {}
-    raw = _read_text_nofollow(audit_path, max_mode=0o644)
+    raw = _read_text_nofollow(audit_path, max_mode=0o644, expected_owner_uid=expected_owner_uid)
     counts: dict[str, int] = {}
     for line in raw.splitlines():
         text = line.strip()
@@ -274,9 +307,17 @@ def build_employee_daily_summary(
         window_end=end_ts,
     )
 
+    task_ids, session_ids = _employee_task_and_session_ids(
+        task_starts_db,
+        employee_id=emp_id,
+    )
     eff_approvals_db = Path(approvals_db_path) if approvals_db_path is not None else (paths["owner_control"] / "approvals.db")
     requested, allowed, denied, pending = _count_approvals(
         eff_approvals_db,
+        employee=employee,
+        employee_id=emp_id,
+        task_ids=task_ids,
+        session_ids=session_ids,
         window_start=start_ts,
         window_end=end_ts,
     )
@@ -288,6 +329,7 @@ def build_employee_daily_summary(
         employee_id=emp_id,
         window_start=start_ts,
         window_end=end_ts,
+        expected_owner_uid=owner_uid,
     )
 
     emp_settings = _employee_settings_from_hire_spec(employee, paths, hire.spec)
@@ -358,7 +400,9 @@ def daily_summary_to_dict(summary: EmployeeDailySummary) -> dict[str, Any]:
 
 def render_daily_summary_text(summary: EmployeeDailySummary) -> str:
     """Format a plain-English daily summary safe for CLI, cockpit, and Telegram."""
-    state_label = f"SUSPENDED ({summary.suspension_trigger or 'owner'})" if summary.suspended else "ACTIVE"
+    raw_trigger = str(summary.suspension_trigger or "").strip()
+    safe_trigger = raw_trigger if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_trigger) else "owner"
+    state_label = f"SUSPENDED ({safe_trigger})" if summary.suspended else "ACTIVE"
     refusal_parts = (
         ", ".join(f"{code}={count}" for code, count in summary.refusals_by_code.items())
         if summary.refusals_by_code

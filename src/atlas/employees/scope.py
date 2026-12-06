@@ -102,7 +102,7 @@ def check_connector_scope(
             target=norm_repo,
         )
 
-    if branch is not None or action == "git_push":
+    if branch is not None or action in ("git_push", "github_pr"):
         if not isinstance(branch, str) or not branch:
             return ScopeCheckResult(
                 allowed=False,
@@ -134,7 +134,15 @@ def check_connector_scope(
                 detail=f"Invalid git branch reference {branch!r}",
                 target=f"{norm_repo}:{branch}",
             )
-        if action == "git_push":
+        if expected_issue_number is not None and (type(expected_issue_number) is not int or expected_issue_number <= 0):
+            return ScopeCheckResult(
+                allowed=False,
+                code="invalid_issue_number",
+                detail=f"expected_issue_number must be a positive integer, got {expected_issue_number!r}",
+                target=f"{norm_repo}:{short_branch}",
+            )
+
+        if action in ("git_push", "github_pr"):
             branch_re = re.compile(rf"^atlas/{re.escape(hire_spec.employee)}/([0-9]+)-[a-z0-9-]{{1,40}}$")
             m = branch_re.fullmatch(short_branch)
             if m is None:

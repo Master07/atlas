@@ -115,7 +115,16 @@ def verify_github_provisioning(
         if not isinstance(repo_meta, dict):
             raise GitHubProvisioningError(f"Unable to read repository metadata for {repo}")
         default_branch = str(repo_meta.get("default_branch") or "main").strip() or "main"
-        branches_to_check = list(dict.fromkeys((default_branch, "main")))
+        branches_to_check = [default_branch]
+        if default_branch != "main":
+            main_exists = True
+            try:
+                client.get_json(f"/repos/{repo}/branches/main", repo_hint=repo)
+            except GitHubHttpError as exc:
+                if exc.status == 404:
+                    main_exists = False
+            if main_exists:
+                branches_to_check.append("main")
         for branch in branches_to_check:
             if not _check_branch_protected(client, repo, branch):
                 raise GitHubProvisioningError(

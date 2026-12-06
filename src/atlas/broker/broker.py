@@ -188,6 +188,7 @@ class EmployeeBrokerContext:
     git_push_runner: Callable[[Path, list[str], dict[str, str], threading.Event], tuple[int, str]] | None = None
     owner_uid: int | None = None
     owner_arm_state_path: Path | None = None
+    github_actor_id: int | None = None
     enforce_hire_checks: bool = False
 
 
@@ -1698,8 +1699,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         with st.state_lock:
             eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
             self._enforce_broker_hire_checks(ctx, eff_settings, surface="outbound", target=repo)
-            targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
-            if repo not in targets:
+            targets = [str(t).strip().lower() for t in (eff.latest_hire or {}).get("payload", {}).get("targets", []) if str(t).strip()]
+            if repo.strip().lower() not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
             listed_people = frozenset(
                 int(x) for x in ((eff.latest_hire or {}).get("payload", {}).get("listed_people") or []) if type(x) is int
@@ -1760,12 +1761,21 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             if action == "github_read":
                 pr_num = payload.get("pr_number")
                 issue_num = payload.get("issue_number")
+                pulls_head = payload.get("pulls_head")
                 wants_comments = bool(payload.get("comments"))
                 if pr_num is not None:
                     pr_num_i = _parse_positive_int(pr_num, "pr_number")
                     api_path = (
                         f"/repos/{repo}/issues/{pr_num_i}/comments" if wants_comments else f"/repos/{repo}/pulls/{pr_num_i}"
                     )
+                elif pulls_head is not None:
+                    head_ref = str(pulls_head or "").strip()
+                    if not _is_safe_branch_name(head_ref):
+                        raise BrokerError("bad_request", "Invalid pulls_head branch name")
+                    owner_prefix = repo.split("/", 1)[0]
+                    head_param = head_ref if ":" in head_ref else f"{owner_prefix}:{head_ref}"
+                    encoded_head = urllib.parse.quote(head_param, safe=":")
+                    api_path = f"/repos/{repo}/pulls?state=open&head={encoded_head}"
                 elif issue_num is not None:
                     issue_num_i = _parse_positive_int(issue_num, "issue_number")
                     api_path = (
@@ -1956,6 +1966,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             write_issue_num = 0
             write_pr_num = 0
             write_employee_actor_id = 0
+            write_reviewer_ids: list[int] = []
             write_reviewers: list[str] = []
             write_head_branch = ""
             write_base_branch = ""
@@ -1967,7 +1978,19 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 write_issue_num = _parse_positive_int(payload.get("issue_number"), "issue_number")
             elif action == "github_pr_reply":
                 write_pr_num = _parse_positive_int(payload.get("pr_number"), "pr_number")
-                write_employee_actor_id = _parse_positive_int(payload.get("employee_actor_id"), "employee_actor_id")
+                if ctx.github_actor_id is None:
+                    raise BrokerError(
+                        "scope_denied",
+                        "Owner broker requires configured EmployeeBrokerContext.github_actor_id for github_pr_reply",
+                    )
+                write_employee_actor_id = _parse_positive_int(ctx.github_actor_id, "github_actor_id")
+                if payload.get("employee_actor_id") is not None:
+                    req_actor_id = _parse_positive_int(payload.get("employee_actor_id"), "employee_actor_id")
+                    if req_actor_id != write_employee_actor_id:
+                        raise BrokerError(
+                            "scope_denied",
+                            "Payload employee_actor_id does not match owner-configured github_actor_id",
+                        )
                 if not write_body.strip():
                     raise BrokerError("bad_request", "PR reply body must be non-empty")
             elif action == "github_request_review":
@@ -1979,12 +2002,17 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 for rid in raw_rev_ids:
                     if type(rid) is not int or rid <= 0 or rid not in listed_people:
                         raise BrokerError("scope_denied", f"Reviewer ID {rid!r} is not in signed hire listed_people")
+                    write_reviewer_ids.append(rid)
                 if not isinstance(raw_rev_logins, (list, tuple)) or not raw_rev_logins:
                     raise BrokerError("bad_request", "reviewers must be a non-empty list of logins")
+                login_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?$")
                 for login_val in raw_rev_logins:
-                    if not isinstance(login_val, str) or not login_val.strip() or mask_everything(login_val) != login_val:
+                    if not isinstance(login_val, str):
                         raise BrokerError("bad_request", "Invalid reviewer login in request")
-                    write_reviewers.append(login_val.strip())
+                    clean_login = login_val.strip()
+                    if not clean_login or not login_re.fullmatch(clean_login) or mask_everything(clean_login) != clean_login:
+                        raise BrokerError("bad_request", "Invalid reviewer login in request")
+                    write_reviewers.append(clean_login)
             else:  # github_pr (draft pull request only!)
                 write_head_branch = str(payload.get("head") or "")
                 if not write_head_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(
@@ -2047,13 +2075,22 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         cancel_ev=cancel_ev,
                     )
                     pr_user_id = (pr_meta.get("user") or {}).get("id") if isinstance(pr_meta, dict) else None
+                    pr_head_obj = pr_meta.get("head") if isinstance(pr_meta, dict) else None
+                    pr_head_ref = (
+                        pr_head_obj.get("ref")
+                        if isinstance(pr_head_obj, dict)
+                        else (pr_head_obj if isinstance(pr_head_obj, str) else "")
+                    )
                     if (
                         not isinstance(pr_meta, dict)
                         or pr_meta.get("state") != "open"
                         or pr_meta.get("draft") is not True
                         or pr_user_id != write_employee_actor_id
+                        or not isinstance(pr_head_ref, str)
+                        or not pr_head_ref.startswith(f"atlas/{ctx.employee}/")
+                        or not _is_safe_branch_name(pr_head_ref)
                     ):
-                        raise BrokerError("scope_denied", "PR reply restricted to own open draft PR")
+                        raise BrokerError("scope_denied", "PR reply restricted to own open draft PR on employee branch")
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,
@@ -2064,6 +2101,57 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         cancel_ev=cancel_ev,
                     )
                 elif action == "github_request_review":
+                    verified_by_id: dict[int, str] = {}
+                    for rid in write_reviewer_ids:
+                        user_by_id = self._github_api_call(
+                            ctx,
+                            token=token,
+                            method="GET",
+                            path=f"/user/{rid}",
+                            close_holder=client_close_holder,
+                            cancel_ev=cancel_ev,
+                        )
+                        resolved_login = (
+                            str(user_by_id.get("login") or "").strip().lower()
+                            if isinstance(user_by_id, dict)
+                            else ""
+                        )
+                        if (
+                            not isinstance(user_by_id, dict)
+                            or user_by_id.get("id") != rid
+                            or not resolved_login
+                        ):
+                            raise BrokerError("scope_denied", f"Unable to verify listed reviewer ID {rid}")
+                        verified_by_id[rid] = resolved_login
+
+                    requested_id_set = set(write_reviewer_ids)
+                    for rev_login in write_reviewers:
+                        user_by_login = self._github_api_call(
+                            ctx,
+                            token=token,
+                            method="GET",
+                            path=f"/users/{urllib.parse.quote(rev_login, safe='')}",
+                            close_holder=client_close_holder,
+                            cancel_ev=cancel_ev,
+                        )
+                        resolved_id = user_by_login.get("id") if isinstance(user_by_login, dict) else None
+                        resolved_name = (
+                            str(user_by_login.get("login") or "").strip().lower()
+                            if isinstance(user_by_login, dict)
+                            else ""
+                        )
+                        if (
+                            not isinstance(user_by_login, dict)
+                            or type(resolved_id) is not int
+                            or resolved_id not in listed_people
+                            or resolved_id not in requested_id_set
+                            or resolved_name != rev_login.lower()
+                            or verified_by_id.get(resolved_id) != rev_login.lower()
+                        ):
+                            raise BrokerError(
+                                "scope_denied",
+                                f"Reviewer login {rev_login!r} does not match a listed numeric reviewer_id",
+                            )
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,

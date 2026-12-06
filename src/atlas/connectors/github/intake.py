@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import ssl
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -173,8 +174,15 @@ class HttpGitHubIntakeClient:
             encoded = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
 
-        conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=self.timeout)
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port,
+                timeout=self.timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout)
         try:
             conn.request(method.upper(), full_path, body=encoded, headers=headers)
             resp = conn.getresponse()
@@ -185,10 +193,21 @@ class HttpGitHubIntakeClient:
             conn.close()
 
         if status == 429 or (status == 403 and resp_headers.get("x-ratelimit-remaining") == "0"):
-            raw_retry = resp_headers.get("retry-after") or "60"
-            try:
-                retry_sec = int(raw_retry)
-            except ValueError:
+            raw_retry = resp_headers.get("retry-after")
+            retry_sec: int | None = None
+            if raw_retry:
+                try:
+                    retry_sec = max(1, int(raw_retry))
+                except ValueError:
+                    retry_sec = None
+            if retry_sec is None:
+                raw_reset = resp_headers.get("x-ratelimit-reset")
+                if raw_reset:
+                    try:
+                        retry_sec = max(1, int(raw_reset) - int(time.time()))
+                    except ValueError:
+                        retry_sec = None
+            if retry_sec is None:
                 retry_sec = 60
             raise GitHubRateLimitError(retry_sec, f"Rate limited on {method} {path}")
 
@@ -254,8 +273,8 @@ def _extract_editor_ids(edit_conn: Any) -> tuple[bool, tuple[int, ...]]:
     if isinstance(page_info, dict) and page_info.get("hasNextPage") is True:
         return False, ()
     nodes = edit_conn.get("nodes")
-    if nodes is None:
-        return True, ()
+    if not isinstance(nodes, list):
+        return False, ()
     if not isinstance(nodes, list):
         return False, ()
     ids: list[int] = []
@@ -336,16 +355,24 @@ class GitHubVerifiedIntake:
                     self._audit("unlisted_issue_author_denied", repo=repo, issue_number=issue_num, actor_id=author_id)
                     continue
 
+                raw_labels = issue.get("labels")
+                has_active_label = isinstance(raw_labels, list) and any(
+                    isinstance(lbl, dict) and lbl.get("name") == self.trigger_label for lbl in raw_labels
+                )
+                if not has_active_label:
+                    self._audit("trigger_label_not_active", repo=repo, issue_number=issue_num, actor_id=None)
+                    continue
+
                 issue_events = self.client.list_issue_events(repo, issue_num)
                 label_events = [
                     ev
                     for ev in issue_events
                     if isinstance(ev, dict)
-                    and ev.get("event") == "labeled"
+                    and ev.get("event") in ("labeled", "unlabeled")
                     and isinstance(ev.get("label"), dict)
                     and ev["label"].get("name") == self.trigger_label
                 ]
-                if not label_events:
+                if not label_events or label_events[-1].get("event") != "labeled":
                     self._audit("unlisted_issue_labeller_denied", repo=repo, issue_number=issue_num, actor_id=None)
                     continue
                 latest_label_ev = label_events[-1]

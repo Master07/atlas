@@ -99,6 +99,14 @@ def _fake_github_api(*, fail_first_comment_post: bool = False) -> Iterator[tuple
                         self._send_json(401, {"message": "Bad credentials"})
                     return
 
+                if method == "GET" and parsed.path == "/user/1001":
+                    self._send_json(200, {"id": 1001, "login": "alice-lead"})
+                    return
+
+                if method == "GET" and parsed.path == "/users/alice-lead":
+                    self._send_json(200, {"id": 1001, "login": "alice-lead"})
+                    return
+
                 # /repos/acme/app/pulls/<n>/requested_reviewers
                 if method == "POST" and "/pulls/" in parsed.path and parsed.path.endswith("/requested_reviewers"):
                     pr_num = int(parsed.path.split("/pulls/", 1)[1].split("/", 1)[0])
@@ -127,8 +135,8 @@ def _fake_github_api(*, fail_first_comment_post: bool = False) -> Iterator[tuple
                         "draft": bool((body or {}).get("draft")),
                         "title": (body or {}).get("title"),
                         "body": (body or {}).get("body"),
-                        "head": (body or {}).get("head"),
-                        "base": (body or {}).get("base"),
+                        "head": {"ref": (body or {}).get("head")},
+                        "base": {"ref": (body or {}).get("base")},
                         "user": {"id": 777001, "login": "juno-app[bot]"},
                         "html_url": f"https://github.com/acme/app/pull/{num}",
                     }
@@ -258,6 +266,7 @@ def _setup_broker_and_employee(tmp_path: Path, *, api_base: str) -> dict[str, An
         revocation_client=UrllibRevocationHttpClient(api_base),
         owner_uid=os.geteuid(),
         owner_arm_state_path=owner_ctrl / "arm-state" / f"{hire_spec.employee_id}.json",
+        github_actor_id=777001,
     )
     broker.register_employee(ctx)
     lifecycle_gen = broker.current_lifecycle_gen(hire_spec.employee_id)
@@ -478,8 +487,8 @@ def test_gh_draft_pr_review_request_own_reply_and_idempotent_retry_reconciliatio
         assert (pr_num, ["alice-lead"]) in harness.review_requests
 
         # 3) reply_pr_comment refuses foreign or non-draft PRs, accepts own open draft PR
-        harness.prs[91] = {"number": 91, "state": "open", "draft": True, "user": {"id": 9999}}
-        harness.prs[92] = {"number": 92, "state": "open", "draft": False, "user": {"id": 777001}}
+        harness.prs[91] = {"number": 91, "state": "open", "draft": True, "user": {"id": 9999}, "head": {"ref": "atlas/juno/91-foreign"}}
+        harness.prs[92] = {"number": 92, "state": "open", "draft": False, "user": {"id": 777001}, "head": {"ref": "atlas/juno/92-ready"}}
 
         for bad_pr in (91, 92):
             posts_before = [x for x in harness.ledger if x[0] == "POST" and "/comments" in x[1]]

@@ -1,9 +1,11 @@
 """Employee-facing typed GitHub connector tool definitions and single-action approval cards."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Sequence
 
 from ..approvals import Confirmation
+from ..employees.scope import ScopeDeniedError
 from .base import Tool
 
 GITHUB_CONNECTOR_TOOL_NAMES = frozenset(
@@ -83,9 +85,36 @@ def build_github_approval_card(
     )
 
 
-def create_github_tool_specs(connector: Any, *, task_id: str, session_id: str, lifecycle_gen: int) -> list[Tool]:
+def create_github_tool_specs(
+    connector: Any,
+    *,
+    task_id: str,
+    session_id: str,
+    lifecycle_gen: int,
+    task_dir: Path | None = None,
+    source_mirror_root: Path | None = None,
+) -> list[Tool]:
     """Instantiate the exact eight typed GitHub connector `Tool` objects bound to an active task."""
-    _ = (connector, task_id, session_id, lifecycle_gen)
+
+    def _clone_repo(repo: str) -> str:
+        if task_dir is None or source_mirror_root is None:
+            raise ScopeDeniedError(
+                "clone_not_configured",
+                "task_dir and source_mirror_root are required for gh_clone_repo",
+                target=repo,
+            )
+        parts = [p for p in repo.strip().split("/") if p]
+        if len(parts) != 2 or ".." in parts:
+            raise ScopeDeniedError("invalid_repo_name", f"Invalid repository target: {repo!r}", target=repo)
+        mirror_dir = Path(source_mirror_root) / parts[0] / parts[1]
+        return str(
+            connector.clone_repo_for_task(
+                task_dir=Path(task_dir),
+                source_mirror_dir=mirror_dir,
+                repo=repo,
+            )
+        )
+
     return [
         Tool(
             name="gh_read_issue",
@@ -139,7 +168,7 @@ def create_github_tool_specs(connector: Any, *, task_id: str, session_id: str, l
                 "required": ["repo"],
             },
             risk="confirm",
-            func=lambda repo: f"Cloned {repo}",
+            func=_clone_repo,
         ),
         Tool(
             name="gh_push_branch",
@@ -162,7 +191,7 @@ def create_github_tool_specs(connector: Any, *, task_id: str, session_id: str, l
                     lifecycle_gen=lifecycle_gen,
                     repo=repo,
                     branch=branch,
-                    bundle_path=bundle_path,
+                    bundle_path=Path(bundle_path),
                     bundle_sha256=bundle_sha256,
                 ).data
             ),
@@ -253,6 +282,15 @@ def create_github_tool_specs(connector: Any, *, task_id: str, session_id: str, l
                 "required": ["repo", "pr_number", "body"],
             },
             risk="confirm",
-            func=lambda **_kwargs: "Use GitHubConnector.reply_pr_comment with verified PR ownership metadata",
+            func=lambda repo, pr_number, body: str(
+                connector.reply_pr_comment(
+                    task_id=task_id,
+                    session_id=session_id,
+                    lifecycle_gen=lifecycle_gen,
+                    repo=repo,
+                    pr_number=int(pr_number),
+                    body=body,
+                ).data
+            ),
         ),
     ]

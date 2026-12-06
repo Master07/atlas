@@ -1,6 +1,7 @@
 """Shared connector contract, outbound secret/canary gating, and outside-text task intake."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Protocol, Sequence
@@ -8,6 +9,9 @@ from typing import Any, Iterable, Protocol, Sequence
 from ..employees.canaries import _iter_strings, detect_canary_in_action
 from ..providers.errors import redact_secrets
 from ..tasks.store import GOAL_MAX, TITLE_MAX, Task, TaskStore
+
+_PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_AUTH_HEADER_RE = re.compile(r"(?i)\bauthorization\s*:\s*(?:bearer|basic|token)\s+\S+")
 
 
 class ConnectorError(RuntimeError):
@@ -135,7 +139,11 @@ def scan_outbound_payload(
         )
 
     for text in _iter_strings(payload):
-        if text and redact_secrets(text) != text:
+        if text and (
+            redact_secrets(text) != text
+            or _PEM_PRIVATE_KEY_RE.search(text)
+            or _AUTH_HEADER_RE.search(text)
+        ):
             raise OutboundPayloadBlocked(
                 "secret_detected",
                 f"Potential credential or secret detected in outbound {tool_name} payload",
