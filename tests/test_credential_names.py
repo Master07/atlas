@@ -81,14 +81,22 @@ def test_stored_credential_names_are_masked_and_a_wordlist_path_stays(tmp_path: 
     args.update({name: "kept" for name in ORDINARY})
     request(settings, "learned_call", args, "confirm", 30)
     request(settings, "security_ffuf", {"wordlist": wordlist, "url": "https://example.com/a"}, "confirm", 30)
-    text = (settings.state_dir / "job_approvals.json").read_text(encoding="utf-8")
-    records = json.loads(text)
+    import sqlite3
+    from contextlib import closing
+
+    db_path = settings.state_dir / "approvals.db"
+    raw = db_path.read_bytes().decode("utf-8", errors="ignore")
+    with closing(sqlite3.connect(db_path)) as conn:
+        records = [
+            json.loads(r[0])
+            for r in conn.execute("SELECT data FROM approvals ORDER BY created ASC").fetchall()
+        ]
     stored = records[0]["args"]
     for name in CREDENTIALS:
         assert stored[name] == "[redacted]", name
     for name in ORDINARY:
         assert stored[name] == "kept", name
-    assert "cranberry" not in text
+    assert "cranberry" not in raw
     assert records[1]["args"]["wordlist"] == wordlist
 
 

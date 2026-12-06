@@ -299,6 +299,8 @@ def fs_read(path: str) -> str:
     risk="confirm",
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
+    from ..browser.actions import active_settings
+    from ..lifecycle.file_record import capture_file_identity, record_file_write
     from ..tasks.locks import PathBusy, Stopped, writing
 
     f = _p(path)
@@ -353,6 +355,8 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
 
     try:
         with writing(f):
+            existed_before = os.path.lexists(f)
+            prev_id, prev_sha = capture_file_identity(f) if existed_before else (None, "")
             if f.exists() and not overwrite:
                 return f"ERROR {f} already exists; pass overwrite=true to replace it"
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -374,6 +378,13 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
                 except OSError:
                     pass
                 raise
+            record_file_write(
+                active_settings(),
+                f,
+                existed_before=existed_before,
+                prev_file_id=prev_id,
+                prev_sha256=prev_sha,
+            )
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:
@@ -392,6 +403,9 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
     risk="confirm",
 )
 def fs_mkdir(path: str) -> str:
+    from ..browser.actions import active_settings
+    from ..lifecycle.file_record import record_dir_create
+
     d = _p(path)
     emp_settings = _emp_settings()
     if emp_settings is not None:
@@ -402,7 +416,9 @@ def fs_mkdir(path: str) -> str:
         except _EmployeeDeny as exc:
             return str(exc)
         return f"created directory {d}"
+    existed_before = os.path.lexists(d)
     d.mkdir(parents=True, exist_ok=True)
+    record_dir_create(active_settings(), d, existed_before=existed_before)
     return f"created directory {d}"
 
 
@@ -492,6 +508,8 @@ def _unlink_tree_dir_fd(parent_fd: int, leaf: str, *, depth: int = 0) -> None:
     risk="confirm",
 )
 def fs_move(src: str, dst: str) -> str:
+    from ..browser.actions import active_settings
+    from ..lifecycle.file_record import capture_file_identity, record_file_move
     from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
@@ -556,8 +574,22 @@ def fs_move(src: str, dst: str) -> str:
         with writing(s, d, d / s.name):
             if not s.exists():
                 return f"ERROR no such path: {s}"
+            prev_id, prev_sha = capture_file_identity(s)
+            final_dst = (d / s.name) if d.is_dir() else d
+            dst_existed = os.path.lexists(final_dst)
+            dst_prev_id, dst_prev_sha = capture_file_identity(final_dst) if dst_existed else (None, "")
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
+            record_file_move(
+                active_settings(),
+                s,
+                final_dst,
+                dst_existed_before=dst_existed,
+                prev_file_id=prev_id,
+                prev_sha256=prev_sha,
+                dst_prev_file_id=dst_prev_id,
+                dst_prev_sha256=dst_prev_sha,
+            )
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:
@@ -644,6 +676,8 @@ def fs_search(pattern: str, root: str = ".") -> str:
     risk="confirm",
 )
 def fs_delete(path: str) -> str:
+    from ..browser.actions import active_settings
+    from ..lifecycle.file_record import record_file_delete
     from ..tasks.locks import PathBusy, Stopped, writing
 
     p = _p(path)
@@ -682,7 +716,9 @@ def fs_delete(path: str) -> str:
         with writing(p):
             if not p.exists():
                 return f"ERROR no such path: {p}"
-            return platform.current().trash(p)
+            result = platform.current().trash(p)
+            record_file_delete(active_settings(), p)
+            return result
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:

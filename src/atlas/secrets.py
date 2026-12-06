@@ -51,7 +51,7 @@ def get_secret(name: str | None, default: str | None = None) -> str | None:
     return value
 
 
-def set_secret(name: str, value: str) -> None:
+def set_secret(name: str, value: str, *, settings=None) -> None:
     backend = _keyring()
     if backend is None:
         from .config import default_config_dir
@@ -61,6 +61,41 @@ def set_secret(name: str, value: str) -> None:
             f"{default_config_dir() / '.env'} instead"
         )
     backend.set_password(SERVICE, name, value)
+    record_key_name(name, settings=settings)
+
+
+def probe_keyring_secret(name: str) -> tuple[bool, str | None, str]:
+    """Check ``name`` in the OS keyring, distinguishing absence from backend failure.
+
+    Returns ``(ok, value_or_none, error_detail)``. ``ok=False`` means the keyring
+    is unavailable, locked, or errored and callers must fail closed.
+    """
+    backend = _keyring()
+    if backend is None:
+        return False, None, "keyring backend unavailable"
+    try:
+        val = backend.get_password(SERVICE, name)
+        return True, (val or None), ""
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"keyring lookup failed for {name}: {type(exc).__name__}: {exc}"
+
+
+def delete_secret_strict(name: str) -> tuple[bool, str]:
+    """Delete ``name`` from the OS keyring, returning ``(ok, error_detail)``."""
+    backend = _keyring()
+    if backend is None:
+        return False, "keyring backend unavailable"
+    try:
+        existing = backend.get_password(SERVICE, name)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"keyring lookup failed for {name}: {exc}"
+    if not existing:
+        return True, "not present"
+    try:
+        backend.delete_password(SERVICE, name)
+        return True, "deleted"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"keyring delete failed for {name}: {exc}"
 
 
 def delete_secret(name: str) -> bool:
@@ -113,6 +148,87 @@ def known_secret_names(settings) -> list[str]:
     where each key comes from.
     """
     return _known_secret_names(settings)
+
+
+KEY_NAMES_FILENAME = "key-names.json"
+
+
+def key_name_index_path(settings) -> "Path":
+    from pathlib import Path
+
+    return Path(settings.state_dir) / KEY_NAMES_FILENAME
+
+
+def record_key_name(name: str, *, settings=None) -> None:
+    """Append ``name`` (never a value!) to ``state/key-names.json`` (L2b)."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from ._filelock import exclusive_lock
+
+    if not name or not name.strip():
+        return
+    clean = name.strip()
+    try:
+        if settings is None:
+            try:
+                from .browser.actions import active_settings
+                settings = active_settings()
+            except Exception:  # noqa: BLE001
+                settings = None
+        if settings is not None:
+            state_dir = Path(settings.state_dir)
+        else:
+            from .config import default_state_dir
+            state_dir = default_state_dir()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        p = state_dir / KEY_NAMES_FILENAME
+        with exclusive_lock(state_dir / ".key-names.lock"):
+            existing: list[str] = []
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("names"), list):
+                        existing = [str(x) for x in data["names"] if isinstance(x, str) and x.strip()]
+                except (OSError, ValueError):
+                    existing = []
+            if clean not in existing:
+                existing.append(clean)
+            fd, tmp = tempfile.mkstemp(prefix=".key-names.", suffix=".writing", dir=state_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"names": existing}, indent=2) + "\n")
+                if os.name != "nt":
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                os.replace(tmp, p)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except OSError:
+        pass
+
+
+def read_key_name_index(settings) -> list[str]:
+    """Read the recorded secret *names* (never values) from ``state/key-names.json``."""
+    import json
+
+    p = key_name_index_path(settings)
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        names = data.get("names") if isinstance(data, dict) else None
+        if isinstance(names, list):
+            return [str(n) for n in names if isinstance(n, str) and n.strip()]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
 
 
 def register_known_secrets(settings) -> None:

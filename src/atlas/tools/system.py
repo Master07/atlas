@@ -30,9 +30,16 @@ _CANT_SEE = (
     risk="confirm",
 )
 def screen_capture(path: str = "screen.png", app: str | None = None) -> str:
+    import os
+    from ..browser.actions import active_settings
+    from ..lifecycle.file_record import record_file_write
+
     platform = current()
     target = Path(path).expanduser()
+    existed_before = os.path.lexists(target)
     saved = platform.screenshot(target, app)
+    if target.exists():
+        record_file_write(active_settings(), target, existed_before=existed_before)
     return f"{saved}\n\n{_screen_text(platform, target)}"
 
 

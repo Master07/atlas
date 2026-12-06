@@ -274,7 +274,7 @@ class TaskLimits(BaseModel):
 
 
 class LifecycleConfig(BaseModel):
-    """Suspend (lifecycle L1): the automatic triggers."""
+    """Suspend (lifecycle L1) and offboarding (lifecycle L2) settings."""
     monthly_budget_usd: float = Field(default=20.0, allow_inf_nan=False)  # trigger A: this month's estimated spend; 0 turns it off
     budget_warn_at: float = 0.8        # a warning at this share of the budget
     budget_auto_rearm: bool = True     # False in employee mode: resuming past cap never adds +budget/4
@@ -282,6 +282,9 @@ class LifecycleConfig(BaseModel):
     blocked_window: float = 600.0      # …within this many seconds; 0 turns it off
     task_denial_limit: int = 5         # trigger C: your Don't allows for one background task…
     task_denial_window: float = 600.0  # …within this many seconds; 0 turns it off
+    records_dir: str = ""              # empty -> ~/AtlasRecords for single-install
+    retention_days: int = 365          # default 1-year retention for offboarding records
+    records_volume_pin: str = ""       # optional path to records-volume.json pin file
 
 
 class TasksConfig(BaseModel):
@@ -409,6 +412,11 @@ class Settings(BaseModel):
         return self.state_dir / "tasks.db"
 
     @property
+    def approvals_db(self) -> Path:
+        """Unified approvals store (E2a): cockpit, scheduler, Telegram and CLI share this queue."""
+        return self.state_dir / "approvals.db"
+
+    @property
     def tasks_dir(self) -> Path:
         """Where each task writes by default: workspace/tasks/<id>/ (P5a)."""
         return self.workspace / "tasks"
@@ -418,15 +426,23 @@ class Settings(BaseModel):
         """Atlas's own browser: its profile (cookies, sign-ins), site grants and screenshots (P4e)."""
         return self.state_dir / "browser"
 
-    def deny_roots(self) -> list[Path]:
-        """Places no tool may read or write: the deny list, plus Atlas's own browser folder.
+    @property
+    def records_root(self) -> Path:
+        """Where offboarding records, retained audit logs, and purge ledgers live (L2)."""
+        if self.lifecycle.records_dir:
+            return _expand(self.lifecycle.records_dir)
+        return _expand(Path.home() / "AtlasRecords")
 
-        The browser folder holds the sign-ins of every site the user granted, so it is
-        denied outright (reads included), like ``~/.ssh``.
+    def deny_roots(self) -> list[Path]:
+        """Places no tool may read or write: the deny list, plus Atlas's own browser and records folders.
+
+        The browser folder holds the sign-ins of every site the user granted, and the records
+        folder holds offboarding records and retained audit logs, so both are denied outright.
         """
         roots = self.policy.effective_deny_paths()
-        if self.browser_dir not in roots:
-            roots.append(self.browser_dir)
+        for extra in (self.browser_dir, self.records_root):
+            if extra not in roots:
+                roots.append(extra)
         return roots
 
     def for_surface(self, surface: str) -> "Settings":
@@ -460,9 +476,25 @@ def find_config_file() -> Path | None:
     return None
 
 
+def runtime_dotenv_files() -> list[Path]:
+    """Return the exact .env files that ``load_settings()`` loads, in load order."""
+    from dotenv import find_dotenv
+
+    out: list[Path] = []
+    cfg_env = default_config_dir() / ".env"
+    if cfg_env.is_file():
+        out.append(cfg_env)
+    found = find_dotenv(usecwd=False)
+    if found:
+        fp = Path(found)
+        if fp.is_file() and fp.resolve(strict=False) not in {p.resolve(strict=False) for p in out}:
+            out.append(fp)
+    return out
+
+
 def load_settings() -> Settings:
-    load_dotenv(default_config_dir() / ".env")
-    load_dotenv()
+    for env_file in runtime_dotenv_files():
+        load_dotenv(env_file)
 
     data: dict = {}
     cfg = find_config_file()

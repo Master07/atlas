@@ -9,6 +9,7 @@ and the service manager starts it again — never a half-running Atlas.
 """
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 import time
@@ -29,6 +30,7 @@ _COMPONENT_NAMES = {
     "scheduler": "the scheduler",
     "telegram": "the Telegram bot",
     "notifier": "the desktop notifications",
+    "connectors": "the connector checks",
 }
 
 
@@ -46,11 +48,51 @@ class _Failure:
             self.event.set()
 
 
+def _accepts_kw(fn: Callable, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in sig.parameters.values()
+    )
+
+
+def _call_component(fn: Callable, settings, stop: threading.Event, *, broker=None) -> None:
+    try:
+        sig = inspect.signature(fn)
+        pos_count = sum(
+            1
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        pos_count, has_varargs = 2, False
+    args = (settings, stop) if (has_varargs or pos_count >= 2) else (settings,)
+    if broker is not None and _accepts_kw(fn, "broker"):
+        fn(*args, broker=broker)
+    else:
+        fn(*args)
+
+
+def _wait_if_suspended(settings, stop: threading.Event) -> bool:
+    """Pause background work until resumed or stopped. Returns True if stopped."""
+    from ..lifecycle.suspension import is_suspended
+
+    while not stop.is_set() and is_suspended(settings):
+        stop.wait(0.2)
+    return stop.is_set()
+
+
 def _run_component(name: str, fn: Callable, settings, stop: threading.Event,
-                   failure: _Failure) -> threading.Thread:
+                   failure: _Failure, *, broker=None, gate_suspension: bool = False) -> threading.Thread:
     def target() -> None:
+        if gate_suspension and _wait_if_suspended(settings, stop):
+            return
         try:
-            fn(settings, stop)
+            _call_component(fn, settings, stop, broker=broker)
         except BaseException:  # noqa: BLE001 - any end (error, SystemExit, Ctrl-C in
             # this thread) is a dead component; only the fixed plain-English
             # line is ever logged, never the exception's own text, and nothing
@@ -79,7 +121,7 @@ def _interrupt_main() -> None:
         pass
 
 
-def _web_main(settings) -> None:
+def _web_main(settings, *, broker=None) -> None:
     from ..interfaces.web import run_web
 
     def announce(port: int) -> None:
@@ -87,10 +129,10 @@ def _web_main(settings) -> None:
 
     # login_url=False: under the service, stdout is a log file on disk, so the
     # login URL with its token is never printed (rule 3).
-    run_web(settings, login_url=False, on_listening=announce)
+    run_web(settings, login_url=False, on_listening=announce, broker=broker)
 
 
-def scheduler_main(settings, stop: threading.Event) -> None:
+def scheduler_main(settings, stop: threading.Event, *, broker=None) -> None:
     """The scheduler part of the background process, on its own thread.
 
     It does: run the background scheduler until `stop` is set or its own
@@ -101,7 +143,10 @@ def scheduler_main(settings, stop: threading.Event) -> None:
     """
     from ..scheduler import build_scheduler
 
-    scheduler = build_scheduler(settings, background=True)
+    if _accepts_kw(build_scheduler, "broker"):
+        scheduler = build_scheduler(settings, background=True, broker=broker)
+    else:
+        scheduler = build_scheduler(settings, background=True)
     # The scheduler runs its loop on its own thread, which the supervisor
     # thread below cannot see fail: a loop that raises leaves `running`
     # true and sends its raw text to Python's thread hook. Guard the loop
@@ -153,11 +198,29 @@ def scheduler_main(settings, stop: threading.Event) -> None:
                 pass
 
 
-def _telegram_main(settings, stop: threading.Event) -> None:
+def _telegram_main(settings, stop: threading.Event, *, broker=None) -> None:
     from ..interfaces.telegram import build_application
 
     # stop_signals=None: not the main thread, so no signal handlers here.
-    build_application(settings).run_polling(stop_signals=None)
+    build_application(settings, broker=broker).run_polling(stop_signals=None)
+
+
+def _connector_main(
+    settings,
+    stop: threading.Event,
+    *,
+    check_fn: Callable,
+    interval: float = 60.0,
+    broker=None,
+) -> None:
+    """Supervise periodic connector health checks inside the single service process."""
+    from ..lifecycle.suspension import is_suspended
+
+    wait_s = max(0.01, float(interval))
+    while not stop.is_set():
+        if not is_suspended(settings):
+            _call_component(check_fn, settings, stop, broker=broker)
+        stop.wait(timeout=wait_s)
 
 
 def _ensure_log_file(settings) -> Path:
@@ -180,6 +243,8 @@ def _ensure_log_file(settings) -> Path:
 def run_service(settings, *, web_fn: Callable | None = None,
                 scheduler_fn: Callable | None = None,
                 telegram_fn: Callable | None = None,
+                connector_check_fn: Callable | None = None,
+                connector_interval: float = 60.0,
                 notify_fn: Callable | None = None,
                 notifier_interval: float = 3.0,
                 notifier_now_fn: Callable | None = None,
@@ -213,7 +278,10 @@ def run_service(settings, *, web_fn: Callable | None = None,
     try:
         with hold_service_lock(settings, role="service"):
             return _run_locked(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
-                               telegram_fn=telegram_fn, notify_fn=notify_fn,
+                               telegram_fn=telegram_fn,
+                               connector_check_fn=connector_check_fn,
+                               connector_interval=connector_interval,
+                               notify_fn=notify_fn,
                                notifier_interval=notifier_interval,
                                notifier_now_fn=notifier_now_fn)
     except ServiceError:
@@ -221,7 +289,8 @@ def run_service(settings, *, web_fn: Callable | None = None,
         return 1
 
 
-def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
+def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn,
+                connector_check_fn, connector_interval: float, notify_fn,
                 notifier_interval: float, notifier_now_fn=None) -> int:
     from ..providers.errors import (
         capture_log_state,
@@ -238,14 +307,18 @@ def _run_locked(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
     set_error_log(Path(settings.state_dir) / "errors.log")
     try:
         return _run_locked_body(settings, web_fn=web_fn, scheduler_fn=scheduler_fn,
-                                telegram_fn=telegram_fn, notify_fn=notify_fn,
+                                telegram_fn=telegram_fn,
+                                connector_check_fn=connector_check_fn,
+                                connector_interval=connector_interval,
+                                notify_fn=notify_fn,
                                 notifier_interval=notifier_interval,
                                 notifier_now_fn=notifier_now_fn)
     finally:
         restore_log_state(log_state)
 
 
-def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
+def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn,
+                     connector_check_fn, connector_interval: float, notify_fn,
                      notifier_interval: float, notifier_now_fn=None) -> int:
     try:
         from ..secrets import register_known_secrets
@@ -271,6 +344,30 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
                 f"Atlas stopped: the Telegram bot is switched on but not ready. {problem}"))
             return 1
 
+    from ..approvals import ApprovalBroker, ApprovalStore
+    from ..lifecycle.suspension import is_suspended
+    from ..tasks.store import TaskStore
+
+    # Recover stale in-flight tasks immediately at startup; when restarted while suspended,
+    # also stop queued tasks and hold background work until the owner resumes.
+    task_store = TaskStore(settings)
+    task_store.recover_after_restart()
+    if is_suspended(settings):
+        for task in task_store.list(include_cleared=True):
+            if task.state == "queued":
+                task_store.stop_queued(task.id, "Atlas was suspended")
+
+    approval_store = ApprovalStore(settings)
+    shared_broker = ApprovalBroker(
+        timeout=settings.approval_timeout,
+        log_path=settings.state_dir / "approvals.log",
+        allow_mutations=tuple(settings.surfaces.allow_mutations),
+        allow_security=tuple(settings.surfaces.allow_security),
+        max_log_bytes=settings.log_max_bytes,
+        settings=settings,
+        store=approval_store,
+    )
+
     failure = _Failure()
     stop = threading.Event()
     threads: list[threading.Thread] = []
@@ -282,13 +379,28 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
 
         if scheduler_fn is not None or job_specs(settings):
             threads.append(_run_component("scheduler", scheduler_fn or scheduler_main,
-                                          settings, stop, failure))
+                                          settings, stop, failure,
+                                          broker=shared_broker, gate_suspension=True))
         if telegram_fn is not None:
-            threads.append(_run_component("telegram", telegram_fn, settings, stop, failure))
+            threads.append(_run_component("telegram", telegram_fn, settings, stop, failure,
+                                          broker=shared_broker))
         elif not settings.telegram.enabled:
             pass  # not set up: no bot is expected, so none is started
         else:
-            threads.append(_run_component("telegram", _telegram_main, settings, stop, failure))
+            threads.append(_run_component("telegram", _telegram_main, settings, stop, failure,
+                                          broker=shared_broker))
+        if connector_check_fn is not None:
+            threads.append(_run_component(
+                "connectors",
+                lambda s, st, *, broker=None: _connector_main(
+                    s, st, check_fn=connector_check_fn, interval=connector_interval, broker=broker,
+                ),
+                settings,
+                stop,
+                failure,
+                broker=shared_broker,
+                gate_suspension=True,
+            ))
 
         if settings.notifications.desktop or settings.notifications.phone:
             from ..notifier import DesktopNotifier
@@ -328,7 +440,11 @@ def _run_locked_body(settings, *, web_fn, scheduler_fn, telegram_fn, notify_fn,
                                           lambda s, st: notifier.run(st),
                                           settings, stop, failure))
 
-        (web_fn or _web_main)(settings)
+        web_entry = web_fn or _web_main
+        if _accepts_kw(web_entry, "broker"):
+            web_entry(settings, broker=shared_broker)
+        else:
+            web_entry(settings)
         cockpit_returned = True
     except KeyboardInterrupt:
         pass  # Ctrl-C, or a dead component interrupting the main thread

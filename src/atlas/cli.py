@@ -203,6 +203,8 @@ service_app = typer.Typer(help="Run Atlas in the background, starting at login."
 app.add_typer(service_app, name="service")
 phone_app = typer.Typer(help="Reach Atlas from your phone over your private network.")
 app.add_typer(phone_app, name="phone")
+records_app = typer.Typer(help="Manage retained offboarding records and purge expired ones.")
+app.add_typer(records_app, name="records")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -937,7 +939,7 @@ def secrets_set(
     if value is None:
         value = typer.prompt(f"Value for {name}", hide_input=True, confirmation_prompt=False)
     try:
-        set_secret(name, value)
+        set_secret(name, value, settings=load_settings())
     except RuntimeError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1)
@@ -1218,10 +1220,188 @@ def status() -> None:
         console.print(f"[bold red]Suspended[/bold red] since {_when(s.since)} by {who}: {escape(s.reason)}")
     else:
         console.print("[bold green]Running[/bold green]")
+    from atlas.lifecycle.offboard import offboarding_status
+
+    ob = offboarding_status(settings)
+    if ob["active"]:
+        console.print(f"[bold yellow]Offboarding[/bold yellow] ({escape(ob['status'])}): {escape(ob['reason'])}")
     b = budget_status(settings)
     if b["budget_usd"] > 0:
         note = "" if b["complete"] else " (some models have no price, so this is incomplete)"
         console.print(f"This month: ${b['spend_usd']:.2f} of the ${b['budget_usd']:g} budget{note}")
+
+
+def _read_tty_line(prompt: str, *, tty_path: str = "/dev/tty") -> str:
+    """Read confirmation directly from the controlling terminal, refusing pipes.
+
+    Opens separate read and write streams on POSIX because ``/dev/tty`` is non-seekable
+    and Python's buffered ``r+`` mode rejects non-seekable character devices.
+    """
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        raise RuntimeError("A command Atlas runs cannot confirm offboarding.")
+    if os.name == "nt":
+        if not _at_terminal():
+            raise RuntimeError("atlas offboard needs a person at an interactive console.")
+        return input(prompt).strip()
+    try:
+        with open(tty_path, "w", encoding="utf-8") as tty_out, open(tty_path, "r", encoding="utf-8") as tty_in:
+            tty_out.write(prompt)
+            tty_out.flush()
+            return tty_in.readline().strip()
+    except OSError as exc:
+        raise RuntimeError("atlas offboard needs a person at an interactive terminal (/dev/tty).") from exc
+
+
+@app.command()
+def offboard(
+    plan_only: bool = typer.Option(False, "--plan", help="Show what offboarding will do without changing anything."),
+    export_dir: str = typer.Option("", "--export-dir", help="Folder where the scrubbed export archive is written."),
+    records_dir: str = typer.Option("", "--records-dir", help="Override the records folder for this offboarding."),
+    keep_key: list[str] = typer.Option([], "--keep-key", help="Key name kept for your own use (removed from Atlas, not revoked)."),
+    reason: str = typer.Option("offboarding", "--reason", "-r", help="Why Atlas is being offboarded."),
+) -> None:
+    """Remove Atlas completely and prove nothing is left (lifecycle L2)."""
+    import secrets as _secrets
+    from atlas.lifecycle.offboard import run_offboard
+    from atlas.lifecycle.offboard_plan import OffboardError, build_plan
+    from atlas.lifecycle.records_volume import RecordsVolumeError
+
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        console.print("[red]A command Atlas runs cannot start or advance offboarding.[/red]")
+        raise typer.Exit(1)
+
+    settings = load_settings()
+    try:
+        plan = build_plan(
+            settings,
+            records_root=Path(records_dir).expanduser() if records_dir else None,
+            export_dir=Path(export_dir).expanduser() if export_dir else None,
+            keep_keys=list(keep_key),
+        )
+    except (OffboardError, RecordsVolumeError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    from atlas.lifecycle.offboard_ops import _WORKSPACE_CONTROL_ITEMS
+
+    ws_files = plan.get("workspace_files") or {}
+    locs = plan.get("locations") or {}
+    effective_kept = sorted(set(plan.get("kept_keys") or []) | set(plan.get("pending_keep_keys") or []))
+    revoke_keys_list = [k for k in (plan.get("key_names") or []) if k not in set(effective_kept)]
+
+    def _fmt_list(items: list[str]) -> str:
+        if not items:
+            return "  (none)"
+        return "\n".join(f"  - {escape(x)}" for x in items)
+
+    wipe_targets_list: list[str] = []
+    for p in (
+        [plan.get("state_dir", ""), plan.get("browser_dir", "")]
+        + list(locs.get("config_dirs") or [])
+        + list(locs.get("state_dirs") or [])
+        + list(locs.get("legacy_dirs") or [])
+        + list(locs.get("extra_files") or [])
+    ):
+        if p and p not in wipe_targets_list:
+            wipe_targets_list.append(p)
+
+    ws_control_targets: list[str] = []
+    ws_bases = [plan.get("workspace", "")] + list(locs.get("legacy_workspaces") or [])
+    for b_str in ws_bases:
+        if not b_str:
+            continue
+        bp = Path(b_str)
+        for ctrl in _WORKSPACE_CONTROL_ITEMS:
+            cand = bp / ctrl
+            if os.path.lexists(cand):
+                s_cand = str(cand)
+                if s_cand not in ws_control_targets:
+                    ws_control_targets.append(s_cand)
+
+    temp_targets = list(plan.get("temp_paths") or [])
+    shared_envs = list(locs.get("shared_env_files") or [])
+    atlas_created_files = list(ws_files.get("atlas_created") or [])
+    atlas_created_dirs = list(ws_files.get("atlas_created_dirs") or [])
+    resuming_note = " [resuming in-progress offboarding]" if plan.get("status") == "in progress" else ""
+
+    summary_lines = [
+        f"[bold]Atlas Offboarding Plan[/bold]{resuming_note}",
+        f"Target: [cyan]{escape(plan['target_id'])}[/cyan] ({escape(plan['mode'])})",
+        f"Records folder: {escape(plan['records_dir'])}",
+        f"Export folder:  {escape(plan['export_dir'])}",
+        f"Retain until:   {escape(plan['delete_by'])}",
+        f"Keys to revoke ({len(revoke_keys_list)}): {escape(', '.join(revoke_keys_list) or '(none)')}",
+        f"Keys marked kept ({len(effective_kept)}): {escape(', '.join(effective_kept) or '(none)')}",
+        f"Directories & config files to remove ({len(wipe_targets_list)}):",
+        _fmt_list(wipe_targets_list),
+        f"Workspace control files/folders to remove ({len(ws_control_targets)}):",
+        _fmt_list(ws_control_targets),
+        f"Temporary Atlas folders to remove ({len(temp_targets)}):",
+        _fmt_list(temp_targets),
+    ]
+    if shared_envs:
+        summary_lines.append(f"Shared .env files (Atlas keys stripped only, {len(shared_envs)}):")
+        summary_lines.append(_fmt_list(shared_envs))
+    summary_lines.append(f"Atlas-created workspace files to delete ({len(atlas_created_files)}):")
+    summary_lines.append(_fmt_list(atlas_created_files))
+    if atlas_created_dirs:
+        summary_lines.append(f"Atlas-created workspace folders removed if empty ({len(atlas_created_dirs)}):")
+        summary_lines.append(_fmt_list(atlas_created_dirs))
+    summary_lines.append(
+        f"Workspace files kept: {len(ws_files.get('changed_by_atlas', []))} changed by Atlas, "
+        f"{len(ws_files.get('changed_while_atlas_worked', []))} changed while Atlas worked, "
+        f"{len(ws_files.get('not_atlas', []))} other"
+    )
+    console.print(Panel.fit("\n".join(summary_lines), border_style="yellow"))
+    if plan_only:
+        return
+
+    code = _secrets.token_hex(3).upper()
+    try:
+        typed_name = _read_tty_line("Your name to attest offboarding: ")
+        typed_code = _read_tty_line(f"Type {code} to start offboarding (cannot be resumed): ")
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    if not typed_name or typed_code.upper() != code:
+        console.print("[red]Confirmation did not match. Nothing was changed.[/red]")
+        raise typer.Exit(1)
+
+    try:
+        result = run_offboard(settings, plan, attested_by=typed_name, reason=reason, by="terminal")
+    except (OffboardError, RecordsVolumeError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    if not result.ok:
+        console.print(f"[red]Offboarding paused at stage '{escape(result.stage)}': {escape(result.detail)}[/red]")
+        for item in result.items:
+            console.print(f"  - {escape(item)}")
+        console.print("Atlas remains suspended and cannot be resumed. Re-run `atlas offboard` after resolving the items above.")
+        raise typer.Exit(1)
+    console.print(f"[bold green]Offboarding complete.[/bold green] Certificate written to {escape(result.plan['records_dir'])}")
+
+
+@records_app.command("purge")
+def records_purge(
+    dry_run: bool = typer.Option(False, "--dry-run", help="List expired records without deleting them."),
+    records_dir: str = typer.Option("", "--records-dir", help="Override the records folder to purge."),
+) -> None:
+    """Delete expired offboarding records and log each deletion in purge-ledger.jsonl."""
+    from atlas.lifecycle.offboard_ops import purge_expired_records
+
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        console.print("[red]A command Atlas runs cannot purge records.[/red]")
+        raise typer.Exit(1)
+    settings = load_settings()
+    root = Path(records_dir).expanduser() if records_dir else settings.records_root
+    purged = purge_expired_records(root, dry_run=dry_run)
+    if not purged:
+        console.print("No expired records to purge.")
+        return
+    verb = "Would purge" if dry_run else "Purged"
+    for item in purged:
+        console.print(f"{verb} {escape(item['target_id'])} (delete_by {escape(item['delete_by'])})")
 
 
 @app.command()
@@ -1415,12 +1595,21 @@ def _say_queue_unreadable() -> None:
 
 @approvals_app.command("list")
 def approvals_list() -> None:
-    """List pending scheduled-job approvals."""
+    """List pending approvals across cockpit, tasks, Telegram, memory and scheduler."""
+    from atlas.approvals import ApprovalStore
     from atlas.job_approvals import read_pending
 
-    pending, ok = read_pending(load_settings())
+    settings = load_settings()
+    pending, ok = read_pending(settings)
     if not ok:
         _say_queue_unreadable()
+    live_pending, live_ok = ApprovalStore(settings).read_pending(live_only=True)
+    if not live_ok:
+        _say_queue_unreadable()
+    seen = {str(r.get("id")) for r in pending if r.get("id")}
+    for rec in live_pending:
+        if str(rec.get("id")) not in seen:
+            pending.append(rec)
     if not pending:
         console.print("No pending approvals.")
         return

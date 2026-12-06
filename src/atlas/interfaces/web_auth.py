@@ -58,7 +58,7 @@ class WebAuth:
             from ..providers.errors import register_secret
             register_secret(self.token)
             try:
-                set_secret(self.settings.web.token_env, self.token)
+                set_secret(self.settings.web.token_env, self.token, settings=self.settings)
             except Exception:
                 print('Web token is ephemeral for this run (no usable keyring backend).')
 

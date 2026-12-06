@@ -28,7 +28,8 @@ def test_request_is_pending_and_redacts_args(tmp_path: Path) -> None:
     assert [r["id"] for r in pending] == [approval_id]
     assert pending[0]["tool"] == "fs_write"
     assert pending[0]["args"]["path"] == "notes.txt"
-    stored = (settings.state_dir / "job_approvals.json").read_text()
+    db_path = settings.state_dir / "approvals.db"
+    stored = db_path.read_bytes().decode("utf-8", errors="ignore")
     assert secret not in stored
     assert "[redacted]" in stored
     assert "notes.txt" in stored
@@ -159,8 +160,27 @@ CLEAR = ("cranberry", "corp-token-99887766", "user:pass@")
 VISIBLE = "the quarterly numbers"
 
 
-def _file(settings: Settings) -> Path:
+def _legacy_file(settings: Settings) -> Path:
     return settings.state_dir / "job_approvals.json"
+
+
+def _db_file(settings: Settings) -> Path:
+    return settings.state_dir / "approvals.db"
+
+
+def _db_text(settings: Settings) -> str:
+    return _db_file(settings).read_bytes().decode("utf-8", errors="ignore")
+
+
+def _db_rows(settings: Settings) -> list[dict]:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(_db_file(settings))) as conn:
+        return [
+            json.loads(row[0])
+            for row in conn.execute("SELECT data FROM approvals ORDER BY created ASC").fetchall()
+        ]
 
 
 def _no_clear_secrets(text: str) -> None:
@@ -200,7 +220,7 @@ def test_stored_job_values_mask_passwords_tokens_and_addresses(tmp_path, monkeyp
         preview=ENV_LINE,
         extra={"question": CURL, "note": ENV_LINE, "job_name": "Morning notes"},
     )
-    stored = _file(settings).read_text(encoding="utf-8")
+    stored = _db_text(settings)
     _no_clear_secrets(stored)
     assert "[redacted]" in stored
     assert "/work/service.env" in stored
@@ -209,7 +229,7 @@ def test_stored_job_values_mask_passwords_tokens_and_addresses(tmp_path, monkeyp
     assert listed.status_code == 200, listed.text
     _no_clear_secrets(listed.text)
     card = next(row for row in listed.json()["jobs"] if row["id"] == approval_id)
-    on_disk = next(row for row in json.loads(stored) if row["id"] == approval_id)
+    on_disk = next(row for row in _db_rows(settings) if row["id"] == approval_id)
     assert card["args"] == on_disk["args"]
     assert card["preview"] == on_disk["preview"]
     assert card["question"] == on_disk["question"]
@@ -219,7 +239,7 @@ def test_stored_job_values_mask_passwords_tokens_and_addresses(tmp_path, monkeyp
     assert approval_id in streamed
 
     assert resolve(settings, approval_id, "deny") is True
-    after = _file(settings).read_text(encoding="utf-8")
+    after = _db_text(settings)
     _no_clear_secrets(after)
     record = get(settings, approval_id)
     assert record["status"] == "deny"
@@ -244,19 +264,18 @@ def _arm(settings: Settings, timeout: float = 30) -> str:
 
 
 def _expire(settings: Settings, approval_id: str) -> None:
-    path = _file(settings)
-    records = json.loads(path.read_text(encoding="utf-8"))
-    for record in records:
-        if record.get("id") == approval_id:
-            record["expires"] = 0
-    path.write_text(json.dumps(records), encoding="utf-8")
+    import atlas.job_approvals as jobs
+    jobs._mutate(
+        settings,
+        lambda records: [record.update(expires=0) for record in records if record.get("id") == approval_id],
+    )
 
 
 def _assert_only_shapes(settings: Settings, approval_id: str) -> None:
     record = get(settings, approval_id)
     assert record is not None
     assert record["status"] != "pending"
-    text = _file(settings).read_text(encoding="utf-8")
+    text = _db_text(settings)
     assert VISIBLE not in text
     assert record["args"]["content"].startswith("<str:")
     assert record["args"]["path"].startswith("<str:")
@@ -283,7 +302,7 @@ def test_values_leave_the_file_once_the_card_is_not_waiting(path: str, tmp_path:
     """Every way a card stops waiting replaces its values with shapes."""
     settings = make_settings(tmp_path)
     approval_id = _arm(settings)
-    assert VISIBLE in _file(settings).read_text(encoding="utf-8")
+    assert VISIBLE in _db_text(settings)
     if path == "allowed":
         assert resolve(settings, approval_id, "allow") is True
     elif path == "denied":
@@ -311,25 +330,26 @@ def test_values_leave_the_file_once_the_card_is_not_waiting(path: str, tmp_path:
     elif path == "expired_noticed_when_another_card_is_asked":
         _expire(settings, approval_id)
         request(settings, "fs_write", {"path": "other.txt", "content": "still waiting"}, "confirm", 30)
-        assert "still waiting" in _file(settings).read_text(encoding="utf-8")
+        assert "still waiting" in _db_text(settings)
     else:
         raise AssertionError(path)
     _assert_only_shapes(settings, approval_id)
 
 
 def test_the_approval_file_is_readable_only_by_its_owner(tmp_path: Path, monkeypatch) -> None:
-    """The queue file and the temp file it is written through are owner-only."""
+    """The unified approval DB is created and kept owner-only (0o600)."""
     import atlas.job_approvals as jobs
 
     seen: dict[str, int] = {}
-    real_replace = os.replace
+    real_open = os.open
 
-    def spy(src, dst):
-        if os.name != "nt":
-            seen["temp"] = stat.S_IMODE(os.stat(src).st_mode)
-        real_replace(src, dst)
+    def spy_open(file, flags, *args, **kwargs):
+        fd = real_open(file, flags, *args, **kwargs)
+        if os.path.basename(os.fspath(file)) == "approvals.db" and os.name != "nt":
+            seen["created"] = stat.S_IMODE(os.fstat(fd).st_mode)
+        return fd
 
-    monkeypatch.setattr(os, "replace", spy)
+    monkeypatch.setattr(os, "open", spy_open)
     previous = os.umask(0o022)
     try:
         request(make_settings(tmp_path), "fs_write", {"path": "notes.txt"}, "confirm", 30)
@@ -337,9 +357,9 @@ def test_the_approval_file_is_readable_only_by_its_owner(tmp_path: Path, monkeyp
         os.umask(previous)
     if os.name == "nt":
         pytest.skip("Windows does not use POSIX permission bits")
-    path = tmp_path / "state" / "job_approvals.json"
+    path = tmp_path / "state" / "approvals.db"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert seen["temp"] == 0o600
+    assert seen["created"] == 0o600
     assert jobs.JOB_APPROVALS_FILENAME == "job_approvals.json"
 
 
@@ -377,10 +397,10 @@ def test_a_structured_credential_is_masked_and_an_ordinary_field_is_kept(tmp_pat
             "Private-Key": "begin-private",
         },
     )
-    text = _file(settings).read_text(encoding="utf-8")
+    text = _db_text(settings)
     for secret in ("cranberry", "corp-token-99887766", "session-crumb", "begin-private", "still-secret"):
         assert secret not in text, secret
-    record = json.loads(text)[0]
+    record = _db_rows(settings)[0]
     assert record["args"]["password"] == "[redacted]"
     assert record["args"]["secret"] == "[redacted]"
     assert record["args"]["path"] == "/work/report.txt"
@@ -437,10 +457,10 @@ def test_a_file_path_stays_and_other_text_follows_the_strong_masker(tmp_path: Pa
             30,
             preview=preview,
         )
-        text = _file(settings).read_text(encoding="utf-8")
+        text = _db_text(settings)
     finally:
         reset_known_secrets()
-    record = json.loads(text)[0]
+    record = _db_rows(settings)[0]
     assert record["args"]["path"] == path
     assert record["args"]["name"] == mask_everything(filename)
     assert record["args"]["note"] == mask_everything(sentence)
@@ -493,7 +513,7 @@ def test_a_location_is_kept_and_every_other_string_follows_the_strong_masker(tmp
             {"path": f"/Users/ada/{key}/report.txt", "content": "notes"},
             "confirm", 30,
         )
-        saved = json.loads(_file(settings).read_text(encoding="utf-8"))
+        saved = _db_rows(settings)
     finally:
         reset_known_secrets()
     assert saved[0]["args"]["path"] == numbered
@@ -509,21 +529,16 @@ def test_a_location_is_kept_and_every_other_string_follows_the_strong_masker(tmp
     assert key not in shaped
     assert shaped.startswith("/Users/ada/")
     assert shaped.endswith("/report.txt")
-    text = _file(settings).read_text(encoding="utf-8")
+    text = _db_text(settings)
     assert registered not in text
     assert key not in text
     assert "password=x" not in text
 
 
 def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) -> None:
-    """Records saved before this change are cleaned on the first read.
-
-    A denied record loses its values and its preview. A waiting record's
-    password is masked and its ordinary path stays. The file is saved
-    owner-only even though no card changed its answer.
-    """
+    """Legacy records saved in job_approvals.json are cleaned and migrated into approvals.db on read."""
     settings = make_settings(tmp_path)
-    path = _file(settings)
+    path = _legacy_file(settings)
     path.parent.mkdir(parents=True)
     later = time.time() + 3600
     path.write_text(json.dumps([
@@ -555,10 +570,13 @@ def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) ->
     os.chmod(path, 0o644)
     pending = list_pending(settings)
     assert [row["id"] for row in pending] == ["old-wait"]
-    text = path.read_text(encoding="utf-8")
-    assert "cranberry" not in text
-    assert "the quarterly numbers" not in text
-    saved = json.loads(text)
+    legacy_text = path.read_text(encoding="utf-8")
+    assert "cranberry" not in legacy_text
+    assert "the quarterly numbers" not in legacy_text
+    db_text = _db_text(settings)
+    assert "cranberry" not in db_text
+    assert "the quarterly numbers" not in db_text
+    saved = _db_rows(settings)
     denied = next(row for row in saved if row["id"] == "old-deny")
     waiting = next(row for row in saved if row["id"] == "old-wait")
     assert denied["status"] == "deny"
@@ -571,11 +589,12 @@ def test_a_legacy_approval_file_is_masked_tightened_and_saved(tmp_path: Path) ->
     assert waiting["args"]["path"] == "/work/report.txt"
     assert "cranberry" not in waiting["preview"]
     assert waiting["job_name"] == "Morning notes"
-    again = path.read_text(encoding="utf-8")
+    again = _db_rows(settings)
     list_pending(settings)
-    assert path.read_text(encoding="utf-8") == again
+    assert _db_rows(settings) == again
     if os.name == "nt":
         pytest.skip("Windows does not use POSIX permission bits")
+    assert stat.S_IMODE(_db_file(settings).stat().st_mode) == 0o600
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
@@ -585,7 +604,7 @@ def test_older_records_do_not_keep_a_leftover_secret(tmp_path: Path) -> None:
     A value is not treated as already reduced just because it looks like <text:digits>.
     """
     settings = make_settings(tmp_path)
-    path = _file(settings)
+    path = _legacy_file(settings)
     path.parent.mkdir(parents=True)
     later = time.time() + 3600
     path.write_text(json.dumps([
@@ -633,14 +652,14 @@ def test_older_records_do_not_keep_a_leftover_secret(tmp_path: Path) -> None:
     assert waiting["passwd"] == "[redacted]"
     assert waiting["cookie"] == "[redacted]"
     assert waiting["secret"] == "[redacted]"
-    saved = json.loads(path.read_text(encoding="utf-8"))
+    saved = _db_rows(settings)
     done = next(row for row in saved if row["id"] == "old-done")
     assert "preview" not in done
     assert "cranberry" not in done["reason"]
     assert done["args"]["note"] != "<cranberry:99>"
     assert done["args"]["note"].startswith("<str:")
     assert resolve(settings, "old-shape", "deny") is True
-    text = path.read_text(encoding="utf-8")
+    text = _db_text(settings)
     assert "corp-token-99887766" not in text
     assert "session-crumb" not in text
     assert "cranberry" not in text
@@ -670,11 +689,10 @@ def test_a_leftover_temp_file_never_receives_the_payload(tmp_path: Path, monkeyp
     names = [name for name, _flags, _mode in opened]
     assert "job_approvals.tmp" not in names
     assert any(
-        name.startswith(".job_approvals.json.") and flags & os.O_EXCL and mode == 0o600
-        for name, flags, mode in opened
+        name == "approvals.db" and mode == 0o600
+        for name, _flags, mode in opened
     )
-    assert not leftover.exists()
-    text = _file(settings).read_text(encoding="utf-8")
+    text = _db_text(settings)
     assert "cranberry" not in text
     assert "fs_write" in text
 
@@ -699,8 +717,8 @@ def test_compound_secret_names_are_masked_and_ordinary_names_stay(tmp_path: Path
     }
     settings = make_settings(tmp_path)
     request(settings, "learned_call", {**secrets, **ordinary}, "confirm", 30)
-    text = _file(settings).read_text(encoding="utf-8")
-    record = json.loads(text)[0]["args"]
+    text = _db_text(settings)
+    record = _db_rows(settings)[0]["args"]
     for name in secrets:
         assert record[name] == "[redacted]", name
     assert record["token_count"] == "forty two"
@@ -712,7 +730,7 @@ def test_compound_secret_names_are_masked_and_ordinary_names_stay(tmp_path: Path
 def test_an_unreadable_queue_is_left_unchanged(tmp_path: Path, monkeypatch) -> None:
     """A missing file is an empty queue. An existing file that cannot be read is not replaced."""
     settings = make_settings(tmp_path)
-    path = _file(settings)
+    path = _legacy_file(settings)
     path.parent.mkdir(parents=True)
     original = b'[{"id": "kept", "status": "pending"}]'
     path.write_bytes(original)
@@ -732,7 +750,7 @@ def test_an_unreadable_queue_is_left_unchanged(tmp_path: Path, monkeypatch) -> N
 def test_an_unparseable_queue_is_left_unchanged(tmp_path: Path) -> None:
     """An existing file that is not a list of approvals is not replaced."""
     settings = make_settings(tmp_path)
-    path = _file(settings)
+    path = _legacy_file(settings)
     path.parent.mkdir(parents=True)
     original = b'{"not": "a list"'
     path.write_bytes(original)
@@ -747,10 +765,8 @@ def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> Non
     if os.name == "nt":
         pytest.skip("Windows does not use POSIX permission bits")
     settings = make_settings(tmp_path)
-    path = _file(settings)
-    path.parent.mkdir(parents=True)
-    path.write_text("[]", encoding="utf-8")
-    os.chmod(path, 0o600)
+    db = _db_file(settings)
+    db.parent.mkdir(parents=True)
 
     def boom(*_args, **_kwargs):
         raise PermissionError("denied")
@@ -766,11 +782,9 @@ def test_a_permission_failure_writes_nothing(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(os, "fstat", loose)
     with pytest.raises(PermissionError):
         request(settings, "fs_write", {"content": "password=cranberry!"}, "confirm", 30)
-    text = path.read_text(encoding="utf-8")
-    assert text == "[]"
-    assert "cranberry" not in text
-    for child in path.parent.iterdir():
-        if not child.is_file() or child.name in {path.name, "job_approvals.lock"}:
+    assert not db.exists()
+    for child in db.parent.iterdir():
+        if not child.is_file():
             continue
         assert b"cranberry" not in child.read_bytes()
         assert b"fs_write" not in child.read_bytes()

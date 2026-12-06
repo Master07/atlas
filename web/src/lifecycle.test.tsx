@@ -47,3 +47,20 @@ test('the budget warning shows at 80%, and a partial answer shows nothing', () =
   expect(empty.container.textContent).toBe('');
   expect(render(<SuspendControl state={suspended} onChange={() => {}} />).container.textContent).toBe('');
 });
+
+test('when offboarding is active, the banner shows read-only status and hides Resume', () => {
+  const offboardingState: LifecycleState = {
+    ...suspended,
+    reason: 'offboarding',
+    offboarding: {
+      active: true,
+      complete: false,
+      status: 'in progress',
+      reason: 'Offboarding is in progress; Atlas cannot be resumed.'
+    }
+  };
+  const r = render(<SuspendBanner state={offboardingState} onChange={() => {}} />);
+  const text = r.container.textContent || '';
+  expect(text).toContain('Offboarding is in progress');
+  expect(r.queryByText('Resume Atlas')).toBeNull();
+});

@@ -89,6 +89,17 @@ class Agent:
         self.surface = surface
         self.client = client
         self.settings = settings
+        try:
+            from ..lifecycle.identity import ensure_install_identity
+            from ..lifecycle.offboard_plan import offboarding_block_reason
+            from ..lifecycle.records_volume import ensure_records_dir, is_external_volume_path
+
+            if offboarding_block_reason(settings) is None:
+                ensure_install_identity(settings)
+                if not is_external_volume_path(settings.records_root):
+                    ensure_records_dir(settings.records_root)
+        except OSError:
+            pass
         self.store = store
         self.tools = tools
         self.echo = echo

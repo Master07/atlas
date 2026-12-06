@@ -146,6 +146,13 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
         stream.sandbox = sandbox  # recorded in the audit log with the call
     if refuses_without_sandbox(settings, sandbox):
         return "ERROR " + (NO_SANDBOX_EMPLOYEE if emp_mode else NO_SANDBOX_STRICT)
+    startup_before = None
+    if settings is not None and not emp_mode:
+        try:
+            from ..lifecycle.startup_record import snapshot_startup_entries
+            startup_before = snapshot_startup_entries(settings)
+        except Exception:  # noqa: BLE001 - never block shell_run
+            startup_before = None
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
@@ -167,6 +174,16 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     finally:
         with _running_lock:
             _running.discard(proc)
+        if settings is not None and startup_before is not None:
+            try:
+                from ..lifecycle.startup_record import (
+                    diff_and_record_startup_entries,
+                    snapshot_startup_entries,
+                )
+                startup_after = snapshot_startup_entries(settings)
+                diff_and_record_startup_entries(settings, startup_before, startup_after)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _supervise(proc: subprocess.Popen, stream, started: float, timeout: int) -> str:

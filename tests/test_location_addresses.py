@@ -49,8 +49,17 @@ def test_a_stored_web_fetch_address_hides_the_query_and_the_password(tmp_path: P
     request(settings, "web_fetch", {"url": BARE}, "confirm", 30)
     request(settings, "web_fetch", {"url": RELATIVE}, "confirm", 30)
     request(settings, "web_fetch", {"url": ORDINARY}, "confirm", 30)
-    text = (settings.state_dir / "job_approvals.json").read_text(encoding="utf-8")
-    stored = [row["args"]["url"] for row in json.loads(text)]
+    import sqlite3
+    from contextlib import closing
+
+    db_path = settings.state_dir / "approvals.db"
+    text = db_path.read_bytes().decode("utf-8", errors="ignore")
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = [
+            json.loads(r[0])
+            for r in conn.execute("SELECT data FROM approvals ORDER BY created ASC").fetchall()
+        ]
+    stored = [row["args"]["url"] for row in rows]
     assert stored[0].startswith("https://api.example.com/v1/items?")
     assert "AbCd1234" not in text
     assert "EfGh5678" not in text

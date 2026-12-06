@@ -28,6 +28,11 @@ def using_settings(settings) -> Iterator[None]:
         _settings.reset(token)
 
 
+def active_settings():
+    """Return the active Settings bound by ``using_settings``, or None without loading from disk."""
+    return _settings.get()
+
+
 def current_settings():
     settings = _settings.get()
     if settings is None:

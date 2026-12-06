@@ -43,6 +43,7 @@ PROTECTED_LABELS = {
     "MEMORY.proposed.md": "a suggested memory update",
     "HEARTBEAT.md": "Atlas's regular check-in notes",
     "skills": "Atlas's skills folder",
+    "approvals.db": "the unified approvals queue",
     "approvals.log": "the record of approvals",
     "audit.jsonl": "the activity log",
     "audit.jsonl.1": "the older activity log",
@@ -53,6 +54,11 @@ PROTECTED_LABELS = {
     "tasks.db": "background tasks",
     "lifecycle-blocked.json": "the count of blocked actions",
     "memory-never.json": "lines you asked never to suggest",
+    "install.json": "this installation's identity and start date",
+    "file-record.jsonl": "the record of files Atlas created or changed",
+    "key-names.json": "the list of secret names stored in the keyring",
+    "startup-record.jsonl": "the record of startup entries created by commands",
+    "offboarding-pointer.json": "whether offboarding has started",
 }
 
 _KEYS_HINTS = ("/.ssh", "/.aws", "/.gnupg", "/.kube", "/.docker", "/.netrc",
@@ -136,7 +142,7 @@ def policy_groups(settings, home: Path | None = None) -> dict:
         pack = {str(Path(p).expanduser()) for p in current().default_deny_paths()}
     except Exception:  # noqa: BLE001 - grouping must still cover every entry
         pack = set()
-    own_dirs = [str(settings.state_dir), str(settings.browser_dir)]
+    own_dirs = [str(settings.state_dir), str(settings.browser_dir), str(settings.records_root)]
     try:
         own_dirs += [str(d) for d in current().config_state_dirs()]
     except Exception:  # noqa: BLE001

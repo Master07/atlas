@@ -74,7 +74,9 @@ def _make_agent(settings: Settings, confirm_fn=None, confirm_detail_fn=None) -> 
     )
 
 
-def _job_agent(settings: Settings, job_name: str | None = None) -> Agent:
+def _job_agent(
+    settings: Settings, job_name: str | None = None, *, broker: object | None = None
+) -> Agent:
     """The scheduler's agent for one job. The name is closed over here.
 
     With job_approvals on, a confirm-level tool queues a job approval and waits
@@ -86,7 +88,7 @@ def _job_agent(settings: Settings, job_name: str | None = None) -> Agent:
         bound = job_name
         return _make_agent(
             settings,
-            confirm_detail_fn=lambda conf, name=bound: job_confirm(settings, conf, name),
+            confirm_detail_fn=lambda conf, name=bound: job_confirm(settings, conf, name, broker=broker),
         )
     return _make_agent(settings)
 
@@ -238,7 +240,13 @@ def run_heartbeat(runner: AgentRunner, settings: Settings) -> str:
     return reply
 
 
-def job_confirm(settings: Settings, confirmation: Confirmation, job_name: str | None = None) -> bool:
+def job_confirm(
+    settings: Settings,
+    confirmation: Confirmation,
+    job_name: str | None = None,
+    *,
+    broker: object | None = None,
+) -> bool:
     """Queue an approval for the job named when its agent was made, then wait.
 
     ``job_name`` is that closed-over name. A missing name is left off the
@@ -251,23 +259,42 @@ def job_confirm(settings: Settings, confirmation: Confirmation, job_name: str | 
     started_count = status(settings).count
     if is_suspended(settings):
         return False
-    approval_id = queue_request(
-        settings,
-        confirmation.tool,
-        confirmation.args,
-        confirmation.reason,
-        settings.approval_timeout,
-        confirmation.preview,
-        extra={"job_name": job_name, "kind": confirmation.kind, "manifest": confirmation.manifest,
-               "os_sandbox": confirmation.os_sandbox, "description": confirmation.description,
-               "code": confirmation.code, "question": confirmation.question,
-               "input_descriptions": confirmation.input_descriptions,
-               "display_name": confirmation.display_name, "operation": confirmation.operation,
-               "target": confirmation.target, "in_workspace": confirmation.in_workspace,
-               "content": confirmation.content, "content_truncated": confirmation.content_truncated,
-               "tainted": confirmation.tainted, "tainted_args": confirmation.tainted_args,
-               "query_has_tainted_text": confirmation.query_has_tainted_text},
-    )
+    extra = {
+        "job_name": job_name, "kind": confirmation.kind, "manifest": confirmation.manifest,
+        "os_sandbox": confirmation.os_sandbox, "description": confirmation.description,
+        "code": confirmation.code, "question": confirmation.question,
+        "input_descriptions": confirmation.input_descriptions,
+        "display_name": confirmation.display_name, "operation": confirmation.operation,
+        "target": confirmation.target, "in_workspace": confirmation.in_workspace,
+        "content": confirmation.content, "content_truncated": confirmation.content_truncated,
+        "tainted": confirmation.tainted, "tainted_args": confirmation.tainted_args,
+        "query_has_tainted_text": confirmation.query_has_tainted_text,
+    }
+    store = getattr(broker, "store", None) if broker is not None else None
+    if store is not None and store.settings == settings:
+        approval_id = store.create_pending(
+            surface="scheduler",
+            kind=str(confirmation.kind or "tool"),
+            tool=confirmation.tool,
+            args=confirmation.args,
+            reason=confirmation.reason,
+            timeout=settings.approval_timeout,
+            preview=confirmation.preview,
+            job_name=job_name,
+            live=False,
+            extra=extra,
+            emit=True,
+        )
+    else:
+        approval_id = queue_request(
+            settings,
+            confirmation.tool,
+            confirmation.args,
+            confirmation.reason,
+            settings.approval_timeout,
+            confirmation.preview,
+            extra=extra,
+        )
     _log_line(
         settings.state_dir / "approvals.log",
         f"[schedule] pending {approval_id}: {confirmation.tool} ({confirmation.reason})",
@@ -281,21 +308,36 @@ def job_confirm(settings: Settings, confirmation: Confirmation, job_name: str | 
         f"Deny:    atlas approvals deny {approval_id}",
     )
     # Withdrawn when Atlas is suspended, or was suspended and resumed again since the request (L1).
+    if store is not None and store.settings == settings:
+        return store.wait_for_resolution(
+            approval_id,
+            settings.approval_timeout,
+            poll=0.25,
+            cancelled=lambda: is_suspended(settings) or status(settings).count > started_count,
+        ) == "allow"
     return queue_wait(settings, approval_id, settings.approval_timeout, poll=0.25,
                       cancelled=lambda: is_suspended(settings) or status(settings).count > started_count) == "allow"
 
 
-def _runner_for(settings: Settings, agent: Agent | None, spec: ScheduledJob) -> AgentRunner:
+def _runner_for(
+    settings: Settings, agent: Agent | None, spec: ScheduledJob, *, broker: object | None = None
+) -> AgentRunner:
     """One runner whose approvals carry this job's name, closed over at creation."""
     if agent is not None:
         return AgentRunner(agent)
     label = HEARTBEAT_CARD_NAME if spec.id == "heartbeat" else spec.name
-    job_agent = _job_agent(settings, label)
+    job_agent = _job_agent(settings, label, broker=broker)
     job_agent.new_session()
     return AgentRunner(job_agent)
 
 
-def build_scheduler(settings: Settings, agent: Agent | None = None, *, background: bool = False):
+def build_scheduler(
+    settings: Settings,
+    agent: Agent | None = None,
+    *,
+    background: bool = False,
+    broker: object | None = None,
+):
     from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
 
@@ -319,7 +361,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None, *, backgroun
             scheduler.add_job(
                 run_job,
                 trigger,
-                args=[_runner_for(settings, agent, spec), settings, spec.name, spec.instruction, spec.skill, spec.inputs],
+                args=[_runner_for(settings, agent, spec, broker=broker), settings, spec.name, spec.instruction, spec.skill, spec.inputs],
                 id=spec.id,
                 max_instances=1,
                 replace_existing=True,
@@ -329,7 +371,7 @@ def build_scheduler(settings: Settings, agent: Agent | None = None, *, backgroun
             scheduler.add_job(
                 run_heartbeat,
                 trigger,
-                args=[_runner_for(settings, agent, spec), settings],
+                args=[_runner_for(settings, agent, spec, broker=broker), settings],
                 id=spec.id,
                 max_instances=1,
                 replace_existing=True,
@@ -337,14 +379,14 @@ def build_scheduler(settings: Settings, agent: Agent | None = None, *, backgroun
     return scheduler
 
 
-def run_scheduler(settings: Settings) -> None:
+def run_scheduler(settings: Settings, *, broker: object | None = None) -> None:
     from .providers.errors import set_error_log
 
     set_error_log(settings.state_dir / "errors.log")
     from .secrets import register_known_secrets
 
     register_known_secrets(settings)
-    scheduler = build_scheduler(settings)
+    scheduler = build_scheduler(settings, broker=broker)
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):

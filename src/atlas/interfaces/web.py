@@ -123,6 +123,7 @@ def build_app(
         allow_mutations=tuple(settings.surfaces.allow_mutations),
         allow_security=tuple(settings.surfaces.allow_security),
         max_log_bytes=settings.log_max_bytes,
+        settings=settings,
     )
     auth = WebAuth(settings)
     from contextlib import asynccontextmanager
@@ -229,14 +230,31 @@ def build_app(
 
     # --- Suspend (lifecycle L1) ---------------------------------------------------------------------------------
     from ..lifecycle import suspension
+    from ..lifecycle.identity import ensure_install_identity
+    from ..lifecycle.offboard_plan import offboarding_block_reason
+    from ..lifecycle.records_volume import ensure_records_dir, is_external_volume_path
     from ..lifecycle.triggers import budget_status
+
+    try:
+        if offboarding_block_reason(settings) is None:
+            ensure_install_identity(settings)
+            if not is_external_volume_path(settings.records_root):
+                ensure_records_dir(settings.records_root)
+    except OSError:
+        pass
 
     @app.exception_handler(suspension.SuspensionError)
     async def suspension_refused(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     def lifecycle_state() -> dict:
-        return redact_payload({**suspension.status(settings).public(), "budget": budget_status(settings)})
+        from ..lifecycle.offboard import offboarding_status
+
+        return redact_payload({
+            **suspension.status(settings).public(),
+            "budget": budget_status(settings),
+            "offboarding": offboarding_status(settings),
+        })
 
     def _reason(body: dict | None) -> str:
         reason = (body or {}).get("reason")
@@ -808,31 +826,60 @@ def build_app(
                 raise HTTPException(400, "That decision does not apply here.")
             if asked != "act":
                 raise HTTPException(400, "This already asks only to read.")
-        try:
-            resolved = broker.resolve(approval_id, decision)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if not resolved:
-            from .. import job_approvals, memory_maintenance
+        from .. import job_approvals, memory_maintenance
+        from ..lifecycle import suspension
+
+        has_local_fn = getattr(broker, "has_local_pending", None)
+        in_local_pending = bool(has_local_fn(approval_id)) if callable(has_local_fn) else False
+        if in_local_pending:
+            record = None
+            is_live = True
+        else:
             record = _scheduled_record(approval_id)
-            if record is None:
-                raise HTTPException(404, "no such pending approval")
-            if decision == "session":
-                raise HTTPException(400, "job approvals cannot be session granted")
-            from ..lifecycle.suspension import is_suspended
-            if decision == "allow" and is_suspended(settings):  # nothing is allowed while suspended (L1)
-                raise HTTPException(423, memory_maintenance.SUSPENDED_REFUSAL)
+            is_live = (record is not None and bool(record.get("live"))) or any(
+                p.get("id") == approval_id for p in broker.list_pending()
+            )
+        if not is_live and record is None:
+            raise HTTPException(404, "no such pending approval")
+        if decision != "deny" and suspension.is_suspended(settings):  # nothing is allowed while suspended (L1)
+            raise HTTPException(423, suspension.message(settings))
+        if is_live:
+            resolve_detailed_fn = getattr(broker, "resolve_detailed", None)
             try:
-                if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
-                    resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
+                if callable(resolve_detailed_fn):
+                    resolved, code_or_msg, _rec = resolve_detailed_fn(
+                        approval_id,
+                        decision,
+                        enforce_requester=False,
+                        decided_by="web",
+                    )
                 else:
-                    resolved, refusal = job_approvals.resolve(settings, approval_id, decision), None
+                    resolved = bool(broker.resolve(approval_id, decision, enforce_requester=False))
+                    code_or_msg = "" if resolved else "stale"
             except ValueError as exc:
-                if str(exc) != job_approvals.UNREADABLE:
-                    raise
-                raise HTTPException(503, job_approvals.UNREADABLE) from None
-            if refusal or not resolved:
-                raise HTTPException(409, refusal or "approval stale")
+                if str(exc) == job_approvals.UNREADABLE:
+                    raise HTTPException(503, job_approvals.UNREADABLE) from None
+                raise HTTPException(400, str(exc)) from exc
+            if resolved:
+                return {"ok": True}
+            if code_or_msg == "not_found":
+                raise HTTPException(404, "no such pending approval")
+            if "suspend" in code_or_msg.lower():
+                raise HTTPException(423, code_or_msg)
+            raise HTTPException(409, "approval stale")
+        if decision == "session":
+            raise HTTPException(400, "job approvals cannot be session granted")
+        try:
+            if record.get("kind") == memory_maintenance.MEMORY_PROPOSAL_KIND:
+                resolved, refusal = memory_maintenance.resolve_proposal_approval(settings, approval_id, decision)
+            else:
+                resolved, refusal = job_approvals.resolve(settings, approval_id, decision), None
+        except ValueError as exc:
+            if str(exc) != job_approvals.UNREADABLE:
+                raise
+            raise HTTPException(503, job_approvals.UNREADABLE) from None
+        if refusal or not resolved:
+            raise HTTPException(409, refusal or "approval stale")
         return {"ok": True}
 
     @app.get("/api/memory/never")
@@ -902,6 +949,7 @@ def run_web(
     rotate_token: bool = False,
     on_listening: Callable[[int], None] | None = None,
     login_url: bool = True,
+    broker: ApprovalBroker | None = None,
 ) -> None:
     """Serve the cockpit. ``on_listening(port)`` fires only after the bind succeeds (F4)."""
     from ..providers.errors import set_error_log
@@ -911,10 +959,18 @@ def run_web(
 
     register_known_secrets(settings)
     import errno
+    import inspect
     import socket
     import uvicorn
 
-    app = build_app(settings)
+    try:
+        accepts_broker = "broker" in inspect.signature(build_app).parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in inspect.signature(build_app).parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_broker = False
+    app = build_app(settings, broker=broker) if accepts_broker else build_app(settings)
     if rotate_token:
         app.state.auth.rotate()
     if print_login:
