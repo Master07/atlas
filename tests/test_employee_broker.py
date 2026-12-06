@@ -829,13 +829,63 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
 
         brk_r.suspend_employee("emp_1", reason="test", trigger="owner")
         assert not arm_r.exists() or arm_r.stat().st_size == 0
+        susp_before = ss_r.read_authoritative(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_r,
+        )
+        e_bad_since = s_r.append_decision(
+            dec_r,
+            kind="resume",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now_r + 600,
+            payload={
+                "reason": "wrong-since",
+                "resumes_suspension_count": 1,
+                "resumes_since": int(susp_before.since or 0) + 99,
+                "after_trigger": "owner",
+            },
+            key_id=rec_r.key_id,
+            now=now_r + 25,
+        )
+        ss_r.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_r,
+            suspended=False,
+            reason="wrong-since",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=e_bad_since["seq"],
+        )
+        arm_tripwire_token(
+            emp_r / "tripwire" / "armed",
+            key_store=ks_r,
+            owner_keys_path=keys_r,
+            key_id=rec_r.key_id,
+            employee_id="emp_1",
+            armed_for_seq=e_bad_since["seq"],
+            armed_for_suspension_count=1,
+            owner_arm_state_path=arm_r,
+        )
+        with pytest.raises(BrokerError, match="resumes_since") as exc_stale:
+            brk_r.resume_employee("emp_1")
+        assert exc_stale.value.code == "stale_resume"
+
         e_res = s_r.append_decision(
             dec_r,
             kind="resume",
             employee="juno",
             employee_id="emp_1",
             valid_until=now_r + 600,
-            payload={"reason": "resumed", "resumes_suspension_count": 1, "resumes_since": now_r + 30, "after_trigger": "owner"},
+            payload={
+                "reason": "resumed",
+                "resumes_suspension_count": 1,
+                "resumes_since": int(susp_before.since),
+                "after_trigger": "owner",
+            },
             key_id=rec_r.key_id,
             now=now_r + 30,
         )
@@ -1046,3 +1096,289 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_broker_round3_regressions(tmp_path: Path) -> None:
+    now_box = [1_796_700_000.0]
+    ks = InMemoryKeyStore()
+    keys_path = tmp_path / "trust" / "owner-keys.json"
+    rec = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    ctrl = tmp_path / "control"
+    emp = tmp_path / "employees" / "juno"
+    tdir = emp / "work" / "tasks" / "t1"
+    tmpd = emp / "work" / "tmp" / "t1"
+    tdir.mkdir(parents=True)
+    tmpd.mkdir(parents=True)
+    dec = emp / "control" / "decisions.jsonl"
+    signer.append_decision(
+        dec,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=int(now_box[0]) + 86400 * 30,
+        key_id=rec.key_id,
+        now=int(now_box[0]),
+        payload={
+            "role": "software_engineer",
+            "client": "internal",
+            "owner": "navneet",
+            "listed_people": [101],
+            "targets": ["owner/repo-a"],
+            "model": "signed-model",
+            "model_price_usd": {"input": "1000.0", "cached_input": "100.0", "output": "2000.0", "cache_write": "1250.0"},
+            "monthly_budget_usd": "10.00",
+            "tool_allowlist": ["fs_read"],
+            "config_sha256": "a" * 64,
+            "role_pack_sha256": "b" * 64,
+            "probation_stage": "probation",
+        },
+    )
+    ss = EmployeeSuspensionStore(
+        owner_suspensions_dir=ctrl / "susp",
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=rec.key_id,
+    )
+    emp_susp = emp / "control" / "suspension.json"
+    ss.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp,
+        suspended=False,
+        reason="hire",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=1,
+    )
+    arm_state = ctrl / "arm.json"
+    arm_tripwire_token(
+        emp / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=arm_state,
+    )
+    ensure_tripwire_events_file(emp / "tripwire" / EVENTS_FILENAME, set_uappnd=False)
+
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    provider_mode = ["ok"]
+
+    def _provider(_model, _max_out, cancel_ev):
+        if provider_mode[0] == "pre_cancel":
+            cancel_ev.set()
+
+        class _C:
+            def chat(self, messages, tools, *, max_tokens=None):
+                if provider_mode[0] == "fail":
+                    raise RuntimeError("transient 503")
+                return LLMResponse(text="ok", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))
+
+        return _C(), None
+
+    ls = LeaseStore(ctrl, InMemoryKekStore())
+    ts = TaskStartsStore(ctrl / "task-starts.db")
+    brk = OwnerKeyBroker(
+        control_dir=ctrl,
+        task_starts=ts,
+        lease_store=ls,
+        verifier=verifier,
+        suspension_store=ss,
+        clock=lambda: now_box[0],
+    )
+    settings = Settings(
+        workspace=emp / "work",
+        state_dir=emp / "control",
+        lifecycle=LifecycleConfig(monthly_budget_usd=10.0),
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            task_dir=tdir,
+            tmp_dir=tmpd,
+            employee_root=emp,
+            model_price_usd=ModelPrice(input=1000.0, cached_input=100.0, output=2000.0),
+        ),
+    )
+    ctx = EmployeeBrokerContext(
+        employee="juno",
+        employee_id="emp_1",
+        employee_dir=emp,
+        decisions_path=dec,
+        suspension_path=emp_susp,
+        settings=settings,
+        canary_values=("ATLAS_CANARY_XYZ",),
+        github_private_key_pem=pem,
+        provider_client_factory=_provider,
+        owner_arm_state_path=arm_state,
+    )
+    brk.register_employee(ctx)
+    ts.approve_task(
+        task_id="t1",
+        employee_id="emp_1",
+        session_id="s1",
+        lifecycle_gen=1,
+        repos=["owner/repo-a"],
+        allowed_actions=["github_read"],
+        max_spend_usd="5.00",
+        started_at=now_box[0],
+    )
+
+    # 1. Pre-dispatch cancel & post-dispatch provider error leave ZERO wedged pending_calls
+    provider_mode[0] = "pre_cancel"
+    with pytest.raises(BrokerError, match="invalidated"):
+        brk.proxy_model_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+    assert (usage.read_usage_state_checked(settings) or {}).get("pending_calls", {}) == {}
+    assert usage.employee_month_spend(settings) == Decimal("0")
+
+    provider_mode[0] = "fail"
+    with pytest.raises(BrokerError, match="transient 503"):
+        brk.proxy_model_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+    assert (usage.read_usage_state_checked(settings) or {}).get("pending_calls", {}) == {}
+    provider_mode[0] = "ok"
+
+    # 2. Steady-state count > 0 without signed resume decision rejected by broker verification
+    brk.suspend_employee("emp_1", reason="budget", trigger="budget")
+    susp_at_pause = ss.read_authoritative(employee="juno", employee_id="emp_1", employee_suspension_path=emp_susp)
+    assert susp_at_pause.count == 1
+    ss.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp,
+        suspended=False,
+        reason="tampered-clear",
+        by="cockpit",
+        trigger="",
+        count=1,
+        decision_seq=1,
+    )
+    arm_tripwire_token(
+        emp / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=1,
+        owner_arm_state_path=arm_state,
+    )
+    with brk._get_state("emp_1").state_lock:
+        brk._get_state("emp_1").admission_state = "active"
+    with pytest.raises(BrokerError, match="resume"):
+        brk._verify_active_decisions_and_suspension(ctx, brk._get_state("emp_1"))
+
+    # 3. Resume after budget trigger blocks model calls until widening strictly raises monthly_budget_usd above baseline
+    now_box[0] += 10.0
+    e_res = signer.append_decision(
+        dec,
+        kind="resume",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=int(now_box[0]) + 600,
+        payload={
+            "reason": "resume-budget",
+            "resumes_suspension_count": 1,
+            "resumes_since": int(susp_at_pause.since),
+            "after_trigger": "budget",
+        },
+        key_id=rec.key_id,
+        now=int(now_box[0]),
+    )
+    ss.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp,
+        suspended=False,
+        reason="resume-budget",
+        by="cockpit",
+        trigger="",
+        count=1,
+        decision_seq=e_res["seq"],
+    )
+    arm_tripwire_token(
+        emp / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=e_res["seq"],
+        armed_for_suspension_count=1,
+        owner_arm_state_path=arm_state,
+    )
+    brk.resume_employee("emp_1")
+    with pytest.raises(BrokerError, match="widening"):
+        brk.proxy_model_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+
+    signer.append_decision(
+        dec,
+        kind="widening",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=int(now_box[0]) + 86400,
+        payload={
+            "autonomy_level": "probation",
+            "budget_usd": "15.00",
+            "tasks_completed": 1,
+            "suspensions_since_hire": 1,
+            "reason": "raised cap",
+        },
+        key_id=rec.key_id,
+        now=int(now_box[0]) + 1,
+    )
+    rep_widen = brk.proxy_model_call(
+        task_id="t1",
+        session_id="s1",
+        lifecycle_gen=1,
+        source="chat",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[],
+    )
+    assert rep_widen.text == "ok"
+
+    # 4. Missing owner arm-state file fails closed cleanly in verify_hello_admission instead of crashing with FileNotFoundError
+    arm_state.unlink()
+    hello_missing_arm = brk.verify_hello_admission("emp_1")
+    assert hello_missing_arm["signed_state"]["suspended"] is True
+
+    # 5. LeaseStore rejects non-0600 broker-leases.jsonl
+    ls_perm = LeaseStore(tmp_path / "perm_ctrl", InMemoryKekStore())
+    ls_perm.enc_path.parent.mkdir(parents=True, exist_ok=True)
+    ls_perm.enc_path.write_text('{"version":1,"leases":{}}\n', encoding="utf-8")
+    os.chmod(ls_perm.enc_path, 0o644)
+    try:
+        with pytest.raises(LeaseRecoveryError, match="0600|owner-only"):
+            ls_perm._load_enc_unlocked()
+    finally:
+        os.chmod(ls_perm.enc_path, 0o600)

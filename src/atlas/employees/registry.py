@@ -320,11 +320,12 @@ def sign_suspension_dict(
     decision_seq: int,
     history: list[dict[str, Any]] | None = None,
     acknowledged_tripwire_hashes: list[str] | tuple[str, ...] = (),
+    expected_owner_uid: int | None = None,
 ) -> dict[str, Any]:
     """Create and Ed25519-sign a fail-closed employee suspension JSON object."""
     validate_safe_identifier(employee, "employee")
     validate_safe_identifier(employee_id, "employee_id")
-    keys = load_owner_keys(owner_keys_path)
+    keys = load_owner_keys(owner_keys_path, expected_owner_uid=expected_owner_uid)
     rec = keys.get(key_id)
     if rec is None or rec.algorithm != "ed25519":
         raise SigningError("unknown_key", f"Unknown signing key for suspension: {key_id}")
@@ -632,6 +633,29 @@ class EmployeeSuspensionStore:
         write_fn: Callable[[Path, bytes, int], None] | None = None,
     ) -> dict[str, Any]:
         """Sign and persist suspension state; on internal ENOSPC when suspending, mirror externally & invalidate internal files."""
+        signed_since = since if since is not None else (int(time.time()) if suspended else None)
+        merged_history = list(history) if history is not None else []
+        if history is None:
+            owner_p = self.owner_path(employee_id)
+            if owner_p.exists():
+                prev = read_verified_suspension(
+                    owner_p,
+                    owner_keys_path=self.owner_keys_path,
+                    expected_employee_id=employee_id,
+                    expected_employee=employee,
+                    max_mode=0o600,
+                )
+                if not prev.fail_closed:
+                    merged_history = list(prev.history)
+            if suspended:
+                merged_history.append(
+                    {
+                        "count": int(count),
+                        "suspended": True,
+                        "since": signed_since,
+                        "trigger": str(trigger),
+                    }
+                )
         doc = sign_suspension_dict(
             key_store=self.key_store,
             owner_keys_path=self.owner_keys_path,
@@ -639,13 +663,13 @@ class EmployeeSuspensionStore:
             employee=employee,
             employee_id=employee_id,
             suspended=suspended,
-            since=since if since is not None else (int(time.time()) if suspended else None),
+            since=signed_since,
             reason=reason,
             by=by,
             trigger=trigger,
             count=count,
             decision_seq=decision_seq,
-            history=history,
+            history=merged_history,
             acknowledged_tripwire_hashes=acknowledged_tripwire_hashes,
         )
         owner_p = self.owner_path(employee_id)

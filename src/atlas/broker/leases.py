@@ -162,6 +162,8 @@ def _read_text_nofollow(path: Path) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Expected regular file at {path}")
+        if (st.st_mode & 0o177) != 0:
+            raise PermissionError(f"Lease store file {path} must be owner-only (<=0600)")
         with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
             wrapped = True
             return fh.read()
@@ -248,6 +250,11 @@ class LeaseStore:
                 fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
+            dfd = os.open(self.jsonl_path.parent, os.O_RDONLY | _O_NOFOLLOW)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         finally:
             if not wrapped:
                 try:
@@ -506,6 +513,7 @@ class LeaseStore:
         lids = self.unrevoked_lease_ids(employee_id=employee_id, task_id=task_id)
         revoked: list[str] = []
         first_err: Exception | None = None
+        first_failed_lid: str | None = None
         failed_details: list[str] = []
         for lid in lids:
             try:
@@ -514,12 +522,13 @@ class LeaseStore:
             except Exception as exc:  # noqa: BLE001
                 if first_err is None:
                     first_err = exc
+                    first_failed_lid = lid
                 failed_details.append(f"{lid}: {exc}")
         if first_err is not None:
             if len(failed_details) == 1:
                 raise first_err
             raise type(first_err)(
-                lids[0] if isinstance(first_err, LeaseRevocationError) else "<multiple>",
+                first_failed_lid if isinstance(first_err, LeaseRevocationError) and first_failed_lid else "<multiple>",
                 "Failed revoking one or more leases: " + "; ".join(failed_details),
             ) from first_err
         return revoked

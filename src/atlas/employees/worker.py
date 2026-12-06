@@ -27,6 +27,7 @@ from .tripwire import (
     TripwireTriggerResult,
     startup_tripwire_check,
     trigger_local_tripwire,
+    verify_tripwire_token,
 )
 
 WORKER_STATES = ("initializing", "suspended-idle", "running", "offboarding")
@@ -179,8 +180,24 @@ class EmployeeWorker:
                 pgid = os.getpgid(pid)
             except OSError:
                 pgid = None
+        own_pgid = os.getpgrp()
         with self._lock:
-            self._procs[proc] = pgid
+            if self.state != "running":
+                kill_now = True
+            else:
+                kill_now = False
+                self._procs[proc] = pgid
+        if kill_now:
+            if pgid is not None and pgid != own_pgid:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+            else:
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def unregister_child_proc(self, proc: Any) -> None:
         with self._lock:
@@ -236,7 +253,7 @@ class EmployeeWorker:
             self.client = None
             self._connecting_client = None
         for target in (cli, conn_cli):
-            if target is not None and target is not None:
+            if target is not None:
                 try:
                     target.close()
                 except Exception:  # noqa: BLE001
@@ -301,6 +318,14 @@ class EmployeeWorker:
             self.suspension_since = local_susp.since
         if local_susp.fail_closed or local_susp.suspended:
             return self._park_suspended(f"Locally suspended: {local_susp.reason}")
+
+        if local_susp.count > 0:
+            hire_seq = int(eff.latest_hire["seq"])
+            resumes = [e for e in chain if int(e["seq"]) > hire_seq and e["kind"] == "resume"]
+            if not resumes or int((resumes[-1].get("payload") or {}).get("resumes_suspension_count", -1)) != local_susp.count:
+                return self._park_suspended(
+                    f"Locally cleared suspension count {local_susp.count} lacks matching resume decision in chain"
+                )
 
         # Determine latest hire/resume seq that armed token.json must bind to
         armed_seq = max(
@@ -384,6 +409,24 @@ class EmployeeWorker:
                 cli.close()
                 return self._park_suspended(f"Tripwire recheck failed ({tw_recheck.code}): {tw_recheck.detail}")
 
+        owner_arm_nonce = ack.get("arm_nonce")
+        if isinstance(owner_arm_nonce, str) and owner_arm_nonce:
+            nonce_res: VerificationResult = verify_tripwire_token(
+                self.tripwire_dir / "armed",
+                owner_keys_path=self.owner_keys_path,
+                expected_owner_uid=self.owner_uid,
+                employee_id=self.employee_id,
+                expected_seq=armed_seq,
+                expected_suspension_count=owner_susp.count,
+                expected_arm_nonce=owner_arm_nonce,
+                require_arm_state=True,
+            )
+            if not nonce_res.ok:
+                cli.close()
+                return self._park_suspended(
+                    f"Owner arm_nonce binding failed ({nonce_res.code}): {nonce_res.detail}"
+                )
+
         # Respect owner DB-verified autonomy ceiling (`task-starts.db`); keep local worker at probation unless owner confirms
         ack_autonomy = ack.get("autonomy_level")
         eff_for_work = eff
@@ -420,6 +463,11 @@ class EmployeeWorker:
             return self._park_suspended("Suspended during startup gate handshake")
         if self.on_start_work is not None:
             self.on_start_work(eff_for_work)
+            with self._lock:
+                raced = self._suspend_epoch != gate_epoch or self.state == "offboarding"
+            if raced:
+                self._kill_tracked_children()
+                return self._park_suspended("Suspended during on_start_work callback")
         return True, "ok"
 
     def _park_suspended(self, reason: str) -> tuple[bool, str]:

@@ -99,9 +99,10 @@ def read_owner_arm_nonce(
     expected_seq: int,
     expected_suspension_count: int,
 ) -> str | None:
-    """Read owner-only `arm_nonce` binding via `O_NOFOLLOW` cleanly closing descriptor on all paths."""
-    fd = os.open(owner_nonce_path, os.O_RDONLY | _O_NOFOLLOW)
+    """Read owner-only `arm_nonce` binding via `O_NOFOLLOW` cleanly returning `None` on missing/inaccessible."""
+    fd = -1
     try:
+        fd = os.open(owner_nonce_path, os.O_RDONLY | _O_NOFOLLOW)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
             return None
@@ -124,10 +125,11 @@ def read_owner_arm_nonce(
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def arm_tripwire_token(
@@ -323,7 +325,7 @@ def verify_tripwire_token(
         pub = ed25519.Ed25519PublicKey.from_public_bytes(b64u_decode(rec.public_key))
         pub.verify(b64u_decode(str(doc.get("signature") or "")), _canonical_token_bytes(doc))
         return VerificationResult(ok=True, code="ok", highest_seq=int(expected_seq))
-    except (ValueError, KeyError, TypeError, InvalidSignature, SigningError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, InvalidSignature, SigningError) as exc:
         return VerificationResult(ok=False, code="invalid_signature", detail=f"Tripwire token invalid: {exc}")
 
 
@@ -336,7 +338,7 @@ def disarm_tripwire_token(
     ftruncate_fn: Callable[[int, int], None] = os.ftruncate,
     full_fsync_fn: Callable[[int], None] = full_fsync,
 ) -> bool:
-    """Disarm `tripwire/armed/token.json`: zero inode (defeating hardlinks) then unlinkat + F_FULLFSYNC."""
+    """Disarm `tripwire/armed/token.json`: durably zero inode (defeating hardlinks) then unlinkat + F_FULLFSYNC."""
     if owner_arm_state_path is not None and owner_arm_state_path.exists():
         try:
             owner_invalidate_suspensions_on_enospc([owner_arm_state_path])
@@ -348,6 +350,7 @@ def disarm_tripwire_token(
         raise TripwireDisarmError(f"Cannot open tripwire/armed dir to disarm: {exc}") from exc
     try:
         truncated_and_synced = False
+        truncate_sync_failed = False
         truncate_err: Exception | None = None
         try:
             tfd = open_fn(TOKEN_FILENAME, os.O_WRONLY | _O_NOFOLLOW, dir_fd=dir_fd)
@@ -355,6 +358,7 @@ def disarm_tripwire_token(
             tfd = None
         except OSError as open_exc:
             truncate_err = open_exc
+            truncate_sync_failed = True
             tfd = None
         if tfd is not None:
             try:
@@ -363,6 +367,7 @@ def disarm_tripwire_token(
                 truncated_and_synced = True
             except OSError as trunc_exc:
                 truncate_err = trunc_exc
+                truncate_sync_failed = True
             finally:
                 try:
                     os.close(tfd)
@@ -375,9 +380,15 @@ def disarm_tripwire_token(
             except FileNotFoundError:
                 pass
             full_fsync_fn(dir_fd)
+            if truncate_sync_failed:
+                raise TripwireDisarmError(
+                    f"Disarm unlink ran, but inode truncate/sync failed ({truncate_err})"
+                )
             return True
+        except TripwireDisarmError:
+            raise
         except OSError as unlink_exc:
-            if truncated_and_synced:
+            if truncated_and_synced and not truncate_sync_failed:
                 return True
             raise TripwireDisarmError(
                 f"Disarm failed on unlink ({unlink_exc}) and ftruncate/sync ({truncate_err})"
@@ -533,6 +544,7 @@ def startup_tripwire_check(
     acknowledged_hashes: set[str] | frozenset[str] = frozenset(),
     expected_arm_nonce: str | None = None,
     owner_arm_state_path: Path | None = None,
+    require_arm_state: bool = False,
     now: int | None = None,
 ) -> VerificationResult:
     """Run Steps 2-3 of `emp-worker`'s mandatory startup gate before activating any work."""
@@ -554,6 +566,7 @@ def startup_tripwire_check(
         expected_suspension_count=expected_suspension_count,
         expected_arm_nonce=expected_arm_nonce,
         owner_arm_state_path=owner_arm_state_path,
+        require_arm_state=require_arm_state,
     )
     if not tok_res.ok:
         return tok_res

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 import uuid
@@ -221,14 +223,18 @@ def _checks_passed_valid(checks_passed: Any) -> bool:
     if checks_passed is True:
         return True
     if isinstance(checks_passed, list) and len(checks_passed) > 0:
+        _pass_tokens = ("pass", "ok", "verified", "clean", "true", "done")
+        _deny_tokens = ("fail", "error", "skip", "false", "no")
         for item in checks_passed:
             if item is True:
                 continue
             if isinstance(item, str) and item.strip():
                 low = item.strip().lower()
-                if "fail" in low or "error" in low or low in ("false", "no", "0"):
+                if any(tok in low for tok in _deny_tokens):
                     return False
-                continue
+                if any(tok in low for tok in _pass_tokens):
+                    continue
+                return False
             if isinstance(item, dict) and (item.get("ok") is True or item.get("passed") is True):
                 continue
             return False
@@ -236,11 +242,25 @@ def _checks_passed_valid(checks_passed: Any) -> bool:
     return False
 
 
+def _full_fsync_fd(fd: int) -> None:
+    if sys.platform == "darwin":
+        import fcntl
+
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EINVAL):
+                    raise
+    os.fsync(fd)
+
+
 def fsync_parent_dir(path: Path) -> None:
-    """Durable directory sync after atomic `os.replace` rename."""
+    """Durable directory sync (`F_FULLFSYNC` on macOS) after atomic `os.replace` rename."""
     dfd = os.open(path.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     try:
-        os.fsync(dfd)
+        _full_fsync_fd(dfd)
     finally:
         os.close(dfd)
 
@@ -660,6 +680,7 @@ class EffectiveDecisionState:
     widening_valid_until: int | None = None
     widening_rejected_reason: str = ""
     resume_count_applied: int = 0
+    budget_widening_required: bool = False
 
 
 def read_offboarded_ids(offboarded_ids_path: Path) -> set[str]:
@@ -1022,19 +1043,29 @@ class DecisionVerifier(SigningVerifier):
 
         # Step 3: baseline probation & widenings since latest_hire
         autonomy = "probation"
-        budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
+        budget_baseline = Decimal(latest_hire["payload"]["monthly_budget_usd"])
+        budget = budget_baseline
         widening_until: int | None = None
         widening_rejected_reason = ""
         resumes_since_hire = 0
+        budget_blocked_month: str | None = None
+        last_resume_seq = 0
 
         for env in envelopes:
             if int(env["seq"]) <= int(latest_hire["seq"]):
                 continue
             if env["kind"] == "resume":
                 resumes_since_hire += 1
+                last_resume_seq = int(env["seq"])
+                after_trig = str((env.get("payload") or {}).get("after_trigger") or "")
+                budget_blocked_month = (
+                    time.strftime("%Y-%m", time.localtime(int(env["issued_at"])))
+                    if after_trig == "budget"
+                    else None
+                )
                 # Any suspension/resume drops autonomy AND budget back to hire baseline (A1 §3.3 / E6)
                 autonomy = "probation"
-                budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
+                budget = budget_baseline
                 widening_until = None
                 continue
             if env["kind"] == "widening":
@@ -1057,17 +1088,23 @@ class DecisionVerifier(SigningVerifier):
                     autonomy = target_level
                     widening_until = int(env["valid_until"])
                     if payload.get("budget_usd") is not None:
-                        budget = Decimal(payload["budget_usd"])
+                        new_budget = Decimal(payload["budget_usd"])
+                        if budget_blocked_month is not None and int(env["seq"]) > last_resume_seq and new_budget > budget_baseline:
+                            budget_blocked_month = None
+                        budget = new_budget
                 else:
                     # Expired widening automatically drops back to probation and hire baseline budget
                     autonomy = "probation"
-                    budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
+                    budget = budget_baseline
                     widening_until = None
 
         if has_post_widening_suspension_or_failed_eval:
             autonomy = "probation"
-            budget = Decimal(latest_hire["payload"]["monthly_budget_usd"])
+            budget = budget_baseline
             widening_until = None
+
+        cur_month = time.strftime("%Y-%m", time.localtime(now_ts))
+        budget_widening_req = bool(budget_blocked_month is not None and budget_blocked_month == cur_month)
 
         return EffectiveDecisionState(
             ok=True,
@@ -1082,6 +1119,7 @@ class DecisionVerifier(SigningVerifier):
             widening_valid_until=widening_until,
             widening_rejected_reason=widening_rejected_reason,
             resume_count_applied=resumes_since_hire,
+            budget_widening_required=budget_widening_req,
         )
 
     def validate_incoming_decision(
@@ -1215,7 +1253,9 @@ class DecisionSigner:
         rec = keys.get(key_id)
         if rec is None or rec.algorithm != "ed25519":
             raise SigningError("unknown_key", f"Ed25519 signing key not registered: {key_id}")
-        if rec.revoked_at is not None and issued_at >= rec.revoked_at:
+        if (rec.revoked_at is not None and issued_at >= rec.revoked_at) or (
+            rec.revoked_at_seq is not None and int(seq) > rec.revoked_at_seq
+        ):
             raise SigningError("revoked_key", f"Cannot sign with revoked key {key_id}")
         if kind not in rec.allowed_kinds:
             raise SigningError("kind_not_allowed", f"Key {key_id} is not allowed to sign {kind!r}")
@@ -1360,9 +1400,10 @@ class EmployeeSigningHook(SigningHook):
                 return OffboardHookResult(ok=False, detail="certificate checks_passed must be explicitly passing")
             plan_sha = str(certificate.get("plan_sha256") or "")
             archive_sha = str(certificate.get("archive_sha256") or "")
+            audit_shas = [str(x) for x in certificate.get("audit_sha256s", [])]
             decisions_path = Path(self._decisions_path_for_employee(employee))
 
-            # Idempotent retry recovery: reuse matching offboard decision ONLY if plan/archive digests match!
+            # Idempotent retry recovery: reuse matching offboard decision ONLY if plan, archive, audits, and checks match!
             env: dict[str, Any] | None = None
             if decisions_path.exists():
                 verifier = self._signer._verifier
@@ -1380,10 +1421,15 @@ class EmployeeSigningHook(SigningHook):
                     if existing_off:
                         cand = existing_off[-1]
                         c_pld = cand.get("payload") or {}
-                        if c_pld.get("plan_sha256") != plan_sha or c_pld.get("archive_sha256") != archive_sha:
+                        if (
+                            c_pld.get("plan_sha256") != plan_sha
+                            or c_pld.get("archive_sha256") != archive_sha
+                            or c_pld.get("audit_sha256s") != audit_shas
+                            or c_pld.get("checks_passed") != checks_passed
+                        ):
                             return OffboardHookResult(
                                 ok=False,
-                                detail="Conflicting offboard decision already exists for employee_id with different plan/archive digest",
+                                detail="Conflicting offboard decision already exists for employee_id with different plan/archive/audit digest",
                             )
                         env = cand
 
@@ -1393,7 +1439,7 @@ class EmployeeSigningHook(SigningHook):
                     "reason": str(certificate.get("reason") or "offboarded"),
                     "plan_sha256": plan_sha,
                     "archive_sha256": archive_sha,
-                    "audit_sha256s": [str(x) for x in certificate.get("audit_sha256s", [])],
+                    "audit_sha256s": audit_shas,
                     "checks_passed": checks_passed,
                 }
                 env = self._signer.append_decision(

@@ -651,3 +651,52 @@ def test_tripwire_hardlink_nonce_hashes_enospc_isolation_and_fail_closed_reconci
             count=1,
             decision_seq=2,
         )
+
+
+def test_tripwire_round3_regressions(tmp_path: Path) -> None:
+    from atlas.employees.tripwire import TripwireDisarmError, disarm_tripwire_token, read_owner_arm_nonce
+
+    # Missing or unreadable owner arm-state returns None instead of crashing
+    assert (
+        read_owner_arm_nonce(
+            tmp_path / "does-not-exist.json",
+            expected_employee_id="emp_1",
+            expected_seq=1,
+            expected_suspension_count=0,
+        )
+        is None
+    )
+    unreadable = tmp_path / "arm.json"
+    unreadable.write_text('{"arm_nonce":"abc"}', encoding="utf-8")
+    os.chmod(unreadable, 0o000)
+    try:
+        if os.geteuid() != 0:
+            assert (
+                read_owner_arm_nonce(
+                    unreadable,
+                    expected_employee_id="emp_1",
+                    expected_seq=1,
+                    expected_suspension_count=0,
+                )
+                is None
+            )
+    finally:
+        os.chmod(unreadable, 0o600)
+
+    # disarm_tripwire_token fails closed when truncate/full_fsync fails even if unlink succeeds
+    armed_dir = tmp_path / "armed"
+    armed_dir.mkdir()
+    (armed_dir / TOKEN_FILENAME).write_text('{"arm_nonce":"x"}', encoding="utf-8")
+    fsync_calls = [0]
+
+    def _fail_inode_fsync(_fd: int) -> None:
+        fsync_calls[0] += 1
+        if fsync_calls[0] == 1:
+            raise OSError("disk io error")
+
+    with pytest.raises(TripwireDisarmError, match="truncate/sync failed"):
+        disarm_tripwire_token(
+            armed_dir,
+            full_fsync_fn=_fail_inode_fsync,
+            unlink_fn=lambda _p, **_kw: None,
+        )

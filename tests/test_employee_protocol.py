@@ -312,3 +312,59 @@ def test_protocol_round1_socketpair_103path_recursion_and_umask() -> None:
             srv_err.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_protocol_round3_regressions() -> None:
+    d = Path(tempfile.mkdtemp(prefix="atlas-proto3-", dir="/tmp"))
+    try:
+        sock = d / "ctl.sock"
+
+        class _BudgetErr(RuntimeError):
+            code = "budget_exceeded"
+
+        def _on_req(ftype: str, _body: dict):
+            if ftype == "model_call":
+                raise _BudgetErr("monthly cap exceeded")
+            return {"ok": True}
+
+        srv = ControlSocketServer(
+            sock,
+            employee="juno",
+            employee_id="emp_1",
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda _b: {"protocol_version": 1, "employee": "juno", "employee_id": "emp_1", "highest_seq": 1},
+            on_request=_on_req,
+            max_concurrent_peers=2,
+        )
+        srv.start()
+        try:
+            # 1. Domain exception `.code` in ERROR_CODES preserved cleanly over protocol
+            cli = ControlSocketClient(sock, employee="juno", employee_id="emp_1", expected_owner_uid=os.geteuid())
+            cli.connect(highest_seq=1, worker_state="running", timeout=1.5)
+            with pytest.raises(ProtocolError) as exc_b:
+                cli.request("model_call", {}, timeout=1.5)
+            assert exc_b.value.code == "budget_exceeded"
+            cli.close()
+
+            # 2. Excess simultaneous raw connections bounded without crashing _accept_loop
+            import socket as _sock
+
+            held = []
+            try:
+                for _ in range(4):
+                    s = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+                    s.connect(str(sock))
+                    held.append(s)
+            finally:
+                for s in held:
+                    s.close()
+            time.sleep(0.05)
+
+            cli2 = ControlSocketClient(sock, employee="juno", employee_id="emp_1", expected_owner_uid=os.geteuid())
+            ack = cli2.connect(highest_seq=1, worker_state="running", timeout=1.5)
+            assert ack["employee_id"] == "emp_1"
+            cli2.close()
+        finally:
+            srv.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)

@@ -221,6 +221,7 @@ class ControlSocketServer:
         peer_uid_getter: Callable[[socket.socket], int] = get_peer_uid,
         heartbeat_timeout_s: float = HEARTBEAT_INTERVAL_SECONDS * HEARTBEAT_MISSED_LIMIT,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        max_concurrent_peers: int = 16,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.employee = employee
@@ -235,6 +236,7 @@ class ControlSocketServer:
         self.peer_uid_getter = peer_uid_getter
         self.heartbeat_timeout_s = float(heartbeat_timeout_s)
         self.max_frame_bytes = int(max_frame_bytes)
+        self._peer_sem = threading.BoundedSemaphore(max(1, int(max_concurrent_peers)))
 
         self._server_sock: socket.socket | None = None
         self._stop = threading.Event()
@@ -375,10 +377,23 @@ class ControlSocketServer:
                 continue
             except OSError:
                 break
-            t = threading.Thread(
-                target=self._handle_conn, args=(conn,), name=f"atlas-ctl-peer-{self.employee}", daemon=True
-            )
-            t.start()
+            if not self._peer_sem.acquire(blocking=False):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                t = threading.Thread(
+                    target=self._handle_conn, args=(conn,), name=f"atlas-ctl-peer-{self.employee}", daemon=True
+                )
+                t.start()
+            except BaseException:
+                self._peer_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def _handle_conn(self, conn: socket.socket) -> None:
         authenticated = False
@@ -473,6 +488,8 @@ class ControlSocketServer:
                                 self._pending[target_id] = (ev, fbody)
                             ev.set()
                             continue
+                    if ftype == "error":
+                        continue
 
                 if ftype == "event":
                     if self.on_event:
@@ -497,13 +514,16 @@ class ControlSocketServer:
                     except ProtocolError as exc:
                         self._send_error(conn, fid, exc.code, str(exc))
                     except Exception as exc:  # noqa: BLE001
-                        self._send_error(conn, fid, "internal_error", str(exc))
+                        err_code = getattr(exc, "code", None)
+                        mapped = err_code if isinstance(err_code, str) and err_code in ERROR_CODES else "internal_error"
+                        self._send_error(conn, fid, mapped, str(exc))
                     continue
 
                 self._send_error(conn, fid, "bad_request", f"Unexpected worker message type: {ftype!r}")
         except (FrameTooLargeError, ProtocolError, EOFError, OSError):
             pass
         finally:
+            self._peer_sem.release()
             was_active = False
             with self._conn_lock:
                 if self._active_conn is conn:

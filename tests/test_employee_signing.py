@@ -696,3 +696,100 @@ def test_signing_round1_revocation_monotonic_hire_cap_and_offboard_idempotency(t
     fake_rec.mkdir(parents=True)
     (fake_rec / "offboard.cert.json").write_text('{"decision":{"kind":"offboard","employee":"juno","employee_id":"emp_w","signature":"bad"}}', encoding="utf-8")
     assert verifier.evaluate_effective_state([e_wh], now=now + 15, records_dir=wb_dir / "records").status == "active"
+
+
+def test_signing_round3_regressions(tmp_path: Path) -> None:
+    from atlas.employees.signing import EmployeeSigningHook, OwnerKeyRecord, SigningError, load_owner_keys, save_owner_keys
+
+    ks = InMemoryKeyStore()
+    keys_path = tmp_path / "owner-keys.json"
+    rec = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+    now = 1_796_000_000
+
+    # seq > revoked_at_seq refused even when revoked_at is None
+    loaded = load_owner_keys(keys_path)
+    orig = loaded[rec.key_id]
+    loaded[rec.key_id] = OwnerKeyRecord(
+        key_id=orig.key_id,
+        algorithm=orig.algorithm,
+        public_key=orig.public_key,
+        signer_kind=orig.signer_kind,
+        allowed_kinds=orig.allowed_kinds,
+        revoked_at=None,
+        revoked_at_seq=2,
+    )
+    save_owner_keys(keys_path, loaded)
+    with pytest.raises(SigningError, match="revoked"):
+        signer.sign_envelope(
+            kind="hire",
+            employee="juno",
+            employee_id="emp_r",
+            seq=3,
+            prev_hash=GENESIS_PREV_HASH,
+            issued_at=now,
+            valid_until=now + 86400,
+            payload=_hire_payload(),
+            key_id=rec.key_id,
+        )
+
+    # Restore non-revoked key to test offboard certificate checks_passed and retry binding
+    loaded[rec.key_id] = orig
+    save_owner_keys(keys_path, loaded)
+    rec_dir = tmp_path / "records"
+    dec_path = tmp_path / "decisions.jsonl"
+    e_h = signer.append_decision(
+        dec_path,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_r",
+        valid_until=now + 86400 * 30,
+        payload=_hire_payload(),
+        key_id=rec.key_id,
+        now=now,
+    )
+    hook = EmployeeSigningHook(
+        signer=signer,
+        key_id=rec.key_id,
+        decisions_path_for_employee=lambda _e: dec_path,
+        offboarded_ids_path=tmp_path / "offboarded.json",
+        records_dir=rec_dir,
+    )
+    bad_chk = hook.sign_offboard_certificate(
+        "emp_r",
+        {
+            "employee": "juno",
+            "checks_passed": ["skipped"],
+            "plan_sha256": "p" * 64,
+            "archive_sha256": "r" * 64,
+            "audit_sha256s": ["a" * 64],
+            "reason": "offboard",
+        },
+    )
+    assert bad_chk.ok is False and "checks_passed" in bad_chk.detail
+
+    cert1 = hook.sign_offboard_certificate(
+        "emp_r",
+        {
+            "employee": "juno",
+            "checks_passed": ["ok"],
+            "plan_sha256": "p" * 64,
+            "archive_sha256": "r" * 64,
+            "audit_sha256s": ["a" * 64],
+            "reason": "offboard",
+        },
+    )
+    assert cert1.ok is True
+    cert_conflict = hook.sign_offboard_certificate(
+        "emp_r",
+        {
+            "employee": "juno",
+            "checks_passed": ["ok"],
+            "plan_sha256": "p" * 64,
+            "archive_sha256": "r" * 64,
+            "audit_sha256s": ["b" * 64],
+            "reason": "offboard",
+        },
+    )
+    assert cert_conflict.ok is False and "Conflicting" in cert_conflict.detail

@@ -373,6 +373,10 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         armed_for_suspension_count=0,
         owner_arm_state_path=owner_arm_state,
     )
+    import json as _json
+
+    arm_nonce = _json.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]
+    arm_nonce_ref = [arm_nonce]
 
     sock_dir = Path(tempfile.mkdtemp(prefix="atlas-sock-", dir="/tmp"))
     sock_path = sock_dir / "ctl.sock"
@@ -388,6 +392,7 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
             "employee_id": "emp_1",
             "highest_seq": 1,
             "signed_state": signed_active_doc,
+            "arm_nonce": arm_nonce_ref[0],
         },
         on_request=lambda ftype, _b: (
             hb_count.__setitem__(0, hb_count[0] + 1) or {"ok": True}
@@ -513,6 +518,74 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         srv.on_hello = _suspend_during_hello
         ok_race, msg_race = worker_race.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
         assert ok_race is False and "Suspended" in msg_race and mid_started == [] and worker_race.state == "suspended-idle"
+
+        # Round-3 regressions:
+        # 1. arm_nonce mismatch in hello_ack rejected by worker startup_safety_gate
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": 1,
+            "signed_state": signed_active_doc,
+            "arm_nonce": "wrong-nonce",
+        }
+        worker.state = "initializing"
+        ok_nonce, msg_nonce = worker.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_nonce is False and "arm_nonce" in msg_nonce
+
+        # Restore valid hello handler
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": 1,
+            "signed_state": signed_active_doc,
+            "arm_nonce": arm_nonce_ref[0],
+        }
+
+        # 2. Suspend arriving inside on_start_work kills newly spawned child & prevents work_active
+        spawned_during_start: list[subprocess.Popen[Any]] = []
+
+        def _on_start_then_suspend(_eff):
+            c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+            worker_start_race.register_child_proc(c)
+            spawned_during_start.append(c)
+            worker_start_race.handle_suspend({})
+
+        worker_start_race = EmployeeWorker(
+            employee="juno",
+            employee_id="emp_1",
+            role="software_engineer",
+            employee_root=emp_root,
+            owner_uid=os.geteuid(),
+            owner_keys_path=keys_path,
+            socket_path=sock_path,
+            on_start_work=_on_start_then_suspend,
+            clock=lambda: now_box[0],
+            owner_arm_state_path=owner_arm_state,
+        )
+        ok_sr, msg_sr = worker_start_race.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_sr is False and "Suspended" in msg_sr
+        assert worker_start_race.state == "suspended-idle" and worker_start_race.work_active is False
+        assert spawned_during_start and spawned_during_start[0].wait(timeout=2.0) is not None
+
+        # 3. Steady-state suspension count > 0 without matching resume in decisions.jsonl parked fail-closed
+        signed_count1 = susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_path,
+            suspended=False,
+            reason="tampered-count1",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=1,
+            acknowledged_tripwire_hashes=[ev_hash],
+        )
+        assert signed_count1["count"] == 1
+        worker.state = "initializing"
+        ok_c1, msg_c1 = worker.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_c1 is False and "matching resume" in msg_c1
     finally:
         worker._close_client()
         srv.close()

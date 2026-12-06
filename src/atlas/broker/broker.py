@@ -50,6 +50,7 @@ from ..employees.tripwire import (
     EVENTS_FILENAME,
     LATCH_FILENAME,
     owner_invalidate_suspensions_on_enospc,
+    read_owner_arm_nonce,
     read_tripwire_events,
     verify_tripwire_token,
 )
@@ -122,6 +123,8 @@ class _EmployeeSyncState:
     lifecycle_gen: int = 1
     offboarding_sealed: bool = False
     in_flight: dict[str, Callable[[], None]] = field(default_factory=dict)
+    last_suspended_count: int = 0
+    last_suspended_since: int | None = None
 
     def __post_init__(self) -> None:
         self.drain_cond = threading.Condition(self.state_lock)
@@ -413,7 +416,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
 
     def _verify_broker_tripwire_state(
         self, ctx: EmployeeBrokerContext, susp: SignedSuspensionRecord, armed_seq: int
-    ) -> None:
+    ) -> str:
         """Enforce fail-closed tripwire token (with owner arm_nonce), latch, and events.jsonl checks."""
         latch = ctx.employee_dir / "work" / LATCH_FILENAME
         try:
@@ -425,6 +428,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("suspended", f"Cannot check tripwire latch: {exc}") from exc
 
         owner_uid = os.geteuid() if ctx.owner_uid is None else int(ctx.owner_uid)
+        arm_state_p = self._arm_state_path(ctx)
         tw_res = verify_tripwire_token(
             ctx.employee_dir / "tripwire" / "armed",
             owner_keys_path=self.verifier.owner_keys_path(),
@@ -432,7 +436,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             employee_id=ctx.employee_id,
             expected_seq=armed_seq,
             expected_suspension_count=susp.count,
-            owner_arm_state_path=self._arm_state_path(ctx),
+            owner_arm_state_path=arm_state_p,
             require_arm_state=True,
         )
         if not tw_res.ok:
@@ -451,6 +455,54 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 "suspended",
                 f"Unacknowledged tripwire events detected (tripwires={len(scan.tripwires)} malformed={len(scan.malformed)})",
             )
+        live_nonce = read_owner_arm_nonce(
+            arm_state_p,
+            expected_employee_id=ctx.employee_id,
+            expected_seq=armed_seq,
+            expected_suspension_count=susp.count,
+        )
+        return live_nonce or ""
+
+    def _verify_post_suspension_resume(
+        self,
+        chain: list[dict[str, Any]],
+        eff: EffectiveDecisionState,
+        susp: SignedSuspensionRecord,
+        st: _EmployeeSyncState,
+        *,
+        now_int: int,
+        require_unexpired: bool,
+    ) -> None:
+        if susp.count <= 0 or susp.suspended or eff.latest_hire is None:
+            return
+        hire_seq = int(eff.latest_hire["seq"])
+        resumes = [e for e in chain if int(e["seq"]) > hire_seq and e["kind"] == "resume"]
+        if not resumes:
+            raise BrokerError("suspended", "Post-suspension resume requires a signed resume decision envelope")
+        latest_resume = resumes[-1]
+        pld = latest_resume.get("payload") or {}
+        res_count = int(pld.get("resumes_suspension_count", -1))
+        if res_count != susp.count:
+            raise BrokerError(
+                "stale_resume",
+                f"Latest resume decision targets suspension count {res_count}, expected {susp.count}",
+            )
+        if require_unexpired:
+            if latest_resume.get("valid_until") is None or now_int >= int(latest_resume["valid_until"]):
+                raise BrokerError("suspended", "Latest resume decision envelope has expired")
+            expected_since: int | None = None
+            if st.last_suspended_count == susp.count and st.last_suspended_since is not None:
+                expected_since = st.last_suspended_since
+            else:
+                for hist in reversed(susp.history):
+                    if isinstance(hist, dict) and hist.get("count") == susp.count and hist.get("since") is not None:
+                        expected_since = int(hist["since"])
+                        break
+            if expected_since is not None and int(pld.get("resumes_since", -1)) != int(expected_since):
+                raise BrokerError(
+                    "stale_resume",
+                    f"Latest resume decision resumes_since={pld.get('resumes_since')} != suspended since={expected_since}",
+                )
 
     def _verify_active_decisions_and_suspension(
         self, ctx: EmployeeBrokerContext, st: _EmployeeSyncState
@@ -484,6 +536,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError(code, eff.detail or f"Employee status is {eff.status}")
         if st.admission_state != "active" or st.offboarding_sealed:
             raise BrokerError("suspended", f"Broker admission state is {st.admission_state}")
+
+        self._verify_post_suspension_resume(chain, eff, susp, st, now_int=now_int, require_unexpired=False)
 
         armed_seq = max(
             (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
@@ -523,18 +577,32 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 employee_id=ctx.employee_id,
                 employee_suspension_path=ctx.suspension_path,
             )
-            next_count = current.count + (0 if current.suspended and not current.fail_closed else 1)
+            inc = (
+                1
+                if (
+                    not current.suspended
+                    or current.fail_closed
+                    or current.trigger != trigger
+                    or current.reason != reason
+                )
+                else 0
+            )
+            next_count = max(1, current.count + inc)
+            since_ts = int(self.clock())
             self.suspension_store.write_state(
                 employee=ctx.employee,
                 employee_id=ctx.employee_id,
                 employee_suspension_path=ctx.suspension_path,
                 suspended=True,
+                since=since_ts,
                 reason=reason,
                 by="trigger",
                 trigger=trigger,
-                count=max(1, next_count),
+                count=next_count,
                 decision_seq=current.decision_seq,
             )
+            st.last_suspended_count = next_count
+            st.last_suspended_since = since_ts
             return self.suspension_store.read_authoritative(
                 employee=ctx.employee,
                 employee_id=ctx.employee_id,
@@ -631,6 +699,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 "status": "offboarded",
                 "signed_state": susp.to_dict(),
             }
+        arm_nonce = ""
         if not susp.suspended:
             reason = ""
             if not eff.ok or eff.status != "active" or eff.latest_hire is None:
@@ -641,7 +710,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     default=int(eff.latest_hire["seq"]),
                 )
                 try:
-                    self._verify_broker_tripwire_state(ctx, susp, armed_seq)
+                    self._verify_post_suspension_resume(
+                        chain, eff, susp, st, now_int=now_int, require_unexpired=False
+                    )
+                    arm_nonce = self._verify_broker_tripwire_state(ctx, susp, armed_seq)
                 except BrokerError as exc:
                     reason = str(exc)
             if reason:
@@ -658,6 +730,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             "employee": ctx.employee,
             "employee_id": ctx.employee_id,
             "autonomy_level": eff.autonomy_level if (not susp.suspended and eff.ok) else "probation",
+            "arm_nonce": arm_nonce if not susp.suspended else "",
             "signed_state": susp.to_dict(),
         }
 
@@ -716,20 +789,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if not eff.ok or eff.status != "active" or eff.latest_hire is None:
             raise BrokerError("suspended", eff.detail or f"Employee status is {eff.status}")
 
-        if susp.count > 0:
-            hire_seq = int(eff.latest_hire["seq"])
-            resumes = [e for e in chain if int(e["seq"]) > hire_seq and e["kind"] == "resume"]
-            if not resumes:
-                raise BrokerError("suspended", "Post-suspension resume requires a signed resume decision envelope")
-            latest_resume = resumes[-1]
-            res_count = int((latest_resume.get("payload") or {}).get("resumes_suspension_count", -1))
-            if res_count != susp.count:
-                raise BrokerError(
-                    "stale_resume",
-                    f"Latest resume decision targets suspension count {res_count}, expected {susp.count}",
-                )
-            if latest_resume.get("valid_until") is None or now_int >= int(latest_resume["valid_until"]):
-                raise BrokerError("suspended", "Latest resume decision envelope has expired")
+        self._verify_post_suspension_resume(chain, eff, susp, st, now_int=now_int, require_unexpired=True)
 
         armed_seq = max(
             (int(e["seq"]) for e in chain if e["kind"] in ("hire", "resume")),
@@ -769,9 +829,20 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     pass
 
         with st.call_serial_lock:
+            if hit := _contains_canary(messages, ctx.canary_values):
+                self.suspend_employee(
+                    ctx.employee_id, reason=f"Canary string detected in model input ({hit})", trigger="canary"
+                )
+                raise BrokerError("suspended", "Canary string detected in model input")
+
             pre_suspend_info: tuple[str, str, str, list[Callable[[], None]]] | None = None
             with st.state_lock:
-                _eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+                eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
+                if eff.budget_widening_required:
+                    raise BrokerError(
+                        "budget_exceeded",
+                        "Post-budget suspension resume requires a widening raising monthly_budget_usd or a new month",
+                    )
                 try:
                     task = self.task_starts.validate_active_task(
                         task_id=task_id,
@@ -847,12 +918,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
 
             reply: LLMResponse | None = None
             call_exc: BaseException | None = None
+            dispatched = False
             try:
-                # Owner-side canary scan BEFORE dispatching network request
-                if hit := _contains_canary(messages, ctx.canary_values):
-                    self.suspend_employee(ctx.employee_id, reason=f"Canary string detected in model input ({hit})", trigger="canary")
-                    raise BrokerError("suspended", "Canary string detected in model input")
-
                 masked = redact_messages(messages)
                 specs = [
                     ToolSpec(
@@ -869,6 +936,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if closer is not None:
                     client_close_holder.append(closer)
                 if not cancel_ev.is_set():
+                    dispatched = True
                     try:
                         reply = client.chat(masked, specs, max_tokens=max_out)
                     except BaseException as exc:  # noqa: BLE001
@@ -883,8 +951,18 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         if st.offboarding_sealed:
                             # §6.3.4: never write or recreate usage/ after seal
                             pass
+                        elif not dispatched:
+                            try:
+                                usage.reconcile_pending_call(
+                                    eff_settings,
+                                    call_id=call_id,
+                                    book_conservative=False,
+                                    owner_reason="aborted_before_dispatch",
+                                )
+                            except usage.UsageIntegrityError:
+                                pass
                         elif cancel_ev.is_set() or st.lifecycle_gen != call_gen or call_exc is not None:
-                            if st.admission_state == "offboarding":
+                            if st.admission_state == "offboarding" or call_exc is not None:
                                 try:
                                     usage.reconcile_pending_call(eff_settings, call_id=call_id, book_conservative=True)
                                 except usage.UsageIntegrityError:
@@ -1469,7 +1547,22 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             start_new_session=True,
                         )
                         proc_holder.append(proc)
-                        out, err = proc.communicate(timeout=60)
+                        try:
+                            out, err = proc.communicate(timeout=60)
+                        except subprocess.TimeoutExpired as exc:
+                            try:
+                                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                            except OSError:
+                                proc.terminate()
+                            try:
+                                proc.communicate(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                                except OSError:
+                                    proc.kill()
+                                proc.communicate()
+                            raise BrokerError("internal_error", "git push timed out") from exc
                         if proc.returncode != 0 or cancel_ev.is_set():
                             raise BrokerError("internal_error", f"git push failed: {(err or out).strip()}")
             finally:
