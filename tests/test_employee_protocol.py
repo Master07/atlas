@@ -366,5 +366,31 @@ def test_protocol_round3_regressions() -> None:
             cli2.close()
         finally:
             srv.close()
+
+        # 3. Superseded connection does NOT fire on_disconnect while newer active connection lives
+        disc_calls: list[str] = []
+        sock_sup = d / "sup.sock"
+        srv_sup = ControlSocketServer(
+            sock_sup,
+            employee="juno",
+            employee_id="emp_1",
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda _b: {"protocol_version": 1, "employee": "juno", "employee_id": "emp_1", "highest_seq": 1},
+            on_disconnect=lambda emp_id: disc_calls.append(emp_id),
+        )
+        srv_sup.start()
+        try:
+            c1 = ControlSocketClient(sock_sup, employee="juno", employee_id="emp_1", expected_owner_uid=os.geteuid())
+            c1.connect(highest_seq=1, worker_state="running", timeout=1.5)
+            c2 = ControlSocketClient(sock_sup, employee="juno", employee_id="emp_1", expected_owner_uid=os.geteuid())
+            c2.connect(highest_seq=1, worker_state="running", timeout=1.5)
+            time.sleep(0.08)
+            assert disc_calls == []
+            c2.close()
+            time.sleep(0.08)
+            assert disc_calls == ["emp_1"]
+            c1.close()
+        finally:
+            srv_sup.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)

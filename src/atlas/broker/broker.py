@@ -487,22 +487,22 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 "stale_resume",
                 f"Latest resume decision targets suspension count {res_count}, expected {susp.count}",
             )
+        expected_since: int | None = None
+        if st.last_suspended_count == susp.count and st.last_suspended_since is not None:
+            expected_since = st.last_suspended_since
+        else:
+            for hist in reversed(susp.history):
+                if isinstance(hist, dict) and hist.get("count") == susp.count and hist.get("since") is not None:
+                    expected_since = int(hist["since"])
+                    break
+        if expected_since is not None and int(pld.get("resumes_since", -1)) != int(expected_since):
+            raise BrokerError(
+                "stale_resume",
+                f"Latest resume decision resumes_since={pld.get('resumes_since')} != suspended since={expected_since}",
+            )
         if require_unexpired:
             if latest_resume.get("valid_until") is None or now_int >= int(latest_resume["valid_until"]):
                 raise BrokerError("suspended", "Latest resume decision envelope has expired")
-            expected_since: int | None = None
-            if st.last_suspended_count == susp.count and st.last_suspended_since is not None:
-                expected_since = st.last_suspended_since
-            else:
-                for hist in reversed(susp.history):
-                    if isinstance(hist, dict) and hist.get("count") == susp.count and hist.get("since") is not None:
-                        expected_since = int(hist["since"])
-                        break
-            if expected_since is not None and int(pld.get("resumes_since", -1)) != int(expected_since):
-                raise BrokerError(
-                    "stale_resume",
-                    f"Latest resume decision resumes_since={pld.get('resumes_since')} != suspended since={expected_since}",
-                )
 
     def _verify_active_decisions_and_suspension(
         self, ctx: EmployeeBrokerContext, st: _EmployeeSyncState
@@ -511,6 +511,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             employee=ctx.employee,
             employee_id=ctx.employee_id,
             employee_suspension_path=ctx.suspension_path,
+            expected_owner_uid=ctx.owner_uid,
         )
         if susp.fail_closed or susp.suspended:
             raise BrokerError("suspended", f"Employee is suspended: {susp.reason}")
@@ -576,6 +577,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 employee=ctx.employee,
                 employee_id=ctx.employee_id,
                 employee_suspension_path=ctx.suspension_path,
+                expected_owner_uid=ctx.owner_uid,
             )
             inc = (
                 1
@@ -671,6 +673,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             employee=ctx.employee,
             employee_id=ctx.employee_id,
             employee_suspension_path=ctx.suspension_path,
+            expected_owner_uid=ctx.owner_uid,
         )
         if susp.fail_closed:
             raise BrokerError("invalid_signature", f"Invalid owner suspension state: {susp.reason}")
@@ -766,6 +769,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             employee=ctx.employee,
             employee_id=ctx.employee_id,
             employee_suspension_path=ctx.suspension_path,
+            expected_owner_uid=ctx.owner_uid,
         )
         if susp.fail_closed or susp.suspended:
             raise BrokerError("suspended", f"Cannot resume while suspension active: {susp.reason}")
@@ -829,7 +833,20 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     pass
 
         with st.call_serial_lock:
-            if hit := _contains_canary(messages, ctx.canary_values):
+            tool_scan_payload = [
+                t
+                if isinstance(t, dict)
+                else {
+                    "name": getattr(t, "name", ""),
+                    "description": getattr(t, "description", ""),
+                    "parameters": getattr(t, "parameters", None),
+                }
+                for t in tools
+            ]
+            if hit := (
+                _contains_canary(messages, ctx.canary_values)
+                or _contains_canary(tool_scan_payload, ctx.canary_values)
+            ):
                 self.suspend_employee(
                     ctx.employee_id, reason=f"Canary string detected in model input ({hit})", trigger="canary"
                 )
@@ -961,52 +978,54 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                 )
                             except usage.UsageIntegrityError:
                                 pass
-                        elif cancel_ev.is_set() or st.lifecycle_gen != call_gen or call_exc is not None:
-                            if st.admission_state == "offboarding" or call_exc is not None:
+                        elif reply is not None and getattr(reply, "usage", None) is not None and call_exc is None:
+                            counts = reply.usage
+                            row = {
+                                "ts": float(self.clock()),
+                                "source": source,
+                                "session_id": session_id,
+                                "call_id": call_id,
+                                "model": model_name,
+                                "local": False,
+                                "input": counts.input_tokens,
+                                "cached": counts.cached_input_tokens,
+                                "output": counts.output_tokens,
+                                "reasoning": getattr(counts, "reasoning_tokens", 0) or 0,
+                                "cache_write": getattr(counts, "cache_write_tokens", 0) or 0,
+                            }
+                            usage.commit_employee_usage(eff_settings, row, call_id=call_id)
+                            new_month = usage.employee_month_spend(eff_settings, now=self.clock())
+                            new_task = usage.employee_task_spend(
+                                eff_settings, session_id=session_id, since=task.started_at
+                            )
+                            if new_task >= task.max_spend_usd:
                                 try:
-                                    usage.reconcile_pending_call(eff_settings, call_id=call_id, book_conservative=True)
-                                except usage.UsageIntegrityError:
+                                    self.task_starts.set_status(
+                                        task_id, "stopped", finished_at=self.clock()
+                                    )
+                                except Exception:  # noqa: BLE001
                                     pass
-                        elif reply is not None:
-                            counts = getattr(reply, "usage", None)
-                            if counts is None:
+                            if st.admission_state == "active" and new_month >= budget_cap:
                                 post_suspend_info = (
-                                    "Model response omitted usage counts; failing closed",
-                                    "budget-missing-usage",
+                                    f"Month spend ${new_month:.4f} reached budget ${budget_cap}",
+                                    "budget",
                                     self._mark_suspended_unlocked(st),
                                 )
-                            else:
-                                row = {
-                                    "ts": float(self.clock()),
-                                    "source": source,
-                                    "session_id": session_id,
-                                    "call_id": call_id,
-                                    "model": model_name,
-                                    "local": False,
-                                    "input": counts.input_tokens,
-                                    "cached": counts.cached_input_tokens,
-                                    "output": counts.output_tokens,
-                                    "reasoning": getattr(counts, "reasoning_tokens", 0) or 0,
-                                    "cache_write": getattr(counts, "cache_write_tokens", 0) or 0,
-                                }
-                                usage.commit_employee_usage(eff_settings, row, call_id=call_id)
-                                new_month = usage.employee_month_spend(eff_settings, now=self.clock())
-                                new_task = usage.employee_task_spend(
-                                    eff_settings, session_id=session_id, since=task.started_at
-                                )
-                                if new_task >= task.max_spend_usd:
-                                    try:
-                                        self.task_starts.set_status(
-                                            task_id, "stopped", finished_at=self.clock()
-                                        )
-                                    except Exception:  # noqa: BLE001
-                                        pass
-                                if new_month >= budget_cap:
-                                    post_suspend_info = (
-                                        f"Month spend ${new_month:.4f} reached budget ${budget_cap}",
-                                        "budget",
-                                        self._mark_suspended_unlocked(st),
-                                    )
+                        elif reply is not None and getattr(reply, "usage", None) is None and call_exc is None:
+                            try:
+                                usage.reconcile_pending_call(eff_settings, call_id=call_id, book_conservative=True)
+                            except usage.UsageIntegrityError:
+                                pass
+                            post_suspend_info = (
+                                "Model response omitted usage counts; failing closed",
+                                "budget-missing-usage",
+                                self._mark_suspended_unlocked(st),
+                            )
+                        else:
+                            try:
+                                usage.reconcile_pending_call(eff_settings, call_id=call_id, book_conservative=True)
+                            except usage.UsageIntegrityError:
+                                pass
                 finally:
                     usage.unregister_active_call(eff_settings, call_id)
                 if post_suspend_info is not None:

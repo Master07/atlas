@@ -172,7 +172,10 @@ class EmployeeServiceHook(ServiceHook):
         except ValueError as exc:
             return OffboardHookResult(ok=False, detail=str(exc))
         del emp
-        rc, _out, err = self._cmd_runner(["/bin/launchctl", "bootout", f"system/{label}"])
+        try:
+            rc, _out, err = self._cmd_runner(["/bin/launchctl", "bootout", f"system/{label}"])
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return OffboardHookResult(ok=False, detail=f"launchctl bootout error for {label}: {exc}")
         # rc == 3 / "No such process" / "Could not find service" means already unloaded
         low_err = err.lower()
         if rc not in (0, 3) and "could not find service" not in low_err and "no such process" not in low_err:
@@ -197,7 +200,10 @@ class EmployeeServiceHook(ServiceHook):
         if plist_path.exists() or plist_path.is_symlink():
             leftovers.append(f"plist:{plist_path}")
         if label:
-            rc, _out, _err = self._cmd_runner(["/bin/launchctl", "print", f"system/{label}"])
+            try:
+                rc, _out, _err = self._cmd_runner(["/bin/launchctl", "print", f"system/{label}"])
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return OffboardHookResult(ok=False, detail=f"launchctl print error for {label}: {exc}")
             if rc == 0:
                 leftovers.append(f"launchd_job:{label}")
         if emp and self._process_checker is not None:

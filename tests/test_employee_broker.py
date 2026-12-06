@@ -1382,3 +1382,230 @@ def test_broker_round3_regressions(tmp_path: Path) -> None:
             ls_perm._load_enc_unlocked()
     finally:
         os.chmod(ls_perm.enc_path, 0o600)
+
+
+def test_broker_round4_regressions(tmp_path: Path) -> None:
+    now_box = [1_796_800_000.0]
+    ks = InMemoryKeyStore()
+    keys_path = tmp_path / "trust" / "owner-keys.json"
+    rec = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    ctrl = tmp_path / "control"
+    emp = tmp_path / "employees" / "juno"
+    tdir = emp / "work" / "tasks" / "t1"
+    tmpd = emp / "work" / "tmp" / "t1"
+    tdir.mkdir(parents=True)
+    tmpd.mkdir(parents=True)
+    dec = emp / "control" / "decisions.jsonl"
+    signer.append_decision(
+        dec,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=int(now_box[0]) + 86400 * 30,
+        key_id=rec.key_id,
+        now=int(now_box[0]),
+        payload={
+            "role": "software_engineer",
+            "client": "internal",
+            "owner": "navneet",
+            "listed_people": [101],
+            "targets": ["owner/repo-a"],
+            "model": "signed-model",
+            "model_price_usd": {"input": "1000.0", "cached_input": "100.0", "output": "2000.0", "cache_write": "1250.0"},
+            "monthly_budget_usd": "10.00",
+            "tool_allowlist": ["fs_read"],
+            "config_sha256": "a" * 64,
+            "role_pack_sha256": "b" * 64,
+            "probation_stage": "probation",
+        },
+    )
+    ss = EmployeeSuspensionStore(
+        owner_suspensions_dir=ctrl / "susp",
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=rec.key_id,
+    )
+    emp_susp = emp / "control" / "suspension.json"
+    ss.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp,
+        suspended=False,
+        reason="hire",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=1,
+    )
+    arm_state = ctrl / "arm.json"
+    arm_tripwire_token(
+        emp / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+        owner_arm_state_path=arm_state,
+    )
+    ensure_tripwire_events_file(emp / "tripwire" / EVENTS_FILENAME, set_uappnd=False)
+
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    brk_holder: list[OwnerKeyBroker] = []
+    race_suspend = [False]
+
+    def _provider(_model, _max_out, _cancel_ev):
+        class _C:
+            def chat(self, messages, tools, *, max_tokens=None):
+                rep = LLMResponse(text="ok", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))
+                if race_suspend[0]:
+                    # Concurrent suspension arriving right as chat completes (lifecycle_gen bumped, admission_state=="suspended")
+                    st_r = brk_holder[0]._get_state("emp_1")
+                    with st_r.state_lock:
+                        brk_holder[0]._mark_suspended_unlocked(st_r)
+                return rep
+
+        return _C(), None
+
+    ls = LeaseStore(ctrl, InMemoryKekStore())
+    ts = TaskStartsStore(ctrl / "task-starts.db")
+    brk = OwnerKeyBroker(
+        control_dir=ctrl,
+        task_starts=ts,
+        lease_store=ls,
+        verifier=verifier,
+        suspension_store=ss,
+        clock=lambda: now_box[0],
+    )
+    brk_holder.append(brk)
+    settings = Settings(
+        workspace=emp / "work",
+        state_dir=emp / "control",
+        lifecycle=LifecycleConfig(monthly_budget_usd=10.0),
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            task_dir=tdir,
+            tmp_dir=tmpd,
+            employee_root=emp,
+            model_price_usd=ModelPrice(input=1000.0, cached_input=100.0, output=2000.0),
+        ),
+    )
+    ctx = EmployeeBrokerContext(
+        employee="juno",
+        employee_id="emp_1",
+        employee_dir=emp,
+        decisions_path=dec,
+        suspension_path=emp_susp,
+        settings=settings,
+        canary_values=("ATLAS_CANARY_XYZ",),
+        github_private_key_pem=pem,
+        provider_client_factory=_provider,
+        owner_arm_state_path=arm_state,
+    )
+    brk.register_employee(ctx)
+    ts.approve_task(
+        task_id="t1",
+        employee_id="emp_1",
+        session_id="s1",
+        lifecycle_gen=1,
+        repos=["owner/repo-a"],
+        allowed_actions=["github_read"],
+        max_spend_usd="5.00",
+        started_at=now_box[0],
+    )
+
+    # 1. Completed model call raced by suspension commits actual usage and leaves ZERO wedged pending_calls
+    race_suspend[0] = True
+    with pytest.raises(BrokerError, match="invalidated"):
+        brk.proxy_model_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+    assert (usage.read_usage_state_checked(settings) or {}).get("pending_calls", {}) == {}
+    assert usage.employee_month_spend(settings) > Decimal("0")
+    race_suspend[0] = False
+
+    # Restore broker state active to test tool-schema canary detection
+    with brk._get_state("emp_1").state_lock:
+        brk._get_state("emp_1").admission_state = "active"
+        brk._get_state("emp_1").lifecycle_gen = 1
+    ts.approve_task(
+        task_id="t2",
+        employee_id="emp_1",
+        session_id="s2",
+        lifecycle_gen=1,
+        repos=["owner/repo-a"],
+        allowed_actions=["github_read"],
+        max_spend_usd="5.00",
+        started_at=now_box[0],
+    )
+
+    # 2. Pre-dispatch canary scan inspects `tools` schemas as well as `messages`
+    with pytest.raises(BrokerError, match="Canary"):
+        brk.proxy_model_call(
+            task_id="t2",
+            session_id="s2",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "clean"}],
+            tools=[{"name": "tool", "description": "secret ATLAS_CANARY_XYZ leak", "parameters": {}}],
+        )
+    assert (usage.read_usage_state_checked(settings) or {}).get("pending_calls", {}) == {}
+
+    # 3. Steady-state count > 0 resume rejects mismatched resumes_since even with require_unexpired=False
+    susp_at = ss.read_authoritative(employee="juno", employee_id="emp_1", employee_suspension_path=emp_susp)
+    assert susp_at.count == 1
+    e_wrong_since = signer.append_decision(
+        dec,
+        kind="resume",
+        employee="juno",
+        employee_id="emp_1",
+        valid_until=int(now_box[0]) + 600,
+        payload={
+            "reason": "wrong-since",
+            "resumes_suspension_count": 1,
+            "resumes_since": int(susp_at.since or 0) + 77,
+            "after_trigger": "canary",
+        },
+        key_id=rec.key_id,
+        now=int(now_box[0]) + 5,
+    )
+    ss.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp,
+        suspended=False,
+        reason="wrong-since",
+        by="cockpit",
+        trigger="",
+        count=1,
+        decision_seq=e_wrong_since["seq"],
+    )
+    arm_tripwire_token(
+        emp / "tripwire" / "armed",
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=rec.key_id,
+        employee_id="emp_1",
+        armed_for_seq=e_wrong_since["seq"],
+        armed_for_suspension_count=1,
+        owner_arm_state_path=arm_state,
+    )
+    with brk._get_state("emp_1").state_lock:
+        brk._get_state("emp_1").admission_state = "active"
+    with pytest.raises(BrokerError, match="resumes_since"):
+        brk._verify_active_decisions_and_suspension(ctx, brk._get_state("emp_1"))

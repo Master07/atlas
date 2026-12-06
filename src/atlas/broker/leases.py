@@ -527,8 +527,9 @@ class LeaseStore:
         if first_err is not None:
             if len(failed_details) == 1:
                 raise first_err
-            raise type(first_err)(
-                first_failed_lid if isinstance(first_err, LeaseRevocationError) and first_failed_lid else "<multiple>",
-                "Failed revoking one or more leases: " + "; ".join(failed_details),
-            ) from first_err
+            lid = first_failed_lid or "<multiple>"
+            msg = "Failed revoking one or more leases: " + "; ".join(failed_details)
+            if isinstance(first_err, LeaseRevocationError):
+                raise LeaseRevocationError(lid, msg) from first_err
+            raise LeaseRecoveryError(lid, msg) from first_err
         return revoked

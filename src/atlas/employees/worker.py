@@ -139,6 +139,8 @@ class EmployeeWorker:
         peer_uid_getter: Callable[[Any], int] = get_peer_uid,
         clock: Callable[[], int] | None = None,
         owner_arm_state_path: Path | None = None,
+        offboarded_ids_path: Path | None = None,
+        records_dir: Path | None = None,
     ) -> None:
         self.employee = employee
         self.employee_id = employee_id
@@ -151,6 +153,8 @@ class EmployeeWorker:
         self.owner_keys_path = Path(owner_keys_path)
         self.socket_path = Path(socket_path)
         self.owner_arm_state_path = Path(owner_arm_state_path) if owner_arm_state_path is not None else None
+        self.offboarded_ids_path = Path(offboarded_ids_path) if offboarded_ids_path is not None else None
+        self.records_dir = Path(records_dir) if records_dir is not None else None
         self.verifier = DecisionVerifier(self.owner_keys_path, expected_owner_uid=self.owner_uid)
         self.on_start_work = on_start_work
         self.on_cancel_work = on_cancel_work
@@ -287,7 +291,12 @@ class EmployeeWorker:
             self.highest_seq = int(dec_res.highest_seq)
             self.last_line_sha256 = envelope_line_sha256(chain[-1])
 
-        eff = self.verifier.evaluate_effective_state(chain, now=now_ts)
+        eff = self.verifier.evaluate_effective_state(
+            chain,
+            now=now_ts,
+            offboarded_ids_path=self.offboarded_ids_path,
+            records_dir=self.records_dir,
+        )
         if eff.status == "offboarded":
             with self._lock:
                 self.state = "offboarding"
@@ -325,6 +334,15 @@ class EmployeeWorker:
             if not resumes or int((resumes[-1].get("payload") or {}).get("resumes_suspension_count", -1)) != local_susp.count:
                 return self._park_suspended(
                     f"Locally cleared suspension count {local_susp.count} lacks matching resume decision in chain"
+                )
+            expected_since: int | None = None
+            for hist in reversed(local_susp.history):
+                if isinstance(hist, dict) and hist.get("count") == local_susp.count and hist.get("since") is not None:
+                    expected_since = int(hist["since"])
+                    break
+            if expected_since is not None and int((resumes[-1].get("payload") or {}).get("resumes_since", -1)) != expected_since:
+                return self._park_suspended(
+                    f"Locally cleared suspension resumes_since mismatch for count={local_susp.count}"
                 )
 
         # Determine latest hire/resume seq that armed token.json must bind to
@@ -374,6 +392,14 @@ class EmployeeWorker:
                     self._connecting_client = None
             return self._park_suspended(f"Control process offline or handshake failed: {exc}")
 
+        if ack.get("status") in ("offboarded", "offboarding"):
+            cli.close()
+            with self._lock:
+                self.state = "offboarding"
+                self.work_active = False
+                self.gate_error = "Owner confirmed employee is offboarding/offboarded"
+            return False, "Owner confirmed employee is offboarding/offboarded"
+
         owner_susp = verify_suspension_doc(
             ack.get("signed_state") if isinstance(ack.get("signed_state"), dict) else {},
             owner_keys_path=self.owner_keys_path,
@@ -410,22 +436,24 @@ class EmployeeWorker:
                 return self._park_suspended(f"Tripwire recheck failed ({tw_recheck.code}): {tw_recheck.detail}")
 
         owner_arm_nonce = ack.get("arm_nonce")
-        if isinstance(owner_arm_nonce, str) and owner_arm_nonce:
-            nonce_res: VerificationResult = verify_tripwire_token(
-                self.tripwire_dir / "armed",
-                owner_keys_path=self.owner_keys_path,
-                expected_owner_uid=self.owner_uid,
-                employee_id=self.employee_id,
-                expected_seq=armed_seq,
-                expected_suspension_count=owner_susp.count,
-                expected_arm_nonce=owner_arm_nonce,
-                require_arm_state=True,
+        if not isinstance(owner_arm_nonce, str) or len(owner_arm_nonce) < 16:
+            cli.close()
+            return self._park_suspended("Owner hello_ack omitted valid arm_nonce binding")
+        nonce_res: VerificationResult = verify_tripwire_token(
+            self.tripwire_dir / "armed",
+            owner_keys_path=self.owner_keys_path,
+            expected_owner_uid=self.owner_uid,
+            employee_id=self.employee_id,
+            expected_seq=armed_seq,
+            expected_suspension_count=owner_susp.count,
+            expected_arm_nonce=owner_arm_nonce,
+            require_arm_state=True,
+        )
+        if not nonce_res.ok:
+            cli.close()
+            return self._park_suspended(
+                f"Owner arm_nonce binding failed ({nonce_res.code}): {nonce_res.detail}"
             )
-            if not nonce_res.ok:
-                cli.close()
-                return self._park_suspended(
-                    f"Owner arm_nonce binding failed ({nonce_res.code}): {nonce_res.detail}"
-                )
 
         # Respect owner DB-verified autonomy ceiling (`task-starts.db`); keep local worker at probation unless owner confirms
         ack_autonomy = ack.get("autonomy_level")
@@ -471,25 +499,30 @@ class EmployeeWorker:
         return True, "ok"
 
     def _park_suspended(self, reason: str) -> tuple[bool, str]:
-        self._kill_tracked_children()
-        self._close_client()
         with self._lock:
+            self._suspend_epoch += 1
             if self.state != "offboarding":
                 self.state = "suspended-idle"
             self.work_active = False
             self.gate_error = reason
+        self._kill_tracked_children()
+        self._close_client()
         return False, reason
 
     def _on_socket_disconnect(self) -> None:
         with self._lock:
             self._suspend_epoch += 1
+            if self.state != "offboarding":
+                self.state = "suspended-idle"
+            self.work_active = False
+            self.gate_error = "Lost connection to owner control process"
         self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
             except Exception:  # noqa: BLE001
                 pass
-        self._park_suspended("Lost connection to owner control process")
+        self._close_client()
 
     def _on_server_push(self, msg_type: str, body: dict[str, Any]) -> dict[str, Any] | None:
         if msg_type == "status":
@@ -525,16 +558,16 @@ class EmployeeWorker:
         del body
         with self._lock:
             self._suspend_epoch += 1
+            self.work_active = False
+            if self.state != "offboarding":
+                self.state = "suspended-idle"
+            self.exit_code = 0
         self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
             except Exception:  # noqa: BLE001
                 pass
-        with self._lock:
-            self.work_active = False
-            self.state = "suspended-idle"
-            self.exit_code = 0
         self._close_client()
         return 0
 

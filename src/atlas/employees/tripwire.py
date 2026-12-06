@@ -320,7 +320,11 @@ def verify_tripwire_token(
         if rec is None or rec.algorithm != "ed25519":
             return VerificationResult(ok=False, code="unknown_key", detail=f"Unknown key_id {kid}")
         issued = doc.get("issued_at")
-        if type(issued) is not int or (rec.revoked_at is not None and issued >= rec.revoked_at):
+        if (
+            type(issued) is not int
+            or (rec.revoked_at is not None and issued >= rec.revoked_at)
+            or (rec.revoked_at_seq is not None and int(expected_seq) > rec.revoked_at_seq)
+        ):
             return VerificationResult(ok=False, code="revoked_key", detail="Tripwire token key revoked or invalid ts")
         pub = ed25519.Ed25519PublicKey.from_public_bytes(b64u_decode(rec.public_key))
         pub.verify(b64u_decode(str(doc.get("signature") or "")), _canonical_token_bytes(doc))

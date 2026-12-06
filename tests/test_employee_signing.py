@@ -793,3 +793,48 @@ def test_signing_round3_regressions(tmp_path: Path) -> None:
         },
     )
     assert cert_conflict.ok is False and "Conflicting" in cert_conflict.detail
+
+    # Round-4 regressions:
+    # 1. _checks_passed_valid rejects substring false-positives ("unverified", "password", "token", "broken")
+    from atlas.employees.signing import _checks_passed_valid
+
+    for bad_val in (["unverified"], ["password"], ["token"], ["broken"], ["not:ok"]):
+        assert _checks_passed_valid(bad_val) is False, bad_val
+    for good_val in (True, ["ok"], ["passed"], ["tests:passed"], ["ci=ok"]):
+        assert _checks_passed_valid(good_val) is True, good_val
+
+    # 2. A later non-budget resume in the same month does NOT clear budget_widening_required from earlier budget resume
+    dec_b = tmp_path / "budget_lock.jsonl"
+    signer.append_decision(
+        dec_b,
+        kind="hire",
+        employee="juno",
+        employee_id="emp_b",
+        valid_until=now + 86400 * 30,
+        payload=_hire_payload(),
+        key_id=rec.key_id,
+        now=now,
+    )
+    signer.append_decision(
+        dec_b,
+        kind="resume",
+        employee="juno",
+        employee_id="emp_b",
+        valid_until=now + 600,
+        payload={"reason": "budget-pause", "resumes_suspension_count": 1, "resumes_since": now, "after_trigger": "budget"},
+        key_id=rec.key_id,
+        now=now + 10,
+    )
+    signer.append_decision(
+        dec_b,
+        kind="resume",
+        employee="juno",
+        employee_id="emp_b",
+        valid_until=now + 620,
+        payload={"reason": "owner-pause", "resumes_suspension_count": 2, "resumes_since": now + 15, "after_trigger": "owner"},
+        key_id=rec.key_id,
+        now=now + 20,
+    )
+    _ok_b, chain_b = verifier.load_and_verify_decisions_file(dec_b, now=now + 25)
+    eff_b = verifier.evaluate_effective_state(chain_b, now=now + 25)
+    assert eff_b.budget_widening_required is True

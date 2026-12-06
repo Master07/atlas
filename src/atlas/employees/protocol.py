@@ -58,6 +58,7 @@ ERROR_CODES = frozenset(
         "unpriced_model",
         "scope_denied",
         "invalid_signature",
+        "stale_resume",
         "frame_too_large",
         "bad_request",
         "rate_limited",
@@ -535,7 +536,7 @@ class ControlSocketServer:
                 conn.close()
             except OSError:
                 pass
-            if authenticated and self.on_disconnect is not None:
+            if authenticated and was_active and self.on_disconnect is not None:
                 try:
                     self.on_disconnect(self.employee_id)
                 except Exception:  # noqa: BLE001

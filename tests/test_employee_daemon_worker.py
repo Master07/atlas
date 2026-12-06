@@ -140,6 +140,7 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
         count=0,
         decision_seq=1,
     )
+    owner_arm_state = tmp_path / "owner_arm.json"
     arm_tripwire_token(
         tripwire_dir / "armed",
         key_store=ks,
@@ -148,7 +149,11 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
         employee_id="emp_1",
         armed_for_seq=1,
         armed_for_suspension_count=0,
+        owner_arm_state_path=owner_arm_state,
     )
+    import json as _json
+
+    arm_nonce_ref = [_json.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]]
 
     sock_dir = Path(tempfile.mkdtemp(prefix="atlas-sock-", dir="/tmp"))
     sock_path = sock_dir / "control.sock"
@@ -164,6 +169,7 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
             "employee_id": "emp_1",
             "highest_seq": 1,
             "signed_state": state_box["doc"],
+            "arm_nonce": arm_nonce_ref[0],
         },
     )
 
@@ -274,7 +280,9 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
             employee_id="emp_1",
             armed_for_seq=valid_res["seq"],
             armed_for_suspension_count=1,
+            owner_arm_state_path=owner_arm_state,
         )
+        arm_nonce_ref[0] = _json.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]
         now_box[0] += 30
         ok_res, msg_res = worker.handle_resume(valid_res)
         assert ok_res is True, msg_res
@@ -586,6 +594,63 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         worker.state = "initializing"
         ok_c1, msg_c1 = worker.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
         assert ok_c1 is False and "matching resume" in msg_c1
+
+        # Round-4 regressions:
+        # 1. Active hello_ack omitting arm_nonce fails closed
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": 1,
+            "signed_state": signed_active_doc,
+        }
+        # Reset suspension doc cleanly to count=0
+        signed_active_doc = susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_path,
+            suspended=False,
+            reason="reset",
+            by="cockpit",
+            trigger="",
+            count=0,
+            decision_seq=1,
+            acknowledged_tripwire_hashes=[ev_hash],
+        )
+        worker.state = "initializing"
+        ok_no_nonce, msg_no_nonce = worker.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_no_nonce is False and "arm_nonce" in msg_no_nonce and worker.state == "suspended-idle"
+
+        # 2. hello_ack with status=='offboarded' parks worker in offboarding without calling on_start_work
+        off_started: list[str] = []
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "status": "offboarded",
+            "signed_state": signed_active_doc,
+        }
+        worker_off = EmployeeWorker(
+            employee="juno",
+            employee_id="emp_1",
+            role="software_engineer",
+            employee_root=emp_root,
+            owner_uid=os.geteuid(),
+            owner_keys_path=keys_path,
+            socket_path=sock_path,
+            on_start_work=lambda eff: off_started.append(eff.autonomy_level),
+            clock=lambda: now_box[0],
+            owner_arm_state_path=owner_arm_state,
+        )
+        ok_offb, _msg_offb = worker_off.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_offb is False and worker_off.state == "offboarding" and off_started == []
+
+        # 3. handle_suspend flips state atomically before killing children so concurrent register_child_proc cannot slip in
+        worker.state = "running"
+        worker.handle_suspend({})
+        late_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        worker.register_child_proc(late_child)
+        assert late_child.wait(timeout=2.0) is not None
     finally:
         worker._close_client()
         srv.close()

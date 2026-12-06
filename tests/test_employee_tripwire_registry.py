@@ -700,3 +700,81 @@ def test_tripwire_round3_regressions(tmp_path: Path) -> None:
             full_fsync_fn=_fail_inode_fsync,
             unlink_fn=lambda _p, **_kw: None,
         )
+
+    # Round-4 regressions:
+    # 1. write_state(..., acknowledged_tripwire_hashes=None) preserves prior acknowledged hashes
+    ks_r4 = InMemoryKeyStore()
+    keys_r4 = tmp_path / "r4" / "owner-keys.json"
+    rec_r4 = generate_owner_ed25519_key(ks_r4, keys_r4)
+    store_r4 = EmployeeSuspensionStore(
+        owner_suspensions_dir=tmp_path / "r4" / "susp",
+        owner_keys_path=keys_r4,
+        key_store=ks_r4,
+        key_id=rec_r4.key_id,
+    )
+    emp_susp_r4 = tmp_path / "r4" / "emp" / "suspension.json"
+    h_a = "a" * 64
+    store_r4.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_r4,
+        suspended=False,
+        reason="acked",
+        by="cockpit",
+        trigger="",
+        count=1,
+        decision_seq=2,
+        acknowledged_tripwire_hashes=[h_a],
+    )
+    store_r4.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_r4,
+        suspended=True,
+        reason="later-budget",
+        by="trigger",
+        trigger="budget",
+        count=2,
+        decision_seq=2,
+    )
+    rec_after = store_r4.read_authoritative(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_r4,
+    )
+    assert rec_after.acknowledged_tripwire_hashes == (h_a,)
+
+    # 2. verify_tripwire_token rejects keys revoked solely via revoked_at_seq
+    arm_r4 = tmp_path / "r4" / "armed"
+    arm_tripwire_token(
+        arm_r4,
+        key_store=ks_r4,
+        owner_keys_path=keys_r4,
+        key_id=rec_r4.key_id,
+        employee_id="emp_1",
+        armed_for_seq=3,
+        armed_for_suspension_count=2,
+    )
+    from atlas.employees.signing import OwnerKeyRecord, load_owner_keys, save_owner_keys
+
+    loaded_r4 = load_owner_keys(keys_r4)
+    orig_r4 = loaded_r4[rec_r4.key_id]
+    loaded_r4[rec_r4.key_id] = OwnerKeyRecord(
+        key_id=orig_r4.key_id,
+        algorithm=orig_r4.algorithm,
+        public_key=orig_r4.public_key,
+        signer_kind=orig_r4.signer_kind,
+        allowed_kinds=orig_r4.allowed_kinds,
+        revoked_at=None,
+        revoked_at_seq=2,
+    )
+    save_owner_keys(keys_r4, loaded_r4)
+    res_rev = verify_tripwire_token(
+        arm_r4,
+        owner_keys_path=keys_r4,
+        expected_owner_uid=os.geteuid(),
+        employee_id="emp_1",
+        expected_seq=3,
+        expected_suspension_count=2,
+    )
+    assert res_rev.ok is False and res_rev.code == "revoked_key"

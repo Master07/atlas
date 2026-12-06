@@ -219,21 +219,28 @@ def validate_safe_identifier(value: Any, field_name: str) -> str:
     return value
 
 
+_EXACT_PASS_TOKENS = frozenset({"pass", "passed", "ok", "true", "verified", "clean", "done", "yes"})
+_NEGATED_PREFIX_WORDS = frozenset({"no", "not", "fail", "failed", "failure", "error", "skip", "skipped", "false"})
+
+
 def _checks_passed_valid(checks_passed: Any) -> bool:
     if checks_passed is True:
         return True
     if isinstance(checks_passed, list) and len(checks_passed) > 0:
-        _pass_tokens = ("pass", "ok", "verified", "clean", "true", "done")
-        _deny_tokens = ("fail", "error", "skip", "false", "no")
         for item in checks_passed:
             if item is True:
                 continue
             if isinstance(item, str) and item.strip():
                 low = item.strip().lower()
-                if any(tok in low for tok in _deny_tokens):
-                    return False
-                if any(tok in low for tok in _pass_tokens):
+                if low in _EXACT_PASS_TOKENS:
                     continue
+                sep_idx = max(low.rfind(":"), low.rfind("="))
+                if sep_idx > 0:
+                    prefix = low[:sep_idx].strip()
+                    suffix = low[sep_idx + 1 :].strip()
+                    p_words = set(prefix.replace("-", "_").split("_"))
+                    if suffix in _EXACT_PASS_TOKENS and not (p_words & _NEGATED_PREFIX_WORDS):
+                        continue
                 return False
             if isinstance(item, dict) and (item.get("ok") is True or item.get("passed") is True):
                 continue
@@ -275,7 +282,7 @@ def _atomic_write_text(path: Path, text: str, mode: int) -> None:
             wrapped = True
             fh.write(text)
             fh.flush()
-            os.fsync(fh.fileno())
+            _full_fsync_fd(fh.fileno())
         os.replace(tmp, path)
         fsync_parent_dir(path)
     except BaseException:
@@ -1049,20 +1056,17 @@ class DecisionVerifier(SigningVerifier):
         widening_rejected_reason = ""
         resumes_since_hire = 0
         budget_blocked_month: str | None = None
-        last_resume_seq = 0
+        budget_resume_seq = 0
 
         for env in envelopes:
             if int(env["seq"]) <= int(latest_hire["seq"]):
                 continue
             if env["kind"] == "resume":
                 resumes_since_hire += 1
-                last_resume_seq = int(env["seq"])
                 after_trig = str((env.get("payload") or {}).get("after_trigger") or "")
-                budget_blocked_month = (
-                    time.strftime("%Y-%m", time.localtime(int(env["issued_at"])))
-                    if after_trig == "budget"
-                    else None
-                )
+                if after_trig == "budget":
+                    budget_blocked_month = time.strftime("%Y-%m", time.localtime(int(env["issued_at"])))
+                    budget_resume_seq = int(env["seq"])
                 # Any suspension/resume drops autonomy AND budget back to hire baseline (A1 §3.3 / E6)
                 autonomy = "probation"
                 budget = budget_baseline
@@ -1089,7 +1093,7 @@ class DecisionVerifier(SigningVerifier):
                     widening_until = int(env["valid_until"])
                     if payload.get("budget_usd") is not None:
                         new_budget = Decimal(payload["budget_usd"])
-                        if budget_blocked_month is not None and int(env["seq"]) > last_resume_seq and new_budget > budget_baseline:
+                        if budget_blocked_month is not None and int(env["seq"]) > budget_resume_seq and new_budget > budget_baseline:
                             budget_blocked_month = None
                         budget = new_budget
                 else:

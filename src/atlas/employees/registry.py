@@ -15,6 +15,8 @@ from typing import Any, Callable
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from .._filelock import exclusive_lock
+
 from .signing import (
     KeyStore,
     SigningError,
@@ -159,9 +161,11 @@ class OwnerRegistry:
         _atomic_write_json_mode(self.path, doc, 0o600)
 
     def upsert(self, entry: RegistryEntry) -> None:
-        entries = self.load()
-        entries[entry.employee] = entry
-        self.save(entries)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_lock(self.path.parent / ".registry.lock"):
+            entries = self.load()
+            entries[entry.employee] = entry
+            self.save(entries)
 
     def get(self, employee: str) -> RegistryEntry | None:
         return self.load().get(employee)
@@ -549,6 +553,7 @@ class EmployeeSuspensionStore:
         key_store: KeyStore,
         key_id: str,
         external_suspensions_dir: Path | None = None,
+        expected_owner_uid: int | None = None,
     ) -> None:
         self.owner_suspensions_dir = Path(owner_suspensions_dir)
         self.owner_keys_path = Path(owner_keys_path)
@@ -557,6 +562,7 @@ class EmployeeSuspensionStore:
         self.external_suspensions_dir = (
             Path(external_suspensions_dir) if external_suspensions_dir is not None else None
         )
+        self.expected_owner_uid = expected_owner_uid
 
     def owner_path(self, employee_id: str) -> Path:
         safe_id = validate_safe_identifier(employee_id, "employee_id")
@@ -629,13 +635,14 @@ class EmployeeSuspensionStore:
         decision_seq: int,
         since: int | None = None,
         history: list[dict[str, Any]] | None = None,
-        acknowledged_tripwire_hashes: list[str] | tuple[str, ...] = (),
+        acknowledged_tripwire_hashes: list[str] | tuple[str, ...] | None = None,
         write_fn: Callable[[Path, bytes, int], None] | None = None,
     ) -> dict[str, Any]:
         """Sign and persist suspension state; on internal ENOSPC when suspending, mirror externally & invalidate internal files."""
         signed_since = since if since is not None else (int(time.time()) if suspended else None)
         merged_history = list(history) if history is not None else []
-        if history is None:
+        prev: SignedSuspensionRecord | None = None
+        if history is None or acknowledged_tripwire_hashes is None:
             owner_p = self.owner_path(employee_id)
             if owner_p.exists():
                 prev = read_verified_suspension(
@@ -643,10 +650,12 @@ class EmployeeSuspensionStore:
                     owner_keys_path=self.owner_keys_path,
                     expected_employee_id=employee_id,
                     expected_employee=employee,
+                    expected_owner_uid=self.expected_owner_uid,
                     max_mode=0o600,
                 )
-                if not prev.fail_closed:
-                    merged_history = list(prev.history)
+        if history is None:
+            if prev is not None and not prev.fail_closed:
+                merged_history = list(prev.history)
             if suspended:
                 merged_history.append(
                     {
@@ -656,6 +665,11 @@ class EmployeeSuspensionStore:
                         "trigger": str(trigger),
                     }
                 )
+        prev_acks = list(prev.acknowledged_tripwire_hashes) if prev is not None and not prev.fail_closed else []
+        if acknowledged_tripwire_hashes is None:
+            merged_acks = prev_acks
+        else:
+            merged_acks = list(dict.fromkeys([*prev_acks, *(str(h) for h in acknowledged_tripwire_hashes)]))
         doc = sign_suspension_dict(
             key_store=self.key_store,
             owner_keys_path=self.owner_keys_path,
@@ -670,7 +684,8 @@ class EmployeeSuspensionStore:
             count=count,
             decision_seq=decision_seq,
             history=merged_history,
-            acknowledged_tripwire_hashes=acknowledged_tripwire_hashes,
+            acknowledged_tripwire_hashes=merged_acks,
+            expected_owner_uid=self.expected_owner_uid,
         )
         owner_p = self.owner_path(employee_id)
         ext_p = self.external_path(employee_id)
