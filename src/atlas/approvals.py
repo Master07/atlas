@@ -43,7 +43,7 @@ def is_session_grantable(tool_name: str) -> bool:
     """Whether the "Allow session" option may be offered for a tool."""
     return (
         tool_name not in ALWAYS_ASK_TOOLS
-        and not tool_name.startswith(("security_", "learned_"))
+        and not tool_name.startswith(("security_", "learned_", "gh_"))
         and tool_name != "shell_run"
     )
 
@@ -250,6 +250,8 @@ def _record_is_session_grantable(record: dict) -> bool:
         "tool_propose", "learned_call", "tool_operation",
         "browser_action", "browser_site", "memory_proposal",
     }:
+        return False
+    if record.get("employee") or record.get("connector"):
         return False
     if record.get("always_ask"):
         return False
