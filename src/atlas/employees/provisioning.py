@@ -146,33 +146,80 @@ def allocate_account_ids(
 
     other_uids = {u.uid for u in users if u.name != verify_name}
     other_gids = {g.gid for g in groups if g.name != verify_name}
-    if eff_verify_uid in other_uids:
-        raise ProvisioningError(f"verify_uid {eff_verify_uid} collides with another account")
-    if eff_verify_gid in other_gids:
-        raise ProvisioningError(f"verify_gid {eff_verify_gid} collides with another group")
+    if eff_verify_uid <= 0 or eff_verify_uid in {20, 80} or eff_verify_uid in other_uids:
+        raise ProvisioningError(
+            f"verify_uid {eff_verify_uid} collides with another account or is reserved",
+            code="id_collision",
+        )
+    if eff_verify_gid <= 0 or eff_verify_gid in {20, 80} or eff_verify_gid in other_gids:
+        raise ProvisioningError(
+            f"verify_gid {eff_verify_gid} collides with another group or is reserved",
+            code="id_collision",
+        )
+    if verify_user is not None and verify_grp is not None and verify_user.gid != verify_grp.gid:
+        raise ProvisioningError(
+            f"Existing {verify_name} primary GID {verify_user.gid} mismatches group GID {verify_grp.gid}",
+            code="id_mismatch",
+        )
+
+    emp_user = next((u for u in users if u.name == emp_user_name), None)
+    emp_grp = next((g for g in groups if g.name == emp_user_name), None)
+    ctl_grp = next((g for g in groups if g.name == ctl_group_name), None)
 
     reserved_uids = {u.uid for u in users if u.name != emp_user_name} | {0, 20, 80, eff_verify_uid}
-    reserved_gids = {g.gid for g in groups if g.name not in (emp_user_name, ctl_group_name)} | {
-        0,
-        20,
-        80,
-        eff_verify_gid,
-    }
+    reserved_gids_emp = {g.gid for g in groups if g.name != emp_user_name} | {0, 20, 80, eff_verify_gid}
+    reserved_gids_ctl = {g.gid for g in groups if g.name != ctl_group_name} | {0, 20, 80, eff_verify_gid}
 
-    emp_uid = next((cand for cand in id_range if cand not in reserved_uids), None)
-    if emp_uid is None:
-        raise ProvisioningError("Exhausted free UIDs in range for employee allocation")
+    if emp_user is not None:
+        if emp_user.uid <= 0 or emp_user.uid in reserved_uids:
+            raise ProvisioningError(
+                f"Existing {emp_user_name} UID {emp_user.uid} collides or is reserved",
+                code="id_collision",
+            )
+        emp_uid = emp_user.uid
+    else:
+        emp_uid = next((cand for cand in id_range if cand not in reserved_uids), None)
+        if emp_uid is None:
+            raise ProvisioningError("Exhausted free UIDs in range for employee allocation")
 
-    if emp_uid not in reserved_gids:
+    if emp_grp is not None:
+        if emp_user is not None and emp_user.gid != emp_grp.gid:
+            raise ProvisioningError(
+                f"Existing {emp_user_name} primary GID {emp_user.gid} mismatches group GID {emp_grp.gid}",
+                code="id_mismatch",
+            )
+        if emp_grp.gid <= 0 or emp_grp.gid in reserved_gids_emp:
+            raise ProvisioningError(
+                f"Existing {emp_user_name} GID {emp_grp.gid} collides or is reserved",
+                code="id_collision",
+            )
+        emp_gid = emp_grp.gid
+    elif emp_user is not None:
+        if emp_user.gid <= 0 or emp_user.gid in reserved_gids_emp:
+            raise ProvisioningError(
+                f"Existing {emp_user_name} primary GID {emp_user.gid} collides or is reserved",
+                code="id_collision",
+            )
+        emp_gid = emp_user.gid
+    elif emp_uid not in reserved_gids_emp:
         emp_gid = emp_uid
     else:
-        emp_gid = next((cand for cand in id_range if cand not in reserved_gids), None)
+        emp_gid = next((cand for cand in id_range if cand not in reserved_gids_emp), None)
         if emp_gid is None:
             raise ProvisioningError("Exhausted free GIDs in range for employee allocation")
 
-    ctl_gid = next((cand for cand in id_range if cand not in reserved_gids and cand != emp_gid), None)
-    if ctl_gid is None:
-        raise ProvisioningError("Exhausted free GIDs in range for control group allocation")
+    reserved_for_ctl = reserved_gids_ctl | {emp_gid}
+    if ctl_grp is not None:
+        if ctl_grp.gid <= 0 or ctl_grp.gid in reserved_for_ctl:
+            raise ProvisioningError(
+                f"Existing {ctl_group_name} GID {ctl_grp.gid} collides or is reserved",
+                code="id_collision",
+            )
+        ctl_gid = ctl_grp.gid
+    else:
+        ctl_gid = next((cand for cand in id_range if cand not in reserved_for_ctl), None)
+        if ctl_gid is None:
+            raise ProvisioningError("Exhausted free GIDs in range for control group allocation")
 
     return ProvisioningAccountIds(
         employee_uid=emp_uid,
@@ -195,6 +242,16 @@ def _check_id_collisions(
     verify_name = "_atlas_verify"
     if existing_users is not None:
         for u in existing_users:
+            if u.name == emp_user_name and (u.uid != ids.employee_uid or u.gid != ids.employee_gid):
+                raise ProvisioningError(
+                    f"Existing {emp_user_name} has UID/GID ({u.uid}, {u.gid}), refusing rewrite to ({ids.employee_uid}, {ids.employee_gid})",
+                    code="id_mismatch",
+                )
+            if u.name == verify_name and (u.uid != ids.verify_uid or u.gid != ids.verify_gid):
+                raise ProvisioningError(
+                    f"Existing {verify_name} has UID/GID ({u.uid}, {u.gid}), refusing rewrite to ({ids.verify_uid}, {ids.verify_gid})",
+                    code="id_mismatch",
+                )
             if u.uid == ids.employee_uid and u.name != emp_user_name:
                 raise ProvisioningError(
                     f"employee_uid {ids.employee_uid} collision with existing user {u.name!r}",
@@ -207,6 +264,21 @@ def _check_id_collisions(
                 )
     if existing_groups is not None:
         for g in existing_groups:
+            if g.name == emp_user_name and g.gid != ids.employee_gid:
+                raise ProvisioningError(
+                    f"Existing {emp_user_name} group has GID {g.gid}, refusing rewrite to {ids.employee_gid}",
+                    code="id_mismatch",
+                )
+            if g.name == ctl_group_name and g.gid != ids.ctl_gid:
+                raise ProvisioningError(
+                    f"Existing {ctl_group_name} group has GID {g.gid}, refusing rewrite to {ids.ctl_gid}",
+                    code="id_mismatch",
+                )
+            if g.name == verify_name and g.gid != ids.verify_gid:
+                raise ProvisioningError(
+                    f"Existing {verify_name} group has GID {g.gid}, refusing rewrite to {ids.verify_gid}",
+                    code="id_mismatch",
+                )
             if g.gid == ids.employee_gid and g.name != emp_user_name:
                 raise ProvisioningError(
                     f"employee_gid {ids.employee_gid} collision with existing group {g.name!r}",
@@ -449,6 +521,14 @@ def verify_isolation(
         if all_users_provider is not None
         else (_default_all_users if user_resolver is _default_user_resolver else None)
     )
+    all_users: list[SystemAccountRecord] | None = (
+        list(eff_users_provider()) if eff_users_provider is not None else None
+    )
+    known_users: list[SystemAccountRecord] = (
+        all_users
+        if all_users is not None
+        else [r for r in (owner_rec, emp_rec, verify_rec) if r is not None]
+    )
     if check_distinct_uids:
         if emp_rec is not None and owner_rec is not None and verify_rec is not None:
             _add(
@@ -456,8 +536,7 @@ def verify_isolation(
                 len({owner_rec.uid, emp_rec.uid, verify_rec.uid}) == 3,
                 f"owner={owner_rec.uid} emp={emp_rec.uid} verify={verify_rec.uid}",
             )
-        if eff_users_provider is not None:
-            all_users = list(eff_users_provider())
+        if all_users is not None:
             if emp_rec is not None:
                 uid_dups = [u.name for u in all_users if u.uid == emp_rec.uid and u.name != emp_user_name]
                 _add(f"{emp_user_name}_uid_unique", len(uid_dups) == 0, f"colliding_users={uid_dups}")
@@ -488,16 +567,43 @@ def verify_isolation(
             f"members={sorted(members)}",
         )
 
+    if emp_grp is not None:
+        extra_emp_members = set(emp_grp.members) - {emp_user_name}
+        if check_distinct_uids:
+            extra_emp_members |= {
+                u.name for u in known_users if u.gid == emp_grp.gid and u.name != emp_user_name
+            }
+        _add(
+            f"{emp_user_name}_group_isolated",
+            len(extra_emp_members) == 0,
+            f"unexpected_members={sorted(extra_emp_members)}",
+        )
+    if verify_grp is not None:
+        extra_verify_members = set(verify_grp.members) - {verify_user_name}
+        if check_distinct_uids:
+            extra_verify_members |= {
+                u.name for u in known_users if u.gid == verify_grp.gid and u.name != verify_user_name
+            }
+        _add(
+            f"{verify_user_name}_group_isolated",
+            len(extra_verify_members) == 0,
+            f"unexpected_members={sorted(extra_verify_members)}",
+        )
+
     if ctl_grp is None:
         _add(f"{ctl_group_name}_exists", False, f"Missing group {ctl_group_name}")
     else:
         _add(f"{ctl_group_name}_nonzero_gid", ctl_grp.gid > 0, f"gid={ctl_grp.gid}")
         expected_members = {owner, emp_user_name}
-        actual_members = set(ctl_grp.members)
+        primary_ctl_users = {u.name for u in known_users if u.gid == ctl_grp.gid}
+        actual_members = set(ctl_grp.members) | primary_ctl_users
         _add(
             f"{ctl_group_name}_exact_members",
             actual_members == expected_members,
-            f"actual={sorted(actual_members)} expected={sorted(expected_members)}",
+            (
+                f"actual={sorted(actual_members)} expected={sorted(expected_members)} "
+                f"primary_gid_users={sorted(primary_ctl_users)}"
+            ),
         )
 
     emp_root = bdir / "employees" / employee

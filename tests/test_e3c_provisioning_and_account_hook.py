@@ -616,3 +616,156 @@ def test_prepare_provision_commands_checks_live_host_collisions_by_default() -> 
             ),
         )
     assert exc_gid.value.code == "id_collision"
+
+
+def test_verify_isolation_rejects_outsider_primary_gid_in_control_or_private_groups() -> None:
+    base = Path("/Library/Atlas")
+    users, groups, paths = _healthy_env(base)
+
+    # Case A: outsider account whose primary GID equals _atlas_ctl_juno GID (352)
+    users_a = dict(users)
+    users_a["mallory"] = SystemAccountRecord("mallory", 505, 352, "/bin/zsh", "/Users/mallory", False)
+    rep_a = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users_a.get,
+        group_resolver=groups.get,
+        all_users_provider=lambda: list(users_a.values()),
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_a.ok is False
+    assert any(not c.ok and c.name == "_atlas_ctl_juno_exact_members" for c in rep_a.checks)
+
+    # Case B: outsider account whose primary GID equals _atlas_juno GID (351)
+    users_b = dict(users)
+    users_b["eve"] = SystemAccountRecord("eve", 506, 351, "/bin/zsh", "/Users/eve", False)
+    rep_b = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users_b.get,
+        group_resolver=groups.get,
+        all_users_provider=lambda: list(users_b.values()),
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_b.ok is False
+
+    # Case C: outsider account whose primary GID equals _atlas_verify GID (350)
+    users_c = dict(users)
+    users_c["trent"] = SystemAccountRecord("trent", 507, 350, "/bin/zsh", "/Users/trent", False)
+    rep_c = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users_c.get,
+        group_resolver=groups.get,
+        all_users_provider=lambda: list(users_c.values()),
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_c.ok is False
+
+    # Case D: outsider listed as supplementary member of _atlas_juno private group
+    groups_d = dict(groups)
+    groups_d["_atlas_juno"] = SystemGroupRecord("_atlas_juno", 351, ("_atlas_juno", "mallory"))
+    rep_d = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups_d.get,
+        all_users_provider=lambda: list(users.values()),
+        all_groups_provider=lambda: list(groups_d.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep_d.ok is False
+
+
+def test_allocate_and_prepare_preserve_existing_employee_ids_and_reject_rewrites() -> None:
+    from atlas.employees.provisioning import allocate_account_ids
+
+    existing_users = [
+        SystemAccountRecord("alice", 501, 20, "/bin/zsh", "/Users/alice", False),
+        SystemAccountRecord("_atlas_verify", 350, 350, "/usr/bin/false", "/var/empty", True),
+        SystemAccountRecord(
+            "_atlas_juno",
+            400,
+            400,
+            "/usr/bin/false",
+            "/Library/Atlas/employees/juno/home",
+            True,
+        ),
+    ]
+    existing_groups = [
+        SystemGroupRecord("admin", 80, ("root", "alice")),
+        SystemGroupRecord("staff", 20, ("root", "alice")),
+        SystemGroupRecord("wheel", 0, ("root",)),
+        SystemGroupRecord("_atlas_verify", 350, ("_atlas_verify",)),
+        SystemGroupRecord("_atlas_juno", 400, ("_atlas_juno",)),
+        SystemGroupRecord("_atlas_ctl_juno", 401, ("alice", "_atlas_juno")),
+    ]
+
+    # Lower IDs (351/352) are free, yet allocator MUST retain 400/400/401
+    ids = allocate_account_ids(
+        employee="juno",
+        existing_users=existing_users,
+        existing_groups=existing_groups,
+    )
+    assert ids == ProvisioningAccountIds(
+        employee_uid=400,
+        employee_gid=400,
+        ctl_gid=401,
+        verify_uid=350,
+        verify_gid=350,
+    )
+
+    # Re-provisioning with matching IDs succeeds idempotently
+    cmds = prepare_provision_commands(
+        employee="juno",
+        owner="alice",
+        ids=ids,
+        existing_users=existing_users,
+        existing_groups=existing_groups,
+    )
+    assert cmds
+
+    # Attempting to rewrite any existing account/group ID without migration MUST fail closed
+    for bad_ids in (
+        ProvisioningAccountIds(351, 400, 401, 350, 350),
+        ProvisioningAccountIds(400, 351, 401, 350, 350),
+        ProvisioningAccountIds(400, 400, 352, 350, 350),
+        ProvisioningAccountIds(400, 400, 401, 355, 350),
+    ):
+        with pytest.raises(ProvisioningError) as exc_mismatch:
+            prepare_provision_commands(
+                employee="juno",
+                owner="alice",
+                ids=bad_ids,
+                existing_users=existing_users,
+                existing_groups=existing_groups,
+            )
+        assert exc_mismatch.value.code == "id_mismatch"
+
+    # Mismatched primary GID between existing _atlas_juno user and _atlas_juno group fails closed
+    skewed_users = [
+        SystemAccountRecord("alice", 501, 20, "/bin/zsh", "/Users/alice", False),
+        SystemAccountRecord("_atlas_verify", 350, 350, "/usr/bin/false", "/var/empty", True),
+        SystemAccountRecord(
+            "_atlas_juno",
+            400,
+            402,
+            "/usr/bin/false",
+            "/Library/Atlas/employees/juno/home",
+            True,
+        ),
+    ]
+    with pytest.raises(ProvisioningError) as exc_skew:
+        allocate_account_ids(
+            employee="juno",
+            existing_users=skewed_users,
+            existing_groups=existing_groups,
+        )
+    assert exc_skew.value.code == "id_mismatch"
