@@ -452,7 +452,10 @@ def check_employee_action(
                 monthly_budget_usd=effective_budget,
             )
         matching_jobs = [j for j in settings.jobs if j.name == scheduled_job_name]
-        if not matching_jobs or not matching_jobs[0].enabled:
+        heartbeat_enabled = scheduled_job_name == "heartbeat" and bool(
+            getattr(getattr(settings, "heartbeat", None), "enabled", False)
+        )
+        if not heartbeat_enabled and (not matching_jobs or not matching_jobs[0].enabled):
             return PreActionCheckResult(
                 allowed=False,
                 code="job_denied",

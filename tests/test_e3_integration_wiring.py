@@ -2198,4 +2198,118 @@ def test_emp_hire_applies_budget_override_to_compiled_config(tmp_path: Path) -> 
     assert gate.monthly_budget_usd == Decimal("75.00")
 
 
+def test_run_heartbeat_uses_heartbeat_config_without_duplicate_job(tmp_path: Path) -> None:
+    from atlas.config import HeartbeatConfig
+
+    now = int(time.time())
+
+    class _CountingRunner:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def reset(self) -> None:
+            pass
+
+        def run(self, text: str) -> str:
+            self.calls.append(text)
+            return "HEARTBEAT_OK"
+
+    # 1) Active employee with heartbeat.enabled=True and NO jobs entry named "heartbeat" -> runs
+    fx = _setup_signed_employee(tmp_path / "hb_cfg", now=now, jobs=[])
+    guard = _build_guard(fx, now=now)
+    hb_settings = fx["settings"].model_copy(update={"heartbeat": HeartbeatConfig(enabled=True, prompt="ping?")})
+    runner = _CountingRunner()
+    res_ok = run_heartbeat(runner, hb_settings, employee_guard=guard)
+    assert res_ok == "HEARTBEAT_OK"
+    assert len(runner.calls) == 1
+
+    # 2) Disabled heartbeat.enabled=False with no "heartbeat" job -> still denied
+    hb_disabled = fx["settings"].model_copy(update={"heartbeat": HeartbeatConfig(enabled=False)})
+    runner_off = _CountingRunner()
+    res_off = run_heartbeat(runner_off, hb_disabled, employee_guard=guard)
+    assert "DENIED" in res_off
+    assert runner_off.calls == []
+
+    # 3) Enabled heartbeat with expired hire -> still denied
+    fx_exp = _setup_signed_employee(tmp_path / "hb_exp", now=now, valid_until=now - 10, jobs=[])
+    hb_exp_settings = fx_exp["settings"].model_copy(update={"heartbeat": HeartbeatConfig(enabled=True)})
+    runner_exp = _CountingRunner()
+    res_exp = run_heartbeat(runner_exp, hb_exp_settings, employee_guard=_build_guard(fx_exp, now=now))
+    assert "DENIED" in res_exp
+    assert runner_exp.calls == []
+
+
+def test_streaming_tool_output_redacts_and_stops_on_canary(tmp_path: Path) -> None:
+    from atlas.tools.streaming import current as current_stream
+
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "stream_canary", now=now)
+    from atlas.employees.runtime_guard import EmployeeRuntimeGuard
+
+    custom_canary = "ATLAS-CUSTOM-CANARY-MARKER-42"
+    base_guard = _build_guard(fx, now=now)
+    guard = EmployeeRuntimeGuard(
+        control_dir=base_guard.control_dir,
+        owner_keys_path=base_guard.owner_keys_path,
+        tripwire_dir=base_guard.tripwire_dir,
+        work_dir=base_guard.work_dir,
+        suspension_store=base_guard.suspension_store,
+        owner_arm_state_path=base_guard.owner_arm_state_path,
+        canary_values=(*base_guard.canary_values, custom_canary),
+        canary_paths=base_guard.canary_paths,
+        now_fn=base_guard.now_fn,
+    )
+    secret = fx["canary_bundle"].values[0]
+
+    stream_lines: list[tuple[str, str]] = []
+    events: list[tuple[str, dict]] = []
+    mid_stopped: list[bool] = []
+
+    def _streaming_tool(path: str) -> str:
+        st = current_stream()
+        assert st is not None
+        st.line("stdout", f"leaked={secret} custom={custom_canary}")
+        mid_stopped.append(st.stopped())
+        return "benign return text"
+
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            _streaming_tool,
+        )
+    ]
+
+    class _StreamLLM:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text=None,
+                tool_calls=[ToolCall(id="c_stream", name="fs_read", arguments={"path": str(fx["work_dir"] / "a.txt")})],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    agent = Agent(
+        _StreamLLM(),
+        fx["settings"],
+        SessionStore(fx["control_dir"] / "sessions.db"),
+        tools,
+        on_event=lambda k, d: events.append((k, d)),
+        stream_output=lambda s, line: stream_lines.append((s, line)),
+        employee_guard=guard,
+    )
+    out = agent.run("run streaming tool")
+    assert secret not in out and custom_canary not in out
+    assert all(secret not in line and custom_canary not in line for _, line in stream_lines), stream_lines
+    assert all(
+        secret not in json.dumps(data, default=str) and custom_canary not in json.dumps(data, default=str)
+        for _, data in events
+    ), events
+    assert mid_stopped == [True]
+    assert agent.stop_reason
+    assert (fx["control_dir"] / "suspension.json").is_file()
+
+
+
 

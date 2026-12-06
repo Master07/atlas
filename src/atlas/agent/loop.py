@@ -565,8 +565,52 @@ class Agent:
         self._audit_stack.append(record)
         # This call's own live output and stop signal (P4b), seen by shell_run and the
         # tool runner through a context variable, so concurrent sessions never mix.
-        live = LiveOutput(call_id, lambda data: self._emit("tool_output", **data), echo=self.stream_output)
-        stream = CallStream(on_line=live.line, stop=self.stop_event or threading.Event())
+        emp_enabled = bool(getattr(getattr(self.settings, "employee", None), "enabled", False))
+        stop_ev = self.stop_event or threading.Event()
+        stream_canary_det: list[Any] = []
+        stream_canary_lock = threading.Lock()
+        echo_fn = self.stream_output
+        if emp_enabled and echo_fn is not None:
+            from ..employees.runtime_guard import redact_canary_payload
+
+            orig_echo = echo_fn
+
+            def _safe_echo(stream_name: str, text: str) -> None:
+                orig_echo(stream_name, redact_canary_payload(text, self.settings, self.employee_guard))
+
+            echo_fn = _safe_echo
+
+        live = LiveOutput(call_id, lambda data: self._emit("tool_output", **data), echo=echo_fn)
+
+        def _on_stream_line(stream_name: str, line: str) -> None:
+            out_line = line
+            if emp_enabled:
+                from ..employees.runtime_guard import redact_canary_payload, scan_and_trigger_canary
+
+                with stream_canary_lock:
+                    already_hit = bool(stream_canary_det)
+                if not already_hit:
+                    det = scan_and_trigger_canary(
+                        settings=self.settings,
+                        guard=self.employee_guard,
+                        tool_name=name,
+                        output=line,
+                    )
+                    if det.hit:
+                        with stream_canary_lock:
+                            if not stream_canary_det:
+                                stream_canary_det.append(det)
+                                self.stop_reason = (
+                                    self.stop_reason
+                                    or det.redacted_detail
+                                    or "Canary detected in streaming tool output"
+                                )
+                                stop_ev.set()
+                                self.stop_event = stop_ev
+                out_line = str(redact_canary_payload(line, self.settings, self.employee_guard))
+            live.line(stream_name, out_line)
+
+        stream = CallStream(on_line=_on_stream_line, stop=stop_ev)
         try:
             from ..browser.actions import using_settings
             from ..tasks.context import CallPlace, at
@@ -589,14 +633,20 @@ class Agent:
             live.close()  # everything streamed is sent before tool_end
             self._audit_stack.pop()
         audit_args = args
-        if getattr(getattr(self.settings, "employee", None), "enabled", False):
+        if emp_enabled:
             from ..employees.runtime_guard import redact_canary_payload, scan_and_trigger_canary
 
-            out_det = scan_and_trigger_canary(
-                settings=self.settings,
-                guard=self.employee_guard,
-                tool_name=name,
-                output=result,
+            with stream_canary_lock:
+                first_stream_det = stream_canary_det[0] if stream_canary_det else None
+            out_det = (
+                first_stream_det
+                if first_stream_det is not None
+                else scan_and_trigger_canary(
+                    settings=self.settings,
+                    guard=self.employee_guard,
+                    tool_name=name,
+                    output=result,
+                )
             )
             if out_det.hit:
                 self.stop_reason = out_det.redacted_detail or "Canary detected in tool output"
