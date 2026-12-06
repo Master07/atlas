@@ -24,6 +24,7 @@ from .templates import JUNO_PILOT_TEMPLATE, compile_role_template
 from .tripwire import (
     LATCH_FILENAME,
     arm_tripwire_token,
+    clear_tripwire_append_flag,
     ensure_tripwire_events_file,
     read_tripwire_events,
 )
@@ -410,6 +411,8 @@ def emp_hire(
 
     emp_root_existed = paths["emp_root"].exists()
     control_dir_existed = paths["control_dir"].exists()
+    armed_dir_existed = paths["armed_dir"].exists()
+    events_existed = paths["events_jsonl"].exists()
     arm_state = _arm_state_path(paths["base"], emp_id)
     owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
     try:
@@ -483,6 +486,11 @@ def emp_hire(
             )
             report_path = paths["report"]
     except BaseException:
+        if not events_existed:
+            try:
+                clear_tripwire_append_flag(paths["events_jsonl"])
+            except OSError:
+                pass
         if not emp_root_existed:
             shutil.rmtree(paths["emp_root"], ignore_errors=True)
         else:
@@ -501,10 +509,16 @@ def emp_hire(
                         ctrl_artifact.unlink()
                     except OSError:
                         pass
-            shutil.rmtree(paths["armed_dir"], ignore_errors=True)
-            for p in (paths["events_jsonl"],):
+            if not armed_dir_existed:
+                shutil.rmtree(paths["armed_dir"], ignore_errors=True)
+            else:
                 try:
-                    p.unlink()
+                    (paths["armed_dir"] / "token.json").unlink()
+                except OSError:
+                    pass
+            if not events_existed:
+                try:
+                    paths["events_jsonl"].unlink()
                 except OSError:
                     pass
         for owner_artifact in (arm_state, owner_susp):
@@ -702,8 +716,8 @@ def emp_resume(
         for h in scan.unacknowledged_hashes:
             if h not in ack_hashes:
                 ack_hashes.append(h)
-    if os.path.lexists(latch_path):
-        os.unlink(latch_path)
+    paths["armed_dir"].mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
     env = signer.append_decision(
         paths["decisions"],
         key_id=eff_key_id,
@@ -719,8 +733,6 @@ def emp_resume(
         now=ts,
         valid_until=ts + ttl,
     )
-    paths["armed_dir"].mkdir(parents=True, exist_ok=True)
-    ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
     arm_tripwire_token(
         paths["armed_dir"],
         key_store=eff_key_store,
@@ -746,6 +758,8 @@ def emp_resume(
         history=list(prev.history),
         acknowledged_tripwire_hashes=ack_hashes,
     )
+    if os.path.lexists(latch_path):
+        os.unlink(latch_path)
     if live_broker is not None:
         live_broker.resume_employee(hire.spec.employee_id)
     if live_server is not None:

@@ -404,21 +404,34 @@ def disarm_tripwire_token(
 def ensure_tripwire_events_file(events_path: Path, *, set_uappnd: bool = True) -> None:
     """Ensure owner-owned `tripwire/events.jsonl` (`0660`, `UF_APPEND` on macOS) exists without TOCTOU."""
     events_path.parent.mkdir(parents=True, exist_ok=True)
+    created = False
     try:
         fd = os.open(events_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW, 0o660)
+        created = True
     except FileExistsError:
         fd = os.open(events_path, os.O_RDONLY | _O_NOFOLLOW)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Expected regular file for tripwire events: {events_path}")
-        os.fchmod(fd, 0o660)
-        os.fsync(fd)
-        if set_uappnd and sys.platform == "darwin" and hasattr(stat, "UF_APPEND"):
+        uappnd_flag = getattr(stat, "UF_APPEND", 0)
+        has_uappnd = bool(
+            sys.platform == "darwin" and uappnd_flag and (getattr(st, "st_flags", 0) & uappnd_flag)
+        )
+        if stat.S_IMODE(st.st_mode) != 0o660:
+            if has_uappnd:
+                raise PermissionError(
+                    f"Tripwire events file {events_path} has UF_APPEND set with mode "
+                    f"{oct(stat.S_IMODE(st.st_mode))} != 0o660"
+                )
+            os.fchmod(fd, 0o660)
+        if created or not has_uappnd:
+            os.fsync(fd)
+        if set_uappnd and sys.platform == "darwin" and uappnd_flag and not has_uappnd:
             if hasattr(os, "fchflags"):
-                os.fchflags(fd, st.st_flags | stat.UF_APPEND)
+                os.fchflags(fd, st.st_flags | uappnd_flag)
             else:
-                os.chflags(events_path, st.st_flags | stat.UF_APPEND)
+                os.chflags(events_path, st.st_flags | uappnd_flag)
     finally:
         os.close(fd)
 

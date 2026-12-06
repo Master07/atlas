@@ -2814,8 +2814,218 @@ def test_extract_action_target_covers_security_tools(tmp_path: Path) -> None:
     assert gate is not None and gate.allowed is False and gate.code == "target_out_of_scope", gate
 
 
+def test_emp_hire_and_resume_succeed_with_uappnd_events_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    from atlas.employees.cli_ops import _employee_paths, emp_hire, emp_resume
+    from atlas.employees.tripwire import LATCH_FILENAME, clear_tripwire_append_flag
+    import atlas.employees.cli_ops as cli_ops_mod
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    paths = _employee_paths(base_dir, "juno")
+
+    try:
+        for d in (paths["control_dir"], paths["work_dir"], paths["tripwire_dir"], paths["armed_dir"]):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(paths["armed_dir"], 0o770)
+        ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=True)
+
+        # 1) emp_hire succeeds on pre-provisioned UF_APPEND events.jsonl and preserves 0770 armed_dir
+        hired = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 60,
+        )
+        assert hired["seq"] == 1
+        assert (os.stat(paths["armed_dir"]).st_mode & 0o777) == 0o770
+        assert (paths["armed_dir"] / "token.json").is_file()
+
+        emp_id = hired["employee_id"]
+        arm_state = paths["owner_control"] / "arm-state" / f"{emp_id}.json"
+        trigger_local_tripwire(
+            tripwire_dir=paths["tripwire_dir"],
+            work_dir=paths["work_dir"],
+            trigger="canary",
+            detail="uappnd canary trip",
+            owner_arm_state_path=arm_state,
+            now=now - 20,
+        )
+        # Also simulate an existing latch alongside the tripped event
+        latch_path = paths["work_dir"] / LATCH_FILENAME
+        latch_path.write_text('{"kind":"tripwire"}\n', encoding="utf-8")
+
+        # 2) If events check fails inside emp_resume, decisions.jsonl and latch must remain untouched
+        orig_ensure = cli_ops_mod.ensure_tripwire_events_file
+        snap_decisions = paths["decisions"].read_bytes()
+
+        def _fail_events(_path: Path, *, set_uappnd: bool = True) -> None:
+            raise PermissionError("simulated events failure")
+
+        monkeypatch.setattr(cli_ops_mod, "ensure_tripwire_events_file", _fail_events)
+        with pytest.raises(PermissionError, match="simulated events failure"):
+            emp_resume(
+                employee="juno",
+                reason="blocked before events",
+                duration_seconds=1800,
+                key_id=pub.key_id,
+                key_store=ks,
+                base_dir=base_dir,
+                now=now - 10,
+            )
+        assert paths["decisions"].read_bytes() == snap_decisions
+        assert latch_path.exists()
+        monkeypatch.setattr(cli_ops_mod, "ensure_tripwire_events_file", orig_ensure)
+
+        # 3) Real emp_resume succeeds on UF_APPEND events.jsonl and passes verify_tripwire=True
+        env = emp_resume(
+            employee="juno",
+            reason="recovered uappnd",
+            duration_seconds=1800,
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now,
+        )
+        assert env["kind"] == "resume"
+        assert not latch_path.exists()
+        assert (paths["armed_dir"] / "token.json").is_file()
+
+        settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+        susp_store = EmployeeSuspensionStore(
+            owner_suspensions_dir=paths["owner_suspensions"],
+            owner_keys_path=paths["trust_keys"],
+            key_store=ks,
+            key_id=pub.key_id,
+        )
+        gate = check_employee_action(
+            surface="interactive",
+            settings=settings,
+            control_dir=paths["control_dir"],
+            owner_keys_path=paths["trust_keys"],
+            tripwire_dir=paths["tripwire_dir"],
+            work_dir=paths["work_dir"],
+            suspension_store=susp_store,
+            owner_arm_state_path=arm_state,
+            verify_tripwire=True,
+            now=now + 5,
+        )
+        assert gate.allowed is True, gate
+    finally:
+        try:
+            clear_tripwire_append_flag(paths["events_jsonl"])
+        except OSError:
+            pass
 
 
+def test_emp_hire_rollback_preserves_provisioned_0770_armed_dir(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+    from atlas.employees.tripwire import clear_tripwire_append_flag
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    paths = _employee_paths(base_dir, "juno")
+
+    try:
+        for d in (paths["control_dir"], paths["work_dir"], paths["tripwire_dir"], paths["armed_dir"]):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(paths["control_dir"], 0o750)
+        os.chmod(paths["armed_dir"], 0o770)
+        ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=True)
+
+        # Fail during signing/publishing and verify pre-provisioned 0770 armed_dir + events.jsonl survive
+        with pytest.raises(Exception):
+            emp_hire(
+                employee="juno",
+                client="acme",
+                role="swe",
+                listed_people=(1001,),
+                targets=("acme/app",),
+                key_id=pub.key_id,
+                key_store=InMemoryKeyStore(),
+                base_dir=base_dir,
+                now=now - 10,
+            )
+
+        assert paths["armed_dir"].is_dir()
+        assert (os.stat(paths["armed_dir"]).st_mode & 0o777) == 0o770
+        assert paths["events_jsonl"].is_file()
+        assert paths["control_dir"].is_dir()
+        assert not paths["config_toml"].exists()
+        assert not paths["hire_json"].exists()
+        assert not paths["decisions"].exists()
+
+        # Retry with valid key store succeeds cleanly
+        res = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now,
+        )
+        assert res["seq"] == 1
+        assert (os.stat(paths["armed_dir"]).st_mode & 0o777) == 0o770
+    finally:
+        try:
+            clear_tripwire_append_flag(paths["events_jsonl"])
+        except OSError:
+            pass
 
 
+def test_emp_hire_fresh_rollback_clears_uappnd_events_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import atlas.employees.cli_ops as cli_ops_mod
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+    from atlas.employees.tripwire import clear_tripwire_append_flag
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    paths = _employee_paths(base_dir, "juno")
+
+    def _boom_arm(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom after events")
+
+    monkeypatch.setattr(cli_ops_mod, "arm_tripwire_token", _boom_arm)
+    try:
+        with pytest.raises(RuntimeError, match="boom after events"):
+            emp_hire(
+                employee="juno",
+                client="acme",
+                role="swe",
+                listed_people=(1001,),
+                targets=("acme/app",),
+                key_id=pub.key_id,
+                key_store=ks,
+                base_dir=base_dir,
+                now=now,
+            )
+        assert not paths["events_jsonl"].exists()
+        assert not paths["emp_root"].exists()
+    finally:
+        try:
+            clear_tripwire_append_flag(paths["events_jsonl"])
+        except OSError:
+            pass
 
