@@ -791,6 +791,7 @@ def sign_template_change(
             combined.extend(vals)
             combined.sort(key=lambda item: (item[0], item[1]))
 
+    existing: list[dict[str, Any]] = []
     if decisions_path.exists() or decisions_path.is_symlink():
         existing = load_and_verify_template_changes(
             decisions_path=decisions_path,
@@ -801,43 +802,43 @@ def sign_template_change(
             hire_epochs=eff_epochs,
             now=eff_now,
         )
-        target_epoch_idx, target_epoch_cfg = _resolve_hire_epoch(
-            eff_epochs, spec.target_employee_id, eff_now
-        )
-        scoped = [
-            e
-            for e in existing
-            if e["payload"].get("target_employee_id") == spec.target_employee_id
-            and _resolve_hire_epoch(eff_epochs, spec.target_employee_id, int(e["issued_at"]))[0]
-            == target_epoch_idx
-        ]
-        if scoped:
-            prev_payload = scoped[-1]["payload"]
-            prev_sha = prev_payload["template_sha256"]
-            if spec.previous_sha256 != prev_sha:
-                raise HireValidationError(
-                    f"previous_sha256 ({spec.previous_sha256}) does not match latest {spec.template_id!r} template_sha256 ({prev_sha})",
-                    code="template_chain_mismatch",
-                )
-            if (
-                spec.config_sha256 is not None
-                and prev_payload.get("config_sha256") is not None
-                and spec.previous_config_sha256 != prev_payload["config_sha256"]
-            ):
-                raise HireValidationError(
-                    f"previous_config_sha256 ({spec.previous_config_sha256}) does not match latest {spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
-                    code="template_chain_mismatch",
-                )
-        elif (
-            target_epoch_idx >= 0
-            and spec.config_sha256 is not None
-            and target_epoch_cfg is not None
-            and spec.previous_config_sha256 != target_epoch_cfg
-        ):
+    target_epoch_idx, target_epoch_cfg = _resolve_hire_epoch(
+        eff_epochs, spec.target_employee_id, eff_now
+    )
+    scoped = [
+        e
+        for e in existing
+        if e["payload"].get("target_employee_id") == spec.target_employee_id
+        and _resolve_hire_epoch(eff_epochs, spec.target_employee_id, int(e["issued_at"]))[0]
+        == target_epoch_idx
+    ]
+    if scoped:
+        prev_payload = scoped[-1]["payload"]
+        prev_sha = prev_payload["template_sha256"]
+        if spec.previous_sha256 != prev_sha:
             raise HireValidationError(
-                f"previous_config_sha256 ({spec.previous_config_sha256}) does not match active hire config_sha256 ({target_epoch_cfg})",
+                f"previous_sha256 ({spec.previous_sha256}) does not match latest {spec.template_id!r} template_sha256 ({prev_sha})",
                 code="template_chain_mismatch",
             )
+        if (
+            spec.config_sha256 is not None
+            and prev_payload.get("config_sha256") is not None
+            and spec.previous_config_sha256 != prev_payload["config_sha256"]
+        ):
+            raise HireValidationError(
+                f"previous_config_sha256 ({spec.previous_config_sha256}) does not match latest {spec.template_id!r} config_sha256 ({prev_payload['config_sha256']})",
+                code="template_chain_mismatch",
+            )
+    elif (
+        target_epoch_idx >= 0
+        and spec.config_sha256 is not None
+        and target_epoch_cfg is not None
+        and target_epoch_cfg not in (spec.previous_config_sha256, spec.config_sha256)
+    ):
+        raise HireValidationError(
+            f"previous_config_sha256 ({spec.previous_config_sha256}) and config_sha256 ({spec.config_sha256}) do not match active hire config_sha256 ({target_epoch_cfg})",
+            code="template_chain_mismatch",
+        )
 
     return signer.append_decision(
         decisions_path,
@@ -919,11 +920,11 @@ def load_and_verify_template_changes(
             epoch_idx >= 0
             and spec.config_sha256 is not None
             and epoch_cfg is not None
-            and spec.previous_config_sha256 != epoch_cfg
+            and epoch_cfg not in (spec.previous_config_sha256, spec.config_sha256)
         ):
             raise SigningError(
                 "template_chain_mismatch",
-                f"Initial template previous_config_sha256 at seq {env['seq']} does not match hire baseline",
+                f"Initial template previous_config_sha256/config_sha256 at seq {env['seq']} does not match hire baseline",
             )
         if spec.config_sha256 is not None:
             last_cfg_by_key[chain_key] = spec.config_sha256

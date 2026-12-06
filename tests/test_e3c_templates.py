@@ -1436,3 +1436,90 @@ def test_role_template_from_dict_preserves_explicit_empty_allowed_exec_paths() -
     canon_bad = dict(canon, allowed_exec_paths="/usr/bin")
     with pytest.raises(TemplateCompilationError, match="allowed_exec_paths"):
         role_template_from_dict(canon_bad)
+
+
+def test_first_template_change_on_new_shared_log_validates_hire_baseline(tmp_path: Path) -> None:
+    _, pub, keys_path, _, signer = _setup_signer(tmp_path)
+    base_dir = tmp_path / "atlas_new_chain"
+    emp_ctrl = base_dir / "employees" / "juno" / "control"
+    emp_ctrl.mkdir(parents=True)
+    emp_decisions = emp_ctrl / "decisions.jsonl"
+    shared_decisions = base_dir / "control" / "brand-new-decisions.jsonl"
+    cfg_path = emp_ctrl / "config.toml"
+    now = int(time.time())
+
+    v1 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "template_version": "1", "monthly_budget_usd": Decimal("25.00")})
+    v_wrong = RoleTemplate(**{**v1.__dict__, "template_version": "1b", "monthly_budget_usd": Decimal("24.00")})
+    v2 = RoleTemplate(**{**v1.__dict__, "template_version": "2", "monthly_budget_usd": Decimal("20.00")})
+    c1 = compile_role_template(v1, employee="juno", employee_id="emp_first", base_dir=base_dir, output_path=cfg_path)
+    sign_and_write_hire(
+        control_dir=emp_ctrl,
+        decisions_path=emp_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        spec=HireSpec(
+            employee="juno",
+            employee_id="emp_first",
+            role=v1.role,
+            client="acme",
+            owner="alice",
+            listed_people=(12345,),
+            targets=("acme/widget",),
+            model=v1.model,
+            model_price_usd=v1.model_price_usd,
+            monthly_budget_usd=v1.monthly_budget_usd,
+            tool_allowlist=v1.tool_allowlist,
+            config_sha256=c1.config_sha256,
+            role_pack_sha256="b" * 64,
+            issued_at=now,
+            valid_until=now + 86400 * 30,
+        ),
+        compiled_config_path=cfg_path,
+    )
+
+    # First template_change on non-existent shared_decisions with wrong baseline MUST fail BEFORE creating file
+    assert not shared_decisions.exists()
+    with pytest.raises(HireValidationError) as exc_init:
+        apply_template_update(
+            old_template=v_wrong,
+            new_template=v2,
+            employee="juno",
+            employee_id="emp_first",
+            base_dir=base_dir,
+            output_path=None,
+            decisions_path=shared_decisions,
+            signer=signer,
+            key_id=pub.key_id,
+            summary="Bad initial baseline must not create chain",
+            employee_decisions_path=emp_decisions,
+            owner_keys_path=keys_path,
+            now=now + 5,
+        )
+    assert exc_init.value.code == "template_chain_mismatch"
+    assert not shared_decisions.exists()
+
+    # Valid initial transition from v1 -> v2 creates and verifies cleanly
+    c2 = apply_template_update(
+        old_template=v1,
+        new_template=v2,
+        employee="juno",
+        employee_id="emp_first",
+        base_dir=base_dir,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=signer,
+        key_id=pub.key_id,
+        summary="Valid initial narrowing v1 -> v2",
+        employee_decisions_path=emp_decisions,
+        owner_keys_path=keys_path,
+        now=now + 10,
+    )
+    loaded = load_and_verify_hire(
+        control_dir=emp_ctrl,
+        owner_keys_path=keys_path,
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=now + 15,
+    )
+    assert loaded.effective_config_sha256 == c2.config_sha256
