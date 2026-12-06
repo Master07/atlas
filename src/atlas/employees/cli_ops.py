@@ -14,7 +14,8 @@ from .protocol import ControlSocketClient
 from .provisioning import EmployeeAccountHook, allocate_account_ids, verify_isolation
 from .registry import EmployeeSuspensionStore, OwnerRegistry
 from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
-from .signing import DecisionSigner, DecisionVerifier, KeyStore, KeychainKeyStore, validate_safe_identifier
+from .runtime_guard import _resolve_expected_owner_uid
+from .signing import DecisionSigner, DecisionVerifier, KeyStore, KeychainKeyStore, load_owner_keys, validate_safe_identifier
 from .templates import JUNO_PILOT_TEMPLATE, compile_role_template
 from .tripwire import (
     LATCH_FILENAME,
@@ -46,6 +47,17 @@ def assert_owner_cli_account(*, username: str | None = None, uid: int | None = N
             f"Owner CLI commands must run under the owner account, not {resolved_user!r}"
         )
     return resolved_user
+
+
+def _default_signing_key_id(trust_keys_path: Path, explicit_key_id: str | None = None) -> str:
+    """Resolve an active non-revoked Ed25519 owner signing key ID from `owner-keys.json`."""
+    if explicit_key_id:
+        return explicit_key_id
+    keys = load_owner_keys(trust_keys_path)
+    for kid, rec in keys.items():
+        if rec.algorithm == "ed25519" and rec.revoked_at is None and rec.revoked_at_seq is None:
+            return kid
+    raise ValueError(f"No active Ed25519 owner signing keys found in {trust_keys_path}")
 
 
 def _employee_paths(base_dir: Path, employee: str) -> dict[str, Path]:
@@ -189,12 +201,7 @@ def emp_hire(
     verifier = DecisionVerifier(paths["trust_keys"])
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     signer = DecisionSigner(eff_key_store, verifier)
-    eff_key_id = key_id
-    if not eff_key_id:
-        keys = verifier.load_keys()
-        if not keys:
-            raise ValueError(f"No owner signing keys found in {paths['trust_keys']}")
-        eff_key_id = next(iter(keys.keys()))
+    eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     budget = monthly_budget_usd if monthly_budget_usd is not None else tpl.monthly_budget_usd
     spec = HireSpec(
         employee=employee,
@@ -304,7 +311,7 @@ def emp_suspend(
         require_active=False,
     )
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
-    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     store = EmployeeSuspensionStore(
         owner_suspensions_dir=paths["owner_suspensions"],
         owner_keys_path=paths["trust_keys"],
@@ -357,7 +364,7 @@ def emp_resume(
         require_active=False,
     )
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
-    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     signer = DecisionSigner(eff_key_store, verifier)
     store = EmployeeSuspensionStore(
         owner_suspensions_dir=paths["owner_suspensions"],
@@ -427,6 +434,101 @@ def emp_resume(
     return env
 
 
+def _employee_settings_from_hire(employee: str, paths: dict[str, Path], hire: Any) -> Any:
+    """Build isolated employee Settings purely from verified hire metadata and provisioned paths."""
+    from ..config import EmployeeRuntimeConfig, LifecycleConfig, ModelPrice, PolicyConfig, Settings
+
+    return Settings(
+        workspace=paths["work_dir"],
+        state_dir=paths["control_dir"],
+        model=hire.spec.model,
+        lifecycle=LifecycleConfig(
+            monthly_budget_usd=float(hire.spec.monthly_budget_usd),
+            budget_auto_rearm=False,
+        ),
+        policy=PolicyConfig(
+            shell_sandbox="employee",
+            tool_allowlist=list(hire.spec.tool_allowlist),
+            allow_roots=[paths["work_dir"]],
+        ),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id=hire.spec.employee_id,
+            name=employee,
+            task_dir=paths["work_dir"],
+            tmp_dir=paths["emp_root"] / "tmp",
+            runtime_dir=paths["base"] / "runtime",
+            employee_root=paths["emp_root"],
+            model_price_usd=ModelPrice(
+                input=float(hire.spec.model_price_usd.input),
+                cached_input=float(hire.spec.model_price_usd.cached_input),
+                output=float(hire.spec.model_price_usd.output),
+                cache_write=(
+                    float(hire.spec.model_price_usd.cache_write)
+                    if hire.spec.model_price_usd.cache_write is not None
+                    else None
+                ),
+            ),
+        ),
+    )
+
+
+def build_owner_broker_for_employee(
+    *,
+    employee: str,
+    base_dir: Path = Path("/Library/Atlas"),
+    key_id: str | None = None,
+    key_store: KeyStore | None = None,
+    kek_store: Any = None,
+) -> Any:
+    """Build and register a live `OwnerKeyBroker` instance for owner CLI lifecycle operations."""
+    from ..broker import EmployeeBrokerContext, LeaseStore, OwnerKeyBroker, TaskStartsStore
+    from ..broker.leases import KeychainKekStore
+
+    assert_owner_cli_account()
+    paths = _employee_paths(base_dir, employee)
+    verifier = DecisionVerifier(paths["trust_keys"])
+    hire = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        require_active=False,
+    )
+    eff_key_store = key_store if key_store is not None else KeychainKeyStore()
+    eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=paths["owner_suspensions"],
+        owner_keys_path=paths["trust_keys"],
+        key_store=eff_key_store,
+        key_id=eff_key_id,
+    )
+    task_starts = TaskStartsStore(paths["owner_control"] / "task-starts.db")
+    lease_store = LeaseStore(paths["owner_control"], kek_store if kek_store is not None else KeychainKekStore())
+    broker = OwnerKeyBroker(
+        control_dir=paths["owner_control"],
+        task_starts=task_starts,
+        lease_store=lease_store,
+        verifier=verifier,
+        suspension_store=susp_store,
+    )
+    emp_settings = _employee_settings_from_hire(employee, paths, hire)
+    broker.register_employee(
+        EmployeeBrokerContext(
+            employee=employee,
+            employee_id=hire.spec.employee_id,
+            employee_dir=paths["emp_root"],
+            decisions_path=paths["decisions"],
+            suspension_path=paths["suspension"],
+            settings=emp_settings,
+            provider_client_factory=lambda _m, _t, _ev: (None, None),
+            owner_uid=os.geteuid(),
+            owner_arm_state_path=_arm_state_path(paths["base"], hire.spec.employee_id),
+        )
+    )
+    return broker
+
+
 def emp_offboard(
     *,
     employee: str,
@@ -448,7 +550,6 @@ def emp_offboard(
     temp_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build managed-employee plan + hooks and return staged offboarding execution result."""
-    from ..config import load_settings
     from ..lifecycle.offboard import managed_employee_hooks, run_offboard
     from ..lifecycle.offboard_plan import build_plan
 
@@ -463,14 +564,11 @@ def emp_offboard(
         hire_json_path=paths["hire_json"],
         require_active=False,
     )
-    base_settings = load_settings()
-    emp_settings = base_settings.model_copy(
-        update={"workspace": paths["work_dir"], "state_dir": paths["control_dir"]}
-    )
+    emp_settings = _employee_settings_from_hire(employee, paths, hire)
     verifier = DecisionVerifier(paths["trust_keys"])
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     signer = DecisionSigner(eff_key_store, verifier)
-    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     managed_paths = {
         "usage_dir": str(paths["control_dir"] / "usage"),
         "tripwire_file": str(paths["armed_dir"] / "token.json"),
@@ -550,22 +648,74 @@ def emp_offboard(
 def run_emp_worker(
     *,
     employee: str,
-    employee_id: str,
-    role: str,
-    employee_root: Path,
-    owner_uid: int,
-    owner_keys_path: Path,
-    socket_path: Path,
+    control_dir: Path | None = None,
+    employee_id: str | None = None,
+    role: str | None = None,
+    employee_root: Path | None = None,
+    owner_uid: int | None = None,
+    owner_keys_path: Path | None = None,
+    socket_path: Path | None = None,
     max_iterations: int | None = None,
 ) -> int:
-    """Launch the resident 3-state `EmployeeWorker` daemon loop."""
+    """Launch the resident 3-state `EmployeeWorker` daemon loop, resolving launchd `--control-dir` paths."""
+    validate_safe_identifier(employee, "employee")
+    eff_control_dir = (
+        Path(control_dir)
+        if control_dir is not None
+        else (Path(employee_root) / "control" if employee_root is not None else None)
+    )
+    if eff_control_dir is None:
+        raise ValueError("emp-worker requires --control-dir (or --employee-root)")
+    eff_emp_root = Path(employee_root) if employee_root is not None else eff_control_dir.parent
+    atlas_base = (
+        eff_emp_root.parent.parent if eff_emp_root.parent.name == "employees" else eff_emp_root.parent
+    )
+
+    if owner_keys_path is not None:
+        eff_keys = Path(owner_keys_path)
+    else:
+        candidates = (
+            atlas_base / "trust" / "owner-keys.json",
+            atlas_base / "control" / "owner_keys.json",
+            atlas_base / "control" / "owner-keys.json",
+            eff_control_dir / "owner_keys.json",
+        )
+        eff_keys = next((p for p in candidates if p.exists()), candidates[0])
+    if not eff_keys.exists():
+        raise ValueError(f"Owner keys file not found for emp-worker: {eff_keys}")
+
+    eff_socket = Path(socket_path) if socket_path is not None else (atlas_base / "run" / employee / "control.sock")
+    eff_owner_uid = (
+        int(owner_uid) if owner_uid is not None else _resolve_expected_owner_uid(eff_control_dir, eff_keys)
+    )
+    if eff_owner_uid is None:
+        raise ValueError(f"Unable to determine owner POSIX UID for {eff_control_dir}")
+
+    eff_employee_id = employee_id
+    eff_role = role
+    if not eff_employee_id or not eff_role:
+        hire = load_and_verify_hire(
+            control_dir=eff_control_dir,
+            owner_keys_path=eff_keys,
+            decisions_path=eff_control_dir / "decisions.jsonl",
+            hire_json_path=eff_control_dir / "hire.json",
+            expected_owner_uid=eff_owner_uid,
+            require_active=False,
+        )
+        eff_employee_id = eff_employee_id or hire.spec.employee_id
+        eff_role = eff_role or hire.spec.role
+
+    arm_state_candidate = _arm_state_path(atlas_base, eff_employee_id)
+    offboarded_candidate = atlas_base / "control" / "offboarded-ids.jsonl"
     worker = EmployeeWorker(
         employee=employee,
-        employee_id=employee_id,
-        role=role,
-        employee_root=employee_root,
-        owner_uid=owner_uid,
-        owner_keys_path=owner_keys_path,
-        socket_path=socket_path,
+        employee_id=eff_employee_id,
+        role=eff_role,
+        employee_root=eff_emp_root,
+        owner_uid=eff_owner_uid,
+        owner_keys_path=eff_keys,
+        socket_path=eff_socket,
+        owner_arm_state_path=arm_state_candidate if arm_state_candidate.exists() else None,
+        offboarded_ids_path=offboarded_candidate if offboarded_candidate.exists() else None,
     )
     return worker.run_loop(max_iterations=max_iterations)

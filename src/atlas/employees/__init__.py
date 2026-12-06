@@ -13,6 +13,7 @@ from .canaries import (
 )
 from .cli_ops import (
     assert_owner_cli_account,
+    build_owner_broker_for_employee,
     emp_hire,
     emp_offboard,
     emp_open,
@@ -265,6 +266,7 @@ __all__ = [
     "build_a3_sbpl_profile",
     "build_hire_payload",
     "build_launchd_plist_dict",
+    "build_owner_broker_for_employee",
     "build_provisioning_report",
     "build_template_change_payload",
     "canonical_args_sha256",

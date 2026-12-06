@@ -57,6 +57,47 @@ def _has_signed_suspension(path: Path) -> bool:
     return isinstance(doc, dict) and isinstance(doc.get("signature"), str) and bool(doc["signature"])
 
 
+def _resolve_expected_owner_uid(control_dir: Path, owner_keys_path: Path | None = None) -> int | None:
+    """Resolve the trusted human owner's POSIX UID from signed hire metadata or owner-owned control dir."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    hire_path = control_dir / "hire.json"
+    if hire_path.exists():
+        try:
+            fd = os.open(hire_path, os.O_RDONLY | o_nofollow)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict):
+                payload = doc.get("payload") if isinstance(doc.get("payload"), dict) else doc
+                owner_name = payload.get("owner") if isinstance(payload, dict) else None
+                if (
+                    isinstance(owner_name, str)
+                    and owner_name.strip()
+                    and owner_name != "root"
+                    and not owner_name.startswith("_atlas_")
+                ):
+                    try:
+                        import pwd
+
+                        pw = pwd.getpwnam(owner_name.strip())
+                        if int(pw.pw_uid) > 0:
+                            return int(pw.pw_uid)
+                    except (ImportError, KeyError):
+                        pass
+        except (OSError, ValueError):
+            pass
+
+    for probe in (control_dir, owner_keys_path):
+        if probe is None:
+            continue
+        try:
+            st = os.lstat(probe)
+            if not os.path.islink(probe) and int(st.st_uid) > 0:
+                return int(st.st_uid)
+        except OSError:
+            continue
+    return None
+
+
 def resolve_employee_guard(
     settings: Settings,
     explicit_guard: EmployeeRuntimeGuard | None = None,
@@ -154,6 +195,8 @@ def resolve_employee_guard(
     records_dir = Path(raw_rec) if raw_rec is not None else None
     canary_paths = tuple(Path(p) for p in (getattr(emp, "canary_paths", ()) or ()))
 
+    expected_owner_uid = _resolve_expected_owner_uid(control_dir, owner_keys_path)
+
     return EmployeeRuntimeGuard(
         control_dir=control_dir,
         owner_keys_path=owner_keys_path,
@@ -163,6 +206,7 @@ def resolve_employee_guard(
         offboarded_ids_path=offboarded_ids_path,
         records_dir=records_dir,
         canary_paths=canary_paths,
+        expected_owner_uid=expected_owner_uid,
     )
 
 

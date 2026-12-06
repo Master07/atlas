@@ -7,6 +7,7 @@ import copy
 from contextlib import contextmanager, nullcontext
 import difflib
 import io
+import json
 import os
 import shlex
 import re
@@ -225,7 +226,7 @@ def emp_status_cmd(
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(json.dumps(info, indent=2, default=str))
+    typer.echo(redact_secrets(json.dumps(info, indent=2, default=str)))
 
 
 @emp_app.command("open")
@@ -241,7 +242,7 @@ def emp_open_cmd(
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(str(work_dir))
+    typer.echo(str(work_dir))
 
 
 @emp_app.command("hire")
@@ -274,7 +275,7 @@ def emp_hire_cmd(
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(json.dumps(out, indent=2, default=str))
+    typer.echo(redact_secrets(json.dumps(out, indent=2, default=str)))
 
 
 @emp_app.command("suspend")
@@ -292,7 +293,7 @@ def emp_suspend_cmd(
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(json.dumps(out, indent=2, default=str))
+    typer.echo(redact_secrets(json.dumps(out, indent=2, default=str)))
 
 
 @emp_app.command("resume")
@@ -311,7 +312,7 @@ def emp_resume_cmd(
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(json.dumps(out, indent=2, default=str))
+    typer.echo(redact_secrets(json.dumps(out, indent=2, default=str)))
 
 
 @emp_app.command("offboard")
@@ -319,17 +320,32 @@ def emp_offboard_cmd(
     name: str = typer.Argument(..., help="Employee slug."),
     reason: str = typer.Option("offboarding", "--reason", help="Offboarding reason."),
     attested_by: str = typer.Option("", "--attested-by", help="Owner attestation name."),
+    key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
     base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+    records_root: Path | None = typer.Option(None, "--records-root", help="Retained offboarding records directory."),
 ) -> None:
     """Run staged L2 offboarding (Steps 1-8) for a managed employee."""
-    from atlas.employees.cli_ops import emp_offboard
+    import atlas.employees.cli_ops as emp_cli
 
     try:
-        out = emp_offboard(employee=name, reason=reason, attested_by=attested_by, base_dir=base_dir)
+        broker = emp_cli.build_owner_broker_for_employee(
+            employee=name,
+            base_dir=base_dir,
+            key_id=key_id,
+        )
+        out = emp_cli.emp_offboard(
+            employee=name,
+            reason=reason,
+            attested_by=attested_by,
+            broker=broker,
+            key_id=key_id,
+            base_dir=base_dir,
+            records_root=records_root,
+        )
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)
-    console.print(json.dumps(out, indent=2, default=str))
+    typer.echo(redact_secrets(json.dumps(out, indent=2, default=str)))
     if not out.get("ok"):
         raise typer.Exit(1)
 
@@ -337,27 +353,33 @@ def emp_offboard_cmd(
 @app.command("emp-worker")
 def emp_worker_cmd(
     employee: str = typer.Option(..., "--employee", help="Employee slug."),
-    employee_id: str = typer.Option(..., "--employee-id", help="Employee immutable ID."),
-    role: str = typer.Option("swe", "--role", help="Role identifier."),
-    employee_root: Path = typer.Option(..., "--employee-root", help="Employee root directory."),
-    owner_uid: int = typer.Option(..., "--owner-uid", help="Owner POSIX UID."),
-    owner_keys_path: Path = typer.Option(..., "--owner-keys", help="Owner public keys JSON path."),
-    socket_path: Path = typer.Option(..., "--socket", help="Control Unix socket path."),
+    control_dir: Path | None = typer.Option(None, "--control-dir", help="Employee control directory."),
+    employee_id: str | None = typer.Option(None, "--employee-id", help="Optional employee immutable ID override."),
+    role: str | None = typer.Option(None, "--role", help="Optional role identifier override."),
+    employee_root: Path | None = typer.Option(None, "--employee-root", help="Optional employee root override."),
+    owner_uid: int | None = typer.Option(None, "--owner-uid", help="Optional owner POSIX UID override."),
+    owner_keys_path: Path | None = typer.Option(None, "--owner-keys", help="Optional owner public keys JSON path."),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Optional control Unix socket path."),
     max_iterations: int | None = typer.Option(None, "--max-iterations", help="Optional bounded loop iterations."),
 ) -> None:
     """Run the headless resident employee daemon worker."""
     from atlas.employees.cli_ops import run_emp_worker
 
-    code = run_emp_worker(
-        employee=employee,
-        employee_id=employee_id,
-        role=role,
-        employee_root=employee_root,
-        owner_uid=owner_uid,
-        owner_keys_path=owner_keys_path,
-        socket_path=socket_path,
-        max_iterations=max_iterations,
-    )
+    try:
+        code = run_emp_worker(
+            employee=employee,
+            control_dir=control_dir,
+            employee_id=employee_id,
+            role=role,
+            employee_root=employee_root,
+            owner_uid=owner_uid,
+            owner_keys_path=owner_keys_path,
+            socket_path=socket_path,
+            max_iterations=max_iterations,
+        )
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
     raise typer.Exit(code)
 
 

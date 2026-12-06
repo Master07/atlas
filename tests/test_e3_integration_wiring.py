@@ -899,3 +899,106 @@ def test_agent_auto_resolves_signed_hire_and_cli_ops_roundtrip(tmp_path: Path) -
         temp_root=empty_tmp,
     )
     assert off_res["ok"] is True, off_res
+
+
+def test_codex_r3_emp_offboard_cli_and_emp_worker_plist_and_auto_guard_owner_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from atlas.cli import app as cli_app
+    from atlas.employees.cli_ops import emp_hire
+    from atlas.employees.daemon import EmployeeDaemonSpec, build_launchd_plist_dict
+    from atlas.employees.runtime_guard import enforce_employee_pre_action, resolve_employee_guard
+
+    now = int(time.time())
+
+    # 1) Auto-resolved EmployeeRuntimeGuard must resolve owner UID instead of defaulting to _atlas_* geteuid()
+    fx = _setup_signed_employee(tmp_path / "uid_check", now=now)
+    actual_owner_uid = os.getuid()
+    monkeypatch.setattr(os, "geteuid", lambda: 99999)
+
+    auto_guard = resolve_employee_guard(fx["settings"])
+    assert auto_guard is not None
+    assert auto_guard.expected_owner_uid == actual_owner_uid
+
+    pre_res = enforce_employee_pre_action(surface="interactive", settings=fx["settings"], now=now)
+    assert pre_res is not None and pre_res.allowed is True, pre_res
+    monkeypatch.undo()
+
+    # 2) `atlas emp-worker` accepts the exact arguments emitted by build_launchd_plist_dict()
+    w_base = tmp_path / "worker_atlas"
+    (w_base / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, w_base / "trust" / "owner-keys.json")
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=w_base,
+        now=now - 60,
+    )
+    emp_ctrl = Path(hired["config_path"]).parent
+    plist = build_launchd_plist_dict(EmployeeDaemonSpec(employee="juno", control_dir=emp_ctrl))
+    worker_cli_args = [*plist["ProgramArguments"][3:], "--max-iterations", "1"]
+    runner = CliRunner()
+    res_worker = runner.invoke(cli_app, worker_cli_args)
+    assert res_worker.exit_code == 0, res_worker.output
+
+    # 3) `atlas emp offboard` wires a concrete OwnerKeyBroker instead of failing with broker=None
+    import atlas.broker.leases as leases_mod
+    import atlas.employees.cli_ops as cli_ops_mod
+
+    kek = InMemoryKekStore()
+    monkeypatch.setattr(cli_ops_mod, "KeychainKeyStore", lambda: ks)
+    monkeypatch.setattr(leases_mod, "KeychainKekStore", lambda: kek)
+    # Keep Step 2/7 host checks mocked so CLI offboard finishes without scanning real LaunchDaemons/crons
+    orig_offboard = cli_ops_mod.emp_offboard
+    seen_brokers: list[object] = []
+
+    def _wrapped_emp_offboard(**kwargs):
+        seen_brokers.append(kwargs.get("broker"))
+        return orig_offboard(
+            **{
+                **kwargs,
+                "service_hook": EmployeeServiceHook(
+                    plist_path_for_employee=lambda name: tmp_path / f"dev.atlas.emp.{name}.plist",
+                    cmd_runner=lambda _argv: (3, "", "Could not find service"),
+                ),
+                "account_hook": EmployeeAccountHook(
+                    user_exists_fn=lambda _u: False,
+                    group_exists_fn=lambda _g: False,
+                    path_exists_fn=lambda _p: False,
+                ),
+                "port_checker": lambda _h, _p: False,
+                "process_finder": lambda _p: [],
+                "shell_rc_files": [],
+                "scheduler_reader": lambda: {},
+                "temp_root": tmp_path / "empty_tmp",
+            }
+        )
+
+    (tmp_path / "empty_tmp").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cli_ops_mod, "emp_offboard", _wrapped_emp_offboard)
+
+    recs_root = tmp_path / "cli_records"
+    res_off = runner.invoke(
+        cli_app,
+        [
+            "emp",
+            "offboard",
+            "juno",
+            "--base-dir",
+            str(w_base),
+            "--records-root",
+            str(recs_root),
+            "--reason",
+            "cli test offboard",
+        ],
+    )
+    assert res_off.exit_code == 0, res_off.output
+    assert len(seen_brokers) == 1 and isinstance(seen_brokers[0], OwnerKeyBroker)
+    payload = json.loads(res_off.output)
+    assert payload["ok"] is True, payload
