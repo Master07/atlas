@@ -248,6 +248,11 @@ def stage_and_verify_bundle(
     raw_abs = Path(os.path.abspath(str(bundle_path)))
     raw_outbound = Path(os.path.abspath(str(allowed_outbound_dir)))
     if task_root is not None:
+        if task_root.is_symlink() or task_root.parent.is_symlink():
+            raise BundleRejectionError(
+                "symlink_or_access_denied",
+                f"Task directory or parent cannot be a symlink: {task_root}",
+            )
         raw_task = Path(os.path.abspath(str(task_root)))
         anchor = Path(os.path.realpath(task_root))
         out_rel: Path | None = None
@@ -566,13 +571,23 @@ def inspect_and_unbundle(
             commit_count=len(commits),
             flagged_files=tuple(sorted(flagged)),
         )
-    except BaseException:
+    except BaseException as orig_exc:
+        cleanup_errs: list[str] = []
         try:
-            cleanup_temp_ref(mirror_dir, temp_ref)
-        except Exception:  # noqa: BLE001
-            pass
+            del_proc = _run_git(mirror_dir, "update-ref", "-d", temp_ref)
+            if del_proc.returncode != 0:
+                cleanup_errs.append(f"update-ref -d failed: {del_proc.stderr.strip() or del_proc.returncode}")
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errs.append(f"update-ref -d error: {exc}")
         try:
-            _run_git(mirror_dir, "prune", "--expire=now")
-        except Exception:  # noqa: BLE001
-            pass
+            prune_proc = _run_git(mirror_dir, "prune", "--expire=now")
+            if prune_proc.returncode != 0:
+                cleanup_errs.append(f"git prune failed: {prune_proc.stderr.strip() or prune_proc.returncode}")
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errs.append(f"git prune error: {exc}")
+        if cleanup_errs:
+            detail = "; ".join(cleanup_errs)
+            if isinstance(orig_exc, BundleRejectionError):
+                raise BundleRejectionError(orig_exc.code, f"{orig_exc} [mirror cleanup failed: {detail}]") from orig_exc
+            raise BundleRejectionError("cleanup_failed", f"{orig_exc} [mirror cleanup failed: {detail}]") from orig_exc
         raise

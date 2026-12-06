@@ -307,8 +307,13 @@ class LeaseStore:
         issued_at: float,
         expires_at: float,
         cache_read_only: bool = False,
-    ) -> None:
-        """Encrypt token under AES-256-GCM write-ahead into `broker-leases.enc` then append metadata line."""
+    ) -> tuple[bool, str | None]:
+        """Encrypt token under AES-256-GCM write-ahead into `broker-leases.enc` then append metadata line.
+
+        Returns `(cached_in_read_cache, displaced_expired_lease_id)`. If a live concurrent cached read
+        lease already occupies the same slot, the existing slot is preserved so the caller revokes its
+        own ephemeral token instead of orphaning the displaced lease.
+        """
         kek = self.kek_store.ensure_kek()
         nonce = os.urandom(12)
         aad = f"{employee_id}|{lease_id}".encode("utf-8")
@@ -335,6 +340,8 @@ class LeaseStore:
             "revoked_at": None,
             "verified_401": False,
         }
+        cached_in_cache = False
+        displaced_expired_lid: str | None = None
         with self._lock:
             entries = self._load_enc_unlocked()
             entries[lease_id] = enc_entry
@@ -343,7 +350,9 @@ class LeaseStore:
             if cache_read_only and len(repos) == 1:
                 perm_key = json.dumps(permissions, sort_keys=True, separators=(",", ":"))
                 ckey = (employee_id, task_id, session_id, int(lifecycle_gen), repos[0], perm_key)
-                self._read_cache[ckey] = _CachedReadLease(
+                existing = self._read_cache.get(ckey)
+                now_ts = float(issued_at)
+                new_entry = _CachedReadLease(
                     lease_id=lease_id,
                     employee=employee,
                     employee_id=employee_id,
@@ -354,8 +363,21 @@ class LeaseStore:
                     permissions_key=perm_key,
                     token=token,
                     expires_at=float(expires_at),
-                    last_used_at=float(issued_at),
+                    last_used_at=now_ts,
                 )
+                if existing is not None and existing.lease_id != lease_id:
+                    existing_live = (
+                        (now_ts - existing.last_used_at) <= self.read_cache_ttl_s
+                        and now_ts < (existing.expires_at - 30.0)
+                    )
+                    if not existing_live:
+                        displaced_expired_lid = existing.lease_id
+                        self._read_cache[ckey] = new_entry
+                        cached_in_cache = True
+                else:
+                    self._read_cache[ckey] = new_entry
+                    cached_in_cache = True
+        return cached_in_cache, displaced_expired_lid
 
     def get_cached_read_lease(
         self,

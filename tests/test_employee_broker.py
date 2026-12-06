@@ -26,7 +26,7 @@ from atlas.broker import (
 )
 from atlas.config import EmployeeRuntimeConfig, LifecycleConfig, ModelPrice, PolicyConfig, Settings
 from atlas.employees.contracts import BrokerClient, BrokerHook
-from atlas.employees.git_safety import create_outbound_bundle
+from atlas.employees.git_safety import BundleRejectionError, create_outbound_bundle, stage_and_verify_bundle
 from atlas.employees.registry import EmployeeSuspensionStore
 from atlas.employees.signing import DecisionSigner, DecisionVerifier, InMemoryKeyStore, generate_owner_ed25519_key
 from atlas.employees.tripwire import EVENTS_FILENAME, TOKEN_FILENAME, arm_tripwire_token, ensure_tripwire_events_file
@@ -48,7 +48,7 @@ class _FakeGitHubHandler(BaseHTTPRequestHandler):
             state["mint_count"] += 1
             tok = f"ghs_tok_{state['mint_count']}"
             state["active_tokens"][tok] = body
-            self._reply(201, {"token": tok, "expires_at": "2030-01-01T00:00:00Z"})
+            self._reply(201, {"token": tok, "expires_at": state.get("expires_at_override", "2030-01-01T00:00:00Z")})
             return
         if "/pulls" in self.path or "/comments" in self.path:
             auth = self.headers.get("Authorization") or ""
@@ -475,9 +475,11 @@ def test_github_lease_cache_401_recovery_and_git_push_bundle(tmp_path: Path) -> 
         assert srv.state["active_tokens"] == {}
         assert json.loads(lease_store.enc_path.read_text(encoding="utf-8"))["leases"] == {}
 
-        # Real git push from owner mirror via outbound bundle + ASKPASS socket
+        # Real git push from owner per-repo mirror via outbound bundle + pipe-fed ASKPASS
         origin_bare = tmp_path / "remote.git"
-        mirror = ctx.git_mirror_dir
+        assert ctx.git_mirror_dir is not None
+        mirror = ctx.git_mirror_dir / "owner" / "repo-a"
+        mirror.parent.mkdir(parents=True, exist_ok=True)
         work_repo = ctx.settings.employee.task_dir
         env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
         work_repo.rmdir()
@@ -492,6 +494,10 @@ def test_github_lease_cache_401_recovery_and_git_push_bundle(tmp_path: Path) -> 
         subprocess.check_call(["/usr/bin/git", "--git-dir", str(origin_bare), "symbolic-ref", "HEAD", "refs/heads/main"], env=env)
         base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=work_repo, text=True, env=env).strip()
         subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env)
+        subprocess.check_call(
+            ["/usr/bin/git", "-C", str(mirror), "remote", "set-url", "origin", "https://github.com/owner/repo-a.git"],
+            env=env,
+        )
 
         subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/fix-7"], cwd=work_repo, env=env)
         (work_repo / "fix.py").write_text("x = 1\n", encoding="utf-8")
@@ -519,12 +525,17 @@ def test_github_lease_cache_401_recovery_and_git_push_bundle(tmp_path: Path) -> 
             assert "protocol.allow=never" in argv
             assert not any("ghs_" in part for part in argv)
             assert not any("ghs_" in str(v) for v in push_env.values())
+            ask_fd = int(push_env["ATLAS_ASKPASS_FD"])
+            assert os.get_inheritable(ask_fd) is False
+            assert not list(Path("/tmp").glob("atlas-ask-*"))
             tok_out = subprocess.check_output(
                 [push_env["GIT_ASKPASS"], "Password for 'https://github.com':"],
                 env=push_env,
+                pass_fds=(ask_fd,),
                 text=True,
                 encoding="utf-8",
             ).strip()
+            assert os.read(ask_fd, 64) == b""
             seen_askpass_tokens.append(tok_out)
             refspec = argv[-1]
             p = subprocess.run(
@@ -2028,8 +2039,9 @@ def test_broker_round8_regressions(tmp_path: Path) -> None:
         }
         origin_bare = tmp_path / "origin3.git"
         work_repo = ctx3.employee_dir / "work" / "tasks" / "t1"
-        mirror = ctx3.git_mirror_dir
-        assert mirror is not None
+        assert ctx3.git_mirror_dir is not None
+        mirror = ctx3.git_mirror_dir / "owner" / "repo-a"
+        mirror.parent.mkdir(parents=True, exist_ok=True)
         subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(origin_bare)], env=env_git)
         subprocess.check_call(["/usr/bin/git", "init", "-q", str(work_repo)], env=env_git)
         subprocess.check_call(["/usr/bin/git", "remote", "add", "origin", str(origin_bare)], cwd=work_repo, env=env_git)
@@ -2039,6 +2051,10 @@ def test_broker_round8_regressions(tmp_path: Path) -> None:
         subprocess.check_call(["/usr/bin/git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=work_repo, env=env_git)
         base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=work_repo, text=True, env=env_git).strip()
         subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env_git)
+        subprocess.check_call(
+            ["/usr/bin/git", "-C", str(mirror), "remote", "set-url", "origin", "https://github.com/owner/repo-a.git"],
+            env=env_git,
+        )
         subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/b8"], cwd=work_repo, env=env_git)
         (work_repo / "b.txt").write_text("change\n", encoding="utf-8")
         subprocess.check_call(["/usr/bin/git", "add", "b.txt"], cwd=work_repo, env=env_git)
@@ -2257,10 +2273,10 @@ def test_broker_round9_regressions(tmp_path: Path) -> None:
         assert srv.state["mint_count"] == mints_before
 
         # 5. Remaining Round-8 coverage: symlink staging_dir, remove_mirrors rmtree OSError, connector_call orphaned pending_call
-        sym_stg = ctx4.control_dir if hasattr(ctx4, "control_dir") else brk4.control_dir
-        stg_parent = sym_stg / "staging"
-        stg_parent.mkdir(parents=True, exist_ok=True)
-        (stg_parent / "juno").symlink_to(tmp_path)
+        sym_stg = ctx4.git_mirror_dir
+        assert sym_stg is not None
+        sym_stg.mkdir(parents=True, exist_ok=True)
+        (sym_stg / ".staging").symlink_to(tmp_path)
         with pytest.raises(BrokerError, match="cannot be a symlink") as exc_sym:
             brk4.push_bundle(
                 task_id="t1",
@@ -2272,7 +2288,7 @@ def test_broker_round9_regressions(tmp_path: Path) -> None:
                 bundle_sha256="0" * 64,
             )
         assert exc_sym.value.code == "scope_denied"
-        (stg_parent / "juno").unlink()
+        (sym_stg / ".staging").unlink()
 
         # remove_mirrors returns ok=False cleanly on OSError during shutil.rmtree
         m_dir = ctx4.git_mirror_dir
@@ -2300,6 +2316,366 @@ def test_broker_round9_regressions(tmp_path: Path) -> None:
             )
         assert exc_oc.value.code == "unreconciled_call"
         assert brk4._get_state("emp_1").admission_state == "suspended"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_broker_round10_regressions(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_300_000.0]
+
+        # 1. Cross-repo mirror isolation + remote.origin.url binding + connector_call(git_push) forwarding base_sha
+        brk1, ctx1, ts1, _ls1, _ss1, _k1 = _build_env(tmp_path / "r10_1", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts1.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a", "owner/repo-b"],
+            allowed_actions=["github_read", "github_comment", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        env_git = {
+            "PATH": "/usr/bin:/bin",
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        bare_a = tmp_path / "bare_a.git"
+        work_a = ctx1.employee_dir / "work" / "tasks" / "t1"
+        assert ctx1.git_mirror_dir is not None
+        mir_a = ctx1.git_mirror_dir / "owner" / "repo-a"
+        mir_b = ctx1.git_mirror_dir / "owner" / "repo-b"
+        mir_a.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(bare_a)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "init", "-q", str(work_a)], env=env_git)
+        (work_a / "f.txt").write_text("base\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "f.txt"], cwd=work_a, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=work_a, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "push", "-q", str(bare_a), "HEAD:refs/heads/main"], cwd=work_a, env=env_git)
+        base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=work_a, text=True, env=env_git).strip()
+        subprocess.check_call(["/usr/bin/git", "clone", "-q", str(bare_a), str(mir_a)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "-C", str(mir_a), "remote", "set-url", "origin", "https://github.com/owner/repo-a.git"], env=env_git)
+        # Clone mirror B with spoofed remote pointing to repo-a instead of repo-b
+        subprocess.check_call(["/usr/bin/git", "clone", "-q", str(bare_a), str(mir_b)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "-C", str(mir_b), "remote", "set-url", "origin", "https://github.com/owner/repo-a.git"], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/cross"], cwd=work_a, env=env_git)
+        (work_a / "f.txt").write_text("branch\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "f.txt"], cwd=work_a, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "c"], cwd=work_a, env=env_git)
+        b_path1, b_sha1 = create_outbound_bundle(work_a, task_id="t1", base_sha=base_sha, branch="atlas/juno/cross")
+        mints_before = srv.state["mint_count"]
+        with pytest.raises(BrokerError, match="does not match") as exc_cross:
+            brk1.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="git_push",
+                repo="owner/repo-b",
+                payload={
+                    "branch": "atlas/juno/cross",
+                    "bundle_path": str(b_path1),
+                    "bundle_sha256": b_sha1,
+                    "base_sha": base_sha,
+                },
+            )
+        assert exc_cross.value.code == "scope_denied"
+        assert srv.state["mint_count"] == mints_before
+
+        # 2. _finalize_suspension still revokes all leases even when _persist_suspension raises OSError
+        brk1b, _ctx1b, ts1b, ls1b, _ss1b, _k1b = _build_env(tmp_path / "r10_1b", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts1b.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        brk1b.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        assert len(ls1b.unrevoked_lease_ids(employee_id="emp_1")) == 1
+        orig_persist = brk1b._persist_suspension
+        brk1b._persist_suspension = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full"))  # type: ignore[method-assign]
+        with pytest.raises(OSError, match="disk full"):
+            brk1b.suspend_employee("emp_1", reason="persist fail test", trigger="owner")
+        brk1b._persist_suspension = orig_persist  # type: ignore[method-assign]
+        assert ls1b.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # 3. Concurrent github_read during write action leaves ZERO live cached read leases
+        brk2, ctx2, ts2, ls2, _ss2, _k2 = _build_env(tmp_path / "r10_2", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts2.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        brk2.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        write_entered = threading.Event()
+        write_release = threading.Event()
+        orig_api = brk2._github_api_call
+
+        def _slow_write_api(c, **kw):
+            if kw.get("method") == "POST":
+                write_entered.set()
+                write_release.wait(timeout=3.0)
+            return orig_api(c, **kw)
+
+        brk2._github_api_call = _slow_write_api  # type: ignore[method-assign]
+        w_errs: list[BrokerError] = []
+        w_th = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk2.connector_call(
+                    task_id="t1",
+                    session_id="s1",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_comment",
+                    repo="owner/repo-a",
+                    payload={"issue_number": 7, "body": "concurrent write"},
+                ),
+                w_errs,
+            ),
+            daemon=True,
+        )
+        w_th.start()
+        assert write_entered.wait(timeout=2.0)
+        r_rep = brk2.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        assert r_rep.ok is True
+        write_release.set()
+        w_th.join(timeout=3.0)
+        brk2._github_api_call = orig_api  # type: ignore[method-assign]
+        assert not w_errs
+        assert ls2.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # 4. Concurrent github_read double-miss does not orphan losing lease
+        ls2.cached_read_lease_ids(employee_id="emp_1", task_id="t1")
+        mint_barrier = threading.Barrier(2)
+        orig_mint = brk2._mint_installation_token
+
+        def _barrier_mint(c, **kw):
+            mint_barrier.wait(timeout=3.0)
+            return orig_mint(c, **kw)
+
+        brk2._mint_installation_token = _barrier_mint  # type: ignore[method-assign]
+        r_errs2: list[BrokerError] = []
+        th_a = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk2.connector_call(
+                    task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+                ),
+                r_errs2,
+            ),
+            daemon=True,
+        )
+        th_b = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk2.connector_call(
+                    task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+                ),
+                r_errs2,
+            ),
+            daemon=True,
+        )
+        th_a.start()
+        th_b.start()
+        th_a.join(timeout=3.0)
+        th_b.join(timeout=3.0)
+        brk2._mint_installation_token = orig_mint  # type: ignore[method-assign]
+        assert not r_errs2
+        assert len(ls2.unrevoked_lease_ids(employee_id="emp_1")) == 1
+        assert len(ls2.cached_read_lease_ids(employee_id="emp_1", task_id="t1")) == 1
+        brk2.revoke_all_leases("emp_1", {})
+
+        # 5. Monthly cap precedes task cap + task-cap revokes cached read leases
+        brk3, ctx3, ts3, ls3, _ss3, _k3 = _build_env(tmp_path / "r10_3", budget=1.0, clock_box=clock_box, api_base=api_base)
+        ts3.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="0.50",
+            started_at=clock_box[0],
+        )
+        brk3.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        usage.begin_pending_call(ctx3.settings, call_id="c-t", estimated_max_cost_usd=Decimal("0.50"), session_id="s1", now=clock_box[0])
+        usage.commit_employee_usage(
+            ctx3.settings,
+            {"ts": clock_box[0], "source": "chat", "session_id": "s1", "call_id": "c-t", "model": "signed-model", "local": False, "input": 500, "cached": 0, "output": 0, "reasoning": 0, "cache_write": 0},
+            call_id="c-t",
+        )
+        with pytest.raises(BrokerError, match="cap") as exc_tc2:
+            brk3.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_tc2.value.code == "unapproved_task"
+        assert ls3.unrevoked_lease_ids(employee_id="emp_1") == []
+        ts3.set_status("t1", "active")
+        usage.begin_pending_call(ctx3.settings, call_id="c-m", estimated_max_cost_usd=Decimal("0.50"), session_id="s1", now=clock_box[0])
+        usage.commit_employee_usage(
+            ctx3.settings,
+            {"ts": clock_box[0], "source": "chat", "session_id": "s1", "call_id": "c-m", "model": "signed-model", "local": False, "input": 500, "cached": 0, "output": 0, "reasoning": 0, "cache_write": 0},
+            call_id="c-m",
+        )
+        with pytest.raises(BrokerError, match="budget") as exc_mc:
+            brk3.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_mc.value.code == "budget_exceeded"
+        assert brk3._get_state("emp_1").admission_state == "suspended"
+
+        # 6. Disabled base settings.employee still enforces non-zero cost estimate + budget refusal does not burn steps + provider error conservative booking triggers monthly cap suspension
+        def _err_provider(_m, _o, _c):
+            class _C:
+                def chat(self, messages, tools, *, max_tokens=None):
+                    raise RuntimeError("boom")
+
+            return _C(), None
+
+        brk4, ctx4, ts4, _ls4, _ss4, _k4 = _build_env(
+            tmp_path / "r10_4", budget=0.05, clock_box=clock_box, provider_factory=_err_provider, api_base=api_base
+        )
+        ctx4.settings = ctx4.settings.model_copy(
+            update={"employee": ctx4.settings.employee.model_copy(update={"enabled": False, "max_output_tokens": 100})}
+        )
+        ts4.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="0.50",
+            started_at=clock_box[0],
+        )
+        with pytest.raises(BrokerError) as exc_est:
+            brk4.proxy_model_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                source="chat",
+                messages=[{"role": "user", "content": "x" * 120}],
+                tools=[],
+            )
+        assert exc_est.value.code == "budget_exceeded"
+        assert ts4.get("t1").steps_used == 0
+
+        # Provider error whose conservative reserve pushes monthly spend >= budget_cap suspends employee fail-closed
+        brk4b, ctx4b, ts4b, _ls4b, _ss4b, _k4b = _build_env(
+            tmp_path / "r10_4b", budget=0.20, clock_box=clock_box, provider_factory=_err_provider, api_base=api_base
+        )
+        ctx4b.settings = ctx4b.settings.model_copy(
+            update={"employee": ctx4b.settings.employee.model_copy(update={"max_output_tokens": 95})}
+        )
+        ts4b.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="0.50",
+            started_at=clock_box[0],
+        )
+        usage.begin_pending_call(ctx4b.settings, call_id="c-pre", estimated_max_cost_usd=Decimal("0.01"), session_id="s1", now=clock_box[0])
+        usage.commit_employee_usage(
+            ctx4b.settings,
+            {"ts": clock_box[0], "source": "chat", "session_id": "s1", "call_id": "c-pre", "model": "signed-model", "local": False, "input": 5, "cached": 0, "output": 0, "reasoning": 0, "cache_write": 0},
+            call_id="c-pre",
+        )
+        with pytest.raises(BrokerError) as exc_boom:
+            brk4b.proxy_model_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                source="chat",
+                messages=[{"role": "user", "content": "abcdefgh"}],
+                tools=[],
+            )
+        assert exc_boom.value.code == "suspended"
+        assert brk4b._get_state("emp_1").admission_state == "suspended"
+
+        # 7. verify_hello_admission startup-gate failure revokes unrevoked leases + expires_at parsed + secret comment blocked + symlink task_root blocked
+        brk5, ctx5, ts5, ls5, _ss5, _k5 = _build_env(tmp_path / "r10_5", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts5.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        mints5 = srv.state["mint_count"]
+        with pytest.raises(BrokerError, match="secret") as exc_sec:
+            brk5.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_comment",
+                repo="owner/repo-a",
+                payload={"issue_number": 5, "body": "token=sk-1234567890abcdef1234567890"},
+            )
+        assert exc_sec.value.code == "scope_denied"
+        assert srv.state["mint_count"] == mints5
+
+        from datetime import datetime, timezone
+
+        short_exp_ts = clock_box[0] + 1200.0
+        srv.state["expires_at_override"] = datetime.fromtimestamp(short_exp_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        brk5.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        srv.state.pop("expires_at_override", None)
+        assert len(ls5.unrevoked_lease_ids(employee_id="emp_1")) == 1
+        assert list(ls5._read_cache.values())[0].expires_at == pytest.approx(short_exp_ts, abs=1.0)
+        # Simulate in-flight read lease recorded right before verify_hello_admission startup gate suspends
+        orig_reconcile = brk5.startup_reconcile_usage
+        (ctx5.employee_dir / "tripwire" / "armed" / TOKEN_FILENAME).unlink()
+        brk5.startup_reconcile_usage = lambda *_a, **_kw: None  # type: ignore[method-assign]
+        ack = brk5.verify_hello_admission("emp_1")
+        brk5.startup_reconcile_usage = orig_reconcile  # type: ignore[method-assign]
+        assert ack["signed_state"]["suspended"] is True
+        assert ls5.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        sym_task = tmp_path / "sym_task"
+        real_task = tmp_path / "real_task"
+        (real_task / ".outbound").mkdir(parents=True)
+        (real_task / ".outbound" / "x.bundle").write_bytes(b"abc")
+        sym_task.symlink_to(real_task)
+        with pytest.raises(BundleRejectionError, match="cannot be a symlink"):
+            stage_and_verify_bundle(
+                bundle_path=sym_task / ".outbound" / "x.bundle",
+                allowed_outbound_dir=sym_task / ".outbound",
+                staging_dir=tmp_path / "stg_r10",
+                call_id="c-sym",
+                expected_sha256="0" * 64,
+                task_root=sym_task,
+            )
     finally:
         srv.shutdown()
         srv.server_close()
