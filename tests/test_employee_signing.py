@@ -798,7 +798,7 @@ def test_signing_round3_regressions(tmp_path: Path) -> None:
     # 1. _checks_passed_valid rejects substring false-positives ("unverified", "password", "token", "broken")
     from atlas.employees.signing import _checks_passed_valid
 
-    for bad_val in (["unverified"], ["password"], ["token"], ["broken"], ["not:ok"]):
+    for bad_val in (["unverified"], ["password"], ["token"], ["broken"], ["not:ok"], ["disk:not:ok"], ["audit:not:ok"], ["a/fail:ok"]):
         assert _checks_passed_valid(bad_val) is False, bad_val
     for good_val in (True, ["ok"], ["passed"], ["tests:passed"], ["ci=ok"]):
         assert _checks_passed_valid(good_val) is True, good_val

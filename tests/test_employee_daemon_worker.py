@@ -651,6 +651,162 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         late_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         worker.register_child_proc(late_child)
         assert late_child.wait(timeout=2.0) is not None
+
+        # Round-5 regressions:
+        # 1. trigger_canary_or_safety_trip flips state before child kill and preserves offboarding state
+        worker.state = "offboarding"
+        rc_off_trip = worker.trigger_canary_or_safety_trip(
+            trigger="canary",
+            detail="trip during offboard",
+            append_fn=lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
+            latch_write_fn=lambda *_a, **_kw: None,
+        )
+        assert rc_off_trip == 0 and worker.state == "offboarding"
+        late_child2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        worker.register_child_proc(late_child2)
+        assert late_child2.wait(timeout=2.0) is not None
+
+        # 2. Re-arm at seq=1, count=0 and test live in-band resume push (seq=2, count=1) + run_loop exit codes
+        arm_tripwire_token(
+            tripwire_dir / "armed",
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=rec.key_id,
+            employee_id="emp_1",
+            armed_for_seq=1,
+            armed_for_suspension_count=0,
+            owner_arm_state_path=owner_arm_state,
+        )
+        import json as _j5
+
+        arm_nonce_ref[0] = _j5.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]
+        signed_active_doc = susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_path,
+            suspended=False,
+            reason="re-armed",
+            by="cockpit",
+            trigger="",
+            count=0,
+            decision_seq=1,
+            acknowledged_tripwire_hashes=[ev_hash],
+        )
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": 1,
+            "signed_state": signed_active_doc,
+            "arm_nonce": arm_nonce_ref[0],
+        }
+        worker.state = "initializing"
+        ok_up, _ = worker.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_up is True and worker.state == "running"
+
+        # Prepare next signed resume decision (seq=2, count=1) and push it in-band over ControlSocketServer reader thread
+        res2 = signer.append_decision(
+            decisions_path,
+            kind="resume",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now_box[0] + 600,
+            payload={
+                "reason": "inband",
+                "resumes_suspension_count": 1,
+                "resumes_since": now_box[0],
+                "after_trigger": "",
+            },
+            key_id=rec.key_id,
+            now=now_box[0] + 10,
+        )
+        signed_active_doc = susp_store.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=emp_susp_path,
+            suspended=False,
+            reason="inband",
+            by="cockpit",
+            trigger="",
+            count=1,
+            decision_seq=res2["seq"],
+            acknowledged_tripwire_hashes=[ev_hash],
+        )
+        arm_tripwire_token(
+            tripwire_dir / "armed",
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=rec.key_id,
+            employee_id="emp_1",
+            armed_for_seq=res2["seq"],
+            armed_for_suspension_count=1,
+            owner_arm_state_path=owner_arm_state,
+        )
+        arm_nonce_ref[0] = _j5.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]
+        srv.on_hello = lambda _b: {
+            "protocol_version": PROTOCOL_VERSION,
+            "employee": "juno",
+            "employee_id": "emp_1",
+            "highest_seq": res2["seq"],
+            "signed_state": signed_active_doc,
+            "arm_nonce": arm_nonce_ref[0],
+        }
+        worker.suspension_count = 1
+        worker.suspension_since = now_box[0]
+        assert srv.push_to_worker(
+            "resume",
+            {"signed_decision": res2, "acknowledged_tripwire_hashes": [ev_hash]},
+        ) is True
+        import time as _t5
+
+        deadline = _t5.monotonic() + 2.0
+        while _t5.monotonic() < deadline and worker.highest_seq != res2["seq"]:
+            _t5.sleep(0.02)
+        assert worker.highest_seq == res2["seq"] and worker.state == "running"
+
+        # 3. run_loop honors exit_code from live suspend (0) and double-ENOSPC tripwire (1)
+        def _susp_soon():
+            _t5.sleep(0.08)
+            worker.handle_suspend({})
+
+        worker.state = "initializing"
+        threading.Thread(target=_susp_soon, daemon=True).start()
+        assert worker.run_loop(poll_interval_s=0.02, stop_event=threading.Event(), max_iterations=50) == 0
+
+        worker.exit_code = None
+        arm_tripwire_token(
+            tripwire_dir / "armed",
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=rec.key_id,
+            employee_id="emp_1",
+            armed_for_seq=res2["seq"],
+            armed_for_suspension_count=1,
+            owner_arm_state_path=owner_arm_state,
+        )
+        arm_nonce_ref[0] = _j5.loads(owner_arm_state.read_text(encoding="utf-8"))["arm_nonce"]
+        worker.state = "initializing"
+
+        def _trip_soon():
+            _t5.sleep(0.08)
+            worker.trigger_canary_or_safety_trip(
+                trigger="canary",
+                detail="enospc",
+                append_fn=lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
+                latch_write_fn=lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")),
+            )
+
+        threading.Thread(target=_trip_soon, daemon=True).start()
+        assert worker.run_loop(poll_interval_s=0.02, stop_event=threading.Event(), max_iterations=50) == 1
+
+        # 4. EmployeeServiceHook returns OffboardHookResult(ok=False) on launchctl TimeoutExpired / OSError
+        hook_to = EmployeeServiceHook(
+            plist_path_for_employee=lambda name: plist_root / f"dev.atlas.emp.{name}.plist",
+            cmd_runner=lambda _argv: (_ for _ in ()).throw(subprocess.TimeoutExpired(_argv, 15)),
+        )
+        res_to1 = hook_to.stop_and_unload({"employee": "juno"})
+        res_to2 = hook_to.verify_removed({"employee": "juno"})
+        assert res_to1.ok is False and res_to2.ok is False
     finally:
         worker._close_client()
         srv.close()

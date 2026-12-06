@@ -1609,3 +1609,108 @@ def test_broker_round4_regressions(tmp_path: Path) -> None:
         brk._get_state("emp_1").admission_state = "active"
     with pytest.raises(BrokerError, match="resumes_since"):
         brk._verify_active_decisions_and_suspension(ctx, brk._get_state("emp_1"))
+
+
+def test_broker_round5_regressions(tmp_path: Path) -> None:
+    from atlas.broker.leases import UrllibRevocationHttpClient
+    from atlas.providers.base import ToolCall
+
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_796_900_000.0]
+        reply_box: list[LLMResponse] = [
+            LLMResponse(
+                text="safe text",
+                tool_calls=[ToolCall(id="call-1", name="leak_ATLAS_CANARY_XYZ", arguments={"k": "v"})],
+                usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5),
+            )
+        ]
+
+        def _tc_factory(_m, _o, _c):
+            class _C:
+                def chat(self, messages, tools, *, max_tokens=None):
+                    return reply_box[0]
+
+            return _C(), None
+
+        brk, ctx, ts, ls, _ss, _kek = _build_env(
+            tmp_path / "env", clock_box=clock_box, provider_factory=_tc_factory, api_base=api_base
+        )
+        ts.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+
+        # 1. Output canary inside ToolCall.name (and ToolCall.id) suspends cleanly
+        with pytest.raises(BrokerError, match="Canary"):
+            brk.proxy_model_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                source="chat",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+            )
+        assert brk._get_state("emp_1").admission_state == "suspended"
+
+        # 2. push_bundle OSError on mirror_dir.mkdir does not leak st.in_flight (quiesce_and_seal succeeds)
+        brk2, ctx2, ts2, _ls2, _ss2, _kek2 = _build_env(tmp_path / "env2", clock_box=clock_box, api_base=api_base)
+        bad_mirror = tmp_path / "not_a_dir"
+        bad_mirror.write_text("file-blocking-mkdir", encoding="utf-8")
+        ctx2.git_mirror_dir = bad_mirror
+        ts2.approve_task(
+            task_id="t2",
+            employee_id="emp_1",
+            session_id="s2",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        with pytest.raises(OSError):
+            brk2.push_bundle(
+                task_id="t2",
+                session_id="s2",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/x",
+                bundle_path=tmp_path / "env2" / "missing.bundle",
+                bundle_sha256="0" * 64,
+            )
+        assert brk2._get_state("emp_1").in_flight == {}
+        assert brk2.quiesce_and_seal("emp_1", {}).ok is True
+
+        # 3. Multi-lease recover_and_revoke_all with 2 LeaseRecoveryError failures names first_failed_lid
+        ls3 = LeaseStore(tmp_path / "l3", InMemoryKekStore())
+        for lid in ("lease_alpha", "lease_beta"):
+            srv.state["active_tokens"][f"tok_{lid}"] = {}
+            ls3.record_minted_lease(
+                lease_id=lid,
+                employee="juno",
+                employee_id="emp_1",
+                task_id="t3",
+                session_id="s3",
+                lifecycle_gen=1,
+                connector="github",
+                repos=["owner/repo-a"],
+                permissions={"contents": "read"},
+                token=f"tok_{lid}",
+                issued_at=time.time(),
+                expires_at=time.time() + 3600.0,
+            )
+        enc_doc = json.loads(ls3.enc_path.read_text(encoding="utf-8"))["leases"]
+        enc_doc["lease_alpha"]["nonce"] = "AAAA"
+        enc_doc["lease_beta"]["nonce"] = "AAAA"
+        ls3._save_enc_unlocked(enc_doc)
+        with pytest.raises(LeaseRecoveryError, match="lease_alpha"):
+            ls3.recover_and_revoke_all(revocation_client=UrllibRevocationHttpClient(api_base), employee_id="emp_1")
+    finally:
+        srv.shutdown()
+        srv.server_close()

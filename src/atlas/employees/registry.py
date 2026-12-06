@@ -585,12 +585,13 @@ class EmployeeSuspensionStore:
         expected_owner_uid: int | None = None,
     ) -> SignedSuspensionRecord:
         """Read and verify internal, external mirror (when mounted), and employee copy fail-closed."""
+        uid = self.expected_owner_uid if expected_owner_uid is None else expected_owner_uid
         internal = read_verified_suspension(
             self.owner_path(employee_id),
             owner_keys_path=self.owner_keys_path,
             expected_employee_id=employee_id,
             expected_employee=employee,
-            expected_owner_uid=expected_owner_uid,
+            expected_owner_uid=uid,
             max_mode=0o600,
         )
         ext_path = self.external_path(employee_id)
@@ -602,6 +603,7 @@ class EmployeeSuspensionStore:
                     owner_keys_path=self.owner_keys_path,
                     expected_employee_id=employee_id,
                     expected_employee=employee,
+                    expected_owner_uid=uid,
                 )
         chosen = reconcile_external_suspension(
             internal,
@@ -614,7 +616,7 @@ class EmployeeSuspensionStore:
             owner_keys_path=self.owner_keys_path,
             expected_employee_id=employee_id,
             expected_employee=employee,
-            expected_owner_uid=expected_owner_uid,
+            expected_owner_uid=uid,
             max_mode=0o640,
         )
         if emp_copy.fail_closed or (emp_copy.suspended and not chosen.suspended):

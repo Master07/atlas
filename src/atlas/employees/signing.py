@@ -238,7 +238,7 @@ def _checks_passed_valid(checks_passed: Any) -> bool:
                 if sep_idx > 0:
                     prefix = low[:sep_idx].strip()
                     suffix = low[sep_idx + 1 :].strip()
-                    p_words = set(prefix.replace("-", "_").split("_"))
+                    p_words = set(re.split(r"[^a-z0-9]+", prefix))
                     if suffix in _EXACT_PASS_TOKENS and not (p_words & _NEGATED_PREFIX_WORDS):
                         continue
                 return False
@@ -1364,13 +1364,14 @@ class DecisionSigner:
                     wrapped = True
                     fh.write(line)
                     fh.flush()
-                    os.fsync(fh.fileno())
+                    _full_fsync_fd(fh.fileno())
             finally:
                 if not wrapped:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
+            fsync_parent_dir(decisions_path)
             return env
 
 
@@ -1480,13 +1481,14 @@ class EmployeeSigningHook(SigningHook):
                         wrapped = True
                         fh.write(json.dumps(tombstone, sort_keys=True, separators=(",", ":")) + "\n")
                         fh.flush()
-                        os.fsync(fh.fileno())
+                        _full_fsync_fd(fh.fileno())
                 finally:
                     if not wrapped:
                         try:
                             os.close(fd)
                         except OSError:
                             pass
+                fsync_parent_dir(self._offboarded_ids_path)
 
             if self._records_dir is not None:
                 cert_path = self._records_dir / employee / employee_id / "offboard.cert.json"

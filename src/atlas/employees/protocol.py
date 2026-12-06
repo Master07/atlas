@@ -648,7 +648,11 @@ class ControlSocketClient:
                 pass
             sock.close()
         self._abort_waiters(ConnectionError("Control socket closed"))
-        if self._reader_thread is not None and self._reader_thread.is_alive():
+        if (
+            self._reader_thread is not None
+            and self._reader_thread is not threading.current_thread()
+            and self._reader_thread.is_alive()
+        ):
             self._reader_thread.join(timeout=2.0)
 
     def _abort_waiters(self, exc: Exception) -> None:

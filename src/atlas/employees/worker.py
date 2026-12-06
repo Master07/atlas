@@ -299,8 +299,10 @@ class EmployeeWorker:
         )
         if eff.status == "offboarded":
             with self._lock:
+                self._suspend_epoch += 1
                 self.state = "offboarding"
                 self.work_active = False
+            self._kill_tracked_children()
             return False, "Employee is offboarding/offboarded"
         if not eff.ok or eff.status != "active" or eff.latest_hire is None:
             return self._park_suspended(f"Employee not active ({eff.code}): {eff.detail}")
@@ -395,9 +397,11 @@ class EmployeeWorker:
         if ack.get("status") in ("offboarded", "offboarding"):
             cli.close()
             with self._lock:
+                self._suspend_epoch += 1
                 self.state = "offboarding"
                 self.work_active = False
                 self.gate_error = "Owner confirmed employee is offboarding/offboarded"
+            self._kill_tracked_children()
             return False, "Owner confirmed employee is offboarding/offboarded"
 
         owner_susp = verify_suspension_doc(
@@ -615,15 +619,15 @@ class EmployeeWorker:
         """Cancel all running work, fire ENOSPC-safe tripwire, and return exit code (`0` clean, `1` double write fail)."""
         with self._lock:
             self._suspend_epoch += 1
+            self.work_active = False
+            if self.state != "offboarding":
+                self.state = "suspended-idle"
         self._kill_tracked_children()
         if self.on_cancel_work is not None:
             try:
                 self.on_cancel_work()
             except Exception:  # noqa: BLE001
                 pass
-        with self._lock:
-            self.work_active = False
-            self.state = "suspended-idle"
 
         cli = self.client
 
@@ -664,6 +668,9 @@ class EmployeeWorker:
         backoff = reconnect_backoff(initial=max(0.05, min(1.0, poll_interval_s)), maximum=30.0)
         last_hb = 0.0
         iters = 0
+        with self._lock:
+            if self.state == "initializing":
+                self.exit_code = None
         try:
             while stop_event is None or not stop_event.is_set():
                 if max_iterations is not None and iters >= max_iterations:
@@ -673,6 +680,10 @@ class EmployeeWorker:
                 with self._lock:
                     cur_state = self.state
                     cli = self.client
+                    exit_code = self.exit_code
+
+                if exit_code is not None:
+                    return int(exit_code)
 
                 if cur_state == "offboarding":
                     return 0
@@ -721,6 +732,8 @@ class EmployeeWorker:
                         last_hb = time.monotonic()
                         continue
                 with self._lock:
+                    if self.exit_code is not None:
+                        return int(self.exit_code)
                     if self.state == "offboarding":
                         return 0
                 wait_s = min(next(backoff), max(poll_interval_s, 30.0))

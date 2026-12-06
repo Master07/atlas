@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -175,6 +177,20 @@ def _read_text_nofollow(path: Path) -> str:
                 pass
 
 
+def _full_fsync_fd(fd: int) -> None:
+    if sys.platform == "darwin":
+        import fcntl
+
+        if hasattr(fcntl, "F_FULLFSYNC"):
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EINVAL):
+                    raise
+    os.fsync(fd)
+
+
 def _atomic_write_json_0600(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -186,11 +202,11 @@ def _atomic_write_json_0600(path: Path, data: dict[str, Any]) -> None:
             wrapped = True
             fh.write(raw)
             fh.flush()
-            os.fsync(fh.fileno())
+            _full_fsync_fd(fh.fileno())
         os.replace(tmp, path)
         dfd = os.open(path.parent, os.O_RDONLY | _O_NOFOLLOW)
         try:
-            os.fsync(dfd)
+            _full_fsync_fd(dfd)
         finally:
             os.close(dfd)
     except BaseException:
@@ -249,10 +265,10 @@ class LeaseStore:
                 wrapped = True
                 fh.write(line)
                 fh.flush()
-                os.fsync(fh.fileno())
+                _full_fsync_fd(fh.fileno())
             dfd = os.open(self.jsonl_path.parent, os.O_RDONLY | _O_NOFOLLOW)
             try:
-                os.fsync(dfd)
+                _full_fsync_fd(dfd)
             finally:
                 os.close(dfd)
         finally:

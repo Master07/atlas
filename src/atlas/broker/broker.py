@@ -609,6 +609,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 employee=ctx.employee,
                 employee_id=ctx.employee_id,
                 employee_suspension_path=ctx.suspension_path,
+                expected_owner_uid=ctx.owner_uid,
             )
 
     def startup_reconcile_usage(self, employee_id: str) -> None:
@@ -993,22 +994,33 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                 "reasoning": getattr(counts, "reasoning_tokens", 0) or 0,
                                 "cache_write": getattr(counts, "cache_write_tokens", 0) or 0,
                             }
-                            usage.commit_employee_usage(eff_settings, row, call_id=call_id)
-                            new_month = usage.employee_month_spend(eff_settings, now=self.clock())
-                            new_task = usage.employee_task_spend(
-                                eff_settings, session_id=session_id, since=task.started_at
-                            )
-                            if new_task >= task.max_spend_usd:
-                                try:
-                                    self.task_starts.set_status(
-                                        task_id, "stopped", finished_at=self.clock()
+                            try:
+                                usage.commit_employee_usage(eff_settings, row, call_id=call_id)
+                                new_month = usage.employee_month_spend(eff_settings, now=self.clock())
+                                new_task = usage.employee_task_spend(
+                                    eff_settings, session_id=session_id, since=task.started_at
+                                )
+                                if new_task >= task.max_spend_usd:
+                                    try:
+                                        self.task_starts.set_status(
+                                            task_id, "stopped", finished_at=self.clock()
+                                        )
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                if st.admission_state == "active" and new_month >= budget_cap:
+                                    post_suspend_info = (
+                                        f"Month spend ${new_month:.4f} reached budget ${budget_cap}",
+                                        "budget",
+                                        self._mark_suspended_unlocked(st),
                                     )
-                                except Exception:  # noqa: BLE001
+                            except usage.UsageIntegrityError as exc:
+                                try:
+                                    usage.reconcile_pending_call(eff_settings, call_id=call_id, book_conservative=True)
+                                except usage.UsageIntegrityError:
                                     pass
-                            if st.admission_state == "active" and new_month >= budget_cap:
                                 post_suspend_info = (
-                                    f"Month spend ${new_month:.4f} reached budget ${budget_cap}",
-                                    "budget",
+                                    f"Failed recording model usage ({exc.code}): {exc.detail}",
+                                    "usage-write-failed",
                                     self._mark_suspended_unlocked(st),
                                 )
                         elif reply is not None and getattr(reply, "usage", None) is None and call_exc is None:
@@ -1053,7 +1065,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if call_exc is not None:
                     raise BrokerError("internal_error", f"Model provider error: {call_exc}") from call_exc
                 assert reply is not None and reply.usage is not None
-                out_canary_hit = _contains_canary([reply.text, [tc.arguments for tc in reply.tool_calls]], ctx.canary_values)
+                out_canary_hit = _contains_canary(
+                    [reply.text, [(tc.name, tc.id, tc.arguments) for tc in reply.tool_calls]],
+                    ctx.canary_values,
+                )
                 if out_canary_hit:
                     canary_handles = self._mark_suspended_unlocked(st)
             if out_canary_hit:
@@ -1449,23 +1464,21 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             st.in_flight[call_id] = _cancel_push
 
         mirror_dir = ctx.git_mirror_dir or (self.mirrors_root / ctx.employee)
-        if mirror_dir.is_symlink():
-            with st.state_lock:
-                st.in_flight.pop(call_id, None)
-                st.drain_cond.notify_all()
-            raise BrokerError("scope_denied", f"Owner git mirror cannot be a symlink: {mirror_dir}")
-        mirror_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(mirror_dir, 0o700)
-
         staging_dir = self.control_dir / "staging" / ctx.employee
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(staging_dir, 0o700)
-
         rev_client = ctx.revocation_client or UrllibRevocationHttpClient(ctx.github_api_base)
         lease_id = ""
         temp_ref = ""
+        staged_path: Path | None = None
         verified_401 = False
         try:
+            if mirror_dir.is_symlink():
+                raise BrokerError("scope_denied", f"Owner git mirror cannot be a symlink: {mirror_dir}")
+            mirror_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(mirror_dir, 0o700)
+
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(staging_dir, 0o700)
+
             for old_lid in self.lease_store.cached_read_lease_ids(employee_id=ctx.employee_id, task_id=task_id):
                 self.lease_store.revoke_lease_verified_401(old_lid, revocation_client=rev_client)
 
@@ -1479,6 +1492,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     expected_sha256=bundle_sha256,
                     task_root=task_root,
                 )
+                staged_path = staged if isinstance(staged, Path) else None
                 if base_sha is None:
                     base_proc = subprocess.run(
                         hardened_git_argv(mirror_dir, "rev-parse", "HEAD"),
@@ -1608,6 +1622,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 },
             )
         finally:
+            if staged_path is not None:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if temp_ref:
                 cleanup_temp_ref(mirror_dir, temp_ref)
             with st.state_lock:
