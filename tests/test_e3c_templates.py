@@ -874,3 +874,50 @@ def test_readonly_deny_rule_preservation_and_multi_employee_shared_rollout(tmp_p
             summary="Duplicate stale v1->v2 rollout for juno",
             now=now + 60,
         )
+
+
+def test_compile_role_template_round_trips_supplementary_unicode_and_control_chars(tmp_path: Path) -> None:
+    from atlas.employees.templates import _toml_key, _toml_value
+
+    base_dir = tmp_path / "atlas_unicode"
+    tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "description": "Launch 🚀 checklist",
+            "allowed_folders": ("repos", "repos/🚀"),
+            "path_rules": (("repos/🚀", "auto"),),
+            "jobs": (
+                TemplateJobSpec(
+                    name="emoji_job",
+                    cron="0 9 * * *",
+                    instruction="Run 🚀 check",
+                    enabled=True,
+                ),
+            ),
+        }
+    )
+    out_cfg = base_dir / "employees" / "juno" / "control" / "config.toml"
+    compiled = compile_role_template(
+        tpl,
+        employee="juno",
+        employee_id="emp_juno_001",
+        base_dir=base_dir,
+        output_path=out_cfg,
+    )
+    assert "\\ud8" not in compiled.toml_text.lower()
+    parsed = tomllib.loads(compiled.toml_text)
+    assert parsed["jobs"][0]["instruction"] == "Run 🚀 check"
+    emoji_path = str(base_dir / "employees" / "juno" / "work" / "repos" / "🚀")
+    assert parsed["policy"]["paths"][emoji_path] == "auto"
+    assert parsed["policy"]["allow_roots"] == [
+        str(base_dir / "employees" / "juno" / "work" / "repos"),
+        emoji_path,
+    ]
+
+    # DEL (0x7f) in direct TOML serializer must be escaped cleanly for TOML 1.0
+    parsed_del = tomllib.loads(f"{_toml_key('k\x7f')} = {_toml_value('v\x7f')}\n")
+    assert parsed_del["k\x7f"] == "v\x7f"
+
+    # Lone Unicode surrogate fails closed cleanly
+    with pytest.raises(TemplateCompilationError, match="surrogate"):
+        _toml_value("bad-\ud800")

@@ -94,7 +94,9 @@ def _healthy_env(base_dir: Path, owner: str = "alice", employee: str = "juno"):
         base_dir / "runtime": _fake_stat(uid=0, gid=0, mode=0o755),
         base_dir / "control": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
         base_dir / "control" / "eval-archive": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
+        base_dir / "run": _fake_stat(uid=0, gid=0, mode=0o755),
         base_dir / "run" / employee: _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
+        base_dir / "employees": _fake_stat(uid=0, gid=0, mode=0o755),
         emp_root: _fake_stat(uid=0, gid=0, mode=0o755),
         emp_root / "control": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
         emp_root / "logs": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
@@ -129,6 +131,8 @@ def test_prepare_provision_commands_covers_accounts_groups_and_directories() -> 
     assert "/Library/Atlas/employees/juno/state" in joined
     assert "/Library/Atlas/trust" in joined
     assert "/Library/Atlas/runtime" in joined
+    assert "install -d -m 0755 -o root -g wheel /Library/Atlas/employees" in cmds
+    assert "install -d -m 0755 -o root -g wheel /Library/Atlas/run" in cmds
     assert "/Library/Atlas/control/eval-archive" in joined
     assert "uappnd" in joined
     assert "2750" in joined
@@ -278,6 +282,26 @@ def test_verify_isolation_passes_healthy_layout_and_catches_every_violation() ->
     )
     assert rep.ok is False
 
+    # 7) Shared parent directories employees/ and run/ must be 0755 root-owned non-symlinks
+    for parent_rel in ("employees", "run"):
+        for bad_stat in (
+            _fake_stat(uid=0, gid=0, mode=0o777),
+            _fake_stat(uid=351, gid=351, mode=0o755),
+            _fake_stat(uid=0, gid=0, mode=0o755, is_symlink=True),
+        ):
+            bad_parent_paths = dict(paths)
+            bad_parent_paths[base / parent_rel] = bad_stat
+            rep_parent = verify_isolation(
+                employee="juno",
+                owner="alice",
+                base_dir=base,
+                user_resolver=users.get,
+                group_resolver=groups.get,
+                all_groups_provider=lambda: list(groups.values()),
+                lstat_fn=lambda p, m=bad_parent_paths: m[p],
+            )
+            assert rep_parent.ok is False
+
 
 def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Path) -> None:
     base = tmp_path / "atlas"
@@ -289,7 +313,9 @@ def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Pat
         (base / "runtime", 0o755),
         (base / "control", 0o700),
         (base / "control" / "eval-archive", 0o700),
+        (base / "run", 0o755),
         (base / "run" / "juno", 0o750),
+        (base / "employees", 0o755),
         (emp, 0o755),
         (emp / "control", 0o750),
         (emp / "logs", 0o750),
@@ -403,6 +429,8 @@ def test_account_hook_prepare_removal_and_verify_removed(tmp_path: Path) -> None
     assert "dscl . -delete /Groups/_atlas_juno" in joined
     assert "atlas-offboard-staging-juno" in joined
     assert "chown -hR" in joined
+    assert "chmod -RP u+rwX,go-rwx " in joined
+    assert "chmod -R go-rwx " not in joined
 
     # Unsafe plan slug, tampered roots, or shallow staging_dir fails closed
     with pytest.raises(ProvisioningError):
@@ -551,3 +579,40 @@ def test_per_employee_uid_gid_allocation_and_collision_detection() -> None:
         lstat_fn=lambda p: paths[p],
     )
     assert rep_gid_collision.ok is False
+
+
+def test_prepare_provision_commands_checks_live_host_collisions_by_default() -> None:
+    import grp
+
+    with pytest.raises(ProvisioningError) as exc_uid:
+        prepare_provision_commands(
+            employee="juno",
+            owner="alice",
+            ids=ProvisioningAccountIds(
+                employee_uid=os.getuid(),
+                employee_gid=351,
+                ctl_gid=352,
+                verify_uid=350,
+                verify_gid=350,
+            ),
+        )
+    assert exc_uid.value.code == "id_collision"
+
+    live_gid = next(
+        g.gr_gid
+        for g in grp.getgrall()
+        if g.gr_gid > 0 and g.gr_gid not in (0, 20, 80, 350, 351, 352)
+    )
+    with pytest.raises(ProvisioningError) as exc_gid:
+        prepare_provision_commands(
+            employee="juno",
+            owner="alice",
+            ids=ProvisioningAccountIds(
+                employee_uid=351,
+                employee_gid=351,
+                ctl_gid=live_gid,
+                verify_uid=350,
+                verify_gid=350,
+            ),
+        )
+    assert exc_gid.value.code == "id_collision"

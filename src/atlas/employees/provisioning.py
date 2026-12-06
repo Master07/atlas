@@ -236,11 +236,13 @@ def prepare_provision_commands(
     """Generate ordered macOS admin provisioning commands for employee accounts, groups, and folders."""
     _validate_employee_and_owner(employee, owner)
     bdir = _validate_base_dir(base_dir)
+    resolved_users = list(existing_users) if existing_users is not None else _default_all_users()
+    resolved_groups = list(existing_groups) if existing_groups is not None else _default_all_groups()
     _check_id_collisions(
         employee=employee,
         ids=ids,
-        existing_users=existing_users,
-        existing_groups=existing_groups,
+        existing_users=resolved_users,
+        existing_groups=resolved_groups,
     )
 
     emp_user = f"_atlas_{employee}"
@@ -289,6 +291,7 @@ def prepare_provision_commands(
         f"install -d -m 0755 -o root -g wheel {q(str(bdir))}",
         f"install -d -m 0755 -o root -g wheel {q(str(runtime_dir))}",
         f"install -d -m 0755 -o root -g wheel {q(str(bdir / 'trust'))}",
+        f"install -d -m 0755 -o root -g wheel {q(str(bdir / 'run'))}",
         f"install -d -m 0755 -o root -g wheel {q(str(bdir / 'employees'))}",
         f"install -d -m 0755 -o root -g wheel {q(str(emp_root))}",
         # 4. Owner-only control & eval archive directories
@@ -604,7 +607,9 @@ def verify_isolation(
         expected_gid=None,
         expected_mode=0o700,
     )
+    _check_path("run_parent", bdir / "run", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("run_employee", bdir / "run" / employee, expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
+    _check_path("employees_parent", bdir / "employees", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("employee_root", emp_root, expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("emp_control", emp_root / "control", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
     _check_path("emp_logs", emp_root / "logs", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
@@ -756,7 +761,7 @@ class EmployeeAccountHook:
                 f"if [ -d {q(str(emp_root / 'home'))} ]; then cp -pPR {q(str(emp_root / 'home'))} {q(str(staging_dir / 'home'))}; fi"
             )
             cmds.append(f"chown -hR {q(owner)} {q(str(staging_dir))}")
-            cmds.append(f"chmod -R go-rwx {q(str(staging_dir))}")
+            cmds.append(f"chmod -RP u+rwX,go-rwx {q(str(staging_dir))}")
 
         cmds.extend(
             [

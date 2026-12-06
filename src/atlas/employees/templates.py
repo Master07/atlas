@@ -525,10 +525,18 @@ def _resolve_folder(folder: str, work_dir: Path) -> Path:
     return resolved
 
 
+def _toml_string(val: str) -> str:
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise TemplateCompilationError("TOML string contains invalid lone Unicode surrogate") from exc
+    return json.dumps(val, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _toml_key(key: str) -> str:
     if re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return key
-    return json.dumps(key)
+    return _toml_string(key)
 
 
 def _toml_value(val: Any) -> str:
@@ -539,7 +547,7 @@ def _toml_value(val: Any) -> str:
     if isinstance(val, Decimal):
         return decimal_to_str(val)
     if isinstance(val, str):
-        return json.dumps(val)
+        return _toml_string(val)
     if isinstance(val, (list, tuple)):
         return "[" + ", ".join(_toml_value(item) for item in val) + "]"
     raise TemplateCompilationError(f"Unsupported TOML value type: {type(val).__name__}")
