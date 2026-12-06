@@ -719,6 +719,7 @@ def compile_role_template(
         "allowed_exec_paths": list(template.allowed_exec_paths),
         "canary_paths": [str(p) for p in canary_paths],
         "offboarding_sealed": False,
+        "require_signed_hire": True,
         "max_output_tokens": template.max_output_tokens,
         "model_price_usd": price_table,
     }

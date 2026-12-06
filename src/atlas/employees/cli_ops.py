@@ -209,6 +209,13 @@ def _employee_paths(base_dir: Path, employee: str) -> dict[str, Path]:
     }
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _arm_state_path(base_dir: Path, employee_id: str) -> Path:
     safe_id = validate_safe_identifier(employee_id, "employee_id")
     return Path(base_dir) / "control" / "arm-state" / f"{safe_id}.json"
@@ -351,7 +358,7 @@ def emp_hire(
         paths["hire_json"].exists()
         or paths["decisions"].exists()
         or paths["config_toml"].exists()
-        or paths["control_dir"].exists()
+        or paths["suspension"].exists()
     ):
         raise FileExistsError(
             f"Employee {employee!r} already exists at {paths['control_dir']}; "
@@ -402,6 +409,7 @@ def emp_hire(
     )
 
     emp_root_existed = paths["emp_root"].exists()
+    control_dir_existed = paths["control_dir"].exists()
     arm_state = _arm_state_path(paths["base"], emp_id)
     owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
     try:
@@ -478,7 +486,21 @@ def emp_hire(
         if not emp_root_existed:
             shutil.rmtree(paths["emp_root"], ignore_errors=True)
         else:
-            shutil.rmtree(paths["control_dir"], ignore_errors=True)
+            if not control_dir_existed:
+                shutil.rmtree(paths["control_dir"], ignore_errors=True)
+            else:
+                for ctrl_artifact in (
+                    paths["config_toml"],
+                    paths["hire_json"],
+                    paths["decisions"],
+                    paths["suspension"],
+                    paths["report"],
+                    paths["control_dir"] / "provisioning-report.txt",
+                ):
+                    try:
+                        ctrl_artifact.unlink()
+                    except OSError:
+                        pass
             shutil.rmtree(paths["armed_dir"], ignore_errors=True)
             for p in (paths["events_jsonl"],):
                 try:
@@ -1108,12 +1130,13 @@ def run_emp_worker(
     else:
         candidates = (
             atlas_base / "trust" / "owner-keys.json",
+            eff_control_dir / "owner-keys.json",
+            eff_control_dir / "owner_keys.json",
             atlas_base / "control" / "owner_keys.json",
             atlas_base / "control" / "owner-keys.json",
-            eff_control_dir / "owner_keys.json",
         )
-        eff_keys = next((p for p in candidates if p.exists()), candidates[0])
-    if not eff_keys.exists():
+        eff_keys = next((p for p in candidates if _safe_exists(p)), candidates[0])
+    if not _safe_exists(eff_keys):
         raise ValueError(f"Owner keys file not found for emp-worker: {eff_keys}")
 
     eff_socket = Path(socket_path) if socket_path is not None else (atlas_base / "run" / employee / "control.sock")
@@ -1137,8 +1160,6 @@ def run_emp_worker(
         eff_employee_id = eff_employee_id or hire.spec.employee_id
         eff_role = eff_role or hire.spec.role
 
-    arm_state_candidate = _arm_state_path(atlas_base, eff_employee_id)
-    offboarded_candidate = atlas_base / "control" / "offboarded-ids.jsonl"
     worker = EmployeeWorker(
         employee=employee,
         employee_id=eff_employee_id,
@@ -1147,7 +1168,7 @@ def run_emp_worker(
         owner_uid=eff_owner_uid,
         owner_keys_path=eff_keys,
         socket_path=eff_socket,
-        owner_arm_state_path=arm_state_candidate if arm_state_candidate.exists() else None,
-        offboarded_ids_path=offboarded_candidate if offboarded_candidate.exists() else None,
+        owner_arm_state_path=None,
+        offboarded_ids_path=None,
     )
     return worker.run_loop(max_iterations=max_iterations)

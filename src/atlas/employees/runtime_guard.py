@@ -16,7 +16,15 @@ from .canaries import CanaryDetection, detect_canary_in_action, handle_canary_tr
 from .checks import PreActionCheckResult, check_employee_action
 from .registry import EmployeeSuspensionStore, read_verified_suspension
 
-_OUTBOUND_TARGET_TOOLS_PREFIXES = ("web_", "browser_", "github_", "git_", "http_", "connector_")
+_OUTBOUND_TARGET_TOOLS_PREFIXES = (
+    "web_",
+    "browser_",
+    "github_",
+    "git_",
+    "http_",
+    "connector_",
+    "security_",
+)
 _OUTBOUND_TARGET_TOOLS_EXACT = frozenset({"fetch", "curl"})
 
 
@@ -46,15 +54,29 @@ class EmployeeRuntimeGuard:
     owner_verified_suspensions_since_hire: int | None = None
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _first_existing(candidates: tuple[Path, ...]) -> Path | None:
     for cand in candidates:
-        if cand.exists():
+        if _safe_exists(cand):
             return cand
     return None
 
 
 def _has_signed_suspension(path: Path) -> bool:
-    if not path.is_file():
+    if not _safe_is_file(path):
         return False
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
@@ -67,7 +89,7 @@ def _resolve_expected_owner_uid(control_dir: Path, owner_keys_path: Path | None 
     """Resolve the trusted human owner's POSIX UID from signed hire metadata or owner-owned control dir."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     hire_path = control_dir / "hire.json"
-    if hire_path.exists():
+    if _safe_exists(hire_path):
         try:
             fd = os.open(hire_path, os.O_RDONLY | o_nofollow)
             with os.fdopen(fd, "r", encoding="utf-8") as fh:
@@ -309,15 +331,27 @@ def should_enforce_signed_hire(
         return True
     if getattr(emp, "owner_keys_path", None) is not None:
         return True
-    raw_ctrl = getattr(emp, "control_dir", None)
-    if raw_ctrl is not None:
+    if getattr(emp, "control_dir", None) is not None:
         return True
     state_dir = getattr(settings, "state_dir", None)
-    if state_dir is not None and (Path(state_dir) / "hire.json").exists():
+    if state_dir is not None and (
+        _safe_exists(Path(state_dir) / "hire.json")
+        or _safe_exists(Path(state_dir) / "decisions.jsonl")
+    ):
         return True
-    emp_root = getattr(emp, "employee_root", None)
-    if emp_root is not None and (Path(emp_root) / "control" / "hire.json").exists():
-        return True
+    raw_root = getattr(emp, "employee_root", None)
+    if raw_root is not None:
+        emp_root = Path(raw_root)
+        ctrl = emp_root / "control"
+        if (
+            _safe_exists(ctrl / "hire.json")
+            or _safe_exists(ctrl / "decisions.jsonl")
+            or _safe_exists(ctrl / "config.toml")
+        ):
+            return True
+        atlas_base = _discover_atlas_base(ctrl, emp_root)
+        if atlas_base is not None and _safe_exists(atlas_base / "trust" / "owner-keys.json"):
+            return True
     return False
 
 
@@ -393,7 +427,7 @@ def enforce_employee_pre_action(
             )
             if not susp_rec.fail_closed:
                 susp_count = int(susp_rec.count)
-        elif susp_path.exists():
+        elif _safe_exists(susp_path):
             susp_rec = read_verified_suspension(
                 susp_path,
                 owner_keys_path=eff_guard.owner_keys_path,
@@ -478,7 +512,7 @@ def scan_and_trigger_canary(
             or (
                 eff_guard.tripwire_dir is not None
                 and eff_guard.work_dir is not None
-                and eff_guard.tripwire_dir.exists()
+                and _safe_exists(eff_guard.tripwire_dir)
             )
         )
     )

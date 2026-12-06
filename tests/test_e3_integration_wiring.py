@@ -2625,6 +2625,196 @@ def test_default_guard_canary_trip_recovers_via_emp_resume(tmp_path: Path) -> No
         )
 
 
+def test_emp_worker_and_runtime_guard_tolerate_inaccessible_owner_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    from atlas.employees.cli_ops import _employee_paths, emp_hire, run_emp_worker
+    from atlas.employees.runtime_guard import enforce_employee_pre_action, resolve_employee_guard
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    paths = _employee_paths(base_dir, "juno")
+    settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+    assert hired["employee_id"]
+
+    # Simulate _atlas_<name> worker lacking traverse permission on /Library/Atlas/control (0700 owner-only)
+    owner_ctrl_str = str(paths["owner_control"])
+    orig_exists = Path.exists
+
+    def _perm_guarded_exists(self: Path) -> bool:
+        s = str(self)
+        if s == owner_ctrl_str or s.startswith(owner_ctrl_str + os.sep):
+            raise PermissionError(f"Permission denied: {self}")
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _perm_guarded_exists)
+
+    rc = run_emp_worker(employee="juno", control_dir=paths["control_dir"], max_iterations=1)
+    assert rc == 0
+
+    guard = resolve_employee_guard(settings)
+    assert guard is not None
+    gate = enforce_employee_pre_action(surface="interactive", settings=settings, guard=guard, now=now)
+    assert gate is not None and gate.allowed is True, gate
+
+
+def test_emp_hire_allows_empty_provisioned_control_dir_and_preserves_on_rollback(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    paths = _employee_paths(base_dir, "juno")
+
+    # Pre-create provisioned employee directories (matching prepare_provision_commands layout)
+    for d in (
+        paths["control_dir"],
+        paths["work_dir"],
+        paths["armed_dir"],
+        paths["emp_root"] / "tmp",
+        paths["emp_root"] / "logs",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths["control_dir"], 0o750)
+
+    # 1) Failed hire into pre-provisioned control_dir must preserve control_dir itself
+    empty_ks = InMemoryKeyStore()
+    with pytest.raises(Exception):
+        emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=empty_ks,
+            base_dir=base_dir,
+            now=now - 10,
+        )
+    assert paths["control_dir"].is_dir()
+    assert not paths["config_toml"].exists()
+    assert not paths["hire_json"].exists()
+
+    # 2) Valid emp_hire succeeds into the empty provisioned control_dir
+    res = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now,
+    )
+    assert res["seq"] == 1
+    assert paths["config_toml"].is_file()
+    assert paths["hire_json"].is_file()
+
+    # 3) Duplicate hire after hire artifacts exist is still rejected
+    with pytest.raises(FileExistsError):
+        emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now + 10,
+        )
+
+
+def test_signed_hire_fails_closed_when_hire_json_deleted(tmp_path: Path) -> None:
+    import tomllib
+
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+    from atlas.employees.runtime_guard import enforce_employee_pre_action, should_enforce_signed_hire
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    paths = _employee_paths(base_dir, "juno")
+    settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+    assert settings.employee.require_signed_hire is True
+
+    paths["hire_json"].unlink()
+    assert should_enforce_signed_hire(settings) is True
+    gate = enforce_employee_pre_action(surface="interactive", settings=settings, now=now)
+    assert gate is not None and gate.allowed is False, gate
+
+    # Even if require_signed_hire were False on a hand-built Settings referencing emp_root, deleting hire.json fails closed
+    hand_settings = settings.model_copy(
+        update={"employee": settings.employee.model_copy(update={"require_signed_hire": False})}
+    )
+    assert should_enforce_signed_hire(hand_settings) is True
+    hand_gate = enforce_employee_pre_action(surface="interactive", settings=hand_settings, now=now)
+    assert hand_gate is not None and hand_gate.allowed is False, hand_gate
+
+
+def test_extract_action_target_covers_security_tools(tmp_path: Path) -> None:
+    from atlas.employees.runtime_guard import enforce_employee_pre_action, extract_action_target
+
+    assert (
+        extract_action_target("security_ffuf", {"url": "https://evil.example/FUZZ", "wordlist": "w.txt"})
+        == "https://evil.example/FUZZ"
+    )
+    assert extract_action_target("security_subfinder", {"domain": "evil.example"}) == "evil.example"
+    assert extract_action_target("security_gau", {"domain": "evil.example"}) == "evil.example"
+
+    now = int(time.time())
+    fx = _setup_signed_employee(
+        tmp_path / "sec_target",
+        now=now,
+        tool_allowlist=("fs_read", "security_ffuf"),
+        targets=("https://app.acme.test",),
+    )
+    guard = _build_guard(fx, now=now)
+    extracted = extract_action_target("security_ffuf", {"url": "https://evil.example/FUZZ", "wordlist": "w.txt"})
+    gate = enforce_employee_pre_action(
+        surface="tool",
+        settings=fx["settings"],
+        guard=guard,
+        tool_name="security_ffuf",
+        target=extracted,
+        now=now,
+    )
+    assert gate is not None and gate.allowed is False and gate.code == "target_out_of_scope", gate
+
+
+
 
 
 
