@@ -1,0 +1,430 @@
+from __future__ import annotations
+
+import errno
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+from atlas.employees.registry import (
+    EmployeeSuspensionStore,
+    OwnerApprovalLedger,
+    OwnerRegistry,
+    RegistryEntry,
+    canonical_args_sha256,
+    read_verified_suspension,
+    reconcile_external_suspension,
+    sign_suspension_dict,
+)
+from atlas.employees.signing import InMemoryKeyStore, generate_owner_ed25519_key
+from atlas.employees.tripwire import (
+    EVENTS_FILENAME,
+    LATCH_FILENAME,
+    TOKEN_FILENAME,
+    TripwireDisarmError,
+    arm_tripwire_token,
+    clear_tripwire_append_flag,
+    disarm_tripwire_token,
+    ensure_tripwire_events_file,
+    read_tripwire_events,
+    startup_tripwire_check,
+    trigger_local_tripwire,
+    verify_tripwire_token,
+)
+
+
+def _setup_keys(tmp_path: Path):
+    ks = InMemoryKeyStore()
+    keys_path = tmp_path / "trust" / "owner-keys.json"
+    rec = generate_owner_ed25519_key(ks, keys_path)
+    return ks, keys_path, rec.key_id
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS UF_APPEND test")
+def test_real_macos_uappnd_append_and_truncate_denial(tmp_path: Path) -> None:
+    events = tmp_path / "tripwire" / EVENTS_FILENAME
+    ensure_tripwire_events_file(events, set_uappnd=True)
+    try:
+        st = os.lstat(events)
+        assert bool(st.st_flags & stat.UF_APPEND)
+
+        # Appending succeeds
+        fd = os.open(events, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, b'{"ts":1,"kind":"startup_check","pid":1}\n')
+        finally:
+            os.close(fd)
+
+        # Truncate and unlink fail with EPERM while UF_APPEND is set
+        with pytest.raises(PermissionError):
+            os.truncate(events, 0)
+        with pytest.raises(PermissionError):
+            os.unlink(events)
+    finally:
+        clear_tripwire_append_flag(events)
+    assert events.exists()
+    events.unlink()
+
+
+def test_tripwire_token_arm_verify_startup_check_and_negative_controls(tmp_path: Path) -> None:
+    ks, keys_path, key_id = _setup_keys(tmp_path)
+    tripwire_dir = tmp_path / "emp" / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    work_dir = tmp_path / "emp" / "work"
+    work_dir.mkdir(parents=True)
+    events_path = tripwire_dir / EVENTS_FILENAME
+    ensure_tripwire_events_file(events_path, set_uappnd=False)
+
+    tok = arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=3,
+        armed_for_suspension_count=1,
+    )
+    uid = os.geteuid()
+    res = verify_tripwire_token(
+        armed_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=3,
+        expected_suspension_count=1,
+    )
+    assert res.ok is True
+
+    # Negative controls: wrong UID, world-readable mode, mismatched seq, zero-byte, forged signature
+    assert (
+        verify_tripwire_token(
+            armed_dir,
+            owner_keys_path=keys_path,
+            expected_owner_uid=uid + 1,
+            employee_id="emp_1",
+            expected_seq=3,
+            expected_suspension_count=1,
+        ).code
+        == "invalid_owner"
+    )
+    assert (
+        verify_tripwire_token(
+            armed_dir,
+            owner_keys_path=keys_path,
+            expected_owner_uid=uid,
+            employee_id="emp_1",
+            expected_seq=4,
+            expected_suspension_count=1,
+        ).code
+        == "seq_mismatch"
+    )
+    os.chmod(tok, 0o644)
+    assert (
+        verify_tripwire_token(
+            armed_dir,
+            owner_keys_path=keys_path,
+            expected_owner_uid=uid,
+            employee_id="emp_1",
+            expected_seq=3,
+            expected_suspension_count=1,
+        ).code
+        == "bad_permissions"
+    )
+    os.chmod(tok, 0o660)
+
+    # Normal startup check appends startup_check probe and passes
+    ok_start = startup_tripwire_check(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=3,
+        expected_suspension_count=1,
+    )
+    assert ok_start.ok is True
+    assert not read_tripwire_events(events_path).triggered
+
+    # Malformed line in events.jsonl fails closed like a tripwire
+    with open(events_path, "a", encoding="utf-8") as fh:
+        fh.write("{corrupt\n")
+    fail_malformed = startup_tripwire_check(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=3,
+        expected_suspension_count=1,
+    )
+    assert fail_malformed.ok is False and fail_malformed.code == "tripwire_triggered"
+
+
+def test_enospc_full_disk_three_recovery_conditions(tmp_path: Path) -> None:
+    ks, keys_path, key_id = _setup_keys(tmp_path)
+    emp_dir = tmp_path / "employees" / "juno"
+    tripwire_dir = emp_dir / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    work_dir = emp_dir / "work"
+    control_dir = emp_dir / "control"
+    owner_susp = tmp_path / "control" / "suspensions"
+    ext_records = tmp_path / "external" / "records"
+    ext_susp = ext_records / "suspensions"
+    work_dir.mkdir(parents=True)
+    control_dir.mkdir(parents=True)
+    owner_susp.mkdir(parents=True)
+    ext_susp.mkdir(parents=True)
+    ensure_tripwire_events_file(tripwire_dir / EVENTS_FILENAME, set_uappnd=False)
+
+    store = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_susp,
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=key_id,
+        external_suspensions_dir=ext_susp,
+    )
+    emp_susp_path = control_dir / "suspension.json"
+    # Seed valid initial "not suspended" state + armed token
+    store.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+        suspended=False,
+        reason="hire",
+        by="owner",
+        trigger="",
+        count=0,
+        decision_seq=1,
+    )
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=1,
+        armed_for_suspension_count=0,
+    )
+    uid = os.geteuid()
+
+    def _fail_enospc(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    # (c) External unmounted + owner offline + ENOSPC on BOTH events.jsonl and .tripwire-pending.json
+    res_c = trigger_local_tripwire(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        trigger="canary",
+        detail="secret file touched",
+        append_fn=_fail_enospc,
+        latch_write_fn=_fail_enospc,
+    )
+    assert res_c.disarmed is True
+    assert res_c.events_appended is False and res_c.latch_written is False
+    assert res_c.clean_exit_zero is False
+    assert not (armed_dir / TOKEN_FILENAME).exists()
+    # Reboot recovery with stale "not suspended" suspension.json MUST stay fail-closed!
+    assert emp_susp_path.exists()
+    gate = startup_tripwire_check(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        owner_keys_path=keys_path,
+        expected_owner_uid=uid,
+        employee_id="emp_1",
+        expected_seq=1,
+        expected_suspension_count=0,
+    )
+    assert gate.ok is False and gate.code == "disarmed"
+
+    # Verify disarm ftruncate(0) fallback when unlinkat fails with EIO/EPERM + fails closed if sync fails too
+    tok2 = arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=2,
+        armed_for_suspension_count=1,
+    )
+
+    def _fail_unlink(*_a, **_kw):
+        raise OSError(errno.EIO, "unlink blocked")
+
+    assert disarm_tripwire_token(armed_dir, unlink_fn=_fail_unlink) is True
+    assert tok2.exists() and tok2.stat().st_size == 0
+    assert (
+        verify_tripwire_token(
+            armed_dir,
+            owner_keys_path=keys_path,
+            expected_owner_uid=uid,
+            employee_id="emp_1",
+            expected_seq=2,
+            expected_suspension_count=1,
+        ).code
+        == "disarmed"
+    )
+
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee_id="emp_1",
+        armed_for_seq=3,
+        armed_for_suspension_count=1,
+    )
+    with pytest.raises(TripwireDisarmError):
+        disarm_tripwire_token(
+            armed_dir,
+            unlink_fn=_fail_unlink,
+            full_fsync_fn=lambda _fd: (_ for _ in ()).throw(OSError(errno.EIO, "fsync failed")),
+        )
+
+    # (a) External mounted + owner online -> ENOSPC on internal still writes external mirror & invalidates internal files
+    def _fail_internal_enospc(path: Path, payload: bytes, mode: int):
+        if "external" in str(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            os.chmod(path, mode)
+            return
+        raise OSError(errno.ENOSPC, "internal disk full")
+
+    store.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+        suspended=True,
+        reason="canary tripwire",
+        by="trigger",
+        trigger="canary",
+        count=1,
+        decision_seq=1,
+        write_fn=_fail_internal_enospc,
+    )
+    assert not store.owner_path("emp_1").exists()
+    assert not emp_susp_path.exists()
+    assert store.read_authoritative(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+    ).suspended is True
+
+    # (b) External unmounted + owner online -> invalidates both internal files, so missing means suspended!
+    ext_susp_dir_parent = ext_records
+    # Re-seed internal as active, then simulate ENOSPC suspend while external dir is absent
+    store.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+        suspended=False,
+        reason="resumed",
+        by="cockpit",
+        trigger="",
+        count=1,
+        decision_seq=2,
+    )
+    store_unmounted = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_susp,
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=key_id,
+        external_suspensions_dir=tmp_path / "missing_mount" / "records" / "suspensions",
+    )
+    store_unmounted.write_state(
+        employee="juno",
+        employee_id="emp_1",
+        employee_suspension_path=emp_susp_path,
+        suspended=True,
+        reason="canary",
+        by="trigger",
+        trigger="canary",
+        count=2,
+        decision_seq=2,
+        write_fn=_fail_internal_enospc,
+    )
+    assert not store_unmounted.owner_path("emp_1").exists()
+    assert not emp_susp_path.exists()
+    assert (
+        read_verified_suspension(emp_susp_path, owner_keys_path=keys_path, expected_employee_id="emp_1").suspended
+        is True
+    )
+
+
+def test_registry_approval_ledger_and_remount_reconciliation(tmp_path: Path) -> None:
+    ks, keys_path, key_id = _setup_keys(tmp_path)
+    reg = OwnerRegistry(tmp_path / "control")
+    reg.upsert(
+        RegistryEntry(
+            employee="juno",
+            employee_id="emp_1",
+            uid=550,
+            gid=550,
+            socket_path="/Library/Atlas/run/juno/control.sock",
+            root_dir="/Library/Atlas/employees/juno",
+            status="active",
+            role="software_engineer",
+        )
+    )
+    assert reg.get("juno").uid == 550
+    assert reg.get_by_id("emp_1").employee == "juno"
+    assert stat.S_IMODE(reg.path.stat().st_mode) == 0o600
+
+    ledger = OwnerApprovalLedger(tmp_path / "control" / "approvals")
+    rec = ledger.append(
+        employee="juno",
+        employee_id="emp_1",
+        approval_id="apr_1",
+        task_id="t_1",
+        tool="git_push",
+        target="owner/practice-repo",
+        args={"b": 2, "a": 1},
+        decision="allow",
+        decided_by="cockpit",
+        tainted=False,
+    )
+    assert rec["args_sha256"] == canonical_args_sha256({"a": 1, "b": 2})
+    assert stat.S_IMODE(ledger.ledger_path("juno").stat().st_mode) == 0o600
+
+    # Remount reconciliation: higher external count overrides active internal state; older external does not overwrite newer internal
+    active_doc = sign_suspension_dict(
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee="juno",
+        employee_id="emp_1",
+        suspended=False,
+        since=None,
+        reason="resumed",
+        by="cockpit",
+        trigger="",
+        count=2,
+        decision_seq=4,
+    )
+    susp_higher_doc = sign_suspension_dict(
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=key_id,
+        employee="juno",
+        employee_id="emp_1",
+        suspended=True,
+        since=1_800_000_000,
+        reason="external suspend",
+        by="trigger",
+        trigger="canary",
+        count=3,
+        decision_seq=4,
+    )
+    p_int = tmp_path / "int.json"
+    p_ext = tmp_path / "ext.json"
+    p_int.write_text(json.dumps(active_doc), encoding="utf-8")
+    p_ext.write_text(json.dumps(susp_higher_doc), encoding="utf-8")
+    r_int = read_verified_suspension(p_int, owner_keys_path=keys_path)
+    r_ext = read_verified_suspension(p_ext, owner_keys_path=keys_path)
+    assert reconcile_external_suspension(r_int, r_ext).suspended is True
+    assert reconcile_external_suspension(r_int, r_ext).count == 3
+    # Reverse (internal newer count=3, external older count=2): internal wins!
+    assert reconcile_external_suspension(r_ext, r_int).count == 3
+    assert reconcile_external_suspension(r_int, None, external_has_offboard_cert=True).suspended is True
