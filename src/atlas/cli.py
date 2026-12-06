@@ -229,6 +229,28 @@ def emp_status_cmd(
     typer.echo(redact_secrets(json.dumps(info, indent=2, default=str)))
 
 
+@emp_app.command("summary")
+def emp_summary_cmd(
+    name: str = typer.Argument(..., help="Employee slug."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+    hours: int = typer.Option(24, "--hours", help="Summary lookback window in hours."),
+    json_output: bool = typer.Option(False, "--json", help="Print structured JSON summary."),
+) -> None:
+    """Print an owner-record-built daily summary (never reads untrusted outside text)."""
+    from atlas.employees.cli_ops import emp_summary
+
+    try:
+        out = emp_summary(employee=name, base_dir=base_dir, hours=hours)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    if json_output:
+        payload = {k: v for k, v in out.items() if k != "text"}
+        typer.echo(redact_secrets(json.dumps(payload, indent=2)))
+    else:
+        typer.echo(redact_secrets(str(out["text"])))
+
+
 @emp_app.command("open")
 def emp_open_cmd(
     name: str = typer.Argument(..., help="Employee slug."),

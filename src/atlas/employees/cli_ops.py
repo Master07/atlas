@@ -328,6 +328,33 @@ def emp_status(
     return out
 
 
+def emp_summary(
+    *,
+    employee: str,
+    base_dir: Path = Path("/Library/Atlas"),
+    hours: int = 24,
+    owner: str | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Return an owner-record-derived summary dict + plain-English digest for `atlas emp summary`."""
+    from .daily_summary import (
+        build_employee_daily_summary,
+        daily_summary_to_dict,
+        render_daily_summary_text,
+    )
+
+    assert_owner_cli_account(username=owner)
+    summary = build_employee_daily_summary(
+        employee=employee,
+        base_dir=base_dir,
+        hours=hours,
+        now=now,
+    )
+    out = daily_summary_to_dict(summary)
+    out["text"] = render_daily_summary_text(summary)
+    return out
+
+
 def emp_open(*, employee: str, base_dir: Path = Path("/Library/Atlas")) -> Path:
     """Resolve and validate the owner-accessible employee work directory path for opening."""
     assert_owner_cli_account()
