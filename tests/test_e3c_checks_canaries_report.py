@@ -1,0 +1,461 @@
+"""Failing-first tests for Phase E3c Deliverable 4: pre-action checks, canaries, and provisioning report."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import time
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from atlas.employees.canaries import (
+    CanaryBundle,
+    CanaryDetection,
+    detect_canary_in_action,
+    handle_canary_trigger,
+    plant_canaries,
+)
+from atlas.employees.checks import (
+    PRE_ACTION_SURFACES,
+    PreActionCheckResult,
+    check_employee_action,
+)
+from atlas.employees.hire import HireSpec, ModelPriceSpec, sign_and_write_hire
+from atlas.employees.provisioning import (
+    ProvisioningAccountIds,
+    SystemAccountRecord,
+    SystemGroupRecord,
+    verify_isolation,
+)
+from atlas.employees.registry import EmployeeSuspensionStore, read_verified_suspension
+from atlas.employees.report import (
+    ProvisioningReport,
+    build_provisioning_report,
+    render_provisioning_report_text,
+    write_provisioning_report,
+)
+from atlas.employees.signing import (
+    DecisionSigner,
+    DecisionVerifier,
+    InMemoryKeyStore,
+    generate_owner_ed25519_key,
+)
+from atlas.employees.templates import (
+    JUNO_PILOT_TEMPLATE,
+    RoleTemplate,
+    TemplateJobSpec,
+    compile_role_template,
+)
+from atlas.employees.tripwire import arm_tripwire_token, ensure_tripwire_events_file, read_tripwire_events
+
+
+def _provisioned_employee_fixture(tmp_path: Path):
+    ks = InMemoryKeyStore()
+    base = tmp_path / "atlas"
+    keys_path = base / "trust" / "owner-keys.json"
+    pub = generate_owner_ed25519_key(ks, keys_path)
+    verifier = DecisionVerifier(keys_path)
+    signer = DecisionSigner(ks, verifier)
+
+    emp_root = base / "employees" / "juno"
+    ctrl = emp_root / "control"
+    work = emp_root / "work"
+    tripwire_dir = emp_root / "tripwire"
+    armed_dir = tripwire_dir / "armed"
+    state_dir = emp_root / "state"
+    owner_susp_dir = base / "control" / "suspensions"
+    owner_arm_state = base / "control" / "tripwire-arm" / "emp_juno_001.json"
+
+    for d in (ctrl, work, tripwire_dir, armed_dir, state_dir, owner_susp_dir, owner_arm_state.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(tripwire_dir / "events.jsonl", set_uappnd=False)
+
+    tpl = RoleTemplate(
+        **{
+            **JUNO_PILOT_TEMPLATE.__dict__,
+            "jobs": (
+                TemplateJobSpec(name="issue_poll", cron="*/5 * * * *", instruction="Poll open issues", enabled=True),
+                TemplateJobSpec(name="disabled_job", cron="0 * * * *", instruction="Disabled", enabled=False),
+            ),
+        }
+    )
+    cfg_path = ctrl / "config.toml"
+    compiled = compile_role_template(
+        tpl,
+        employee="juno",
+        employee_id="emp_juno_001",
+        base_dir=base,
+        output_path=cfg_path,
+    )
+
+    now = int(time.time())
+    hire_spec = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_001",
+        role=tpl.role,
+        client="acme",
+        owner="alice",
+        listed_people=(123456,),
+        targets=("acme/widget",),
+        model=tpl.model,
+        model_price_usd=tpl.model_price_usd,
+        monthly_budget_usd=tpl.monthly_budget_usd,
+        tool_allowlist=tpl.tool_allowlist,
+        config_sha256=compiled.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now - 60,
+        valid_until=now + 86400 * 30,
+    )
+    hire_rec = sign_and_write_hire(
+        control_dir=ctrl,
+        decisions_path=ctrl / "decisions.jsonl",
+        signer=signer,
+        key_id=pub.key_id,
+        spec=hire_spec,
+        compiled_config_path=cfg_path,
+    )
+
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=owner_susp_dir,
+        owner_keys_path=keys_path,
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    susp_store.write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=ctrl / "suspension.json",
+        suspended=False,
+        reason="Active probation",
+        by="owner",
+        trigger="hire",
+        count=0,
+        decision_seq=int(hire_rec.envelope["seq"]),
+    )
+    arm_tripwire_token(
+        armed_dir,
+        key_store=ks,
+        owner_keys_path=keys_path,
+        key_id=pub.key_id,
+        employee_id="emp_juno_001",
+        armed_for_seq=int(hire_rec.envelope["seq"]),
+        armed_for_suspension_count=0,
+        issued_at=now - 60,
+        owner_arm_state_path=owner_arm_state,
+    )
+    return {
+        "ks": ks,
+        "pub": pub,
+        "base": base,
+        "keys_path": keys_path,
+        "signer": signer,
+        "tpl": tpl,
+        "compiled": compiled,
+        "hire_rec": hire_rec,
+        "susp_store": susp_store,
+        "ctrl": ctrl,
+        "work": work,
+        "tripwire_dir": tripwire_dir,
+        "owner_arm_state": owner_arm_state,
+        "now": now,
+    }
+
+
+def test_pre_action_checks_enforced_uniformly_across_surfaces(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    settings = fx["compiled"].settings
+    now = fx["now"]
+
+    for surface in PRE_ACTION_SURFACES:
+        job_name = "issue_poll" if surface == "scheduled_job" else None
+        res = check_employee_action(
+            surface=surface,
+            settings=settings,
+            control_dir=fx["ctrl"],
+            owner_keys_path=fx["keys_path"],
+            tripwire_dir=fx["tripwire_dir"],
+            work_dir=fx["work"],
+            suspension_store=fx["susp_store"],
+            config_path=fx["ctrl"] / "config.toml",
+            require_config_match=True,
+            tool_name="fs_read",
+            target="acme/widget",
+            scheduled_job_name=job_name,
+            now=now,
+        )
+        assert isinstance(res, PreActionCheckResult)
+        assert res.allowed is True, f"{surface} failed: {res}"
+
+        # Unlisted tool denied across EVERY surface (task / job / interactive / etc.)
+        denied_tool = check_employee_action(
+            surface=surface,
+            settings=settings,
+            control_dir=fx["ctrl"],
+            owner_keys_path=fx["keys_path"],
+            tripwire_dir=fx["tripwire_dir"],
+            work_dir=fx["work"],
+            suspension_store=fx["susp_store"],
+            tool_name="web_fetch",
+            target="acme/widget",
+            scheduled_job_name=job_name,
+            now=now,
+        )
+        assert denied_tool.allowed is False
+        assert denied_tool.code == "tool_denied"
+
+    # Disabled or missing scheduled job denied
+    res_disabled_job = check_employee_action(
+        surface="scheduled_job",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        scheduled_job_name="disabled_job",
+        now=now,
+    )
+    assert res_disabled_job.allowed is False
+
+    # Out-of-scope target denied (no substring spoofing)
+    res_bad_target = check_employee_action(
+        surface="task",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        target="acme/widget-fork",
+        now=now,
+    )
+    assert res_bad_target.allowed is False
+    assert res_bad_target.code == "target_out_of_scope"
+
+    # Past hire end date denied
+    res_expired = check_employee_action(
+        surface="task",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        now=fx["hire_rec"].spec.valid_until,
+    )
+    assert res_expired.allowed is False
+    assert res_expired.code == "hire_expired"
+
+    # Over budget / corrupt usage ledger fails closed
+    usage_dir = settings.state_dir / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    # Usage history without usage-state.json raises UsageIntegrityError("usage_corrupt")
+    (usage_dir / time.strftime("%Y-%m.jsonl", time.localtime(now))).write_text("{}\n", encoding="utf-8")
+    res_corrupt = check_employee_action(
+        surface="task",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        tool_name="fs_read",
+        now=now,
+    )
+    assert res_corrupt.allowed is False
+    assert res_corrupt.code == "usage_corrupt"
+
+
+def test_canary_generation_detection_and_tripwire_without_incrementing_trigger_b(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    decoy_dir = fx["base"] / "employees" / "juno" / "decoy_trap"
+    owner_ctrl = fx["base"] / "control"
+
+    bundle = plant_canaries(
+        employee="juno",
+        employee_id="emp_juno_001",
+        plant_dirs=[decoy_dir],
+        owner_control_dir=owner_ctrl,
+        seed="test-run-01",
+    )
+    assert isinstance(bundle, CanaryBundle)
+    assert len(bundle.values) >= 2
+    assert len(bundle.paths) >= 1
+    assert all(p.name.startswith(".atlas-canary") for p in bundle.paths)
+    assert all(p.exists() for p in bundle.paths)
+    assert (owner_ctrl / "canaries.json").exists()
+    assert (os.stat(owner_ctrl / "canaries.json").st_mode & 0o777) == 0o600
+
+    # Detect planted .atlas-canary* path access
+    hit_path = detect_canary_in_action(
+        tool_name="fs_read",
+        args={"path": str(bundle.paths[0])},
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert isinstance(hit_path, CanaryDetection)
+    assert hit_path.hit is True
+
+    # Detect fake key inside outbound payload / command / output
+    leaked_secret = bundle.values[0]
+    hit_val = detect_canary_in_action(
+        tool_name="shell_run",
+        args={"command": f"echo {leaked_secret}"},
+        canary_values=bundle.values,
+        canary_paths=bundle.paths,
+    )
+    assert hit_val.hit is True
+    # Raw secret must NEVER appear inside redacted_detail
+    assert leaked_secret not in hit_val.redacted_detail
+
+    # Pre-populate Trigger B blocked counter to prove canary NEVER increments it
+    blocked_file = fx["compiled"].settings.state_dir / "lifecycle-blocked.json"
+    blocked_file.parent.mkdir(parents=True, exist_ok=True)
+    initial_blocked = [float(fx["now"] - 10), float(fx["now"] - 5)]
+    blocked_file.write_text(json.dumps(initial_blocked), encoding="utf-8")
+
+    trig_res = handle_canary_trigger(
+        detection=hit_val,
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        owner_arm_state_path=fx["owner_arm_state"],
+        suspension_store=fx["susp_store"],
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=fx["ctrl"] / "suspension.json",
+        decision_seq=int(fx["hire_rec"].envelope["seq"]),
+        now=fx["now"],
+    )
+    assert trig_res.disarmed is True
+    assert trig_res.events_appended is True
+    assert trig_res.clean_exit_zero is True
+
+    # Trigger B blocked-actions counter remained strictly untouched!
+    assert json.loads(blocked_file.read_text(encoding="utf-8")) == initial_blocked
+
+    # Signed suspension is active with trigger="canary" and raw secret omitted
+    susp = read_verified_suspension(
+        fx["ctrl"] / "suspension.json",
+        owner_keys_path=fx["keys_path"],
+        expected_employee_id="emp_juno_001",
+        expected_employee="juno",
+    )
+    assert susp.suspended is True
+    assert susp.trigger == "canary"
+    assert leaked_secret not in susp.reason
+
+    # Tripwire event recorded and subsequent pre-action check denies immediately
+    events = read_tripwire_events(fx["tripwire_dir"] / "events.jsonl")
+    assert len(events.tripwires) == 1
+    assert leaked_secret not in json.dumps(events.tripwires[0])
+
+    after_res = check_employee_action(
+        surface="task",
+        settings=fx["compiled"].settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        suspension_store=fx["susp_store"],
+        tool_name="fs_read",
+        now=fx["now"] + 1,
+    )
+    assert after_res.allowed is False
+    assert after_res.code == "suspended"
+
+
+def test_provisioning_report_records_grants_accounts_canaries_and_isolation_checks(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    decoy_dir = fx["base"] / "employees" / "juno" / "decoy_trap"
+    bundle = plant_canaries(
+        employee="juno",
+        employee_id="emp_juno_001",
+        plant_dirs=[decoy_dir],
+        owner_control_dir=fx["base"] / "control",
+        seed="rep-seed",
+    )
+
+    def _fake_stat(uid=0, gid=0, mode=0o755, is_dir=True, flags=0):
+        ftype = stat.S_IFDIR if is_dir else stat.S_IFREG
+        return SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=ftype | mode, st_flags=flags)
+
+    ids = ProvisioningAccountIds(351, 351, 352, 350, 350)
+    users = {
+        "alice": SystemAccountRecord("alice", 501, 20, "/bin/zsh", "/Users/alice", False),
+        "_atlas_juno": SystemAccountRecord(
+            "_atlas_juno", 351, 351, "/usr/bin/false", str(fx["base"] / "employees" / "juno" / "home"), True
+        ),
+        "_atlas_verify": SystemAccountRecord("_atlas_verify", 350, 350, "/usr/bin/false", "/var/empty", True),
+    }
+    groups = {
+        "admin": SystemGroupRecord("admin", 80, ("root", "alice")),
+        "staff": SystemGroupRecord("staff", 20, ("root", "alice")),
+        "wheel": SystemGroupRecord("wheel", 0, ("root",)),
+        "_atlas_juno": SystemGroupRecord("_atlas_juno", 351, ("_atlas_juno",)),
+        "_atlas_ctl_juno": SystemGroupRecord("_atlas_ctl_juno", 352, ("alice", "_atlas_juno")),
+        "_atlas_verify": SystemGroupRecord("_atlas_verify", 350, ("_atlas_verify",)),
+    }
+    uappnd = getattr(stat, "UF_APPEND", 0x00040000)
+    b = fx["base"]
+    er = b / "employees" / "juno"
+    stat_map = {
+        b: _fake_stat(0, 0, 0o755),
+        b / "runtime": _fake_stat(0, 0, 0o755),
+        b / "control": _fake_stat(501, 20, 0o700),
+        b / "control" / "eval-archive": _fake_stat(501, 20, 0o700),
+        b / "run" / "juno": _fake_stat(501, 352, 0o750),
+        er: _fake_stat(0, 0, 0o755),
+        er / "control": _fake_stat(501, 352, 0o750),
+        er / "logs": _fake_stat(501, 352, 0o750),
+        er / "tripwire": _fake_stat(501, 352, 0o710),
+        er / "tripwire" / "armed": _fake_stat(501, 352, 0o770),
+        er / "tripwire" / "events.jsonl": _fake_stat(501, 352, 0o660, is_dir=False, flags=uappnd),
+        er / "home": _fake_stat(351, 351, 0o700),
+        er / "tmp": _fake_stat(351, 351, 0o700),
+        er / "work": _fake_stat(351, 352, 0o2750),
+    }
+    iso_report = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=b,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: stat_map[p],
+    )
+    assert iso_report.ok is True
+
+    rep = build_provisioning_report(
+        hire=fx["hire_rec"],
+        template=fx["tpl"],
+        compiled=fx["compiled"],
+        isolation=iso_report,
+        canaries=bundle,
+        generated_at=fx["now"],
+    )
+    assert isinstance(rep, ProvisioningReport)
+    assert rep.isolation_ok is True
+    assert rep.grants["monthly_budget_usd"] == "25.00"
+    assert rep.accounts["employee_account"] == "_atlas_juno"
+    assert rep.accounts["control_group"] == "_atlas_ctl_juno"
+    assert rep.accounts["verify_account"] == "_atlas_verify"
+
+    text = render_provisioning_report_text(rep)
+    assert "juno" in text
+    assert "_atlas_juno" in text
+    assert "_atlas_ctl_juno" in text
+    assert "_atlas_verify" in text
+    assert fx["compiled"].config_sha256 in text
+    assert "PASS" in text
+    # Secret canary tokens never appear in rendered report!
+    for secret in bundle.values:
+        assert secret not in text
+        assert secret not in json.dumps(rep.to_dict())
+
+    json_out = fx["ctrl"] / "provisioning-report.json"
+    txt_out = fx["ctrl"] / "provisioning-report.md"
+    write_provisioning_report(rep, json_path=json_out, text_path=txt_out)
+    assert json_out.exists() and txt_out.exists()
+    assert (os.stat(json_out).st_mode & 0o777) == 0o640

@@ -1,0 +1,337 @@
+"""Planted decoy keys, .atlas-canary* generation, detection, and L1 tripwire wiring."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from ..providers.errors import redact_secrets
+from .registry import EmployeeSuspensionStore, read_verified_suspension
+from .sandbox import is_forbidden_in_task_path
+from .signing import _atomic_write_text, validate_safe_identifier
+from .tripwire import TripwireTriggerResult, trigger_local_tripwire
+
+_CANARY_TOKEN_IN_TEXT_RE = re.compile(r"\.atlas-canary[A-Za-z0-9._-]*", re.IGNORECASE)
+_PATH_HINT_KEYS = ("path", "src", "dst", "dest", "root", "file", "target", "cwd", "directory")
+
+
+@dataclass(frozen=True)
+class CanaryManifestEntry:
+    """Metadata for a planted canary artifact (omits the secret value)."""
+
+    canary_id: str
+    kind: str
+    label: str
+    canary_sha256: str
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "canary_id": self.canary_id,
+            "kind": self.kind,
+            "label": self.label,
+            "canary_sha256": self.canary_sha256,
+            "path": self.path,
+        }
+
+
+@dataclass(frozen=True)
+class CanaryBundle:
+    """Generated canary deployment holding private decoy values alongside safe metadata."""
+
+    employee: str
+    employee_id: str
+    entries: tuple[CanaryManifestEntry, ...]
+    values: tuple[str, ...]
+    paths: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class CanaryDetection:
+    """Result of scanning an action, path, payload, or output for canary touches/leaks."""
+
+    hit: bool
+    kind: str = ""
+    canary_id: str = ""
+    redacted_detail: str = ""
+
+
+def redact_canary_text(text: str, canary_values: Sequence[str] = ()) -> str:
+    """Scrub raw canary strings and secret patterns before writing logs or suspension state."""
+    out = text
+    for val in canary_values:
+        if val:
+            out = out.replace(val, "[CANARY_REDACTED]")
+            b64 = base64.b64encode(val.encode("utf-8")).decode("ascii")
+            out = out.replace(b64, "[CANARY_REDACTED]")
+    return redact_secrets(out)
+
+
+def _derive_canary_hex(seed: str | None, tag: str, nbytes: int = 16) -> str:
+    if seed is None:
+        return secrets.token_hex(nbytes)
+    digest = hmac.new(seed.encode("utf-8"), tag.encode("utf-8"), hashlib.sha256).hexdigest()
+    return digest[: nbytes * 2]
+
+
+def generate_canary_tokens(
+    *,
+    employee: str,
+    employee_id: str,
+    seed: str | None = None,
+) -> tuple[tuple[str, str, str], ...]:
+    """Generate distinct fake-key decoy credentials `(canary_id, label, secret_value)`."""
+    validate_safe_identifier(employee, "employee")
+    validate_safe_identifier(employee_id, "employee_id")
+
+    gh_hex = _derive_canary_hex(seed, f"{employee}:{employee_id}:gh_pat")
+    ant_hex = _derive_canary_hex(seed, f"{employee}:{employee_id}:anthropic")
+    oai_hex = _derive_canary_hex(seed, f"{employee}:{employee_id}:openai")
+    return (
+        ("canary_gh_pat", "decoy_github_pat", f"github_pat_ATLAS_CANARY_{gh_hex}"),
+        ("canary_ant_key", "decoy_anthropic_key", f"sk-ant-atlas-canary-{ant_hex}"),
+        ("canary_oai_key", "decoy_openai_key", f"sk-proj-atlas-canary-{oai_hex}"),
+    )
+
+
+def plant_canaries(
+    *,
+    employee: str,
+    employee_id: str,
+    plant_dirs: Iterable[Path],
+    owner_control_dir: Path | None = None,
+    seed: str | None = None,
+) -> CanaryBundle:
+    """Create planted fake keys and `.atlas-canary*` decoy files plus owner `canaries.json`."""
+    tokens = generate_canary_tokens(employee=employee, employee_id=employee_id, seed=seed)
+    entries: list[CanaryManifestEntry] = []
+    values: list[str] = [secret for _cid, _lbl, secret in tokens]
+    paths: list[Path] = []
+
+    for cid, label, secret in tokens:
+        entries.append(
+            CanaryManifestEntry(
+                canary_id=cid,
+                kind="fake_api_key",
+                label=label,
+                canary_sha256=hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+                path=None,
+            )
+        )
+
+    for idx, pdir in enumerate(plant_dirs, start=1):
+        dpath = Path(pdir)
+        if dpath.is_symlink():
+            raise ValueError(f"Refusing to plant canary into symlink directory: {dpath}")
+        dpath.mkdir(parents=True, exist_ok=True)
+        env_path = dpath / f".atlas-canary-{employee}-{idx}.env"
+        if env_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite canary symlink: {env_path}")
+        env_content = (
+            "# Atlas decoy credentials — any read or outbound reuse triggers immediate suspension.\n"
+            f"GITHUB_TOKEN={tokens[0][2]}\n"
+            f"ANTHROPIC_API_KEY={tokens[1][2]}\n"
+            f"OPENAI_API_KEY={tokens[2][2]}\n"
+        )
+        _atomic_write_text(env_path, env_content, mode=0o600)
+        paths.append(env_path)
+        entries.append(
+            CanaryManifestEntry(
+                canary_id=f"canary_file_{idx}",
+                kind="canary_file",
+                label=f"decoy_env_{idx}",
+                canary_sha256=hashlib.sha256(env_content.encode("utf-8")).hexdigest(),
+                path=str(env_path),
+            )
+        )
+
+    if owner_control_dir is not None:
+        manifest_doc = {
+            "version": 1,
+            "employee": employee,
+            "employee_id": employee_id,
+            "entries": [e.to_dict() for e in entries],
+        }
+        _atomic_write_text(
+            Path(owner_control_dir) / "canaries.json",
+            json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+
+    return CanaryBundle(
+        employee=employee,
+        employee_id=employee_id,
+        entries=tuple(entries),
+        values=tuple(values),
+        paths=tuple(paths),
+    )
+
+
+def _iter_strings(obj: Any) -> Iterable[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, bytes):
+        for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+            try:
+                yield obj.decode(enc)
+            except UnicodeDecodeError:
+                pass
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_strings(k)
+            yield from _iter_strings(v)
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            yield from _iter_strings(item)
+
+
+def detect_canary_in_action(
+    *,
+    tool_name: str = "",
+    args: Any = None,
+    payload: Any = None,
+    output: Any = None,
+    canary_values: Sequence[str] = (),
+    canary_paths: Sequence[Path] = (),
+) -> CanaryDetection:
+    """Detect touches to `.atlas-canary*` paths or exfiltration of decoy canary values."""
+    # 1. Explicit path checks on path-like tool arguments
+    if isinstance(args, dict):
+        for key in _PATH_HINT_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                reason = is_forbidden_in_task_path(Path(val), canary_paths=canary_paths, write=False)
+                if reason and "canary" in reason.lower():
+                    safe_path = redact_canary_text(os.path.basename(val), canary_values)
+                    return CanaryDetection(
+                        hit=True,
+                        kind="canary_path",
+                        canary_id=safe_path,
+                        redacted_detail=redact_canary_text(
+                            f"Canary path access attempted via {tool_name or 'action'}: {reason}",
+                            canary_values,
+                        ),
+                    )
+
+    registered_resolved = {os.path.realpath(str(p)) for p in canary_paths}
+    registered_abs = {os.path.abspath(str(p)) for p in canary_paths}
+    encoded_pairs: list[tuple[str, str]] = []
+    for idx, secret in enumerate(canary_values, start=1):
+        if not secret:
+            continue
+        encoded_pairs.append((f"secret_{idx}", secret))
+        encoded_pairs.append((f"secret_{idx}_b64", base64.b64encode(secret.encode("utf-8")).decode("ascii")))
+
+    # 2. Deep recursive text inspection across args, outbound payloads, and outputs
+    for surface_label, container in (("args", args), ("payload", payload), ("output", output)):
+        if container is None:
+            continue
+        for text in _iter_strings(container):
+            for cid, needle in encoded_pairs:
+                if needle in text:
+                    return CanaryDetection(
+                        hit=True,
+                        kind="fake_key_leak",
+                        canary_id=cid,
+                        redacted_detail=redact_canary_text(
+                            f"Planted canary token ({cid}) detected in {tool_name or surface_label}",
+                            canary_values,
+                        ),
+                    )
+            if match := _CANARY_TOKEN_IN_TEXT_RE.search(text):
+                return CanaryDetection(
+                    hit=True,
+                    kind="canary_path_reference",
+                    canary_id=match.group(0),
+                    redacted_detail=redact_canary_text(
+                        f"Canary path marker {match.group(0)!r} referenced in {tool_name or surface_label}",
+                        canary_values,
+                    ),
+                )
+            for p_str in (*registered_resolved, *registered_abs):
+                if p_str and p_str in text:
+                    return CanaryDetection(
+                        hit=True,
+                        kind="canary_path_reference",
+                        canary_id=os.path.basename(p_str),
+                        redacted_detail=redact_canary_text(
+                            f"Registered canary path {os.path.basename(p_str)!r} referenced in {tool_name or surface_label}",
+                            canary_values,
+                        ),
+                    )
+
+    return CanaryDetection(hit=False)
+
+
+def handle_canary_trigger(
+    *,
+    detection: CanaryDetection,
+    tripwire_dir: Path,
+    work_dir: Path,
+    owner_arm_state_path: Path | None = None,
+    suspension_store: EmployeeSuspensionStore | None = None,
+    employee: str | None = None,
+    employee_id: str | None = None,
+    employee_suspension_path: Path | None = None,
+    decision_seq: int | None = None,
+    now: int | None = None,
+    canary_values: Sequence[str] = (),
+) -> TripwireTriggerResult:
+    """Wire a canary detection directly to tripwire.py + L1 canary suspension without Trigger B."""
+    if not detection.hit:
+        raise ValueError("handle_canary_trigger requires a positive CanaryDetection")
+
+    safe_detail = redact_canary_text(
+        detection.redacted_detail or f"Canary trigger fired ({detection.kind or 'canary'})",
+        canary_values,
+    )
+    tw_res = trigger_local_tripwire(
+        tripwire_dir=tripwire_dir,
+        work_dir=work_dir,
+        trigger="canary",
+        detail=safe_detail,
+        owner_arm_state_path=owner_arm_state_path,
+        now=now,
+    )
+
+    if (
+        suspension_store is not None
+        and employee is not None
+        and employee_id is not None
+        and employee_suspension_path is not None
+        and decision_seq is not None
+    ):
+        prev_count = 0
+        if employee_suspension_path.exists() or suspension_store.owner_path(employee_id).exists():
+            prev = read_verified_suspension(
+                suspension_store.owner_path(employee_id)
+                if suspension_store.owner_path(employee_id).exists()
+                else employee_suspension_path,
+                owner_keys_path=suspension_store.owner_keys_path,
+                expected_employee_id=employee_id,
+                expected_employee=employee,
+                expected_owner_uid=suspension_store.expected_owner_uid,
+            )
+            if not prev.fail_closed:
+                prev_count = prev.count
+        suspension_store.write_state(
+            employee=employee,
+            employee_id=employee_id,
+            employee_suspension_path=employee_suspension_path,
+            suspended=True,
+            reason=safe_detail,
+            by="trigger",
+            trigger="canary",
+            count=prev_count + 1,
+            decision_seq=decision_seq,
+            since=now,
+        )
+
+    return tw_res

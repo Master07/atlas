@@ -1,0 +1,431 @@
+"""Failing-first tests for Phase E3c Deliverable 3: OS provisioning, isolation checks, and AccountHook."""
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from atlas.employees.contracts import AccountHook, OffboardHookResult
+from atlas.employees.provisioning import (
+    EmployeeAccountHook,
+    IsolationVerificationReport,
+    ProvisioningAccountIds,
+    ProvisioningError,
+    SystemAccountRecord,
+    SystemGroupRecord,
+    prepare_provision_commands,
+    verify_isolation,
+)
+
+
+def _fake_stat(
+    *,
+    uid: int,
+    gid: int,
+    mode: int,
+    is_dir: bool = True,
+    is_symlink: bool = False,
+    flags: int = 0,
+):
+    ftype = stat.S_IFLNK if is_symlink else (stat.S_IFDIR if is_dir else stat.S_IFREG)
+    return SimpleNamespace(
+        st_uid=uid,
+        st_gid=gid,
+        st_mode=ftype | mode,
+        st_flags=flags,
+    )
+
+
+def _healthy_env(base_dir: Path, owner: str = "alice", employee: str = "juno"):
+    owner_uid, owner_gid = 501, 20
+    ids = ProvisioningAccountIds(
+        employee_uid=351,
+        employee_gid=351,
+        ctl_gid=352,
+        verify_uid=350,
+        verify_gid=350,
+    )
+    emp_user = f"_atlas_{employee}"
+    ctl_grp = f"_atlas_ctl_{employee}"
+    verify_user = "_atlas_verify"
+
+    users = {
+        owner: SystemAccountRecord(
+            name=owner,
+            uid=owner_uid,
+            gid=owner_gid,
+            shell="/bin/zsh",
+            home=f"/Users/{owner}",
+            is_hidden=False,
+        ),
+        emp_user: SystemAccountRecord(
+            name=emp_user,
+            uid=ids.employee_uid,
+            gid=ids.employee_gid,
+            shell="/usr/bin/false",
+            home=f"{base_dir}/employees/{employee}/home",
+            is_hidden=True,
+        ),
+        verify_user: SystemAccountRecord(
+            name=verify_user,
+            uid=ids.verify_uid,
+            gid=ids.verify_gid,
+            shell="/usr/bin/false",
+            home="/var/empty",
+            is_hidden=True,
+        ),
+    }
+    groups = {
+        "admin": SystemGroupRecord(name="admin", gid=80, members=("root", owner)),
+        "staff": SystemGroupRecord(name="staff", gid=20, members=("root", owner)),
+        "wheel": SystemGroupRecord(name="wheel", gid=0, members=("root",)),
+        emp_user: SystemGroupRecord(name=emp_user, gid=ids.employee_gid, members=(emp_user,)),
+        ctl_grp: SystemGroupRecord(name=ctl_grp, gid=ids.ctl_gid, members=(owner, emp_user)),
+        verify_user: SystemGroupRecord(name=verify_user, gid=ids.verify_gid, members=(verify_user,)),
+    }
+
+    uappnd = getattr(stat, "UF_APPEND", 0x00040000)
+    emp_root = base_dir / "employees" / employee
+    paths = {
+        base_dir: _fake_stat(uid=0, gid=0, mode=0o755),
+        base_dir / "runtime": _fake_stat(uid=0, gid=0, mode=0o755),
+        base_dir / "control": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
+        base_dir / "control" / "eval-archive": _fake_stat(uid=owner_uid, gid=owner_gid, mode=0o700),
+        base_dir / "run" / employee: _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
+        emp_root: _fake_stat(uid=0, gid=0, mode=0o755),
+        emp_root / "control": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
+        emp_root / "logs": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o750),
+        emp_root / "tripwire": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o710),
+        emp_root / "tripwire" / "armed": _fake_stat(uid=owner_uid, gid=ids.ctl_gid, mode=0o770),
+        emp_root / "tripwire" / "events.jsonl": _fake_stat(
+            uid=owner_uid, gid=ids.ctl_gid, mode=0o660, is_dir=False, flags=uappnd
+        ),
+        emp_root / "home": _fake_stat(uid=ids.employee_uid, gid=ids.employee_gid, mode=0o700),
+        emp_root / "tmp": _fake_stat(uid=ids.employee_uid, gid=ids.employee_gid, mode=0o700),
+        emp_root / "work": _fake_stat(uid=ids.employee_uid, gid=ids.ctl_gid, mode=0o2750),
+    }
+    return users, groups, paths
+
+
+def test_prepare_provision_commands_covers_accounts_groups_and_directories() -> None:
+    ids = ProvisioningAccountIds(
+        employee_uid=351,
+        employee_gid=351,
+        ctl_gid=352,
+        verify_uid=350,
+        verify_gid=350,
+    )
+    cmds = prepare_provision_commands(employee="juno", owner="alice", ids=ids)
+    joined = "\n".join(cmds)
+    assert "_atlas_juno" in joined
+    assert "_atlas_ctl_juno" in joined
+    assert "_atlas_verify" in joined
+    assert "/usr/bin/false" in joined
+    assert "IsHidden 1" in joined
+    assert "/Library/Atlas/employees/juno/home" in joined
+    assert "/Library/Atlas/runtime" in joined
+    assert "/Library/Atlas/control/eval-archive" in joined
+    assert "uappnd" in joined
+    assert "2750" in joined
+
+    # Unsafe employee or owner name or /Users base_dir must fail closed
+    with pytest.raises(ProvisioningError):
+        prepare_provision_commands(employee="juno;rm", owner="alice", ids=ids)
+    with pytest.raises(ProvisioningError):
+        prepare_provision_commands(employee="juno", owner="alice", base_dir=Path("/Users/alice/atlas"), ids=ids)
+
+
+def test_verify_isolation_passes_healthy_layout_and_catches_every_violation() -> None:
+    base = Path("/Library/Atlas")
+    users, groups, paths = _healthy_env(base)
+
+    report = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert isinstance(report, IsolationVerificationReport)
+    assert report.ok is True, [c for c in report.checks if not c.ok]
+
+    # 1) _atlas_juno accidentally added to admin group -> FAIL
+    bad_groups = dict(groups)
+    bad_groups["admin"] = SystemGroupRecord(name="admin", gid=80, members=("root", "alice", "_atlas_juno"))
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=bad_groups.get,
+        all_groups_provider=lambda: list(bad_groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep.ok is False
+
+    # 2) _atlas_juno shell changed from /usr/bin/false or IsHidden=False -> FAIL
+    bad_users = dict(users)
+    bad_users["_atlas_juno"] = SystemAccountRecord(
+        name="_atlas_juno", uid=351, gid=351, shell="/bin/zsh", home="/Library/Atlas/employees/juno/home", is_hidden=True
+    )
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=bad_users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep.ok is False
+
+    bad_users2 = dict(users)
+    bad_users2["_atlas_juno"] = SystemAccountRecord(
+        name="_atlas_juno", uid=351, gid=351, shell="/usr/bin/false", home="/Library/Atlas/employees/juno/home", is_hidden=False
+    )
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=bad_users2.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep.ok is False
+
+    # 3) _atlas_verify placed in _atlas_ctl_juno -> FAIL
+    bad_groups2 = dict(groups)
+    bad_groups2["_atlas_ctl_juno"] = SystemGroupRecord(
+        name="_atlas_ctl_juno", gid=352, members=("alice", "_atlas_juno", "_atlas_verify")
+    )
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=bad_groups2.get,
+        all_groups_provider=lambda: list(bad_groups2.values()),
+        lstat_fn=lambda p: paths[p],
+    )
+    assert rep.ok is False
+
+    # 4) /Library/Atlas/runtime writable by group/other (0775) -> FAIL
+    bad_paths = dict(paths)
+    bad_paths[base / "runtime"] = _fake_stat(uid=0, gid=0, mode=0o775)
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: bad_paths[p],
+    )
+    assert rep.ok is False
+
+    # 5) eval-archive readable by group/other (0750) -> FAIL
+    bad_paths2 = dict(paths)
+    bad_paths2[base / "control" / "eval-archive"] = _fake_stat(uid=501, gid=20, mode=0o750)
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: bad_paths2[p],
+    )
+    assert rep.ok is False
+
+    # 6) symlink on home/ or missing uappnd on tripwire/events.jsonl -> FAIL
+    bad_paths3 = dict(paths)
+    bad_paths3[base / "employees" / "juno" / "home"] = _fake_stat(uid=351, gid=351, mode=0o700, is_symlink=True)
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: bad_paths3[p],
+    )
+    assert rep.ok is False
+
+    bad_paths4 = dict(paths)
+    bad_paths4[base / "employees" / "juno" / "tripwire" / "events.jsonl"] = _fake_stat(
+        uid=501, gid=352, mode=0o660, is_dir=False, flags=0
+    )
+    rep = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        lstat_fn=lambda p: bad_paths4[p],
+    )
+    assert rep.ok is False
+
+
+def test_real_tmp_path_filesystem_checks_verify_modes_and_symlinks(tmp_path: Path) -> None:
+    base = tmp_path / "atlas"
+    emp = base / "employees" / "juno"
+    uid = os.getuid()
+    gid = os.getgid()
+    for p, mode in [
+        (base, 0o755),
+        (base / "runtime", 0o755),
+        (base / "control", 0o700),
+        (base / "control" / "eval-archive", 0o700),
+        (base / "run" / "juno", 0o750),
+        (emp, 0o755),
+        (emp / "control", 0o750),
+        (emp / "logs", 0o750),
+        (emp / "tripwire", 0o710),
+        (emp / "tripwire" / "armed", 0o770),
+        (emp / "home", 0o700),
+        (emp / "tmp", 0o700),
+        (emp / "work", 0o2750),
+    ]:
+        p.mkdir(parents=True, exist_ok=True)
+        os.chown(p, uid, gid)
+        os.chmod(p, mode)
+    ev = emp / "tripwire" / "events.jsonl"
+    ev.touch()
+    os.chown(ev, uid, gid)
+    os.chmod(ev, 0o660)
+
+    users = {
+        "alice": SystemAccountRecord("alice", uid, gid, "/bin/zsh", "/Users/alice", False),
+        "_atlas_juno": SystemAccountRecord("_atlas_juno", uid, gid, "/usr/bin/false", str(emp / "home"), True),
+        "_atlas_verify": SystemAccountRecord("_atlas_verify", uid + 1, gid + 1, "/usr/bin/false", "/var/empty", True),
+    }
+    groups = {
+        "admin": SystemGroupRecord("admin", 80, ("root", "alice")),
+        "staff": SystemGroupRecord("staff", 99999, ("root", "alice")),
+        "wheel": SystemGroupRecord("wheel", 0, ("root",)),
+        "_atlas_juno": SystemGroupRecord("_atlas_juno", gid, ("_atlas_juno",)),
+        "_atlas_ctl_juno": SystemGroupRecord("_atlas_ctl_juno", gid, ("alice", "_atlas_juno")),
+        "_atlas_verify": SystemGroupRecord("_atlas_verify", gid + 1, ("_atlas_verify",)),
+    }
+    # Require non-root real chown to fail on real check_root_ownership=True, and pass when root check relaxed in userland
+    rep_strict = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        require_uappnd=False,
+    )
+    assert rep_strict.ok is False  # UID != 0 on runtime/ because test runs unprivileged!
+
+    work_has_setgid = stat.S_IMODE(os.lstat(emp / "work").st_mode) == 0o2750
+    rep_userland = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        check_root_ownership=False,
+        check_distinct_uids=False,
+        require_uappnd=False,
+        require_work_setgid=work_has_setgid,
+    )
+    assert rep_userland.ok is True, [c for c in rep_userland.checks if not c.ok]
+
+    # When require_work_setgid=True (default), missing 02000 bit on work/ fails closed
+    os.chmod(emp / "work", 0o750)
+    rep_missing_setgid = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        check_root_ownership=False,
+        check_distinct_uids=False,
+        require_uappnd=False,
+        require_work_setgid=True,
+    )
+    assert rep_missing_setgid.ok is False
+
+    # Real symlink replacing work/ must fail closed
+    (emp / "work").rmdir()
+    (emp / "work").symlink_to(tmp_path)
+    rep_symlink = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=base,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        check_root_ownership=False,
+        check_distinct_uids=False,
+        require_uappnd=False,
+        require_work_setgid=False,
+    )
+    assert rep_symlink.ok is False
+
+
+def test_account_hook_prepare_removal_and_verify_removed(tmp_path: Path) -> None:
+    hook = EmployeeAccountHook()
+    assert isinstance(hook, AccountHook)
+
+    plan = {
+        "employee": "juno",
+        "employee_id": "emp_juno_001",
+        "owner": "alice",
+        "base_dir": "/Library/Atlas",
+        "staging_dir": "/private/tmp/atlas-offboard-staging-juno",
+    }
+    cmds = hook.prepare_removal_commands(plan)
+    assert len(cmds) >= 5
+    joined = "\n".join(cmds)
+    assert "/Library/Atlas/employees/juno" in joined
+    assert "/Library/Atlas/run/juno" in joined
+    assert "chflags" in joined and "nouappnd" in joined
+    assert "dscl . -delete /Users/_atlas_juno" in joined
+    assert "dscl . -delete /Groups/_atlas_ctl_juno" in joined
+    assert "dscl . -delete /Groups/_atlas_juno" in joined
+    assert "atlas-offboard-staging-juno" in joined
+
+    # Unsafe plan slug or missing employee fails closed
+    with pytest.raises(ProvisioningError):
+        hook.prepare_removal_commands({"employee": "bad;id"})
+
+    # Test verify_removed when leftovers exist vs clean removal
+    base = tmp_path / "atlas"
+    (base / "employees" / "juno").mkdir(parents=True)
+    (base / "run" / "juno").mkdir(parents=True)
+    leftover_plan = {
+        "employee": "juno",
+        "base_dir": str(base),
+    }
+
+    present_users = {"_atlas_juno"}
+    present_groups = {"_atlas_ctl_juno", "_atlas_juno"}
+
+    leftover_hook = EmployeeAccountHook(
+        user_exists_fn=lambda u: u in present_users,
+        group_exists_fn=lambda g: g in present_groups,
+    )
+    res_bad = leftover_hook.verify_removed(leftover_plan)
+    assert isinstance(res_bad, OffboardHookResult)
+    assert res_bad.ok is False
+    assert len(res_bad.items) == 5
+
+    # Delete dirs and clear users/groups -> ok=True
+    (base / "employees" / "juno").rmdir()
+    (base / "run" / "juno").rmdir()
+    present_users.clear()
+    present_groups.clear()
+    res_ok = leftover_hook.verify_removed(leftover_plan)
+    assert res_ok.ok is True
