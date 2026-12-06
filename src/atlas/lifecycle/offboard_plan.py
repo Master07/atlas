@@ -743,7 +743,8 @@ def freeze_plan(
         if recovered is not None:
             existing, existing_path = recovered
             _apply_pending_keep_keys(existing, existing_path)
-            if not suspension.is_suspended(settings):
+            wipe_done = (existing.get("stages") or {}).get("wipe", {}).get("status") == "done"
+            if not wipe_done and not suspension.is_suspended(settings):
                 suspension.suspend(settings, "offboarding", by=by, trigger="offboarding")
             return existing, existing_path
 

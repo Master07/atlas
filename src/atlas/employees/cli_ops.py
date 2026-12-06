@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from .hire import HireSpec, ModelPriceSpec, load_and_verify_hire, sign_and_write_hire
+from .hire import HireSpec, ModelPriceSpec, hire_spec_from_envelope, load_and_verify_hire, sign_and_write_hire
 from .provisioning import EmployeeAccountHook, allocate_account_ids, verify_isolation
 from .registry import EmployeeSuspensionStore, OwnerRegistry
 from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
@@ -304,6 +304,22 @@ def emp_hire(
     """Compile role settings and sign the initial hire decision in `<owner>`."""
     owner_name = assert_owner_cli_account()
     paths = _employee_paths(base_dir, employee)
+    if (
+        paths["hire_json"].exists()
+        or paths["decisions"].exists()
+        or paths["config_toml"].exists()
+        or paths["control_dir"].exists()
+    ):
+        raise FileExistsError(
+            f"Employee {employee!r} already exists at {paths['control_dir']}; "
+            "refusing to overwrite an existing hire"
+        )
+    existing_entry = OwnerRegistry(paths["registry"]).get(employee)
+    if existing_entry is not None and existing_entry.status != "offboarded":
+        raise FileExistsError(
+            f"Employee {employee!r} is already registered (employee_id={existing_entry.employee_id}, "
+            f"status={existing_entry.status}); offboard before hiring again"
+        )
     ts = int(time.time()) if now is None else int(now)
     if role not in ("swe", JUNO_PILOT_TEMPLATE.role):
         raise ValueError(f"Unsupported employee role template: {role!r}")
@@ -552,42 +568,171 @@ def emp_resume(
     return env
 
 
-def _employee_settings_from_hire(employee: str, paths: dict[str, Path], hire: Any) -> Any:
-    """Build isolated employee Settings purely from verified hire metadata and provisioned paths."""
+def _employee_settings_from_hire_spec(employee: str, paths: dict[str, Path], spec: HireSpec) -> Any:
+    """Build isolated employee Settings purely from verified hire spec and provisioned paths."""
     from ..config import EmployeeRuntimeConfig, LifecycleConfig, ModelPrice, PolicyConfig, Settings
 
     return Settings(
         workspace=paths["work_dir"],
         state_dir=paths["control_dir"],
-        model=hire.spec.model,
+        model=spec.model,
         lifecycle=LifecycleConfig(
-            monthly_budget_usd=float(hire.spec.monthly_budget_usd),
+            monthly_budget_usd=float(spec.monthly_budget_usd),
             budget_auto_rearm=False,
         ),
         policy=PolicyConfig(
             shell_sandbox="employee",
-            tool_allowlist=list(hire.spec.tool_allowlist),
+            tool_allowlist=list(spec.tool_allowlist),
             allow_roots=[paths["work_dir"]],
         ),
         employee=EmployeeRuntimeConfig(
             enabled=True,
-            employee_id=hire.spec.employee_id,
+            employee_id=spec.employee_id,
             name=employee,
             task_dir=paths["work_dir"],
             tmp_dir=paths["emp_root"] / "tmp",
             runtime_dir=paths["base"] / "runtime",
             employee_root=paths["emp_root"],
             model_price_usd=ModelPrice(
-                input=float(hire.spec.model_price_usd.input),
-                cached_input=float(hire.spec.model_price_usd.cached_input),
-                output=float(hire.spec.model_price_usd.output),
+                input=float(spec.model_price_usd.input),
+                cached_input=float(spec.model_price_usd.cached_input),
+                output=float(spec.model_price_usd.output),
                 cache_write=(
-                    float(hire.spec.model_price_usd.cache_write)
-                    if hire.spec.model_price_usd.cache_write is not None
+                    float(spec.model_price_usd.cache_write)
+                    if spec.model_price_usd.cache_write is not None
                     else None
                 ),
             ),
         ),
+    )
+
+
+def _employee_settings_from_hire(employee: str, paths: dict[str, Path], hire: Any) -> Any:
+    """Build isolated employee Settings purely from verified hire metadata and provisioned paths."""
+    return _employee_settings_from_hire_spec(employee, paths, hire.spec)
+
+
+def _find_in_progress_offboard_plan(
+    employee: str,
+    paths: dict[str, Path],
+    records_root: Path | None,
+) -> dict[str, Any] | None:
+    """Scan retained records roots for an in-progress managed-employee offboarding plan."""
+    roots: list[Path] = []
+    if records_root is not None:
+        roots.append(Path(records_root).expanduser().resolve(strict=False))
+    else:
+        for cand in (Path.home() / "AtlasRecords", paths["base"] / "records"):
+            resolved = cand.expanduser().resolve(strict=False)
+            if resolved not in roots:
+                roots.append(resolved)
+
+    best_score = -1.0
+    best_plan: dict[str, Any] | None = None
+    for root in roots:
+        emp_rec_dir = root / employee
+        if not emp_rec_dir.is_dir() or emp_rec_dir.is_symlink():
+            continue
+        try:
+            children = sorted(emp_rec_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            plan_path = child / "offboarding.json"
+            if plan_path.is_symlink() or not plan_path.is_file():
+                continue
+            try:
+                data = json.loads(plan_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if data.get("mode") != "managed-employee" or data.get("employee") != employee:
+                continue
+            if data.get("status") == "complete":
+                continue
+            try:
+                score = float(data.get("created_at") or plan_path.stat().st_mtime)
+            except (OSError, TypeError, ValueError):
+                score = 0.0
+            if score >= best_score:
+                best_score = score
+                best_plan = data
+    return best_plan
+
+
+def _load_employee_hire_for_offboard(
+    employee: str,
+    paths: dict[str, Path],
+    *,
+    records_root: Path | None = None,
+) -> tuple[HireSpec, Path, dict[str, Any] | None]:
+    """Load verified hire metadata, recovering from owner-retained records when post-wipe."""
+    in_progress = _find_in_progress_offboard_plan(employee, paths, records_root)
+    if paths["hire_json"].exists() and paths["decisions"].exists():
+        hire = load_and_verify_hire(
+            control_dir=paths["control_dir"],
+            owner_keys_path=paths["trust_keys"],
+            decisions_path=paths["decisions"],
+            hire_json_path=paths["hire_json"],
+            require_active=False,
+        )
+        return hire.spec, paths["decisions"], in_progress
+
+    verifier = DecisionVerifier(paths["trust_keys"])
+    emp_id = ""
+    reg_entry = OwnerRegistry(paths["registry"]).get(employee)
+    if in_progress is not None and isinstance(in_progress.get("employee_id"), str):
+        emp_id = str(in_progress["employee_id"])
+        if reg_entry is not None and reg_entry.employee_id and reg_entry.employee_id != emp_id:
+            raise ValueError(
+                f"Employee ID mismatch between registry ({reg_entry.employee_id}) "
+                f"and offboarding plan ({emp_id})"
+            )
+    elif reg_entry is not None and reg_entry.employee_id:
+        emp_id = reg_entry.employee_id
+
+    candidate_files: list[Path] = []
+    if emp_id:
+        safe_id = validate_safe_identifier(emp_id, "employee_id")
+        cand = paths["owner_control"] / "decisions" / f"{safe_id}.jsonl"
+        if not cand.is_file() or cand.is_symlink():
+            raise FileNotFoundError(
+                f"Cannot resume offboarding for {employee!r}: retained owner decisions file missing at {cand}"
+            )
+        candidate_files = [cand]
+    else:
+        dec_dir = paths["owner_control"] / "decisions"
+        if dec_dir.is_dir() and not dec_dir.is_symlink():
+            candidate_files = sorted(
+                (p for p in dec_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+
+    for dec_file in candidate_files:
+        res, chain = verifier.load_and_verify_decisions_file(dec_file)
+        if not res.ok or not chain:
+            if emp_id:
+                raise ValueError(f"Retained owner decisions file failed verification ({res.code}): {res.detail}")
+            continue
+        if any(e.get("kind") == "offboard" for e in chain) and not emp_id:
+            continue
+        hire_envs = [e for e in chain if e.get("kind") == "hire" and e.get("employee") == employee]
+        if not hire_envs:
+            continue
+        latest_hire = hire_envs[-1]
+        if emp_id and latest_hire.get("employee_id") != emp_id:
+            raise ValueError(
+                f"Retained owner decisions file {dec_file} employee_id "
+                f"{latest_hire.get('employee_id')!r} != expected {emp_id!r}"
+            )
+        return hire_spec_from_envelope(latest_hire), dec_file, in_progress
+
+    raise FileNotFoundError(
+        f"No active hire or retained owner-controlled offboarding record found for employee {employee!r}"
     )
 
 
@@ -598,6 +743,7 @@ def build_owner_broker_for_employee(
     key_id: str | None = None,
     key_store: KeyStore | None = None,
     kek_store: Any = None,
+    records_root: Path | None = None,
 ) -> Any:
     """Return the live in-process `OwnerKeyBroker` or construct an offline broker when stopped."""
     from ..broker import EmployeeBrokerContext, LeaseStore, OwnerKeyBroker, TaskStartsStore
@@ -606,14 +752,10 @@ def build_owner_broker_for_employee(
     assert_owner_cli_account()
     paths = _employee_paths(base_dir, employee)
     verifier = DecisionVerifier(paths["trust_keys"])
-    hire = load_and_verify_hire(
-        control_dir=paths["control_dir"],
-        owner_keys_path=paths["trust_keys"],
-        decisions_path=paths["decisions"],
-        hire_json_path=paths["hire_json"],
-        require_active=False,
+    spec, decisions_path_used, _in_progress = _load_employee_hire_for_offboard(
+        employee, paths, records_root=records_root
     )
-    live_broker = get_active_owner_broker(paths["base"], hire.spec.employee_id)
+    live_broker = get_active_owner_broker(paths["base"], spec.employee_id)
     if live_broker is not None:
         return live_broker
     if _control_socket_has_active_listener(paths["socket"]):
@@ -643,18 +785,18 @@ def build_owner_broker_for_employee(
         verifier=verifier,
         suspension_store=susp_store,
     )
-    emp_settings = _employee_settings_from_hire(employee, paths, hire)
+    emp_settings = _employee_settings_from_hire_spec(employee, paths, spec)
     broker.register_employee(
         EmployeeBrokerContext(
             employee=employee,
-            employee_id=hire.spec.employee_id,
+            employee_id=spec.employee_id,
             employee_dir=paths["emp_root"],
-            decisions_path=paths["decisions"],
+            decisions_path=decisions_path_used,
             suspension_path=paths["suspension"],
             settings=emp_settings,
             provider_client_factory=lambda _m, _t, _ev: (None, None),
             owner_uid=os.geteuid(),
-            owner_arm_state_path=_arm_state_path(paths["base"], hire.spec.employee_id),
+            owner_arm_state_path=_arm_state_path(paths["base"], spec.employee_id),
         )
     )
     return broker
@@ -688,58 +830,54 @@ def emp_offboard(
     if broker is None:
         raise ValueError("Managed employee offboarding requires a concrete BrokerHook (OwnerKeyBroker)")
     paths = _employee_paths(base_dir, employee)
-    hire = load_and_verify_hire(
-        control_dir=paths["control_dir"],
-        owner_keys_path=paths["trust_keys"],
-        decisions_path=paths["decisions"],
-        hire_json_path=paths["hire_json"],
-        require_active=False,
+    spec, decisions_path_used, in_progress_plan = _load_employee_hire_for_offboard(
+        employee, paths, records_root=records_root
     )
-    emp_settings = _employee_settings_from_hire(employee, paths, hire)
+    emp_settings = _employee_settings_from_hire_spec(employee, paths, spec)
     verifier = DecisionVerifier(paths["trust_keys"])
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     signer = DecisionSigner(eff_key_store, verifier)
     eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
-    managed_paths = {
-        "usage_dir": str(paths["control_dir"] / "usage"),
-        "tripwire_file": str(paths["armed_dir"] / "token.json"),
-        "temp_dir": str(paths["emp_root"] / "tmp"),
-        "owner_dirs": [
-            str(paths["emp_root"] / "logs"),
-            str(paths["tripwire_dir"]),
-            str(paths["run_dir"]),
-        ],
-        "owner_files": [
-            str(paths["owner_suspensions"] / f"{hire.spec.employee_id}.json"),
-            str(_arm_state_path(paths["base"], hire.spec.employee_id)),
-        ],
-    }
-    plan = build_plan(
-        emp_settings,
-        records_root=records_root,
-        employee=employee,
-        employee_id=hire.spec.employee_id,
-        pin_path=pin_path,
-        probe_fn=probe_fn,
-        managed_paths=managed_paths,
-    )
-    plan["base_dir"] = str(paths["base"])
-    plan["employee_root"] = str(paths["emp_root"])
-    plan["run_dir"] = str(paths["run_dir"])
-    rec_decisions = paths["owner_control"] / "decisions" / f"{hire.spec.employee_id}.jsonl"
-    if paths["decisions"].exists() and not rec_decisions.exists():
+    if in_progress_plan is not None:
+        plan = in_progress_plan
+    else:
+        managed_paths = {
+            "usage_dir": str(paths["control_dir"] / "usage"),
+            "tripwire_file": str(paths["armed_dir"] / "token.json"),
+            "temp_dir": str(paths["emp_root"] / "tmp"),
+            "owner_dirs": [
+                str(paths["emp_root"] / "logs"),
+                str(paths["tripwire_dir"]),
+                str(paths["run_dir"]),
+            ],
+            "owner_files": [
+                str(paths["owner_suspensions"] / f"{spec.employee_id}.json"),
+                str(_arm_state_path(paths["base"], spec.employee_id)),
+            ],
+        }
+        plan = build_plan(
+            emp_settings,
+            records_root=records_root,
+            employee=employee,
+            employee_id=spec.employee_id,
+            pin_path=pin_path,
+            probe_fn=probe_fn,
+            managed_paths=managed_paths,
+        )
+        plan["base_dir"] = str(paths["base"])
+        plan["employee_root"] = str(paths["emp_root"])
+        plan["run_dir"] = str(paths["run_dir"])
+    rec_decisions = paths["owner_control"] / "decisions" / f"{spec.employee_id}.jsonl"
+    if decisions_path_used != rec_decisions and decisions_path_used.exists() and not rec_decisions.exists():
         rec_decisions.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(rec_decisions.parent, 0o700)
-        raw_chain = paths["decisions"].read_bytes()
+        raw_chain = decisions_path_used.read_bytes()
         dfd = os.open(rec_decisions, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(dfd, "wb") as dfh:
-                dfh.write(raw_chain)
-                dfh.flush()
-                os.fsync(dfh.fileno())
-            os.chmod(rec_decisions, 0o600)
-        except Exception:  # noqa: BLE001
-            raise
+        with os.fdopen(dfd, "wb") as dfh:
+            dfh.write(raw_chain)
+            dfh.flush()
+            os.fsync(dfh.fileno())
+        os.chmod(rec_decisions, 0o600)
     hooks = managed_employee_hooks(
         broker=broker,
         signer=signer,

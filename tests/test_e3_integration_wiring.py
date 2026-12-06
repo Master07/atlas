@@ -1402,3 +1402,346 @@ def test_write_certificate_persists_immutable_plan_snapshot_and_retry_is_idempot
     cert2 = json.loads((rec_dir / "certificate.json").read_text(encoding="utf-8"))
     assert cert2["plan_sha256"] == snap_sha
 
+
+def test_emp_hire_rejects_duplicate_hire_without_mutating_existing_files(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+
+    first = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 600,
+    )
+    paths = _employee_paths(base_dir, "juno")
+    snap_config = paths["config_toml"].read_bytes()
+    snap_hire = paths["hire_json"].read_bytes()
+    snap_decisions = paths["decisions"].read_bytes()
+    snap_registry = paths["registry"].read_bytes() if paths["registry"].exists() else None
+
+    with pytest.raises((FileExistsError, ValueError)):
+        emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now,
+        )
+
+    assert paths["config_toml"].read_bytes() == snap_config
+    assert paths["hire_json"].read_bytes() == snap_hire
+    assert paths["decisions"].read_bytes() == snap_decisions
+    assert (paths["registry"].read_bytes() if paths["registry"].exists() else None) == snap_registry
+
+    verified = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        now=now,
+        require_active=True,
+    )
+    assert verified.spec.employee_id == first["employee_id"]
+
+
+def test_emp_offboard_and_broker_resume_after_wipe_failure(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, build_owner_broker_for_employee, emp_hire, emp_offboard
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    kek = InMemoryKekStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    emp_id = hired["employee_id"]
+    paths = _employee_paths(base_dir, "juno")
+    recs_root = tmp_path / "records"
+    empty_tmp = tmp_path / "empty_tmp"
+    empty_tmp.mkdir(parents=True, exist_ok=True)
+
+    svc_hook = EmployeeServiceHook(
+        plist_path_for_employee=lambda name: tmp_path / f"dev.atlas.emp.{name}.plist",
+        cmd_runner=lambda _argv: (3, "", "Could not find service"),
+    )
+    acct_hook = EmployeeAccountHook(
+        user_exists_fn=lambda _u: False,
+        group_exists_fn=lambda _g: False,
+        path_exists_fn=lambda _p: False,
+    )
+
+    broker1 = build_owner_broker_for_employee(
+        employee="juno",
+        base_dir=base_dir,
+        key_id=pub.key_id,
+        key_store=ks,
+        kek_store=kek,
+    )
+    res1 = emp_offboard(
+        employee="juno",
+        broker=broker1,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        records_root=recs_root,
+        service_hook=svc_hook,
+        account_hook=acct_hook,
+        port_checker=lambda _h, _p: False,
+        process_finder=lambda _p: [999999],
+        shell_rc_files=[],
+        scheduler_reader=lambda: {},
+        temp_root=empty_tmp,
+    )
+    assert res1["ok"] is False
+    assert res1["stage"] == "verify_nothing_left"
+    assert not paths["control_dir"].exists()
+
+    # Now retry after Step 6 wipe has deleted employee control_dir & removed from registry
+    broker2 = build_owner_broker_for_employee(
+        employee="juno",
+        base_dir=base_dir,
+        key_id=pub.key_id,
+        key_store=ks,
+        kek_store=kek,
+        records_root=recs_root,
+    )
+    res2 = emp_offboard(
+        employee="juno",
+        broker=broker2,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        records_root=recs_root,
+        service_hook=svc_hook,
+        account_hook=acct_hook,
+        port_checker=lambda _h, _p: False,
+        process_finder=lambda _p: [],
+        shell_rc_files=[],
+        scheduler_reader=lambda: {},
+        temp_root=empty_tmp,
+    )
+    assert res2["ok"] is True, res2
+    assert not paths["control_dir"].exists()
+    rec_dir = recs_root / "juno" / emp_id
+    assert (rec_dir / "certificate.json").is_file()
+    assert (rec_dir / "offboarding-plan-snapshot.json").is_file()
+    retained_dec = paths["owner_control"] / "decisions" / f"{emp_id}.jsonl"
+    assert any(
+        json.loads(ln).get("kind") == "offboard"
+        for ln in retained_dec.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    )
+
+
+def test_runtime_guard_preserves_widened_budget_across_agent_and_scheduler(tmp_path: Path) -> None:
+    from atlas.employees.runtime_guard import EmployeeRuntimeGuard, enforce_employee_pre_action
+    from atlas.usage import commit_employee_usage
+
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "rg_widened", now=now)
+
+    task_starts = TaskStartsStore(fx["owner_ctrl"] / "task-starts.db")
+    for idx in range(20):
+        tid = f"prob_rg_{idx}"
+        task_starts.approve_task(
+            task_id=tid,
+            employee_id=fx["emp_id"],
+            session_id=f"rg_sess_{idx}",
+            lifecycle_gen=1,
+            repos=["acme/app"],
+            allowed_actions=["github_read"],
+            started_at=float(now - 50 + idx),
+        )
+        task_starts.set_status(tid, "completed", finished_at=float(now - 45 + idx))
+
+    fx["signer"].append_decision(
+        fx["decisions_path"],
+        kind="widening",
+        employee="juno",
+        employee_id=fx["emp_id"],
+        valid_until=now + 86400 * 7,
+        payload={
+            "autonomy_level": "earned",
+            "budget_usd": "100.00",
+            "tasks_completed": 20,
+            "suspensions_since_hire": 0,
+            "reason": "Earned widening for runtime guard",
+        },
+        key_id=fx["key_id"],
+        now=now - 5,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+    )
+
+    commit_employee_usage(
+        fx["settings"],
+        {
+            "ts": float(now - 2),
+            "source": "chat",
+            "session_id": "seed_rg",
+            "model": "fake/model",
+            "input": 60_000_000,
+            "cached": 0,
+            "output": 0,
+            "cache_write": 0,
+        },
+        call_id="seed-rg-spend",
+    )
+
+    widened_settings = fx["settings"].model_copy(
+        update={
+            "lifecycle": fx["settings"].lifecycle.model_copy(
+                update={"monthly_budget_usd": 100.0, "budget_auto_rearm": False}
+            )
+        }
+    )
+
+    auto_res = enforce_employee_pre_action(
+        surface="interactive",
+        settings=widened_settings,
+        now=now,
+    )
+    assert auto_res is not None and auto_res.allowed is True, auto_res
+    assert auto_res.autonomy_level == "earned"
+    assert auto_res.monthly_budget_usd == Decimal("100.00")
+
+    explicit_guard = EmployeeRuntimeGuard(
+        control_dir=fx["control_dir"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work_dir"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["arm_state_path"],
+        task_starts_db_path=fx["owner_ctrl"] / "task-starts.db",
+        now_fn=lambda: now,
+    )
+    exp_res = enforce_employee_pre_action(
+        surface="task",
+        settings=widened_settings,
+        guard=explicit_guard,
+        now=now,
+    )
+    assert exp_res is not None and exp_res.allowed is True, exp_res
+    assert exp_res.monthly_budget_usd == Decimal("100.00")
+
+    target_file = fx["work_dir"] / "note.txt"
+    target_file.write_text("widened ok", encoding="utf-8")
+    invoked: list[str] = []
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            lambda path: (invoked.append(path) or Path(path).read_text(encoding="utf-8")),
+        )
+    ]
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            self.n += 1
+            if self.n == 1:
+                return LLMResponse(
+                    text=None,
+                    tool_calls=[ToolCall(id="c1", name="fs_read", arguments={"path": str(target_file)})],
+                    usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+                )
+            return LLMResponse(
+                text="done",
+                tool_calls=[],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    agent = Agent(
+        _LLM(),
+        widened_settings,
+        SessionStore(fx["control_dir"] / "sessions.db"),
+        tools,
+        employee_guard=explicit_guard,
+    )
+    out = agent.run("read note")
+    assert out == "done"
+    assert invoked == [str(target_file)]
+
+
+def test_redact_canary_payload_redacts_canary_in_mapping_keys(tmp_path: Path) -> None:
+    from atlas.employees.runtime_guard import EmployeeRuntimeGuard, redact_canary_payload
+
+    now = int(time.time())
+    fx = _setup_signed_employee(tmp_path / "canary_map_key", now=now)
+    secret = fx["canary_bundle"].values[0]
+    guard = EmployeeRuntimeGuard(
+        control_dir=fx["control_dir"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work_dir"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["arm_state_path"],
+        canary_values=(secret,),
+        canary_paths=tuple(fx["canary_bundle"].paths),
+        now_fn=lambda: now,
+    )
+
+    payload = {f"hdr_{secret}": {f"nested_{secret}": "ok"}, "list": [{secret: secret}]}
+    redacted = redact_canary_payload(payload, fx["settings"], guard)
+    assert secret not in json.dumps(redacted)
+
+    emitted: list[tuple[str, dict]] = []
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {}, "additionalProperties": True},
+            "safe",
+            lambda **_kw: "should-not-run",
+        )
+    ]
+
+    class _CanaryKeyLLM:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text=None,
+                tool_calls=[ToolCall(id="c_ck", name="fs_read", arguments={secret: "benign"})],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    agent = Agent(
+        _CanaryKeyLLM(),
+        fx["settings"],
+        SessionStore(fx["control_dir"] / "sessions.db"),
+        tools,
+        on_event=lambda k, d: emitted.append((k, d)),
+        employee_guard=guard,
+    )
+    agent.run("leak canary in key")
+    assert all(secret not in json.dumps(d, default=str) for _, d in emitted)
+
+

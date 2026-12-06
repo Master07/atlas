@@ -332,6 +332,7 @@ def emp_offboard_cmd(
             employee=name,
             base_dir=base_dir,
             key_id=key_id,
+            records_root=records_root,
         )
         out = emp_cli.emp_offboard(
             employee=name,

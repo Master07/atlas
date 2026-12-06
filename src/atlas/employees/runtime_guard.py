@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import stat
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -12,7 +14,7 @@ from typing import Any
 from ..config import Settings
 from .canaries import CanaryDetection, detect_canary_in_action, handle_canary_trigger, redact_canary_text
 from .checks import PreActionCheckResult, check_employee_action
-from .registry import EmployeeSuspensionStore
+from .registry import EmployeeSuspensionStore, read_verified_suspension
 
 _OUTBOUND_TARGET_TOOLS_PREFIXES = ("web_", "browser_", "github_", "git_", "http_", "connector_")
 _OUTBOUND_TARGET_TOOLS_EXACT = frozenset({"fetch", "curl"})
@@ -38,6 +40,10 @@ class EmployeeRuntimeGuard:
     expected_owner_uid: int | None = None
     verify_tripwire: bool = True
     now_fn: Callable[[], int] | None = None
+    task_starts_db_path: Path | None = None
+    task_counter: Callable[[str, int], int] | None = None
+    owner_verified_tasks_completed: int | None = None
+    owner_verified_suspensions_since_hire: int | None = None
 
 
 def _first_existing(candidates: tuple[Path, ...]) -> Path | None:
@@ -98,6 +104,62 @@ def _resolve_expected_owner_uid(control_dir: Path, owner_keys_path: Path | None 
     return None
 
 
+def _discover_atlas_base(control_dir: Path, employee_root: Path | None) -> Path | None:
+    emp_root = employee_root
+    if emp_root is None and control_dir.name == "control":
+        emp_root = control_dir.parent
+    if emp_root is not None and emp_root.parent.name == "employees":
+        return emp_root.parent.parent
+    if emp_root is not None:
+        return emp_root.parent
+    return None
+
+
+def _make_readonly_task_counter(
+    db_path: Path | None, expected_owner_uid: int | None
+) -> Callable[[str, int], int] | None:
+    """Return a read-only `task-starts.db` counter callable if owner-owned and readable."""
+    if db_path is None:
+        return None
+    try:
+        st = os.lstat(db_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    if expected_owner_uid is not None and int(st.st_uid) != int(expected_owner_uid):
+        return None
+    db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    try:
+        probe = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+        try:
+            probe.execute("SELECT 1 FROM task_starts LIMIT 1").fetchone()
+        finally:
+            probe.close()
+    except (sqlite3.Error, OSError):
+        return None
+
+    def _count(employee_id: str, since_ts: int) -> int:
+        conn = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM task_starts
+                WHERE employee_id = ?
+                  AND status = 'completed'
+                  AND is_test = 0
+                  AND started_at >= ?
+                """,
+                (employee_id, float(since_ts)),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+        finally:
+            conn.close()
+
+    return _count
+
+
 def resolve_employee_guard(
     settings: Settings,
     explicit_guard: EmployeeRuntimeGuard | None = None,
@@ -106,7 +168,23 @@ def resolve_employee_guard(
     emp = getattr(settings, "employee", None)
     if explicit_guard is not None:
         cfg_canaries = tuple(getattr(emp, "canary_paths", ()) or ()) if emp is not None else ()
-        if cfg_canaries and not explicit_guard.canary_paths:
+        eff_canary_paths = explicit_guard.canary_paths or cfg_canaries
+        eff_task_db = explicit_guard.task_starts_db_path
+        if (
+            eff_task_db is None
+            and explicit_guard.task_counter is None
+            and explicit_guard.owner_verified_tasks_completed is None
+        ):
+            raw_root = getattr(emp, "employee_root", None) if emp is not None else None
+            atlas_base = _discover_atlas_base(
+                explicit_guard.control_dir, Path(raw_root) if raw_root else None
+            )
+            if atlas_base is not None:
+                eff_task_db = _first_existing((atlas_base / "control" / "task-starts.db",))
+        if (
+            eff_canary_paths != explicit_guard.canary_paths
+            or eff_task_db != explicit_guard.task_starts_db_path
+        ):
             return EmployeeRuntimeGuard(
                 control_dir=explicit_guard.control_dir,
                 owner_keys_path=explicit_guard.owner_keys_path,
@@ -117,13 +195,17 @@ def resolve_employee_guard(
                 offboarded_ids_path=explicit_guard.offboarded_ids_path,
                 records_dir=explicit_guard.records_dir,
                 canary_values=explicit_guard.canary_values,
-                canary_paths=cfg_canaries,
+                canary_paths=eff_canary_paths,
                 worker=explicit_guard.worker,
                 decision_seq=explicit_guard.decision_seq,
                 require_config_match=explicit_guard.require_config_match,
                 expected_owner_uid=explicit_guard.expected_owner_uid,
                 verify_tripwire=explicit_guard.verify_tripwire,
                 now_fn=explicit_guard.now_fn,
+                task_starts_db_path=eff_task_db,
+                task_counter=explicit_guard.task_counter,
+                owner_verified_tasks_completed=explicit_guard.owner_verified_tasks_completed,
+                owner_verified_suspensions_since_hire=explicit_guard.owner_verified_suspensions_since_hire,
             )
         return explicit_guard
 
@@ -142,11 +224,7 @@ def resolve_employee_guard(
     if emp_root is None and control_dir.name == "control":
         emp_root = control_dir.parent
 
-    atlas_base: Path | None = None
-    if emp_root is not None and emp_root.parent.name == "employees":
-        atlas_base = emp_root.parent.parent
-    elif emp_root is not None:
-        atlas_base = emp_root.parent
+    atlas_base = _discover_atlas_base(control_dir, emp_root)
 
     raw_keys = getattr(emp, "owner_keys_path", None)
     if raw_keys is not None:
@@ -191,6 +269,12 @@ def resolve_employee_guard(
     else:
         offboarded_ids_path = None
 
+    task_starts_db_path = (
+        _first_existing((atlas_base / "control" / "task-starts.db",))
+        if atlas_base is not None
+        else None
+    )
+
     raw_rec = getattr(emp, "records_dir", None)
     records_dir = Path(raw_rec) if raw_rec is not None else None
     canary_paths = tuple(Path(p) for p in (getattr(emp, "canary_paths", ()) or ()))
@@ -207,6 +291,7 @@ def resolve_employee_guard(
         records_dir=records_dir,
         canary_paths=canary_paths,
         expected_owner_uid=expected_owner_uid,
+        task_starts_db_path=task_starts_db_path,
     )
 
 
@@ -283,6 +368,42 @@ def enforce_employee_pre_action(
             surface=surface,
         )
     ts = int(now) if now is not None else (eff_guard.now_fn() if eff_guard.now_fn is not None else int(time.time()))
+    task_counter = eff_guard.task_counter
+    if (
+        task_counter is None
+        and eff_guard.owner_verified_tasks_completed is None
+        and eff_guard.task_starts_db_path is not None
+    ):
+        task_counter = _make_readonly_task_counter(
+            eff_guard.task_starts_db_path, eff_guard.expected_owner_uid
+        )
+
+    susp_count = eff_guard.owner_verified_suspensions_since_hire
+    if susp_count is None:
+        emp_cfg = getattr(settings, "employee", None)
+        emp_name = str(getattr(emp_cfg, "name", "") or "")
+        emp_id = str(getattr(emp_cfg, "employee_id", "") or "")
+        susp_path = eff_guard.control_dir / "suspension.json"
+        if eff_guard.suspension_store is not None and emp_name and emp_id:
+            susp_rec = eff_guard.suspension_store.read_authoritative(
+                employee=emp_name,
+                employee_id=emp_id,
+                employee_suspension_path=susp_path,
+                expected_owner_uid=eff_guard.expected_owner_uid,
+            )
+            if not susp_rec.fail_closed:
+                susp_count = int(susp_rec.count)
+        elif susp_path.exists():
+            susp_rec = read_verified_suspension(
+                susp_path,
+                owner_keys_path=eff_guard.owner_keys_path,
+                expected_employee_id=emp_id or None,
+                expected_employee=emp_name or None,
+                expected_owner_uid=eff_guard.expected_owner_uid,
+            )
+            if not susp_rec.fail_closed:
+                susp_count = int(susp_rec.count)
+
     return check_employee_action(
         surface=surface,
         settings=settings,
@@ -297,6 +418,9 @@ def enforce_employee_pre_action(
         expected_owner_uid=eff_guard.expected_owner_uid,
         owner_arm_state_path=eff_guard.owner_arm_state_path,
         verify_tripwire=eff_guard.verify_tripwire,
+        task_counter=task_counter,
+        owner_verified_tasks_completed=eff_guard.owner_verified_tasks_completed,
+        owner_verified_suspensions_since_hire=susp_count,
         tool_name=tool_name,
         target=target,
         scheduled_job_name=scheduled_job_name,
@@ -402,7 +526,12 @@ def redact_canary_payload(obj: Any, settings: Settings, guard: EmployeeRuntimeGu
     if isinstance(obj, os.PathLike):
         return redact_canary_text(str(obj), canary_values)
     if isinstance(obj, Mapping):
-        return {k: redact_canary_payload(v, settings, eff_guard) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
+        return {
+            redact_canary_payload(k, settings, eff_guard): redact_canary_payload(v, settings, eff_guard)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, tuple):
+        return tuple(redact_canary_payload(x, settings, eff_guard) for x in obj)
+    if isinstance(obj, list):
         return [redact_canary_payload(x, settings, eff_guard) for x in obj]
     return obj
