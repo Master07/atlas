@@ -629,18 +629,59 @@ def emp_resume(
         employee_id=hire.spec.employee_id,
         employee_suspension_path=paths["suspension"],
     )
-    if prev.fail_closed or not prev.suspended or int(prev.count) < 1:
-        raise ValueError("Employee is not currently suspended; cannot resume an active employee")
+    if prev.fail_closed:
+        raise ValueError("Employee suspension record failed verification; cannot resume")
+    ts = int(time.time()) if now is None else int(now)
     ack_hashes = list(prev.acknowledged_tripwire_hashes)
-    if paths["events_jsonl"].exists():
-        scan = read_tripwire_events(paths["events_jsonl"], acknowledged_hashes=frozenset(ack_hashes))
+    scan = (
+        read_tripwire_events(paths["events_jsonl"], acknowledged_hashes=frozenset(ack_hashes))
+        if paths["events_jsonl"].exists()
+        else None
+    )
+    has_unack_events = bool(scan and (scan.unacknowledged_hashes or scan.tripwires))
+    latch_path = paths["work_dir"] / LATCH_FILENAME
+    latch_present = os.path.lexists(latch_path)
+    token_disarmed = paths["armed_dir"].exists() and not (paths["armed_dir"] / "token.json").exists()
+    has_local_tripwire = has_unack_events or latch_present or token_disarmed
+    if not prev.suspended:
+        if not has_local_tripwire:
+            raise ValueError("Employee is not currently suspended; cannot resume an active employee")
+        last_trip = scan.tripwires[-1] if scan and scan.tripwires else {}
+        raw_trip_ts = last_trip.get("ts") if isinstance(last_trip, dict) else None
+        trip_ts = int(raw_trip_ts) if isinstance(raw_trip_ts, (int, float)) and int(raw_trip_ts) <= ts else ts
+        trip_trigger = str(last_trip.get("trigger") or "canary") if isinstance(last_trip, dict) else "canary"
+        trip_reason = (
+            str(last_trip.get("detail") or "Local tripwire tripped")
+            if isinstance(last_trip, dict)
+            else "Local tripwire tripped"
+        )
+        store.write_state(
+            employee=employee,
+            employee_id=hire.spec.employee_id,
+            employee_suspension_path=paths["suspension"],
+            suspended=True,
+            reason=trip_reason,
+            by="trigger",
+            trigger=trip_trigger,
+            count=int(prev.count) + 1,
+            decision_seq=int(hire.envelope["seq"]),
+            since=trip_ts,
+            history=list(prev.history),
+            acknowledged_tripwire_hashes=ack_hashes,
+        )
+        prev = store.read_authoritative(
+            employee=employee,
+            employee_id=hire.spec.employee_id,
+            employee_suspension_path=paths["suspension"],
+        )
+    if prev.fail_closed or int(prev.count) < 1:
+        raise ValueError("Employee has no valid suspension record to resume from")
+    if scan is not None:
         for h in scan.unacknowledged_hashes:
             if h not in ack_hashes:
                 ack_hashes.append(h)
-    latch_path = paths["work_dir"] / LATCH_FILENAME
     if os.path.lexists(latch_path):
         os.unlink(latch_path)
-    ts = int(time.time()) if now is None else int(now)
     env = signer.append_decision(
         paths["decisions"],
         key_id=eff_key_id,

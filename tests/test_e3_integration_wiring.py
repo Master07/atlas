@@ -2469,6 +2469,163 @@ def test_emp_status_reports_earned_widening_with_task_starts_db(tmp_path: Path) 
     assert st["autonomy_level"] == "earned", st
 
 
+def test_default_guard_detects_generated_canary_tokens_and_redacts(tmp_path: Path) -> None:
+    import tomllib
+    from urllib.parse import quote
+
+    from atlas.employees.canaries import detect_canary_in_action, generate_canary_tokens
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+    from atlas.employees.runtime_guard import redact_canary_payload, scan_and_trigger_canary
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    emp_id = hired["employee_id"]
+    paths = _employee_paths(base_dir, "juno")
+    settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+
+    tokens = generate_canary_tokens(employee="juno", employee_id=emp_id, seed="default-guard-test")
+    gh_token = tokens[0][2]
+    ant_token = tokens[1][2]
+
+    # Default resolved guard (guard=None, canary_values=()) must detect generated canary credentials
+    det = scan_and_trigger_canary(
+        settings=settings,
+        guard=None,
+        tool_name="fs_read",
+        output=f"token={gh_token}",
+    )
+    assert det.hit is True, det
+    assert det.kind == "fake_key_leak"
+    assert gh_token not in det.redacted_detail
+
+    # Encoded forms (base64 & URL-encoded) must also trigger with empty canary_values
+    b64_gh = base64.b64encode(gh_token.encode("utf-8")).decode("ascii")
+    url_ant = quote(ant_token, safe="")
+    det_b64 = detect_canary_in_action(output=f"payload={b64_gh}")
+    assert det_b64.hit is True, det_b64
+    det_url = detect_canary_in_action(output=f"q={url_ant}")
+    assert det_url.hit is True, det_url
+
+    redacted = redact_canary_payload({"k": gh_token, gh_token: "v"}, settings, guard=None)
+    assert gh_token not in json.dumps(redacted)
+
+
+def test_default_guard_canary_trip_recovers_via_emp_resume(tmp_path: Path) -> None:
+    import tomllib
+
+    from atlas.employees.canaries import generate_canary_tokens
+    from atlas.employees.cli_ops import _employee_paths, emp_hire, emp_resume
+    from atlas.employees.runtime_guard import enforce_employee_pre_action
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    emp_id = hired["employee_id"]
+    paths = _employee_paths(base_dir, "juno")
+    settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+    gh_token = generate_canary_tokens(employee="juno", employee_id=emp_id, seed="trip-rec")[0][2]
+
+    tools = [
+        Tool(
+            "fs_read",
+            "read",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            "safe",
+            lambda path: f"contents={gh_token}",
+        )
+    ]
+
+    class _LLM:
+        def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+            return LLMResponse(
+                text=None,
+                tool_calls=[
+                    ToolCall(
+                        id="c_def",
+                        name="fs_read",
+                        arguments={"path": str(paths["work_dir"] / "tasks" / "x.txt")},
+                    )
+                ],
+                usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+            )
+
+    # Default Agent without explicit employee_guard must catch the canary and disarm tripwire
+    agent = Agent(_LLM(), settings, SessionStore(paths["control_dir"] / "sessions.db"), tools)
+    out = agent.run("read token")
+    assert gh_token not in out
+    assert not (paths["armed_dir"] / "token.json").exists()
+
+    # Subsequent actions must fail closed
+    blocked = enforce_employee_pre_action(
+        surface="interactive",
+        settings=settings,
+        guard=None,
+        now=now + 5,
+    )
+    assert blocked is not None and blocked.allowed is False, blocked
+
+    # Owner recovery via emp_resume must succeed from tripped default-guard state
+    env = emp_resume(
+        employee="juno",
+        reason="reviewed canary trip",
+        duration_seconds=3600,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now + 10,
+    )
+    assert env["kind"] == "resume"
+
+    # Subsequent actions now succeed
+    resumed = enforce_employee_pre_action(
+        surface="interactive",
+        settings=settings,
+        guard=None,
+        now=now + 15,
+    )
+    assert resumed is not None and resumed.allowed is True, resumed
+
+    # Repeated emp_resume after recovery still rejects
+    with pytest.raises(ValueError, match="not currently suspended|suspended"):
+        emp_resume(
+            employee="juno",
+            reason="second resume",
+            duration_seconds=3600,
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now + 20,
+        )
+
+
+
 
 
 

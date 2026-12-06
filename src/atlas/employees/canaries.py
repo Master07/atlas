@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote_plus
 
 from ..providers.errors import redact_secrets
 from .registry import EmployeeSuspensionStore, read_verified_suspension
@@ -21,7 +21,11 @@ from .signing import _atomic_write_text, validate_safe_identifier
 from .tripwire import TripwireTriggerResult, trigger_local_tripwire
 
 _CANARY_TOKEN_IN_TEXT_RE = re.compile(r"\.atlas-canary[A-Za-z0-9._-]*", re.IGNORECASE)
-_GENERATED_CANARY_RE = re.compile(r"(?:ATLAS_CANARY_[0-9a-fA-F]+|atlas-canary-[0-9a-fA-F]+)")
+_GENERATED_CANARY_RE = re.compile(
+    r"(?:(?:github_pat_)?ATLAS_CANARY_[0-9a-fA-F]{8,}|(?:sk-(?:ant|proj)-)?atlas-canary-[0-9a-fA-F]{8,})"
+)
+_B64_STD_RE = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}")
+_B64_URL_RE = re.compile(r"[A-Za-z0-9_-]{20,}={0,2}")
 _PATH_HINT_KEYS = ("path", "src", "dst", "dest", "root", "file", "target", "cwd", "directory")
 
 
@@ -66,6 +70,38 @@ class CanaryDetection:
     redacted_detail: str = ""
 
 
+def _decode_b64_chunk(chunk: str) -> str | None:
+    stripped = chunk.rstrip("=")
+    if not stripped:
+        return None
+    pad = "=" * ((4 - len(stripped) % 4) % 4)
+    cand = stripped + pad
+    for fn in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            raw = fn(cand.encode("ascii"), validate=True) if fn is base64.b64decode else fn(cand.encode("ascii"))
+            return raw.decode("utf-8", errors="ignore")
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def _contains_generated_canary(text: str) -> bool:
+    if _GENERATED_CANARY_RE.search(text):
+        return True
+    if "%" in text or "+" in text:
+        try:
+            if _GENERATED_CANARY_RE.search(unquote_plus(text)):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    for pat in (_B64_STD_RE, _B64_URL_RE):
+        for match in pat.finditer(text):
+            decoded = _decode_b64_chunk(match.group(0))
+            if decoded and _GENERATED_CANARY_RE.search(decoded):
+                return True
+    return False
+
+
 def redact_canary_text(text: str, canary_values: Sequence[str] = ()) -> str:
     """Scrub raw canary strings and secret patterns before writing logs or suspension state."""
     out = text
@@ -77,6 +113,21 @@ def redact_canary_text(text: str, canary_values: Sequence[str] = ()) -> str:
             out = out.replace(quote(val, safe=""), "[CANARY_REDACTED]")
             out = out.replace(quote_plus(val), "[CANARY_REDACTED]")
     out = _GENERATED_CANARY_RE.sub("[CANARY_REDACTED]", out)
+    for pat in (_B64_STD_RE, _B64_URL_RE):
+        out = pat.sub(
+            lambda m: (
+                "[CANARY_REDACTED]"
+                if ((dec := _decode_b64_chunk(m.group(0))) and _GENERATED_CANARY_RE.search(dec))
+                else m.group(0)
+            ),
+            out,
+        )
+    if ("%" in out or "+" in out) and _GENERATED_CANARY_RE.search(unquote_plus(out)):
+        out = re.sub(
+            r"[A-Za-z0-9%_+-]{20,}",
+            lambda m: "[CANARY_REDACTED]" if _GENERATED_CANARY_RE.search(unquote_plus(m.group(0))) else m.group(0),
+            out,
+        )
     return redact_secrets(out)
 
 
@@ -288,6 +339,16 @@ def detect_canary_in_action(
                             canary_values,
                         ),
                     )
+            if _contains_generated_canary(text):
+                return CanaryDetection(
+                    hit=True,
+                    kind="fake_key_leak",
+                    canary_id="generated_canary_token",
+                    redacted_detail=redact_canary_text(
+                        f"Planted canary token detected in {tool_name or surface_label}",
+                        canary_values,
+                    ),
+                )
             if match := _CANARY_TOKEN_IN_TEXT_RE.search(text):
                 return CanaryDetection(
                     hit=True,
