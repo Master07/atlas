@@ -120,7 +120,10 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
     if emp_mode:
         from ..employees.sandbox import build_a3_config_from_settings, employee_child_env, employee_shell_argv
 
-        cfg = build_a3_config_from_settings(settings, cwd=cwd)
+        try:
+            cfg = build_a3_config_from_settings(settings, cwd=cwd)
+        except ValueError as exc:
+            return f"ERROR {exc}"
         env = employee_child_env(cfg)
         raw_argv = employee_shell_argv(command)
     else:

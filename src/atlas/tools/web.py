@@ -91,7 +91,7 @@ def _allowed(url: str, allow: list[str], *, default_deny: bool = False) -> bool:
     return in_scope(url, allow)
 
 
-def _fetch(url: str):
+def _fetch(url: str, *, restrict_hosts: list[str] | None = None):
     """GET, checking the initial host and each redirect hop against the active settings' allowlist."""
     from .paths import http_url_error
 
@@ -102,6 +102,8 @@ def _fetch(url: str):
     default_deny = bool(getattr(policy, "host_allowlist_default_deny", False))
     if not _allowed(url, allow, default_deny=default_deny):
         return None, f"ERROR host blocked by browser_allowlist: {url}"
+    if restrict_hosts is not None and not _allowed(url, restrict_hosts, default_deny=True):
+        return None, f"ERROR host blocked by search allowlist: {url}"
     current = url
     for _ in range(MAX_REDIRECTS + 1):
         resp = _http_get(
@@ -114,6 +116,8 @@ def _fetch(url: str):
                 return None, f"ERROR redirect blocked: {error}"
             if not _allowed(nxt, allow, default_deny=default_deny):
                 return None, f"ERROR redirect blocked by browser_allowlist: {nxt}"
+            if restrict_hosts is not None and not _allowed(nxt, restrict_hosts, default_deny=True):
+                return None, f"ERROR redirect blocked by search allowlist: {nxt}"
             current = nxt
             continue
         return resp, None
@@ -155,7 +159,7 @@ def web_fetch(url: str, max_chars: int = MAX_CHARS) -> str:
 )
 def web_search(query: str, max_results: int = 8) -> str:
     url = f"https://html.duckduckgo.com/html/?{urlencode({'q': query})}"
-    resp, error = _fetch(url)
+    resp, error = _fetch(url, restrict_hosts=["duckduckgo.com", "html.duckduckgo.com"])
     if error:
         return error
     resp.raise_for_status()

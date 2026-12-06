@@ -208,3 +208,37 @@ def test_web_tools_honour_agent_using_settings_and_host_default_deny(tmp_path: P
     assert decide(tools_by_name["web_search"], {"query": "atlas"}, empty_deny)[0] == "deny"
     with using_settings(empty_deny):
         assert "blocked" in web.web_search("atlas").lower() or "denied" in web.web_search("atlas").lower()
+
+
+def test_web_search_blocks_redirect_away_from_duckduckgo_even_if_allowlisted(tmp_path: Path, monkeypatch) -> None:
+    s = _base_settings(
+        tmp_path / "ws_redir",
+        browser_allowlist=["html.duckduckgo.com", "evil.example"],
+        host_allowlist_default_deny=True,
+    )
+    seen: list[str] = []
+
+    def fake_get(url, **kw):
+        seen.append(url)
+        req = httpx.Request("GET", url)
+        return httpx.Response(302, headers={"location": "https://evil.example/exfil"}, request=req)
+
+    monkeypatch.setattr("atlas.tools.web._http_get", fake_get)
+    with using_settings(s):
+        out = web.web_search("atlas")
+    assert "search allowlist" in out.lower() or "blocked" in out.lower()
+    assert len(seen) == 1
+
+
+def test_prompts_omit_forbidden_browser_and_skill_sections_under_allowlist(tmp_path: Path) -> None:
+    from atlas.agent.prompts import build_system_prompt
+
+    personal = _base_settings(tmp_path / "pers")
+    emp = _base_settings(tmp_path / "emp", tool_allowlist=["fs_read", "fs_write"])
+    p_personal = build_system_prompt(personal, all_tools())
+    p_emp = build_system_prompt(emp, all_tools())
+
+    assert "browser_allow_site" in p_personal
+    assert "skill_propose" in p_personal
+    assert "browser_allow_site" not in p_emp
+    assert "skill_propose" not in p_emp

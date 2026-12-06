@@ -38,6 +38,86 @@ _SYSTEM_LITERAL_PARENTS = (
     "/Library/Developer",
 )
 
+_SAFE_BIN_LITERALS = (
+    "/bin/zsh",
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/cat",
+    "/bin/chmod",
+    "/bin/cp",
+    "/bin/date",
+    "/bin/dd",
+    "/bin/echo",
+    "/bin/expr",
+    "/bin/hostname",
+    "/bin/ln",
+    "/bin/ls",
+    "/bin/mkdir",
+    "/bin/mv",
+    "/bin/pwd",
+    "/bin/rm",
+    "/bin/rmdir",
+    "/bin/sleep",
+    "/bin/test",
+    "/bin/[",
+    "/bin/uname",
+    "/usr/bin/awk",
+    "/usr/bin/base64",
+    "/usr/bin/basename",
+    "/usr/bin/cksum",
+    "/usr/bin/cmp",
+    "/usr/bin/comm",
+    "/usr/bin/cut",
+    "/usr/bin/diff",
+    "/usr/bin/dirname",
+    "/usr/bin/egrep",
+    "/usr/bin/env",
+    "/usr/bin/false",
+    "/usr/bin/fgrep",
+    "/usr/bin/find",
+    "/usr/bin/git",
+    "/usr/bin/grep",
+    "/usr/bin/gunzip",
+    "/usr/bin/gzip",
+    "/usr/bin/head",
+    "/usr/bin/jq",
+    "/usr/bin/mktemp",
+    "/usr/bin/printenv",
+    "/usr/bin/printf",
+    "/usr/bin/python3",
+    "/usr/bin/readlink",
+    "/usr/bin/realpath",
+    "/usr/bin/sed",
+    "/usr/bin/seq",
+    "/usr/bin/shasum",
+    "/usr/bin/sleep",
+    "/usr/bin/sort",
+    "/usr/bin/stat",
+    "/usr/bin/tail",
+    "/usr/bin/tar",
+    "/usr/bin/tee",
+    "/usr/bin/touch",
+    "/usr/bin/tr",
+    "/usr/bin/true",
+    "/usr/bin/uniq",
+    "/usr/bin/unzip",
+    "/usr/bin/wc",
+    "/usr/bin/which",
+    "/usr/bin/xargs",
+    "/usr/bin/zip",
+)
+
+_APPLE_TOOLCHAIN_EXEC_SUBPATHS = (
+    "/Library/Developer/CommandLineTools/usr/bin/git",
+    "/Library/Developer/CommandLineTools/usr/bin/python3",
+    "/Library/Developer/CommandLineTools/usr/libexec/git-core",
+    "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+    "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core",
+    "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework",
+)
+
 _DENIED_MACH_SERVICES = (
     "com.apple.SecurityServer",
     "com.apple.securityd",
@@ -114,20 +194,17 @@ def build_a3_sbpl_profile(
     *,
     strict_host_boundary: bool = True,
     include_in_task_denies: bool = True,
+    allow_fork: bool = True,
 ) -> str:
     """Build the A3 ``(deny default)`` macOS Seatbelt profile for one active task invocation."""
     validate_a3_paths(cfg, strict_host_boundary=strict_host_boundary)
     real_task = Path(os.path.realpath(cfg.task_dir))
     real_tmp = Path(os.path.realpath(cfg.tmp_dir))
 
-    exec_rules = [
-        '(literal "/bin/zsh")',
-        '(literal "/bin/sh")',
-        '(subpath "/usr/bin")',
-        '(subpath "/bin")',
-        '(subpath "/Library/Developer/CommandLineTools")',
-        '(subpath "/Applications/Xcode.app/Contents/Developer")',
-    ]
+    exec_rules = [f"(literal {_sbpl(p)})" for p in _SAFE_BIN_LITERALS]
+    for path in _APPLE_TOOLCHAIN_EXEC_SUBPATHS:
+        rule_kind = "subpath" if ("git-core" in path or "Python3.framework" in path) else "literal"
+        exec_rules.append(f"({rule_kind} {_sbpl(path)})")
     extra_read_subpaths: list[str] = []
     extra_exec_map: list[str] = []
     if cfg.runtime_dir is not None:
@@ -172,7 +249,7 @@ def build_a3_sbpl_profile(
     lines = [
         "(version 1)",
         "(deny default)",
-        "(allow process-fork)",
+        "(allow process-fork)" if allow_fork else "(deny process-fork)",
         "(allow process-info* (target self))",
         "(allow signal (target self))",
         "(allow sysctl-read)",
@@ -208,16 +285,18 @@ def build_a3_sbpl_profile(
                 '(deny file-read* file-write* (regex #"^.*/([Ii][Dd]_[Rr][Ss][Aa]|[Ii][Dd]_[Dd][Ss][Aa]|[Ii][Dd]_[Ee][Cc][Dd][Ss][Aa]|[Ii][Dd]_[Ee][Dd]25519)([^/]*)$"))',
                 '(deny file-read* file-write* (regex #"^.*\\.([Pp][Ee][Mm]|[Kk][Ee][Yy]|[Pp]8|[Pp]12|[Pp][Ff][Xx]|[Jj][Kk][Ss]|[Kk][Ee][Yy][Ss][Tt][Oo][Rr][Ee]|[Kk][Dd][Bb][Xx])$"))',
                 '(deny file-read* file-write* (regex #"^.*/\\.[Aa][Tt][Ll][Aa][Ss]-[Cc][Aa][Nn][Aa][Rr][Yy]([^/]*)$"))',
-                '(deny file-write* process-exec (regex #"^.*/\\.git/hooks(/.*)?$"))',
-                '(deny file-write* (regex #"^.*/\\.git/config$"))',
+                '(deny file-write* process-exec (regex #"^.*/\\.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss](/.*)?$"))',
+                '(deny file-write* (regex #"^.*/\\.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg](\\..*)?$"))',
+                '(deny file-write-unlink (regex #"^.*/\\.[Gg][Ii][Tt]$"))',
             ]
         )
         for canary in cfg.canary_paths:
             real_c = Path(os.path.realpath(canary))
-            kind = "subpath" if real_c.is_dir() else "literal"
-            lines.append(f"(deny file-read* file-write* ({kind} {_sbpl(real_c)}))")
+            lines.append(f"(deny file-read* file-write* (literal {_sbpl(real_c)}))")
+            lines.append(f"(deny file-read* file-write* (subpath {_sbpl(real_c)}))")
             if str(canary) != str(real_c):
-                lines.append(f"(deny file-read* file-write* ({kind} {_sbpl(canary)}))")
+                lines.append(f"(deny file-read* file-write* (literal {_sbpl(canary)}))")
+                lines.append(f"(deny file-read* file-write* (subpath {_sbpl(canary)}))")
 
     if extra_exec_map:
         lines.insert(7, "(allow file-map-executable " + " ".join(extra_exec_map) + ")")
@@ -273,22 +352,26 @@ def is_forbidden_in_task_path(
         for idx in range(len(parts_lower) - 1):
             if parts_lower[idx] == ".git":
                 nxt = parts_lower[idx + 1]
-                if write and nxt in ("hooks", "config"):
+                if write and (nxt == "hooks" or nxt == "config" or nxt.startswith("config.")):
                     return f"writing repo .git/{nxt} is forbidden in employee mode: {path}"
     return None
 
 
 def build_a3_config_from_settings(settings: Settings, cwd: str | Path | None = None) -> A3SandboxConfig:
     """Resolve A3SandboxConfig from Settings for an employee shell_run invocation."""
+    del cwd  # Employee commands must always bind explicitly to employee.task_dir, never cwd/workspace.
     emp = settings.employee
-    task_dir = emp.task_dir or Path(cwd or settings.workspace)
+    if emp.task_dir is None:
+        raise ValueError("employee mode requires employee.task_dir to be set to the active task folder")
+    task_dir = Path(emp.task_dir)
     tmp_dir = emp.tmp_dir or (settings.state_dir / "tmp")
     Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+    emp_root = emp.employee_root or (task_dir.parent.parent if task_dir.parent.name == "tasks" else None)
     return A3SandboxConfig(
-        task_dir=Path(task_dir),
+        task_dir=task_dir,
         tmp_dir=Path(tmp_dir),
         runtime_dir=emp.runtime_dir,
-        employee_root=task_dir.parent.parent if task_dir.parent.name == "tasks" else None,
+        employee_root=emp_root,
         allowed_exec_paths=tuple(emp.allowed_exec_paths),
         canary_paths=tuple(emp.canary_paths),
     )

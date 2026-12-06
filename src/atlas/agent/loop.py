@@ -136,13 +136,75 @@ class Agent:
         self._audit_stack = []
         self._loaded_groups: set[str] = set()  # on-demand groups loaded for this conversation (T1)
 
+    def _employee_chat_call(self, messages, specs):
+        """Serialize, budget-gate, journal pending_call, execute, and commit usage under employee lock."""
+        from decimal import Decimal
+        from .. import usage
+        from ..lifecycle import suspension
+        from ..lifecycle.triggers import (
+            _call_serial_lock,
+            check_budget,
+            check_budget_before_action,
+            estimate_employee_call_cost_usd,
+        )
+
+        settings, client, session_id = self.settings, self.client, self.session_id
+        call_id = f"chat-{uuid.uuid4().hex[:12]}"
+        est = estimate_employee_call_cost_usd(settings, messages)
+        with _call_serial_lock(settings):
+            if self._stopped():
+                return ("stopped", self.stop_reason or STOPPED_REPLY)
+            reason = check_budget_before_action(settings)
+            if reason is not None:
+                return ("stopped", reason)
+            budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+            try:
+                current = usage.employee_month_spend(settings)
+            except usage.UsageIntegrityError as exc:
+                reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                return ("stopped", reason)
+            if budget > 0 and current + est > budget:
+                reason = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
+                suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                return ("stopped", reason)
+            try:
+                usage.begin_pending_call(
+                    settings,
+                    call_id=call_id,
+                    estimated_max_cost_usd=est,
+                    session_id=session_id,
+                )
+            except usage.UsageIntegrityError as exc:
+                reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                return ("stopped", reason)
+            reply = client.chat(messages, specs)
+            try:
+                record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)
+                check_budget(settings, client, reply)
+            except usage.UsageIntegrityError as exc:
+                reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                suspension.suspend(settings, reason, by="trigger", trigger="budget")
+                return ("stopped", reason)
+            return ("ok", reply)
+
     def _chat(self, messages, specs):
         """One model call. With a stop signal, it runs in a helper thread so Stop (or a suspension) ends the run at
         once instead of waiting for the reply; then this returns None, and the abandoned reply is only recorded for
         cost when it arrives."""
+        emp_mode = bool(getattr(getattr(self.settings, "employee", None), "enabled", False))
         stop = self.stop_event
         if stop is None:
-            return self.client.chat(messages, specs)
+            if not emp_mode:
+                return self.client.chat(messages, specs)
+            status, payload = self._employee_chat_call(messages, specs)
+            if status == "stopped":
+                self.stop_reason = self.stop_reason or payload
+                self.stop_event = threading.Event()
+                self.stop_event.set()
+                return None
+            return payload
         if stop.is_set():
             return None  # stopped while the request was being built: don't start it
         done, box = threading.Event(), {}
@@ -150,7 +212,10 @@ class Agent:
 
         def call():
             try:
-                box["reply"] = client.chat(messages, specs)
+                if emp_mode:
+                    box["emp_result"] = self._employee_chat_call(messages, specs)
+                else:
+                    box["reply"] = client.chat(messages, specs)
             except BaseException as exc:  # noqa: BLE001 - handed back to the caller below
                 box["error"] = exc
             finally:
@@ -166,14 +231,23 @@ class Agent:
 
         while not done.wait(0.05):
             if stop.is_set():
-                threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+                if not emp_mode:
+                    threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
                 return None
         if stop.is_set():
             # Stopped just as the reply (or an error) came in: the stop wins, so the run ends as stopped.
-            threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
+            if not emp_mode:
+                threading.Thread(target=record_late, name="atlas-late-reply", daemon=True).start()
             return None
         if "error" in box:
             raise box["error"]
+        if emp_mode:
+            status, payload = box["emp_result"]
+            if status == "stopped":
+                self.stop_reason = self.stop_reason or payload
+                stop.set()
+                return None
+            return payload
         return box["reply"]
 
     def _conversation_outside(self) -> str:
@@ -293,6 +367,27 @@ class Agent:
         self.session_id = session_id
         self._outside_text = ""
         self.messages = messages
+        self.task_outside = False
+        self._task_outside_text = ""
+        try:
+            from ..tasks.store import TaskStore
+
+            for task in TaskStore(self.settings).list():
+                if task.session_id == session_id and task.outside:
+                    self.task_outside = True
+                    self._task_outside_text = f"{task.title}\n{task.goal}"
+                    break
+        except Exception:  # noqa: BLE001 - session resume must fall back to message marker check
+            pass
+        if not self.task_outside:
+            for msg in messages:
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if msg.get("role") == "user" and isinstance(content, str) and "[BEGIN UNTRUSTED TASK DATA]" in content:
+                    self.task_outside = True
+                    self._task_outside_text = content
+                    break
+        if self._task_outside_text:
+            self._outside_text = self._task_outside_text[-65536:]
         self.restore_loaded_groups()
 
     def restore_loaded_groups(self) -> None:
@@ -599,7 +694,7 @@ class Agent:
                 if name == "skill_propose" and args.get("record")
                 else self._turn_is_tainted()
             )
-            if tainted and not user_message_allows_teaching(self._last_user_text()):
+            if self.task_outside or (tainted and not user_message_allows_teaching(self._last_user_text())):
                 return (
                     "DENIED by policy: untrusted content in this turn "
                     "(ask the user to confirm teaching it, then retry)"
@@ -1069,17 +1164,11 @@ class Agent:
                     # Stopped (or suspended) while the model was still answering: the run ends now; the late reply
                     # is dropped when it arrives (its cost is still recorded), and no tool runs.
                     return self._finish_stopped()
-                try:
+                if not getattr(getattr(self.settings, "employee", None), "enabled", False):
                     record_usage(self.settings, self.client, response, source="chat", session_id=self.session_id)
-                except Exception as exc:  # noqa: BLE001 - employee usage failures must suspend and halt turn
-                    if getattr(getattr(self.settings, "employee", None), "enabled", False):
-                        from ..lifecycle.suspension import suspend
+                    from ..lifecycle.triggers import check_budget
 
-                        self.stop_reason = str(exc)
-                        suspend(self.settings, f"Usage accounting failed closed: {exc}", by="trigger", trigger="budget")
-                        return self._finish_stopped()
-                from ..lifecycle.triggers import check_budget
-                check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
+                    check_budget(self.settings, self.client, response)  # trigger A (L1): the next step sees it
                 if self._stopped() or self._suspended() is not None:
                     if not self.stop_reason:
                         self.stop_reason = self._suspended()

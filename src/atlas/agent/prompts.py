@@ -113,11 +113,25 @@ def _skills_section(settings: Settings) -> str:
     A malformed or unreadable skill is simply absent here; it must never crash
     prompt building (it is still reported by `atlas doctor` and `skills list`).
     """
+    from ..safety.policy import tool_allowed
+
+    allowlist = settings.policy.tool_allowlist
+    allow_use = tool_allowed("skill_use", settings)
+    allow_teach = any(
+        tool_allowed(n, settings) for n in ("skill_propose", "skill_forget", "tool_propose")
+    )
+    if allowlist is not None and not allow_use and not allow_teach:
+        return ""
+    instruction = (
+        SKILLS_INSTRUCTION
+        if allowlist is None or allow_teach
+        else "When a request matches a routine listed below, use skill_use with that routine's name."
+    )
     try:
         store = SkillStore(settings)
         skills = store.list_skills()
     except Exception:  # noqa: BLE001 - the prompt must always build
-        return f"## Skills\n{SKILLS_INSTRUCTION}"
+        return f"## Skills\n{instruction}"
     # Descriptions collapse to one line: a newline here would forge prompt
     # lines, and older skills on disk predate the validation that rejects them.
     lines = []
@@ -130,7 +144,7 @@ def _skills_section(settings: Settings) -> str:
         except Exception:  # noqa: BLE001 - fail closed, without breaking prompt building
             continue
         lines.append(f"{summary.name}: {' '.join(summary.description.split())}")
-    body = "\n".join([*lines, SKILLS_INSTRUCTION]) if lines else SKILLS_INSTRUCTION
+    body = "\n".join([*lines, instruction]) if lines else instruction
     return f"## Skills\n{body}"
 
 
@@ -158,8 +172,22 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
         f"date: {date.today().isoformat()}\n"
         f"workspace: {settings.workspace}"
     )
+    instructions = BASE
+    if settings.policy.tool_allowlist is not None and not any(
+        t.name.startswith("browser_") and tool_allowed(t.name, settings) for t in tools
+    ):
+        instructions = instructions.replace(
+            "\n\n## Atlas's own browser\n"
+            "- It's a real window on the user's screen. To use a site, call browser_allow_site: the card asks the\n"
+            "  user. Never ask them to type a permission phrase. Ask for level act when the task needs clicking,\n"
+            "  typing or choosing (a search does).\n"
+            "- A \"not a robot\" check: Atlas pauses on its own and the user completes it; never try it yourself.\n"
+            "- A sign-in or a code: tell the user to press **Take over** in the cockpit's banner, do it in Atlas's\n"
+            "  window, then press **Hand back**. Never offer a screenshot instead.",
+            "",
+        )
     parts = {
-        "instructions": BASE,
+        "instructions": instructions,
         "environment": f"## Environment\n{env}",
         # Rule 1: names only, no descriptions (they go out once, as tool definitions).
         "tools": f"## Tools that need your OK\n{needs_ok}" if needs_ok else "",

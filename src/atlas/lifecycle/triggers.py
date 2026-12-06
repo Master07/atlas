@@ -29,17 +29,17 @@ _lock = threading.Lock()
 # month's spend), while trigger B holds its lock and then suspends; sharing one lock could deadlock the two.
 _blocked_lock = threading.Lock()
 _call_locks_guard = threading.Lock()
-_call_locks: dict[str, threading.Lock] = {}
+_call_locks: dict[str, threading.RLock] = {}
 _spend_cache: dict[str, tuple[float, float, bool]] = {}  # folder → (checked at, spend, complete)
 SPEND_TTL = 30.0
 
 
-def _call_serial_lock(settings) -> threading.Lock:
+def _call_serial_lock(settings) -> threading.RLock:
     key = _folder(settings)
     with _call_locks_guard:
         lock = _call_locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _call_locks[key] = lock
         return lock
 
@@ -92,7 +92,9 @@ def budget_status(settings) -> dict:
 def _threshold(settings) -> float:
     """Where A fires: the budget, or after a personal resume past it, a quarter of the budget more than the spend then."""
     budget = float(settings.lifecycle.monthly_budget_usd)
-    if not getattr(settings.lifecycle, "budget_auto_rearm", True):
+    if getattr(getattr(settings, "employee", None), "enabled", False) or not getattr(
+        settings.lifecycle, "budget_auto_rearm", True
+    ):
         return budget
     record = suspension.status(settings)
     rearm = [h for h in record.history if h.get("action") == "resume" and h.get("after") == "budget"
@@ -124,20 +126,39 @@ def check_budget_before_action(settings) -> str | None:
     """Fail-closed fresh pre-action budget and usage-integrity check for employees."""
     if not getattr(getattr(settings, "employee", None), "enabled", False):
         return None
-    if suspension.is_suspended(settings):
-        return suspension.message(settings)
-    try:
-        spend = usage.employee_month_spend(settings)
-    except usage.UsageIntegrityError as exc:
-        reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
-        suspension.suspend(settings, reason, by="trigger", trigger="budget")
-        return reason
-    budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
-    if budget > 0 and spend >= budget:
-        reason = f"This month's spend reached ${spend:.4f}, past the ${budget:g} budget"
-        suspension.suspend(settings, reason, by="trigger", trigger="budget")
-        return reason
+    suspend_reason: str | None = None
+    with _call_serial_lock(settings):
+        if suspension.is_suspended(settings):
+            return suspension.message(settings)
+        try:
+            spend = usage.employee_month_spend(settings)
+        except usage.UsageIntegrityError as exc:
+            suspend_reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+        else:
+            budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+            if budget > 0 and spend >= budget:
+                suspend_reason = f"This month's spend reached ${spend:.4f}, past the ${budget:g} budget"
+    if suspend_reason is not None:
+        suspension.suspend(settings, suspend_reason, by="trigger", trigger="budget")
+        return suspend_reason
     return None
+
+
+def estimate_employee_call_cost_usd(settings, messages: list[dict]) -> Decimal:
+    """Conservative non-zero projected call cost for serialized admission in employee mode."""
+    emp = getattr(settings, "employee", None)
+    if not getattr(emp, "enabled", False) or emp.model_price_usd is None:
+        return Decimal("0")
+    chars = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        chars += len(str(msg.get("content") or ""))
+        if msg.get("tool_calls"):
+            chars += len(str(msg["tool_calls"]))
+    est_in = max(1, chars // 3)
+    est = usage.decimal_cost(emp.model_price_usd, est_in, 0, 256)
+    return est if est > Decimal("0") else Decimal("0.0001")
 
 
 def serialized_employee_model_call(

@@ -254,8 +254,11 @@ def sandboxed(argv: list[str], settings, platform_name: str | None = None,
             return argv, "unavailable: A3 employee sandbox requires macOS sandbox-exec"
         from ..employees.sandbox import build_a3_config_from_settings, build_a3_sbpl_profile
 
-        cfg = build_a3_config_from_settings(settings)
-        profile = build_a3_sbpl_profile(cfg, strict_host_boundary=True)
+        try:
+            cfg = build_a3_config_from_settings(settings)
+            profile = build_a3_sbpl_profile(cfg, strict_host_boundary=True)
+        except ValueError as exc:
+            return argv, f"unavailable: {exc}"
         return ["/usr/bin/sandbox-exec", "-p", profile, *argv], "employee: macOS A3 sandbox"
     if mode == "off":
         return argv, "off"

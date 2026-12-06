@@ -254,3 +254,124 @@ def test_employee_resume_after_budget_suspend_does_not_auto_rearm(tmp_path: Path
     assert triggers._threshold(settings) == 0.05
     assert triggers.check_budget_before_action(settings) is not None
     assert suspension.is_suspended(settings) is True
+
+
+def test_agent_run_serializes_concurrent_calls_and_omitted_usage_keeps_pending_call(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(
+        tmp_path,
+        budget=0.04,
+        price=ModelPrice(input=5.0, cached_input=0.5, output=20.0),
+    )
+    entered = 0
+    enter_lock = threading.Lock()
+    hold = threading.Event()
+    in_flight_started = threading.Event()
+
+    class _SlowCountingClient(LLMClient):
+        model = "gpt-5-mini"
+        base_url = None
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+            nonlocal entered
+            with enter_lock:
+                entered += 1
+                in_flight_started.set()
+            hold.wait(timeout=2.0)
+            # 3000 * 5 / 1e6 + 1000 * 20 / 1e6 = 0.015 + 0.020 = 0.035 USD
+            return LLMResponse(text="done", usage=Usage(input_tokens=3000, cached_input_tokens=0, output_tokens=1000))
+
+    client = _SlowCountingClient()
+    a1 = Agent(client, settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+    a2 = Agent(client, settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+
+    replies: list[str] = []
+    t1 = threading.Thread(target=lambda: replies.append(a1.run("first")))
+    t1.start()
+    assert in_flight_started.wait(timeout=2.0)
+    # Second agent starts while first is inside client.chat -> must wait on lock and see $0.035 + est > $0.04
+    t2 = threading.Thread(target=lambda: replies.append(a2.run("second")))
+    t2.start()
+    time.sleep(0.1)
+    hold.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert entered == 1
+    assert len(replies) == 2
+    assert any(("exceed" in r.lower() or "budget" in r.lower()) and "unreconciled" not in r.lower() for r in replies)
+
+    # Ample budget: two concurrent Agent runs serialize without false unreconciled_call suspension
+    s_ample = _emp_settings(
+        tmp_path / "ample",
+        budget=1.00,
+        price=ModelPrice(input=5.0, cached_input=0.5, output=20.0),
+    )
+    entered_ample = 0
+    ample_lock = threading.Lock()
+    hold_ample = threading.Event()
+    started_ample = threading.Event()
+
+    class _AmpleClient(LLMClient):
+        model = "gpt-5-mini"
+        base_url = None
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+            nonlocal entered_ample
+            with ample_lock:
+                entered_ample += 1
+                if entered_ample == 1:
+                    started_ample.set()
+            if entered_ample == 1:
+                hold_ample.wait(timeout=2.0)
+            return LLMResponse(text="done", usage=Usage(input_tokens=3000, cached_input_tokens=0, output_tokens=1000))
+
+    c_ample = _AmpleClient()
+    b1 = Agent(c_ample, s_ample, SessionStore(s_ample.db_path), all_tools(), confirm_fn=lambda _: True)
+    b2 = Agent(c_ample, s_ample, SessionStore(s_ample.db_path), all_tools(), confirm_fn=lambda _: True)
+    ample_replies: list[str] = []
+    tb1 = threading.Thread(target=lambda: ample_replies.append(b1.run("first")))
+    tb1.start()
+    assert started_ample.wait(timeout=2.0)
+    tb2 = threading.Thread(target=lambda: ample_replies.append(b2.run("second")))
+    tb2.start()
+    time.sleep(0.1)
+    hold_ample.set()
+    tb1.join(timeout=5.0)
+    tb2.join(timeout=5.0)
+    assert entered_ample == 2
+    assert ample_replies == ["done", "done"]
+    assert suspension.is_suspended(s_ample) is False
+
+    # Omitted usage leaves pending_call armed even if someone calls suspension.resume directly
+    s2 = _emp_settings(tmp_path / "omit", budget=10.0)
+    c2 = _DummyClient([LLMResponse(text="no usage", usage=None)])
+    a3 = Agent(c2, s2, SessionStore(s2.db_path), all_tools(), confirm_fn=lambda _: True)
+    reply3 = a3.run("hello")
+    assert "stopped" in reply3.lower() or "suspended" in reply3.lower()
+    assert suspension.is_suspended(s2) is True
+    with pytest.raises(usage.UsageIntegrityError) as exc:
+        suspension.resume(s2, "manual resume without usage reconciliation", by="cockpit")
+    assert exc.value.code == "unreconciled_call"
+    assert suspension.is_suspended(s2) is True
+    reason = triggers.check_budget_before_action(s2)
+    assert reason is not None and "suspended" in reason.lower()
+    with pytest.raises(usage.UsageIntegrityError) as exc2:
+        usage.employee_month_spend(s2)
+    assert exc2.value.code == "unreconciled_call"
+
+
+def test_employee_budget_threshold_always_ignores_auto_rearm(tmp_path: Path) -> None:
+    from atlas import usage
+
+    settings = _emp_settings(tmp_path, budget=0.05)
+    forced_rearm = settings.model_copy(
+        update={"lifecycle": settings.lifecycle.model_copy(update={"budget_auto_rearm": True})}
+    )
+    client = _DummyClient()
+    resp = LLMResponse(text="ok", usage=Usage(input_tokens=60, cached_input_tokens=0, output_tokens=0))
+    usage.record(forced_rearm, client, resp, source="chat", session_id="s1")
+    triggers.check_budget(forced_rearm, client, resp)
+    suspension.resume(forced_rearm, "owner resumed", by="cockpit")
+    assert triggers._threshold(forced_rearm) == 0.05

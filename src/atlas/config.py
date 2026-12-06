@@ -97,6 +97,7 @@ class EmployeeRuntimeConfig(BaseModel):
     task_dir: Path | None = None
     tmp_dir: Path | None = None
     runtime_dir: Path | None = None
+    employee_root: Path | None = None
     allowed_exec_paths: list[str] = Field(default_factory=list)
     canary_paths: list[Path] = Field(default_factory=list)
     offboarding_sealed: bool = False
@@ -347,6 +348,8 @@ class Settings(BaseModel):
             raise ValueError("employee mode requires employee.model_price_usd to be pinned")
         if self.employee.runtime_dir is not None and _is_under_user_or_volume(self.employee.runtime_dir):
             raise ValueError("employee.runtime_dir cannot live under /Users or /Volumes")
+        if self.employee.employee_root is not None and _is_under_user_or_volume(self.employee.employee_root):
+            raise ValueError("employee.employee_root cannot live under /Users or /Volumes")
         self.policy.host_allowlist_default_deny = True
         self.usage.enabled = True
         self.lifecycle.budget_auto_rearm = False

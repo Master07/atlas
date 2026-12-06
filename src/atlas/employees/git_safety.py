@@ -224,19 +224,33 @@ def _check_path_forbidden(rel_path: str, *, flagged: set[str]) -> None:
     for i in range(len(low_parts) - 1):
         if low_parts[i] == ".github" and low_parts[i + 1] == "workflows":
             raise BundleRejectionError("forbidden_path", f"Bundle modifies workflow file: {rel_path}")
-    if low_parts[0] == ".github" or low_parts[-1] in _FLAGGED_BASENAMES:
+    if ".github" in low_parts or low_parts[-1] in _FLAGGED_BASENAMES:
         flagged.add(rel_path)
 
 
 def _check_blob_text(data: bytes, path: str, canary_values: Iterable[str]) -> None:
-    if b"\x00" in data[:8192]:
-        return
-    text = data.decode("utf-8", errors="replace")
-    if mask_everything(text) != text:
-        raise BundleRejectionError("secret_detected", f"Potential secret detected in committed file history: {path}")
-    for canary in canary_values:
-        if canary and canary in text:
-            raise BundleRejectionError("canary_detected", f"Canary string detected in committed file history: {path}")
+    canaries = [c for c in canary_values if c]
+    raw_views = [
+        data.decode("utf-8", errors="replace"),
+        data.replace(b"\x00", b"").decode("utf-8", errors="replace"),
+    ]
+    for enc in ("utf-16-le", "utf-16-be"):
+        raw_views.append(data.decode(enc, errors="replace").replace("\x00", ""))
+        for canary in canaries:
+            if canary.encode(enc) in data:
+                raise BundleRejectionError(
+                    "canary_detected", f"Canary string detected in committed file history: {path}"
+                )
+    for text in raw_views:
+        if mask_everything(text) != text:
+            raise BundleRejectionError(
+                "secret_detected", f"Potential secret detected in committed file history: {path}"
+            )
+        for canary in canaries:
+            if canary in text:
+                raise BundleRejectionError(
+                    "canary_detected", f"Canary string detected in committed file history: {path}"
+                )
 
 
 def cleanup_temp_ref(mirror_dir: Path, temp_ref: str) -> None:
@@ -333,6 +347,12 @@ def inspect_and_unbundle(
                     joined = posixpath.normpath(posixpath.join(parent, target) if parent else target)
                     if joined == ".." or joined.startswith("../"):
                         raise BundleRejectionError("symlink_escape", f"Repo-escaping symlink forbidden: {path} -> {target}")
+                    joined_parts = [p.lower() for p in joined.split("/") if p and p != "."]
+                    if any(p in _FORBIDDEN_TREE_NAMES for p in joined_parts):
+                        raise BundleRejectionError(
+                            "symlink_forbidden_target",
+                            f"Symlink targets forbidden git path: {path} -> {target}",
+                        )
 
             # Inspect every file touched by this commit (including intermediate commits deleted before HEAD).
             diff_proc = _run_git(mirror_dir, "diff-tree", "--root", "-r", "--no-commit-id", "-z", commit)

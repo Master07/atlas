@@ -416,7 +416,11 @@ def employee_task_spend(settings: Settings, session_id: str, since: float) -> De
         m_state = (state or {}).get("months", {}).get(path.stem)
         rows, _c, _d = _strict_parse_month_file(path, expected_month_state=m_state)
         for row in rows:
-            if pending is not None and row.get("call_id") == pending.get("call_id"):
+            if (
+                pending is not None
+                and path.stem == str(pending.get("ym") or "")
+                and row.get("call_id") == pending.get("call_id")
+            ):
                 seen_pending = True
             if row.get("session_id") == session_id and row["ts"] >= since:
                 total += decimal_cost(price, row["input"], row["cached"], row["output"], cache_write_count(row))
@@ -466,6 +470,7 @@ def record(
         _ensure_not_sealed(settings)
         counts = getattr(response, "usage", None)
         if counts is None:
+            # Leave any pending_call un-cleared so an intervening resume cannot bypass reconciliation.
             from .lifecycle import suspension
 
             suspension.suspend(

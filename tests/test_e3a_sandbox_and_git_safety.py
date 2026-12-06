@@ -429,3 +429,156 @@ def test_git_bundle_staging_toctou_and_full_history_scan(tmp_path: Path) -> None
             call_id="c7",
         )
     assert exc_ref.value.code == "unexpected_refs"
+
+
+def test_employee_config_rejects_employee_root_under_users_and_missing_task_dir(tmp_path: Path) -> None:
+    from atlas.employees.sandbox import build_a3_config_from_settings
+
+    with pytest.raises(ValueError, match="employee_root"):
+        Settings(
+            workspace=tmp_path / "ws",
+            state_dir=tmp_path / "st",
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["shell_run"]),
+            employee=EmployeeRuntimeConfig(
+                enabled=True,
+                employee_id="emp_1",
+                name="juno",
+                model_price_usd=ModelPrice(input=0.25, cached_input=0.025, output=2.0),
+                employee_root=Path("/Users/alice/emp"),
+            ),
+        )
+
+    no_task = _emp_settings(tmp_path / "notask", task_dir=tmp_path / "t", tmp_dir=tmp_path / "tmp")
+    no_task = no_task.model_copy(update={"employee": no_task.employee.model_copy(update={"task_dir": None})})
+    with pytest.raises(ValueError, match="task_dir"):
+        build_a3_config_from_settings(no_task)
+    with using_settings(no_task):
+        assert shell_run("echo hi").startswith("ERROR employee mode requires employee.task_dir")
+
+
+def test_sandboxed_blocks_curl_osascript_case_insensitive_git_and_unlink_git(tmp_path: Path) -> None:
+    from atlas.employees.sandbox import build_a3_config_from_settings, build_a3_sbpl_profile
+
+    emp_root = tmp_path / "emp_root"
+    task_dir = emp_root / "tasks" / "t_sb2"
+    tmp_dir = emp_root / "tmp"
+    task_dir.mkdir(parents=True)
+    tmp_dir.mkdir(parents=True)
+    subprocess.check_call(
+        ["/usr/bin/git", "init", "-q"],
+        cwd=task_dir,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_dir)},
+    )
+
+    emp = _emp_settings(emp_root, task_dir=task_dir, tmp_dir=tmp_dir)
+    with using_settings(emp):
+        curl_out = shell_run("/usr/bin/curl --version || true", cwd=str(task_dir))
+        assert "not permitted" in curl_out.lower() or "curl 8." not in curl_out
+
+        osa_out = shell_run('/usr/bin/osascript -e "1+1"', cwd=str(task_dir))
+        assert "not permitted" in osa_out.lower() or "[exit" in osa_out
+
+        case_hook = shell_run("echo pwn > .GIT/HOOKS/pre-commit", cwd=str(task_dir))
+        assert "not permitted" in case_hook.lower()
+
+        unlink_git = shell_run("rm -rf .git", cwd=str(task_dir))
+        assert (task_dir / ".git").exists()
+        assert "not permitted" in unlink_git.lower() or "[exit" in unlink_git
+
+    cfg = build_a3_config_from_settings(emp)
+    assert "(deny process-fork)" in build_a3_sbpl_profile(cfg, allow_fork=False)
+
+
+def test_files_tools_enforce_strict_task_containment_and_hide_forbidden_entries(tmp_path: Path) -> None:
+    from atlas.tools.files import fs_list, fs_read, fs_search
+
+    task_dir = tmp_path / "task_files2"
+    outside = tmp_path / "outside2"
+    task_dir.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("SECRET_DATA", encoding="utf-8")
+    (task_dir / "visible.txt").write_text("ok", encoding="utf-8")
+    (task_dir / ".env").write_text("TOKEN=1", encoding="utf-8")
+    canary = task_dir / "canary_secret.txt"
+    canary.write_text("CANARY", encoding="utf-8")
+
+    emp = _emp_settings(tmp_path / "emp_files", task_dir=task_dir, tmp_dir=tmp_path / "tmp2", canary_paths=[canary])
+    with using_settings(emp):
+        assert fs_read(str(outside / "secret.txt")).startswith("DENIED")
+        assert fs_list(str(outside)).startswith("DENIED")
+        assert fs_search("*.txt", str(outside)).startswith("DENIED")
+
+        listing = fs_list(str(task_dir))
+        assert "visible.txt" in listing
+        assert ".env" not in listing
+        assert "canary_secret.txt" not in listing
+
+        search_hits = fs_search("**/*", str(task_dir))
+        assert "visible.txt" in search_hits
+        assert ".env" not in search_hits
+        assert "canary_secret.txt" not in search_hits
+
+
+def test_git_bundle_scans_nul_binary_utf16_leaks_and_git_symlink_targets(tmp_path: Path) -> None:
+    origin_bare = tmp_path / "origin2.git"
+    mirror = tmp_path / "mirror2"
+    task_work = tmp_path / "task_work2"
+    staging = tmp_path / "staging2"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+    subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(origin_bare)], env=env)
+    subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "o@example.test"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Owner"], cwd=mirror, env=env)
+    (mirror / "README.md").write_text("# Repo\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "README.md"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=mirror, env=env)
+    base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=mirror, text=True, env=env).strip()
+
+    shutil.copytree(mirror, task_work)
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/90", base_sha], cwd=task_work, env=env)
+    (task_work / "bin.dat").write_bytes(b"\x00\x00\x00" + "CANARY_TOKEN_XYZ".encode("utf-16-le"))
+    subprocess.check_call(["/usr/bin/git", "add", "bin.dat"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "utf16 canary"], cwd=task_work, env=env)
+    b90, s90 = create_outbound_bundle(task_work, task_id="90", base_sha=base_sha, branch="atlas/juno/90")
+    st90 = stage_and_verify_bundle(
+        bundle_path=b90,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c90",
+        expected_sha256=s90,
+    )
+    with pytest.raises(BundleRejectionError) as exc_bin:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st90,
+            employee_name="juno",
+            expected_branch="atlas/juno/90",
+            base_sha=base_sha,
+            call_id="c90",
+            canary_values=("CANARY_TOKEN_XYZ",),
+        )
+    assert exc_bin.value.code == "canary_detected"
+
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/91", base_sha], cwd=task_work, env=env)
+    (task_work / "hook_link").symlink_to(".git/hooks/post-checkout")
+    subprocess.check_call(["/usr/bin/git", "add", "hook_link"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "git symlink"], cwd=task_work, env=env)
+    b91, s91 = create_outbound_bundle(task_work, task_id="91", base_sha=base_sha, branch="atlas/juno/91")
+    st91 = stage_and_verify_bundle(
+        bundle_path=b91,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="c91",
+        expected_sha256=s91,
+    )
+    with pytest.raises(BundleRejectionError) as exc_gitlink:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=st91,
+            employee_name="juno",
+            expected_branch="atlas/juno/91",
+            base_sha=base_sha,
+            call_id="c91",
+        )
+    assert exc_gitlink.value.code == "symlink_forbidden_target"

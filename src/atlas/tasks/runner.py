@@ -228,9 +228,27 @@ class TaskRunner:
         task = self.store.update(task_id, session_id=session_id, started=task.started or time.time(), reason="")
         self._publish(task)
         scoped = task_settings(self.settings, folders_for(self.settings, task))
+        task_root = home_dir(self.settings, task)
+        if getattr(getattr(scoped, "employee", None), "enabled", False):
+            task_root.mkdir(parents=True, exist_ok=True)
+            emp_tmp = scoped.employee.tmp_dir or (scoped.state_dir / "tmp")
+            emp_root = scoped.employee.employee_root
+            if emp_root is None and task_root.parent.name == "tasks":
+                emp_root = task_root.parent.parent
+            scoped = scoped.model_copy(
+                update={
+                    "employee": scoped.employee.model_copy(
+                        update={
+                            "task_dir": task_root,
+                            "tmp_dir": emp_tmp,
+                            "employee_root": emp_root,
+                        }
+                    )
+                }
+            )
         runner = self.make_agent(scoped, session_id)
         agent = runner.agent
-        agent.task_id, agent.home_dir = task.id, home_dir(self.settings, task)
+        agent.task_id, agent.home_dir = task.id, task_root
         if task.outside:
             seed = f"{task.title}\n{task.goal}"
             agent.task_outside = True
@@ -271,16 +289,17 @@ class TaskRunner:
                 return None  # the step was counted before the approval
             if getattr(getattr(self.settings, "employee", None), "enabled", False):
                 from decimal import Decimal
-                from ..lifecycle.triggers import check_budget_before_action
+                from ..lifecycle.triggers import _call_serial_lock, check_budget_before_action
                 from ..usage import UsageIntegrityError, employee_task_spend
 
-                monthly_reason = check_budget_before_action(self.settings)
-                if monthly_reason is not None:
-                    return monthly_reason
-                try:
-                    t_cost = employee_task_spend(self.settings, session_id, since=task.created)
-                except UsageIntegrityError as exc:
-                    return f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                with _call_serial_lock(self.settings):
+                    monthly_reason = check_budget_before_action(self.settings)
+                    if monthly_reason is not None:
+                        return monthly_reason
+                    try:
+                        t_cost = employee_task_spend(self.settings, session_id, since=task.created)
+                    except UsageIntegrityError as exc:
+                        return f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 self.store.update(task_id, cost_usd=round(float(t_cost), 6), cost_complete=True)
                 cap = Decimal(str(limits["spend_usd"]))
                 if (cap == 0 and t_cost > 0) or (cap > 0 and t_cost >= cap):
