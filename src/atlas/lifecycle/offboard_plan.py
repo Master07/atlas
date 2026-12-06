@@ -610,29 +610,36 @@ def offboarding_block_reason(
     tombstones_path: Path | None = None,
     registry_path: Path | None = None,
 ) -> str | None:
-    """Return a plain-English reason why ``resume`` must be refused, or None if not offboarding."""
+    """Return a plain-English reason why ``resume`` must be refused, or None if not offboarding.
+
+    Uses low-level ``os.path`` / ``os.scandir`` calls so background watcher threads
+    stay fast and never perturb ``pathlib.Path`` counters on other threads.
+    """
     if tombstones_path is not None and employee_id and is_id_offboarded(tombstones_path, employee_id):
         return "This employee has been permanently offboarded and cannot be resumed."
 
-    if registry_path is not None and employee_id and Path(registry_path).exists():
+    if registry_path is not None and employee_id and os.path.exists(registry_path):
         try:
-            reg = json.loads(Path(registry_path).read_text(encoding="utf-8"))
+            with open(registry_path, "r", encoding="utf-8") as fh:
+                reg = json.load(fh)
             for entry in (reg.get("employees") or {}).values():
                 if isinstance(entry, dict) and entry.get("employee_id") == employee_id and entry.get("offboarding_started"):
                     return "Offboarding has started for this employee; Atlas cannot be resumed."
         except (OSError, ValueError, TypeError):
             return "The employee registry could not be read; resume is refused."
 
-    candidate_plans: list[Path] = []
+    candidate_plans: list[str] = []
     marker_present = False
 
-    marker = state_marker_path(settings)
-    if marker.exists():
+    state_str = os.path.abspath(os.path.expanduser(str(settings.state_dir)))
+    marker_str = os.path.join(state_str, "offboarding-pointer.json")
+    if os.path.exists(marker_str):
         marker_present = True
         try:
-            mdata = json.loads(marker.read_text(encoding="utf-8"))
+            with open(marker_str, "r", encoding="utf-8") as fh:
+                mdata = json.load(fh)
             if isinstance(mdata, dict) and mdata.get("plan_path"):
-                candidate_plans.append(Path(mdata["plan_path"]))
+                candidate_plans.append(str(mdata["plan_path"]))
             else:
                 return "Offboarding record marker is damaged; Atlas cannot be resumed."
         except (OSError, ValueError, TypeError):
@@ -640,17 +647,23 @@ def offboarding_block_reason(
 
     ident = read_install_identity(settings)
     target_id = employee_id or (ident.install_id if ident is not None else "")
-    rec_root = settings.records_root
-    resolved_state = str(Path(settings.state_dir).resolve(strict=False))
+    rec_dir_cfg = settings.lifecycle.records_dir
+    rec_root_str = (
+        os.path.realpath(os.path.expanduser(rec_dir_cfg))
+        if rec_dir_cfg
+        else os.path.realpath(os.path.join(os.path.expanduser("~"), "AtlasRecords"))
+    )
+    resolved_state = os.path.realpath(state_str)
 
     if target_id:
-        ptr = pointer_path_for(rec_root, target_id)
-        if ptr.exists():
+        ptr_str = os.path.join(rec_root_str, f"{POINTER_PREFIX}{target_id}")
+        if os.path.exists(ptr_str):
             marker_present = True
             try:
-                pdata = json.loads(ptr.read_text(encoding="utf-8"))
+                with open(ptr_str, "r", encoding="utf-8") as fh:
+                    pdata = json.load(fh)
                 if isinstance(pdata, dict) and pdata.get("plan_path"):
-                    p = Path(pdata["plan_path"])
+                    p = str(pdata["plan_path"])
                     if p not in candidate_plans:
                         candidate_plans.append(p)
                 else:
@@ -658,37 +671,43 @@ def offboarding_block_reason(
             except (OSError, ValueError, TypeError):
                 return "Offboarding pointer could not be read; Atlas cannot be resumed."
 
-        direct = rec_root / target_id / OFFBOARDING_FILENAME
-        if direct.exists() and direct not in candidate_plans:
-            candidate_plans.append(direct)
+        direct_str = os.path.join(rec_root_str, target_id, OFFBOARDING_FILENAME)
+        if os.path.exists(direct_str) and direct_str not in candidate_plans:
+            candidate_plans.append(direct_str)
 
-    if rec_root.is_dir():
-        for ptr in sorted(rec_root.glob(f"{POINTER_PREFIX}*")):
-            if not ptr.is_file():
-                continue
-            try:
-                pdata = json.loads(ptr.read_text(encoding="utf-8"))
-            except (OSError, ValueError, TypeError):
-                continue
-            if not isinstance(pdata, dict):
-                continue
-            if pdata.get("state_dir") == resolved_state:
-                marker_present = True
-                if pdata.get("plan_path"):
-                    p = Path(pdata["plan_path"])
-                    if p not in candidate_plans:
-                        candidate_plans.append(p)
+    if os.path.isdir(rec_root_str):
+        try:
+            with os.scandir(rec_root_str) as it:
+                for entry in it:
+                    if not entry.name.startswith(POINTER_PREFIX) or not entry.is_file():
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8") as fh:
+                            pdata = json.load(fh)
+                    except (OSError, ValueError, TypeError):
+                        continue
+                    if not isinstance(pdata, dict):
+                        continue
+                    if pdata.get("state_dir") == resolved_state:
+                        marker_present = True
+                        if pdata.get("plan_path"):
+                            p = str(pdata["plan_path"])
+                            if p not in candidate_plans:
+                                candidate_plans.append(p)
+        except OSError:
+            pass
 
     if marker_present and not candidate_plans:
         return "Offboarding was started, but its record is missing; Atlas cannot be resumed."
 
-    for plan_path in candidate_plans:
-        if not plan_path.exists():
+    for plan_str in candidate_plans:
+        if not os.path.exists(plan_str):
             if marker_present:
                 return "Offboarding was started, but offboarding.json is missing; Atlas cannot be resumed."
             continue
         try:
-            data = json.loads(plan_path.read_text(encoding="utf-8"))
+            with open(plan_str, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
         except (OSError, ValueError):
             return "The offboarding record is damaged or unreadable; Atlas cannot be resumed."
         if not isinstance(data, dict):
