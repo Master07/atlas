@@ -203,6 +203,8 @@ service_app = typer.Typer(help="Run Atlas in the background, starting at login."
 app.add_typer(service_app, name="service")
 phone_app = typer.Typer(help="Reach Atlas from your phone over your private network.")
 app.add_typer(phone_app, name="phone")
+records_app = typer.Typer(help="Manage retained offboarding records and purge expired ones.")
+app.add_typer(records_app, name="records")
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -1218,10 +1220,129 @@ def status() -> None:
         console.print(f"[bold red]Suspended[/bold red] since {_when(s.since)} by {who}: {escape(s.reason)}")
     else:
         console.print("[bold green]Running[/bold green]")
+    from atlas.lifecycle.offboard import offboarding_status
+
+    ob = offboarding_status(settings)
+    if ob["active"]:
+        console.print(f"[bold yellow]Offboarding[/bold yellow] ({escape(ob['status'])}): {escape(ob['reason'])}")
     b = budget_status(settings)
     if b["budget_usd"] > 0:
         note = "" if b["complete"] else " (some models have no price, so this is incomplete)"
         console.print(f"This month: ${b['spend_usd']:.2f} of the ${b['budget_usd']:g} budget{note}")
+
+
+def _read_tty_line(prompt: str) -> str:
+    """Read confirmation directly from the controlling terminal (/dev/tty on POSIX), refusing pipes."""
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        raise RuntimeError("A command Atlas runs cannot confirm offboarding.")
+    if os.name == "nt":
+        if not _at_terminal():
+            raise RuntimeError("atlas offboard needs a person at an interactive console.")
+        return input(prompt).strip()
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(prompt)
+            tty.flush()
+            return tty.readline().strip()
+    except OSError as exc:
+        raise RuntimeError("atlas offboard needs a person at an interactive terminal (/dev/tty).") from exc
+
+
+@app.command()
+def offboard(
+    plan_only: bool = typer.Option(False, "--plan", help="Show what offboarding will do without changing anything."),
+    export_dir: str = typer.Option("", "--export-dir", help="Folder where the scrubbed export archive is written."),
+    records_dir: str = typer.Option("", "--records-dir", help="Override the records folder for this offboarding."),
+    keep_key: list[str] = typer.Option([], "--keep-key", help="Key name kept for your own use (removed from Atlas, not revoked)."),
+    reason: str = typer.Option("offboarding", "--reason", "-r", help="Why Atlas is being offboarded."),
+) -> None:
+    """Remove Atlas completely and prove nothing is left (lifecycle L2)."""
+    import secrets as _secrets
+    from atlas.lifecycle.offboard import run_offboard
+    from atlas.lifecycle.offboard_plan import OffboardError, build_plan
+    from atlas.lifecycle.records_volume import RecordsVolumeError
+
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        console.print("[red]A command Atlas runs cannot start or advance offboarding.[/red]")
+        raise typer.Exit(1)
+
+    settings = load_settings()
+    try:
+        plan = build_plan(
+            settings,
+            records_root=Path(records_dir).expanduser() if records_dir else None,
+            export_dir=Path(export_dir).expanduser() if export_dir else None,
+            keep_keys=list(keep_key),
+        )
+    except (OffboardError, RecordsVolumeError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    ws_files = plan.get("workspace_files") or {}
+    console.print(
+        Panel.fit(
+            f"[bold]Atlas Offboarding Plan[/bold]\n"
+            f"Target: [cyan]{escape(plan['target_id'])}[/cyan] ({escape(plan['mode'])})\n"
+            f"Records folder: {escape(plan['records_dir'])}\n"
+            f"Export folder:  {escape(plan['export_dir'])}\n"
+            f"Retain until:   {escape(plan['delete_by'])}\n"
+            f"Keys to check:  {len(plan['key_names'])} (kept: {len(plan['kept_keys'])})\n"
+            f"Workspace files: {len(ws_files.get('atlas_created', []))} created by Atlas (will delete), "
+            f"{len(ws_files.get('changed_by_atlas', []))} changed by Atlas (kept), "
+            f"{len(ws_files.get('changed_while_atlas_worked', []))} changed while Atlas worked (kept), "
+            f"{len(ws_files.get('not_atlas', []))} other (kept)",
+            border_style="yellow",
+        )
+    )
+    if plan_only:
+        return
+
+    code = _secrets.token_hex(3).upper()
+    try:
+        typed_name = _read_tty_line("Your name to attest offboarding: ")
+        typed_code = _read_tty_line(f"Type {code} to start offboarding (cannot be resumed): ")
+    except RuntimeError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+    if not typed_name or typed_code.upper() != code:
+        console.print("[red]Confirmation did not match. Nothing was changed.[/red]")
+        raise typer.Exit(1)
+
+    try:
+        result = run_offboard(settings, plan, attested_by=typed_name, reason=reason, by="terminal")
+    except (OffboardError, RecordsVolumeError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+    if not result.ok:
+        console.print(f"[red]Offboarding paused at stage '{escape(result.stage)}': {escape(result.detail)}[/red]")
+        for item in result.items:
+            console.print(f"  - {escape(item)}")
+        console.print("Atlas remains suspended and cannot be resumed. Re-run `atlas offboard` after resolving the items above.")
+        raise typer.Exit(1)
+    console.print(f"[bold green]Offboarding complete.[/bold green] Certificate written to {escape(result.plan['records_dir'])}")
+
+
+@records_app.command("purge")
+def records_purge(
+    dry_run: bool = typer.Option(False, "--dry-run", help="List expired records without deleting them."),
+    records_dir: str = typer.Option("", "--records-dir", help="Override the records folder to purge."),
+) -> None:
+    """Delete expired offboarding records and log each deletion in purge-ledger.jsonl."""
+    from atlas.lifecycle.offboard_ops import purge_expired_records
+
+    if os.environ.get("ATLAS_RUNNING_COMMAND"):
+        console.print("[red]A command Atlas runs cannot purge records.[/red]")
+        raise typer.Exit(1)
+    settings = load_settings()
+    root = Path(records_dir).expanduser() if records_dir else settings.records_root
+    purged = purge_expired_records(root, dry_run=dry_run)
+    if not purged:
+        console.print("No expired records to purge.")
+        return
+    verb = "Would purge" if dry_run else "Purged"
+    for item in purged:
+        console.print(f"{verb} {escape(item['target_id'])} (delete_by {escape(item['delete_by'])})")
 
 
 @app.command()

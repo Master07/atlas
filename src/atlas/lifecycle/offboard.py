@@ -1,0 +1,192 @@
+"""High-level L2 offboarding orchestrator and single-install service hook (E1)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from ..employees.contracts import OffboardHookResult, OffboardHooks
+from .offboard_ops import (
+    export_archive,
+    prepare_accounts,
+    revoke_and_test_keys,
+    stop_everything,
+    verify_nothing_left,
+    wipe_targets,
+    write_certificate,
+)
+from .offboard_plan import (
+    OFFBOARDING_FILENAME,
+    build_plan,
+    freeze_plan,
+    offboarding_block_reason,
+    pointer_path_for,
+    state_marker_path,
+)
+from .records_volume import VolumeProbeInfo
+from .startup_record import read_startup_records
+
+
+class SingleInstallServiceHook:
+    """Single-install ``ServiceHook`` backed by ``atlas.service.manage``."""
+
+    def __init__(self, settings, *, runner=None, home: Path | None = None, platform_name: str | None = None):
+        self._settings = settings
+        self._runner = runner
+        self._home = home
+        self._platform_name = platform_name
+
+    def stop_and_unload(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        from ..service.manage import ServiceError, uninstall_service
+
+        try:
+            lines = uninstall_service(
+                self._settings,
+                runner=self._runner,
+                home=self._home,
+                platform_name=self._platform_name,
+            )
+            return OffboardHookResult(ok=True, detail="; ".join(lines))
+        except ServiceError as exc:
+            return OffboardHookResult(ok=False, detail=str(exc))
+
+    def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        from ..service.manage import plist_path, task_xml_path, unit_path
+
+        home = self._home if self._home is not None else Path.home()
+        leftovers = [str(p) for p in (plist_path(home), unit_path(home), task_xml_path(self._settings)) if p.exists()]
+        if leftovers:
+            return OffboardHookResult(ok=False, detail="service entry files remain", items=tuple(leftovers))
+        return OffboardHookResult(ok=True, detail="no service entries")
+
+
+def single_install_hooks(settings, *, runner=None, home: Path | None = None, platform_name: str | None = None) -> OffboardHooks:
+    """Return ``OffboardHooks`` with ``service_hook`` wired to ``atlas.service`` for single-install."""
+    base = OffboardHooks.noop()
+    return OffboardHooks(
+        service_hook=SingleInstallServiceHook(settings, runner=runner, home=home, platform_name=platform_name),
+        broker_hook=base.broker_hook,
+        signing_hook=base.signing_hook,
+        account_hook=base.account_hook,
+    )
+
+
+@dataclass
+class OffboardResult:
+    ok: bool
+    stage: str
+    detail: str
+    plan: dict[str, Any]
+    plan_path: Path | None = None
+    items: tuple[str, ...] = ()
+
+
+def offboarding_status(settings) -> dict[str, Any]:
+    """Read-only offboarding status for ``GET /api/lifecycle`` and ``atlas status``."""
+    reason = offboarding_block_reason(settings)
+    if reason is None:
+        return {"active": False, "complete": False, "status": "none", "reason": ""}
+
+    # Try to read status from state marker or pointer
+    import json
+    status_val = "in progress"
+    for p in (state_marker_path(settings),):
+        if p.is_file():
+            try:
+                m = json.loads(p.read_text(encoding="utf-8"))
+                pp = Path(m.get("plan_path", ""))
+                if pp.is_file():
+                    data = json.loads(pp.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("status") in ("in progress", "complete"):
+                        status_val = data["status"]
+            except (OSError, ValueError):
+                status_val = "damaged"
+    if "complete" in reason.lower():
+        status_val = "complete"
+    return {
+        "active": True,
+        "complete": status_val == "complete",
+        "status": status_val,
+        "reason": reason,
+    }
+
+
+def run_offboard(
+    settings,
+    plan: dict[str, Any],
+    *,
+    hooks: OffboardHooks | None = None,
+    pin_path: Path | None = None,
+    probe_fn: Callable[[Path], VolumeProbeInfo] | None = None,
+    require_external_check: bool = False,
+    tombstones_path: Path | None = None,
+    registry_path: Path | None = None,
+    key_tester: Callable[[str], tuple[int, str]] | None = None,
+    port_checker: Callable[[str, int], bool] | None = None,
+    process_finder: Callable[[dict[str, Any]], list[int]] | None = None,
+    shell_rc_files: list[Path] | None = None,
+    temp_root: Path | None = None,
+    scrub_pii: bool = False,
+    attested_by: str = "",
+    reason: str = "offboarding",
+    by: str = "terminal",
+) -> OffboardResult:
+    """Execute staged L2 offboarding (Steps 1–8), resuming cleanly from the first unfinished stage."""
+    effective_hooks = hooks if hooks is not None else single_install_hooks(settings)
+
+    # Snapshot recorded startup entries into the plan before Step 6 deletes state_dir
+    if "recorded_startup_entries" not in plan:
+        plan = dict(plan)
+        plan["recorded_startup_entries"] = read_startup_records(settings)
+
+    frozen, plan_path = freeze_plan(
+        settings,
+        plan,
+        pin_path=pin_path,
+        probe_fn=probe_fn,
+        require_external_check=require_external_check,
+        tombstones_path=tombstones_path,
+        registry_path=registry_path,
+        by=by,
+    )
+
+    steps: list[tuple[str, Callable[[], OffboardHookResult]]] = [
+        ("stop_everything", lambda: stop_everything(
+            settings, frozen, plan_path, hooks=effective_hooks,
+            port_checker=port_checker, process_finder=process_finder,
+        )),
+        ("revoke_keys", lambda: revoke_and_test_keys(
+            settings, frozen, plan_path, hooks=effective_hooks, key_tester=key_tester,
+        )),
+        ("accounts", lambda: prepare_accounts(settings, frozen, plan_path, hooks=effective_hooks)),
+        ("export", lambda: export_archive(settings, frozen, plan_path, scrub_pii=scrub_pii)),
+        ("wipe", lambda: wipe_targets(
+            settings, frozen, plan_path, hooks=effective_hooks,
+            tombstones_path=tombstones_path, registry_path=registry_path,
+        )),
+        ("verify_nothing_left", lambda: verify_nothing_left(
+            settings, frozen, plan_path, hooks=effective_hooks,
+            pin_path=pin_path, probe_fn=probe_fn,
+            require_external_check=require_external_check,
+            port_checker=port_checker, process_finder=process_finder,
+            shell_rc_files=shell_rc_files, tombstones_path=tombstones_path,
+            registry_path=registry_path, temp_root=temp_root,
+        )),
+        ("certificate", lambda: write_certificate(
+            settings, frozen, plan_path, hooks=effective_hooks,
+            attested_by=attested_by, reason=reason,
+        )),
+    ]
+
+    for stage_name, fn in steps:
+        res = fn()
+        if not res.ok:
+            return OffboardResult(
+                ok=False, stage=stage_name, detail=res.detail,
+                plan=frozen, plan_path=plan_path, items=res.items,
+            )
+
+    return OffboardResult(
+        ok=True, stage="certificate", detail="Offboarding complete.",
+        plan=frozen, plan_path=plan_path,
+    )
