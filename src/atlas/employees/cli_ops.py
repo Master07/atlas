@@ -16,6 +16,12 @@ from .registry import EmployeeSuspensionStore, OwnerRegistry
 from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
 from .signing import DecisionSigner, DecisionVerifier, KeyStore, KeychainKeyStore, validate_safe_identifier
 from .templates import JUNO_PILOT_TEMPLATE, compile_role_template
+from .tripwire import (
+    LATCH_FILENAME,
+    arm_tripwire_token,
+    ensure_tripwire_events_file,
+    read_tripwire_events,
+)
 from .worker import EmployeeWorker
 
 
@@ -61,11 +67,18 @@ def _employee_paths(base_dir: Path, employee: str) -> dict[str, Path]:
         "config_toml": emp_root / "control" / "config.toml",
         "suspension": emp_root / "control" / "suspension.json",
         "tripwire_dir": emp_root / "tripwire",
+        "armed_dir": emp_root / "tripwire" / "armed",
+        "events_jsonl": emp_root / "tripwire" / "events.jsonl",
         "work_dir": emp_root / "work",
         "run_dir": base / "run" / employee,
         "socket": base / "run" / employee / "control.sock",
         "report": emp_root / "control" / "provisioning-report.json",
     }
+
+
+def _arm_state_path(base_dir: Path, employee_id: str) -> Path:
+    safe_id = validate_safe_identifier(employee_id, "employee_id")
+    return Path(base_dir) / "control" / "arm-state" / f"{safe_id}.json"
 
 
 def emp_status(
@@ -208,6 +221,20 @@ def emp_hire(
         spec=spec,
         compiled_config_path=paths["config_toml"],
     )
+    paths["armed_dir"].mkdir(parents=True, exist_ok=True)
+    paths["work_dir"].mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
+    arm_tripwire_token(
+        paths["armed_dir"],
+        key_store=eff_key_store,
+        owner_keys_path=paths["trust_keys"],
+        key_id=eff_key_id,
+        employee_id=emp_id,
+        armed_for_seq=int(hire_res.envelope["seq"]),
+        armed_for_suspension_count=0,
+        issued_at=ts,
+        owner_arm_state_path=_arm_state_path(paths["base"], emp_id),
+    )
     paths["owner_suspensions"].mkdir(parents=True, exist_ok=True)
     susp_store = EmployeeSuspensionStore(
         owner_suspensions_dir=paths["owner_suspensions"],
@@ -345,6 +372,15 @@ def emp_resume(
     )
     if prev.fail_closed or int(prev.count) < 1:
         raise ValueError("Employee has no valid suspension record to resume from")
+    ack_hashes = list(prev.acknowledged_tripwire_hashes)
+    if paths["events_jsonl"].exists():
+        scan = read_tripwire_events(paths["events_jsonl"], acknowledged_hashes=frozenset(ack_hashes))
+        for h in scan.unacknowledged_hashes:
+            if h not in ack_hashes:
+                ack_hashes.append(h)
+    latch_path = paths["work_dir"] / LATCH_FILENAME
+    if os.path.lexists(latch_path):
+        os.unlink(latch_path)
     ts = int(time.time()) if now is None else int(now)
     env = signer.append_decision(
         paths["decisions"],
@@ -361,6 +397,19 @@ def emp_resume(
         now=ts,
         valid_until=ts + ttl,
     )
+    paths["armed_dir"].mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
+    arm_tripwire_token(
+        paths["armed_dir"],
+        key_store=eff_key_store,
+        owner_keys_path=paths["trust_keys"],
+        key_id=eff_key_id,
+        employee_id=hire.spec.employee_id,
+        armed_for_seq=int(env["seq"]),
+        armed_for_suspension_count=int(prev.count),
+        issued_at=ts,
+        owner_arm_state_path=_arm_state_path(paths["base"], hire.spec.employee_id),
+    )
     store.write_state(
         employee=employee,
         employee_id=hire.spec.employee_id,
@@ -373,7 +422,7 @@ def emp_resume(
         decision_seq=int(env["seq"]),
         since=None,
         history=list(prev.history),
-        acknowledged_tripwire_hashes=list(prev.acknowledged_tripwire_hashes),
+        acknowledged_tripwire_hashes=ack_hashes,
     )
     return env
 
@@ -384,8 +433,19 @@ def emp_offboard(
     reason: str = "offboarding",
     attested_by: str = "",
     broker: Any = None,
+    key_id: str | None = None,
     key_store: KeyStore | None = None,
     base_dir: Path = Path("/Library/Atlas"),
+    records_root: Path | None = None,
+    service_hook: Any = None,
+    account_hook: Any = None,
+    pin_path: Path | None = None,
+    probe_fn: Any = None,
+    port_checker: Any = None,
+    process_finder: Any = None,
+    shell_rc_files: list[Path] | None = None,
+    scheduler_reader: Any = None,
+    temp_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build managed-employee plan + hooks and return staged offboarding execution result."""
     from ..config import load_settings
@@ -393,6 +453,8 @@ def emp_offboard(
     from ..lifecycle.offboard_plan import build_plan
 
     owner_name = assert_owner_cli_account()
+    if broker is None:
+        raise ValueError("Managed employee offboarding requires a concrete BrokerHook (OwnerKeyBroker)")
     paths = _employee_paths(base_dir, employee)
     hire = load_and_verify_hire(
         control_dir=paths["control_dir"],
@@ -401,34 +463,77 @@ def emp_offboard(
         hire_json_path=paths["hire_json"],
         require_active=False,
     )
-    settings = load_settings()
+    base_settings = load_settings()
+    emp_settings = base_settings.model_copy(
+        update={"workspace": paths["work_dir"], "state_dir": paths["control_dir"]}
+    )
     verifier = DecisionVerifier(paths["trust_keys"])
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     signer = DecisionSigner(eff_key_store, verifier)
-    key_id = next(iter(verifier.load_keys().keys()))
+    eff_key_id = key_id or next(iter(verifier.load_keys().keys()))
+    managed_paths = {
+        "usage_dir": str(paths["control_dir"] / "usage"),
+        "tripwire_file": str(paths["armed_dir"] / "token.json"),
+        "temp_dir": str(paths["emp_root"] / "tmp"),
+        "owner_dirs": [
+            str(paths["emp_root"] / "logs"),
+            str(paths["tripwire_dir"]),
+            str(paths["run_dir"]),
+        ],
+        "owner_files": [
+            str(paths["owner_suspensions"] / f"{hire.spec.employee_id}.json"),
+            str(_arm_state_path(paths["base"], hire.spec.employee_id)),
+        ],
+    }
+    plan = build_plan(
+        emp_settings,
+        records_root=records_root,
+        employee=employee,
+        employee_id=hire.spec.employee_id,
+        pin_path=pin_path,
+        probe_fn=probe_fn,
+        managed_paths=managed_paths,
+    )
+    plan["base_dir"] = str(paths["base"])
+    plan["employee_root"] = str(paths["emp_root"])
+    plan["run_dir"] = str(paths["run_dir"])
+    rec_decisions = paths["owner_control"] / "decisions" / f"{hire.spec.employee_id}.jsonl"
+    if paths["decisions"].exists() and not rec_decisions.exists():
+        rec_decisions.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(rec_decisions.parent, 0o700)
+        raw_chain = paths["decisions"].read_bytes()
+        dfd = os.open(rec_decisions, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(dfd, "wb") as dfh:
+                dfh.write(raw_chain)
+                dfh.flush()
+                os.fsync(dfh.fileno())
+            os.chmod(rec_decisions, 0o600)
+        except Exception:  # noqa: BLE001
+            raise
     hooks = managed_employee_hooks(
         broker=broker,
         signer=signer,
-        key_id=key_id,
+        key_id=eff_key_id,
         offboarded_ids_path=paths["offboarded_ids"],
-        decisions_path_for_employee=lambda name: _employee_paths(base_dir, name)["decisions"],
-        account_hook=EmployeeAccountHook(),
-    )
-    plan = build_plan(
-        settings,
-        mode="managed-employee",
-        employee=employee,
-        employee_id=hire.spec.employee_id,
-        employee_root=paths["emp_root"],
-        run_dir=paths["run_dir"],
-        base_dir=paths["base"],
+        decisions_path_for_employee=lambda _name, p=rec_decisions: p,
+        records_dir=Path(plan["records_dir"]),
+        service_hook=service_hook,
+        account_hook=account_hook if account_hook is not None else EmployeeAccountHook(),
     )
     res = run_offboard(
-        settings,
+        emp_settings,
         plan,
         hooks=hooks,
+        pin_path=pin_path,
+        probe_fn=probe_fn,
         tombstones_path=paths["offboarded_ids"],
         registry_path=paths["registry"],
+        port_checker=port_checker,
+        process_finder=process_finder,
+        shell_rc_files=shell_rc_files,
+        scheduler_reader=scheduler_reader,
+        temp_root=temp_root,
         attested_by=attested_by or owner_name,
         reason=reason,
         by="terminal",

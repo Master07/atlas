@@ -1755,6 +1755,14 @@ def write_certificate(
     now = time.time()
     emp_id = plan.get("employee_id") or plan.get("target_id", "")
 
+    plan_sha = _sha256_file(plan_path) if plan_path.exists() else hashlib.sha256(
+        json.dumps(plan, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    archive_sha = str((plan.get("archive") or {}).get("sha256") or "")
+    audit_shas = [str(v) for v in (plan.get("audit_checksums") or {}).values() if isinstance(v, str) and v]
+    pre_cert_stages = ("stop_everything", "revoke_keys", "accounts", "export", "wipe", "verify_nothing_left")
+    checks_passed = all((plan.get("stages") or {}).get(st, {}).get("status") == "done" for st in pre_cert_stages)
+
     cert: dict[str, Any] = {
         "kind": "offboard",
         "mode": plan.get("mode"),
@@ -1765,6 +1773,10 @@ def write_certificate(
         "completed_at": now,
         "attested_by": attested_by,
         "reason": reason,
+        "plan_sha256": plan_sha,
+        "archive_sha256": archive_sha,
+        "audit_sha256s": audit_shas,
+        "checks_passed": checks_passed,
         "archive": plan.get("archive", {}),
         "audit_anchor": plan.get("audit_anchor", {}),
         "audit_checksums": plan.get("audit_checksums", {}),

@@ -198,23 +198,25 @@ def managed_employee_hooks(
     from ..employees.provisioning import EmployeeAccountHook
     from ..employees.signing import EmployeeSigningHook
 
-    base = OffboardHooks.noop()
-    eff_service = service_hook if service_hook is not None else EmployeeServiceHook()
-    eff_broker = broker if broker is not None else base.broker_hook
-    if signer is not None and key_id and offboarded_ids_path is not None and decisions_path_for_employee is not None:
-        eff_signing: Any = EmployeeSigningHook(
-            signer=signer,
-            key_id=key_id,
-            decisions_path_for_employee=decisions_path_for_employee,
-            offboarded_ids_path=offboarded_ids_path,
-            records_dir=records_dir,
+    if broker is None:
+        raise ValueError("managed_employee_hooks requires a concrete BrokerHook (OwnerKeyBroker)")
+    if signer is None or not key_id or offboarded_ids_path is None or decisions_path_for_employee is None:
+        raise ValueError(
+            "managed_employee_hooks requires signer, key_id, offboarded_ids_path, and decisions_path_for_employee"
         )
-    else:
-        eff_signing = base.signing_hook
+
+    eff_service = service_hook if service_hook is not None else EmployeeServiceHook()
+    eff_signing = EmployeeSigningHook(
+        signer=signer,
+        key_id=key_id,
+        decisions_path_for_employee=decisions_path_for_employee,
+        offboarded_ids_path=offboarded_ids_path,
+        records_dir=records_dir,
+    )
     eff_account = account_hook if account_hook is not None else EmployeeAccountHook()
     return OffboardHooks(
         service_hook=eff_service,
-        broker_hook=eff_broker,
+        broker_hook=broker,
         signing_hook=eff_signing,
         account_hook=eff_account,
     )

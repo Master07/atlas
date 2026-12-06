@@ -25,8 +25,9 @@ from atlas.config import (
     Settings,
 )
 from atlas.employees.canaries import plant_canaries
+from atlas.employees.checks import check_employee_action
 from atlas.employees.daemon import EmployeeServiceHook
-from atlas.employees.hire import HireSpec, ModelPriceSpec, sign_and_write_hire
+from atlas.employees.hire import HireSpec, ModelPriceSpec, load_and_verify_hire, sign_and_write_hire
 from atlas.employees.provisioning import EmployeeAccountHook
 from atlas.employees.registry import EmployeeSuspensionStore
 from atlas.employees.signing import (
@@ -36,7 +37,8 @@ from atlas.employees.signing import (
     InMemoryKeyStore,
     generate_owner_ed25519_key,
 )
-from atlas.employees.tripwire import arm_tripwire_token, ensure_tripwire_events_file
+from atlas.employees.templates import JUNO_PILOT_TEMPLATE, compile_role_template
+from atlas.employees.tripwire import arm_tripwire_token, ensure_tripwire_events_file, trigger_local_tripwire
 from atlas.providers.base import LLMResponse, ToolCall, ToolSpec, Usage
 from atlas.scheduler import run_heartbeat, run_job
 from atlas.agent.session import SessionStore
@@ -683,9 +685,31 @@ def test_managed_employee_hooks_and_owner_cli_emp_subcommands(tmp_path: Path) ->
     assert isinstance(hooks.signing_hook, EmployeeSigningHook)
     assert hooks.account_hook is acct_hook
 
+    # managed_employee_hooks must fail closed if broker or signing credentials are omitted
+    with pytest.raises(ValueError):
+        managed_employee_hooks(
+            broker=None,
+            signer=fx["signer"],
+            key_id=fx["key_id"],
+            offboarded_ids_path=fx["owner_ctrl"] / "offboarded-ids.jsonl",
+            decisions_path_for_employee=lambda _name: fx["decisions_path"],
+            service_hook=svc_hook,
+            account_hook=acct_hook,
+        )
+    with pytest.raises(ValueError):
+        managed_employee_hooks(
+            broker=broker,
+            signer=None,
+            key_id=fx["key_id"],
+            offboarded_ids_path=fx["owner_ctrl"] / "offboarded-ids.jsonl",
+            decisions_path_for_employee=lambda _name: fx["decisions_path"],
+            service_hook=svc_hook,
+            account_hook=acct_hook,
+        )
+
 
 def test_agent_auto_resolves_signed_hire_and_cli_ops_roundtrip(tmp_path: Path) -> None:
-    from atlas.employees.cli_ops import emp_hire, emp_resume, emp_status, emp_suspend
+    from atlas.employees.cli_ops import emp_hire, emp_offboard, emp_resume, emp_status, emp_suspend
 
     now = int(time.time())
 
@@ -715,7 +739,8 @@ def test_agent_auto_resolves_signed_hire_and_cli_ops_roundtrip(tmp_path: Path) -
     assert invoked == []
     assert "stopped" in rep.lower() or "denied" in rep.lower() or "expired" in rep.lower()
 
-    # 2) Owner CLI ops end-to-end: emp_hire -> emp_status -> emp_suspend -> emp_resume -> emp_status
+    # 2) Owner CLI ops end-to-end: emp_hire -> check_employee_action(verify_tripwire=True)
+    #    -> tripwire+emp_suspend -> emp_resume -> check_employee_action passes -> emp_offboard
     cli_base = tmp_path / "cli_atlas"
     (cli_base / "trust").mkdir(parents=True, exist_ok=True)
     ks = InMemoryKeyStore()
@@ -734,13 +759,143 @@ def test_agent_auto_resolves_signed_hire_and_cli_ops_roundtrip(tmp_path: Path) -
         now=now - 60,
     )
     assert hired["seq"] == 1
+    emp_id = hired["employee_id"]
+    emp_root = cli_base / "employees" / "juno"
+    cli_ctrl = emp_root / "control"
+    cli_tw = emp_root / "tripwire"
+    cli_work = emp_root / "work"
+    cli_arm_state = cli_base / "control" / "arm-state" / f"{emp_id}.json"
+
+    cli_verifier = DecisionVerifier(cli_base / "trust" / "owner-keys.json")
+    cli_susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=cli_base / "control" / "suspensions",
+        owner_keys_path=cli_base / "trust" / "owner-keys.json",
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    cli_settings = Settings(
+        workspace=cli_work,
+        state_dir=cli_ctrl,
+        model=JUNO_PILOT_TEMPLATE.model,
+        lifecycle=LifecycleConfig(monthly_budget_usd=float(JUNO_PILOT_TEMPLATE.monthly_budget_usd), budget_auto_rearm=False),
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=list(JUNO_PILOT_TEMPLATE.tool_allowlist)),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id=emp_id,
+            name="juno",
+            employee_root=emp_root,
+            task_dir=cli_work,
+            tmp_dir=emp_root / "tmp",
+            runtime_dir=cli_base / "runtime",
+            model_price_usd=ModelPrice(
+                input=float(JUNO_PILOT_TEMPLATE.model_price_usd.input),
+                cached_input=float(JUNO_PILOT_TEMPLATE.model_price_usd.cached_input),
+                output=float(JUNO_PILOT_TEMPLATE.model_price_usd.output),
+                cache_write=(
+                    float(JUNO_PILOT_TEMPLATE.model_price_usd.cache_write)
+                    if JUNO_PILOT_TEMPLATE.model_price_usd.cache_write is not None
+                    else None
+                ),
+            ),
+        ),
+    )
+
+    pre_hire = check_employee_action(
+        surface="interactive",
+        settings=cli_settings,
+        control_dir=cli_ctrl,
+        owner_keys_path=cli_base / "trust" / "owner-keys.json",
+        tripwire_dir=cli_tw,
+        work_dir=cli_work,
+        suspension_store=cli_susp_store,
+        owner_arm_state_path=cli_arm_state,
+        verify_tripwire=True,
+        now=now - 50,
+    )
+    assert pre_hire.allowed is True, pre_hire
+
     st_active = emp_status(employee="juno", base_dir=cli_base)
     assert st_active["status"] == "active"
 
+    # Trigger local tripwire + CLI suspend
+    trigger_local_tripwire(
+        tripwire_dir=cli_tw,
+        work_dir=cli_work,
+        trigger="canary",
+        detail="Simulated canary before resume",
+        owner_arm_state_path=cli_arm_state,
+        now=now - 35,
+    )
     emp_suspend(employee="juno", reason="check suspend", key_id=pub.key_id, key_store=ks, base_dir=cli_base, now=now - 30)
     st_susp = emp_status(employee="juno", base_dir=cli_base)
     assert st_susp["status"] == "suspended"
 
+    # Resume must acknowledge tripwire events AND re-arm tripwire for the new resume seq
     emp_resume(employee="juno", reason="verified ok", key_id=pub.key_id, key_store=ks, base_dir=cli_base, now=now - 10)
     st_res = emp_status(employee="juno", base_dir=cli_base)
     assert st_res["status"] == "active"
+
+    post_resume = check_employee_action(
+        surface="interactive",
+        settings=cli_settings,
+        control_dir=cli_ctrl,
+        owner_keys_path=cli_base / "trust" / "owner-keys.json",
+        tripwire_dir=cli_tw,
+        work_dir=cli_work,
+        suspension_store=cli_susp_store,
+        owner_arm_state_path=cli_arm_state,
+        verify_tripwire=True,
+        now=now - 5,
+    )
+    assert post_resume.allowed is True, post_resume
+
+    # emp_offboard must fail closed when broker is omitted
+    with pytest.raises(ValueError):
+        emp_offboard(employee="juno", broker=None, key_store=ks, base_dir=cli_base)
+
+    # emp_offboard calls build_plan with supported arguments and succeeds end-to-end with concrete hooks
+    broker_cli = OwnerKeyBroker(
+        control_dir=cli_base / "control",
+        task_starts=TaskStartsStore(cli_base / "control" / "task-starts.db"),
+        lease_store=LeaseStore(cli_base / "control", InMemoryKekStore()),
+        verifier=cli_verifier,
+        suspension_store=cli_susp_store,
+    )
+    broker_cli.register_employee(
+        EmployeeBrokerContext(
+            employee="juno",
+            employee_id=emp_id,
+            employee_dir=emp_root,
+            decisions_path=cli_ctrl / "decisions.jsonl",
+            suspension_path=cli_ctrl / "suspension.json",
+            settings=cli_settings,
+            provider_client_factory=lambda _m, _t, _ev: (None, None),
+            owner_arm_state_path=cli_arm_state,
+        )
+    )
+    recs_root = tmp_path / "records"
+    empty_tmp = tmp_path / "empty_tmp"
+    empty_tmp.mkdir(parents=True, exist_ok=True)
+    off_res = emp_offboard(
+        employee="juno",
+        broker=broker_cli,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=cli_base,
+        records_root=recs_root,
+        service_hook=EmployeeServiceHook(
+            plist_path_for_employee=lambda name: tmp_path / f"dev.atlas.emp.{name}.plist",
+            cmd_runner=lambda _argv: (3, "", "Could not find service"),
+        ),
+        account_hook=EmployeeAccountHook(
+            user_exists_fn=lambda _u: False,
+            group_exists_fn=lambda _g: False,
+            path_exists_fn=lambda _p: False,
+        ),
+        port_checker=lambda _h, _p: False,
+        process_finder=lambda _p: [],
+        shell_rc_files=[],
+        scheduler_reader=lambda: {},
+        temp_root=empty_tmp,
+    )
+    assert off_res["ok"] is True, off_res

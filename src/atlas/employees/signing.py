@@ -1303,7 +1303,12 @@ class DecisionSigner:
     ) -> dict[str, Any]:
         """Verify existing chain, enforce issuance gates (offboarded ID & 20-task probation), sign, and fsync-append."""
         now_ts = int(time.time()) if now is None else int(now)
-        if offboarded_ids_path is not None and employee_id and employee_id in read_offboarded_ids(offboarded_ids_path):
+        if (
+            kind != "offboard"
+            and offboarded_ids_path is not None
+            and employee_id
+            and employee_id in read_offboarded_ids(offboarded_ids_path)
+        ):
             raise SigningError("offboarded", f"Cannot sign {kind} for retired employee_id {employee_id}")
 
         decisions_path.parent.mkdir(parents=True, exist_ok=True)
