@@ -113,6 +113,20 @@ def _verify_mirror_origin(mirror_dir: Path, repo: str) -> None:
             "scope_denied",
             f"Owner mirror {mirror_dir} origin {raw_url!r} does not match {expected_url}.git",
         )
+    url_proc = subprocess.run(
+        hardened_git_argv(mirror_dir, "config", "--local", "--get-regexp", r"^url\."),
+        env=clean_git_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+    )
+    if url_proc.returncode == 0 and url_proc.stdout.strip():
+        raise BrokerError(
+            "scope_denied",
+            f"Owner mirror {mirror_dir} contains forbidden local url.* rewrite config",
+        )
 
 
 def _is_safe_branch_name(branch: str) -> bool:
@@ -288,7 +302,7 @@ def _cancellable_http_json(
     except (OSError, http.client.HTTPException, ValueError) as exc:
         if cancel_ev is not None and cancel_ev.is_set():
             raise BrokerError("suspended", "Connector HTTP request cancelled") from exc
-        raise BrokerError("internal_error", f"GitHub API transport error: {exc}") from exc
+        raise BrokerError("internal_error", mask_everything(f"GitHub API transport error: {exc}")) from exc
     finally:
         if close_holder is not None:
             try:
@@ -996,6 +1010,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         "budget_exceeded",
                         "Post-budget suspension resume requires a widening raising monthly_budget_usd or a new month",
                     )
+                if lifecycle_gen != st.lifecycle_gen:
+                    raise BrokerError(
+                        "unapproved_task",
+                        f"Task {task_id} lifecycle_gen={lifecycle_gen} does not match current generation {st.lifecycle_gen}",
+                    )
                 try:
                     task = self.task_starts.validate_active_task(
                         task_id=task_id,
@@ -1490,6 +1509,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
     ) -> BrokerConnectorReply:
         if connector != "github" or action not in _ALLOWED_GITHUB_ACTIONS:
             raise BrokerError("scope_denied", f"Unsupported connector/action: {connector}:{action}")
+        if not _SAFE_REPO_RE.fullmatch(repo):
+            raise BrokerError("scope_denied", f"Invalid repository slug: {repo!r}")
         if action == "git_push":
             raw_base_sha = payload.get("base_sha")
             return self.push_bundle(
@@ -1530,6 +1551,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
+            if lifecycle_gen != st.lifecycle_gen:
+                raise BrokerError(
+                    "unapproved_task",
+                    f"Task {task_id} lifecycle_gen={lifecycle_gen} does not match current generation {st.lifecycle_gen}",
+                )
             try:
                 approved_task = self.task_starts.validate_active_task(
                     task_id=task_id,
@@ -1566,6 +1592,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         perms = _github_permissions_for_action(action)
         lease_id = ""
         verified_401 = False
+        conn_body_err: BaseException | None = None
         try:
             # Read-only caching inside owner broker vs write invalidation (§6.2)
             if action == "github_read":
@@ -1651,6 +1678,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
 
                 read_done_err: BaseException | None = None
                 resp_data: Any = None
+                aborted_or_inv = False
                 try:
                     with st.state_lock:
                         pre_inv = (
@@ -1709,6 +1737,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             ) from exc
                 if read_done_err is not None:
                     raise read_done_err
+                if aborted_or_inv:
+                    raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
+                with st.state_lock:
+                    if (
+                        cancel_ev.is_set()
+                        or st.offboarding_sealed
+                        or st.lifecycle_gen != call_gen
+                        or st.admission_state != "active"
+                    ):
+                        raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
                 return BrokerConnectorReply(
                     ok=True,
                     status="ok",
@@ -1808,6 +1846,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 verified_401=verified_401,
                 payload=resp_data,
             )
+        except BaseException as exc:
+            conn_body_err = exc
+            raise
         finally:
             post_write_sweep_err: BaseException | None = None
             with st.state_lock:
@@ -1825,7 +1866,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     self._sweep_cached_read_leases(ctx, rev_client=rev_client, task_id=task_id)
                 except BaseException as exc:  # noqa: BLE001
                     post_write_sweep_err = exc
-            if post_write_sweep_err is not None and sys.exc_info()[1] is None:
+            if post_write_sweep_err is not None and conn_body_err is None:
                 raise post_write_sweep_err
 
     def push_bundle(
@@ -1876,6 +1917,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} not in signed hire targets")
+            if lifecycle_gen != st.lifecycle_gen:
+                raise BrokerError(
+                    "unapproved_task",
+                    f"Task {task_id} lifecycle_gen={lifecycle_gen} does not match current generation {st.lifecycle_gen}",
+                )
             try:
                 approved_push_task = self.task_starts.validate_active_task(
                     task_id=task_id,
@@ -1909,6 +1955,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         staging_dir = emp_mirror_root / ".staging"
         lease_id = ""
         verified_401 = False
+        push_body_err: BaseException | None = None
         try:
             mirror_dir = _resolve_repo_mirror_dir(emp_mirror_root, repo)
             if staging_dir.is_symlink():
@@ -1923,6 +1970,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 os.chmod(mirror_dir, 0o700)
                 temp_ref = ""
                 staged_path: Path | None = None
+                inner_body_err: BaseException | None = None
                 try:
                     try:
                         task_root = ctx.employee_dir / "work" / "tasks" / task_id
@@ -2009,7 +2057,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                 rc, err_msg = ctx.git_push_runner(mirror_dir, argv, env, cancel_ev)
                                 askpass.close_parent_fd()
                                 if rc != 0 or cancel_ev.is_set():
-                                    raise BrokerError("internal_error", f"git push failed: {err_msg}")
+                                    raise BrokerError("internal_error", f"git push failed: {mask_everything(err_msg)}")
                             else:
                                 proc = subprocess.Popen(
                                     argv,
@@ -2043,7 +2091,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                         proc.communicate()
                                     raise BrokerError("internal_error", "git push timed out") from exc
                                 if proc.returncode != 0 or cancel_ev.is_set():
-                                    raise BrokerError("internal_error", f"git push failed: {(err or out).strip()}")
+                                    raise BrokerError(
+                                        "internal_error", f"git push failed: {mask_everything((err or out).strip())}"
+                                    )
                     finally:
                         try:
                             verified_401 = self.lease_store.revoke_lease_verified_401(
@@ -2074,6 +2124,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             "flagged_files": list(inspected.flagged_files),
                         },
                     )
+                except BaseException as exc:
+                    inner_body_err = exc
+                    raise
                 finally:
                     if staged_path is not None:
                         try:
@@ -2083,8 +2136,14 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     if temp_ref:
                         try:
                             cleanup_temp_ref(mirror_dir, temp_ref)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            if inner_body_err is None:
+                                raise BrokerError(
+                                    "internal_error", f"Failed cleaning staging ref {temp_ref}: {exc}"
+                                ) from exc
+        except BaseException as exc:
+            push_body_err = exc
+            raise
         finally:
             post_push_sweep_err: BaseException | None = None
             with st.state_lock:
@@ -2100,12 +2159,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 self._sweep_cached_read_leases(ctx, rev_client=rev_client, task_id=task_id)
             except BaseException as exc:  # noqa: BLE001
                 post_push_sweep_err = exc
-            if post_push_sweep_err is not None and sys.exc_info()[1] is None:
+            if post_push_sweep_err is not None and push_body_err is None:
                 raise post_push_sweep_err
 
     def revoke_task_leases(self, *, employee_id: str, task_id: str) -> OffboardHookResult:
         ctx = self._get_context(employee_id)
+        st = self._get_state(employee_id)
         rev_client = ctx.revocation_client or UrllibRevocationHttpClient(ctx.github_api_base)
+        with st.state_lock:
+            if st.active_writes.get(task_id, 0) == 0:
+                st.task_write_epoch.pop(task_id, None)
         try:
             self.lease_store.cached_read_lease_ids(employee_id=employee_id, task_id=task_id)
             revoked = self.lease_store.recover_and_revoke_all(

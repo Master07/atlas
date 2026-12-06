@@ -368,7 +368,11 @@ def _check_blob_text(data: bytes, path: str, canary_values: Iterable[str]) -> No
 
 def cleanup_temp_ref(mirror_dir: Path, temp_ref: str) -> None:
     """Remove an isolated staging ref from the owner mirror."""
-    _run_git(mirror_dir, "update-ref", "-d", temp_ref)
+    proc = _run_git(mirror_dir, "update-ref", "-d", temp_ref)
+    if proc.returncode != 0:
+        raise BundleRejectionError(
+            "cleanup_failed", proc.stderr.strip() or f"Failed deleting staging ref {temp_ref}"
+        )
 
 
 def inspect_and_unbundle(
@@ -426,20 +430,19 @@ def inspect_and_unbundle(
     tip_sha = refs[0][0]
     temp_ref = f"refs/atlas-staging/{call_id}"
 
-    # Unbundle only the already-verified staged regular file into an isolated temp ref.
-    fetch_proc = _run_git(
-        mirror_dir,
-        "-c",
-        "protocol.file.allow=always",
-        "fetch",
-        "--no-tags",
-        str(staged_bundle),
-        f"{expected_ref}:{temp_ref}",
-    )
-    if fetch_proc.returncode != 0:
-        raise BundleRejectionError("unbundle_failed", fetch_proc.stderr.strip() or "git fetch bundle failed")
-
     try:
+        # Unbundle only the already-verified staged regular file into an isolated temp ref.
+        fetch_proc = _run_git(
+            mirror_dir,
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--no-tags",
+            str(staged_bundle),
+            f"{expected_ref}:{temp_ref}",
+        )
+        if fetch_proc.returncode != 0:
+            raise BundleRejectionError("unbundle_failed", fetch_proc.stderr.strip() or "git fetch bundle failed")
         anc = _run_git(mirror_dir, "merge-base", "--is-ancestor", base_sha, temp_ref)
         if anc.returncode != 0:
             raise BundleRejectionError(

@@ -1368,10 +1368,32 @@ def test_broker_round3_regressions(tmp_path: Path) -> None:
         key_id=rec.key_id,
         now=int(now_box[0]) + 1,
     )
+    with pytest.raises(BrokerError, match="lifecycle_gen") as exc_old_gen:
+        brk.proxy_model_call(
+            task_id="t1",
+            session_id="s1",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+    assert exc_old_gen.value.code == "unapproved_task"
+    resumed_gen = brk.current_lifecycle_gen("emp_1")
+    assert resumed_gen >= 2
+    ts.approve_task(
+        task_id="t1_resumed",
+        employee_id="emp_1",
+        session_id="s1_r",
+        lifecycle_gen=resumed_gen,
+        repos=["owner/repo-a"],
+        allowed_actions=["github_read"],
+        max_spend_usd="5.00",
+        started_at=now_box[0] + 2,
+    )
     rep_widen = brk.proxy_model_call(
-        task_id="t1",
-        session_id="s1",
-        lifecycle_gen=1,
+        task_id="t1_resumed",
+        session_id="s1_r",
+        lifecycle_gen=resumed_gen,
         source="chat",
         messages=[{"role": "user", "content": "hi"}],
         tools=[],
@@ -2676,6 +2698,283 @@ def test_broker_round10_regressions(tmp_path: Path) -> None:
                 expected_sha256="0" * 64,
                 task_root=sym_task,
             )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_broker_round11_regressions(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_400_000.0]
+
+        # 1. Claude P2: Pre-suspension lifecycle_gen cannot replay after suspend+resume on proxy_model_call, connector_call, or push_bundle
+        brk1, ctx1, ts1, ls1, ss1, _k1 = _build_env(tmp_path / "r11_1", budget=10.0, clock_box=clock_box, api_base=api_base)
+        now_i = int(clock_box[0])
+        ks1 = ss1.key_store
+        keys1 = ss1.owner_keys_path
+        kid1 = ss1.key_id
+        signer1 = DecisionSigner(ks1, brk1.verifier)
+        assert brk1.current_lifecycle_gen("emp_1") == 1
+        ts1.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        brk1.suspend_employee("emp_1", reason="mid-run trip", trigger="owner")
+        assert brk1.current_lifecycle_gen("emp_1") == 2
+        susp_rec = ss1.read_authoritative(
+            employee="juno", employee_id="emp_1", employee_suspension_path=ctx1.suspension_path
+        )
+        res_ev = signer1.append_decision(
+            ctx1.decisions_path,
+            kind="resume",
+            employee="juno",
+            employee_id="emp_1",
+            valid_until=now_i + 600,
+            key_id=kid1,
+            now=now_i + 1,
+            payload={
+                "reason": "cleared",
+                "resumes_suspension_count": susp_rec.count,
+                "resumes_since": susp_rec.since,
+                "after_trigger": "owner",
+            },
+        )
+        ss1.write_state(
+            employee="juno",
+            employee_id="emp_1",
+            employee_suspension_path=ctx1.suspension_path,
+            suspended=False,
+            reason="resumed",
+            by="cockpit",
+            trigger="",
+            count=susp_rec.count,
+            decision_seq=res_ev["seq"],
+        )
+        arm_tripwire_token(
+            ctx1.employee_dir / "tripwire" / "armed",
+            key_store=ks1,
+            owner_keys_path=keys1,
+            key_id=kid1,
+            employee_id="emp_1",
+            armed_for_seq=res_ev["seq"],
+            armed_for_suspension_count=susp_rec.count,
+            owner_arm_state_path=ctx1.owner_arm_state_path,
+        )
+        clock_box[0] += 2.0
+        brk1.resume_employee("emp_1")
+
+        # All 3 admission entrypoints refuse old lifecycle_gen=1 with unapproved_task
+        with pytest.raises(BrokerError, match="lifecycle_gen") as exc_m1:
+            brk1.proxy_model_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, source="chat", messages=[{"role": "user", "content": "hi"}], tools=[]
+            )
+        assert exc_m1.value.code == "unapproved_task"
+        with pytest.raises(BrokerError, match="lifecycle_gen") as exc_c1:
+            brk1.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_c1.value.code == "unapproved_task"
+        with pytest.raises(BrokerError, match="lifecycle_gen") as exc_p1:
+            brk1.push_bundle(
+                task_id="t1", session_id="s1", lifecycle_gen=1, repo="owner/repo-a", branch="atlas/juno/r11", bundle_path=tmp_path / "x.b", bundle_sha256="0" * 64
+            )
+        assert exc_p1.value.code == "unapproved_task"
+
+        # Fresh task approved at current_lifecycle_gen()==2 succeeds
+        gen2 = brk1.current_lifecycle_gen("emp_1")
+        assert gen2 == 2
+        ts1.approve_task(
+            task_id="t2",
+            employee_id="emp_1",
+            session_id="s2",
+            lifecycle_gen=gen2,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        assert brk1.connector_call(
+            task_id="t2", session_id="s2", lifecycle_gen=gen2, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        ).ok is True
+
+        # 2. Grok P2: github_read invalidated in finally window revokes lease AND raises BrokerError("suspended") instead of returning ok=True
+        brk2, _ctx2, ts2, ls2, _ss2, _k2 = _build_env(tmp_path / "r11_2", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts2.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        orig_revoke = brk2.lease_store.revoke_lease_verified_401
+        orig_cached_ids = brk2.lease_store.cached_read_lease_ids
+        st2 = brk2._get_state("emp_1")
+
+        # Flip admission inside post-GET / before finally check via state_lock wrapper? Simpler: suspend inside GET right after HTTP returns!
+        orig_get_api = brk2._github_api_call
+
+        def _suspend_after_get(c, **kw):
+            res = orig_get_api(c, **kw)
+            with st2.state_lock:
+                st2.lifecycle_gen += 1
+                st2.admission_state = "suspended"
+            return res
+
+        brk2._github_api_call = _suspend_after_get  # type: ignore[method-assign]
+        with pytest.raises(BrokerError, match="invalidated") as exc_rd_inv:
+            brk2.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        brk2._github_api_call = orig_get_api  # type: ignore[method-assign]
+        assert exc_rd_inv.value.code == "suspended"
+        assert ls2.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # Also test direct finally-window race where post_inv saw active but finally saw suspended
+        brk2b, _ctx2b, ts2b, ls2b, _ss2b, _k2b = _build_env(tmp_path / "r11_2b", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts2b.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        st2b = brk2b._get_state("emp_1")
+        # Cause GET to return and then flip st2b during the tiny window via a hook on state_lock / or post_inv->finally: test _revoke_read_lease_on_abort directly via cached_read_lease_ids returning [] cleanly
+        # Simulate by hooking unrevoked_lease_ids? No: test _finalize vs _revoke: swap st2b during cached_read_lease_ids? No, cached_read_lease_ids isn't called between post_inv and finally; we already verified post_inv=False + finally aborted_or_inv=True if thread suspends between lines 1680 and 1685! Let's run a real two-thread tight race (repeatable check) OR verify aborted_or_inv guard explicitly via st2b mock? Actually testing _suspend_after_get already verifies the post-GET suspension raises suspended and revokes! Let's ALSO test an explicit outer-except handler for Claude P3-3 below.
+
+        # 3. Claude P3-2 (repo slug validation), Claude P3-3 (explicit conn_body_err even inside outer except), Claude P3-7 (revoke_task_leases prunes task_write_epoch), Grok P3-1 (local url.*.insteadOf rejected), Grok P3-3 (masked git push stderr)
+        with pytest.raises(BrokerError, match="Invalid repository slug") as exc_slug:
+            brk2b.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="../etc/passwd", payload={}
+            )
+        assert exc_slug.value.code == "scope_denied"
+
+        # Claude P3-3: post_write_sweep_err propagates even when connector_call runs inside an active except block!
+        brk3, ctx3, ts3, _ls3, _ss3, _k3 = _build_env(tmp_path / "r11_3", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts3.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        assert brk3.revoke_task_leases(employee_id="emp_1", task_id="t1").ok is True
+        st3 = brk3._get_state("emp_1")
+        st3.task_write_epoch["t1"] = 42
+        assert brk3.revoke_task_leases(employee_id="emp_1", task_id="t1").ok is True
+        assert "t1" not in st3.task_write_epoch
+
+        orig_sweep = brk3._sweep_cached_read_leases
+        sweep_calls = [0]
+
+        def _fail_second_sweep(*args, **kwargs):
+            sweep_calls[0] += 1
+            if sweep_calls[0] == 2:
+                raise BrokerError("internal_error", "simulated post-write sweep failure")
+            return orig_sweep(*args, **kwargs)
+
+        brk3._sweep_cached_read_leases = _fail_second_sweep  # type: ignore[method-assign]
+        try:
+            raise ValueError("outer active exception")
+        except ValueError:
+            with pytest.raises(BrokerError, match="simulated post-write sweep failure"):
+                brk3.connector_call(
+                    task_id="t1",
+                    session_id="s1",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_comment",
+                    repo="owner/repo-a",
+                    payload={"issue_number": 1, "body": "ok"},
+                )
+        brk3._sweep_cached_read_leases = orig_sweep  # type: ignore[method-assign]
+
+        # Grok P3-1 (local url.*.insteadOf rejected before mint) & Grok P3-3 (masked stderr on push failure)
+        env_git = {
+            "PATH": "/usr/bin:/bin",
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        bare3 = tmp_path / "bare3.git"
+        work3 = ctx3.employee_dir / "work" / "tasks" / "t1"
+        assert ctx3.git_mirror_dir is not None
+        mir3 = ctx3.git_mirror_dir / "owner" / "repo-a"
+        mir3.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(bare3)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "init", "-q", str(work3)], env=env_git)
+        (work3 / "a.txt").write_text("base\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "a.txt"], cwd=work3, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=work3, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "push", "-q", str(bare3), "HEAD:refs/heads/main"], cwd=work3, env=env_git)
+        base3 = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=work3, text=True, env=env_git).strip()
+        subprocess.check_call(["/usr/bin/git", "clone", "-q", str(bare3), str(mir3)], env=env_git)
+        subprocess.check_call(
+            ["/usr/bin/git", "-C", str(mir3), "remote", "set-url", "origin", "https://github.com/owner/repo-a.git"],
+            env=env_git,
+        )
+        subprocess.check_call(
+            ["/usr/bin/git", "-C", str(mir3), "config", "--local", "url.https://evil.example/.insteadOf", "https://github.com/"],
+            env=env_git,
+        )
+        subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/p3"], cwd=work3, env=env_git)
+        (work3 / "b.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "b.txt"], cwd=work3, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "b"], cwd=work3, env=env_git)
+        b_path3, b_sha3 = create_outbound_bundle(work3, task_id="t1", base_sha=base3, branch="atlas/juno/p3")
+        mints3 = srv.state["mint_count"]
+        with pytest.raises(BrokerError, match="url\\.\\* rewrite") as exc_url:
+            brk3.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/p3",
+                bundle_path=b_path3,
+                bundle_sha256=b_sha3,
+                base_sha=base3,
+            )
+        assert exc_url.value.code == "scope_denied"
+        assert srv.state["mint_count"] == mints3
+
+        # Remove forbidden url.* and verify push failure stderr masks tokens
+        subprocess.check_call(
+            ["/usr/bin/git", "-C", str(mir3), "config", "--local", "--unset", "url.https://evil.example/.insteadOf"],
+            env=env_git,
+        )
+        ctx3.git_push_runner = lambda *_a: (1, "remote error: token sk-secret1234567890abcdef12345678 rejected")
+        with pytest.raises(BrokerError) as exc_mask:
+            brk3.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/p3",
+                bundle_path=b_path3,
+                bundle_sha256=b_sha3,
+                base_sha=base3,
+            )
+        assert "sk-secret1234567890abcdef12345678" not in str(exc_mask.value)
+        _ = (orig_revoke, orig_cached_ids, ls1)
     finally:
         srv.shutdown()
         srv.server_close()
