@@ -484,8 +484,8 @@ def record(
             "input": counts.input_tokens,
             "cached": counts.cached_input_tokens,
             "output": counts.output_tokens,
-            "reasoning": counts.reasoning_tokens,
-            "cache_write": getattr(counts, "cache_write_tokens", 0),
+            "reasoning": getattr(counts, "reasoning_tokens", 0) or 0,
+            "cache_write": getattr(counts, "cache_write_tokens", 0) or 0,
         }
         commit_employee_usage(settings, row, call_id=call_id)
         return
@@ -503,8 +503,8 @@ def record(
             "input": counts.input_tokens,
             "cached": counts.cached_input_tokens,
             "output": counts.output_tokens,
-            "reasoning": counts.reasoning_tokens,
-            "cache_write": getattr(counts, "cache_write_tokens", 0),
+            "reasoning": getattr(counts, "reasoning_tokens", 0) or 0,
+            "cache_write": getattr(counts, "cache_write_tokens", 0) or 0,
         })
     except Exception:  # noqa: BLE001 - best effort, by design
         pass

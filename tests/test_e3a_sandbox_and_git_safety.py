@@ -247,16 +247,24 @@ def test_employee_fs_read_and_fs_write_containment(tmp_path: Path) -> None:
 
     escape_link = task_dir / "escape_link.txt"
     escape_link.symlink_to(outside / "pwned.txt")
+    read_escape = task_dir / "read_escape.txt"
+    (outside / "host_secret.txt").write_text("HOST_SECRET", encoding="utf-8")
+    read_escape.symlink_to(outside / "host_secret.txt")
 
     emp = _emp_settings(tmp_path / "emp_meta", task_dir=task_dir, tmp_dir=tmp_path / "tmp", canary_paths=[canary])
     with using_settings(emp):
         assert fs_read(str(task_dir / "ok.txt")) == "hello"
+        assert fs_read(str(read_escape)).startswith("DENIED")
         for secret in (".env", "AuthKey.p8", "release.jks", "app.keystore", "canary.txt"):
             assert fs_read(str(task_dir / secret)).startswith("DENIED")
         assert fs_write(str(escape_link), "bad", overwrite=True).startswith("DENIED")
         assert not (outside / "pwned.txt").exists()
         assert fs_write(str(task_dir / ".git" / "config"), "[core]", overwrite=True).startswith("DENIED")
         assert fs_write(str(task_dir / ".git" / "hooks" / "post-checkout"), "id", overwrite=True).startswith("DENIED")
+        from atlas.tools.files import fs_delete, fs_move
+
+        assert fs_move(str(task_dir / ".env"), str(task_dir / "leaked.txt")).startswith("DENIED")
+        assert fs_delete(str(task_dir / ".env")).startswith("DENIED")
 
 
 def test_git_bundle_staging_toctou_and_full_history_scan(tmp_path: Path) -> None:

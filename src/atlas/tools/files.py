@@ -53,11 +53,16 @@ def _employee_file_guard(path: Path, *, write: bool) -> str | None:
     reason = is_forbidden_in_task_path(path, canary_paths=emp.canary_paths, write=write)
     if reason:
         return f"DENIED by employee boundary: {reason}"
-    if write:
-        task_root = Path(os.path.realpath(emp.task_dir or settings.workspace))
-        candidate = path.resolve() if (path.is_symlink() or path.parent.is_symlink()) else Path(os.path.realpath(path.parent)) / path.name
+    task_root = Path(os.path.realpath(emp.task_dir or settings.workspace))
+    if write or path.is_symlink() or path.parent.is_symlink():
+        candidate = (
+            path.resolve()
+            if (path.is_symlink() or path.parent.is_symlink())
+            else Path(os.path.realpath(path.parent)) / path.name
+        )
         if candidate != task_root and task_root not in candidate.parents:
-            return f"DENIED by employee boundary: resolved write target {candidate} escapes task folder {task_root}"
+            verb = "write" if write else "read"
+            return f"DENIED by employee boundary: resolved {verb} target {candidate} escapes task folder {task_root}"
     return None
 
 
@@ -148,6 +153,8 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
 )
 def fs_mkdir(path: str) -> str:
     d = _p(path)
+    if err := _employee_file_guard(d, write=True):
+        return err
     d.mkdir(parents=True, exist_ok=True)
     return f"created directory {d}"
 
@@ -166,6 +173,12 @@ def fs_move(src: str, dst: str) -> str:
     from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
+    if err := _employee_file_guard(s, write=False):
+        return err
+    if err := _employee_file_guard(d, write=True):
+        return err
+    if err := _employee_file_guard(d / s.name, write=True):
+        return err
     # Moving into an existing folder writes folder/<name>: lock that file too, whichever it turns out to be (the
     # folder could appear between the check and the move).
     try:
@@ -215,6 +228,8 @@ def fs_delete(path: str) -> str:
     from ..tasks.locks import PathBusy, Stopped, writing
 
     p = _p(path)
+    if err := _employee_file_guard(p, write=True):
+        return err
     try:
         with writing(p):
             if not p.exists():
