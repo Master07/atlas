@@ -78,7 +78,7 @@ def fs_read(path: str) -> str:
     risk="confirm",
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
-    from ..browser.actions import current_settings
+    from ..browser.actions import active_settings
     from ..lifecycle.file_record import record_file_write
     from ..tasks.locks import PathBusy, Stopped, writing
 
@@ -107,7 +107,7 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
                 except OSError:
                     pass
                 raise
-            record_file_write(current_settings(), f, existed_before=existed_before)
+            record_file_write(active_settings(), f, existed_before=existed_before)
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:
@@ -126,13 +126,13 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
     risk="confirm",
 )
 def fs_mkdir(path: str) -> str:
-    from ..browser.actions import current_settings
+    from ..browser.actions import active_settings
     from ..lifecycle.file_record import record_dir_create
 
     d = _p(path)
     existed_before = os.path.lexists(d)
     d.mkdir(parents=True, exist_ok=True)
-    record_dir_create(current_settings(), d, existed_before=existed_before)
+    record_dir_create(active_settings(), d, existed_before=existed_before)
     return f"created directory {d}"
 
 
@@ -147,7 +147,7 @@ def fs_mkdir(path: str) -> str:
     risk="confirm",
 )
 def fs_move(src: str, dst: str) -> str:
-    from ..browser.actions import current_settings
+    from ..browser.actions import active_settings
     from ..lifecycle.file_record import record_file_move
     from ..tasks.locks import PathBusy, Stopped, writing
 
@@ -162,7 +162,7 @@ def fs_move(src: str, dst: str) -> str:
             dst_existed = os.path.lexists(final_dst)
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
-            record_file_move(current_settings(), s, final_dst, dst_existed_before=dst_existed)
+            record_file_move(active_settings(), s, final_dst, dst_existed_before=dst_existed)
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:
@@ -201,7 +201,7 @@ def fs_search(pattern: str, root: str = ".") -> str:
     risk="confirm",
 )
 def fs_delete(path: str) -> str:
-    from ..browser.actions import current_settings
+    from ..browser.actions import active_settings
     from ..lifecycle.file_record import record_file_delete
     from ..tasks.locks import PathBusy, Stopped, writing
 
@@ -211,7 +211,7 @@ def fs_delete(path: str) -> str:
             if not p.exists():
                 return f"ERROR no such path: {p}"
             result = platform.current().trash(p)
-            record_file_delete(current_settings(), p)
+            record_file_delete(active_settings(), p)
             return result
     except Stopped as exc:
         return str(exc)

@@ -163,7 +163,15 @@ def probe_macos_volume(path: Path) -> VolumeProbeInfo:
 
     # Cross-check `mount` output so `noowners` is explicitly rejected too.
     try:
-        mnt = subprocess.run(["mount"], capture_output=True, text=True, timeout=10, check=False)
+        mnt = subprocess.run(
+            ["mount"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
         if mnt.returncode == 0:
             needle = f" on {mount_root} ("
             for line in mnt.stdout.splitlines():
