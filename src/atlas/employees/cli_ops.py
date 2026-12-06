@@ -1,9 +1,11 @@
 """Owner-only `atlas emp` lifecycle CLI operations and `emp-worker` runner (A2, E1, E3b, E3c)."""
 from __future__ import annotations
 
+import dataclasses
 import getpass
 import json
 import os
+import shutil
 import socket
 import stat
 import threading
@@ -324,96 +326,130 @@ def emp_hire(
     if role not in ("swe", JUNO_PILOT_TEMPLATE.role):
         raise ValueError(f"Unsupported employee role template: {role!r}")
     tpl = JUNO_PILOT_TEMPLATE
+    budget = monthly_budget_usd if monthly_budget_usd is not None else tpl.monthly_budget_usd
+    effective_tpl = dataclasses.replace(tpl, monthly_budget_usd=budget)
     emp_id = f"emp_{employee}_{ts}"
-    compiled = compile_role_template(
-        tpl,
-        employee=employee,
-        employee_id=emp_id,
-        base_dir=paths["base"],
-        output_path=paths["config_toml"],
-    )
+
+    # Validate signing prerequisites and compiled spec in memory BEFORE writing any disk state.
     verifier = DecisionVerifier(paths["trust_keys"])
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     signer = DecisionSigner(eff_key_store, verifier)
     eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
-    budget = monthly_budget_usd if monthly_budget_usd is not None else tpl.monthly_budget_usd
+    preview = compile_role_template(
+        effective_tpl,
+        employee=employee,
+        employee_id=emp_id,
+        base_dir=paths["base"],
+        output_path=None,
+    )
     spec = HireSpec(
         employee=employee,
         employee_id=emp_id,
-        role=tpl.role,
+        role=effective_tpl.role,
         client=client,
         owner=owner_name,
         listed_people=tuple(listed_people) or (1,),
         targets=tuple(targets) or ("local/practice",),
-        model=tpl.model,
-        model_price_usd=tpl.model_price_usd,
+        model=effective_tpl.model,
+        model_price_usd=effective_tpl.model_price_usd,
         monthly_budget_usd=budget,
-        tool_allowlist=tpl.tool_allowlist,
-        config_sha256=compiled.config_sha256,
-        role_pack_sha256=compiled.config_sha256,
+        tool_allowlist=effective_tpl.tool_allowlist,
+        config_sha256=preview.config_sha256,
+        role_pack_sha256=preview.config_sha256,
         issued_at=ts,
         valid_until=ts + int(duration_days) * 86400,
     )
-    hire_res = sign_and_write_hire(
-        control_dir=paths["control_dir"],
-        decisions_path=paths["decisions"],
-        signer=signer,
-        key_id=eff_key_id,
-        spec=spec,
-        compiled_config_path=paths["config_toml"],
-    )
-    paths["armed_dir"].mkdir(parents=True, exist_ok=True)
-    paths["work_dir"].mkdir(parents=True, exist_ok=True)
-    ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
-    arm_tripwire_token(
-        paths["armed_dir"],
-        key_store=eff_key_store,
-        owner_keys_path=paths["trust_keys"],
-        key_id=eff_key_id,
-        employee_id=emp_id,
-        armed_for_seq=int(hire_res.envelope["seq"]),
-        armed_for_suspension_count=0,
-        issued_at=ts,
-        owner_arm_state_path=_arm_state_path(paths["base"], emp_id),
-    )
-    paths["owner_suspensions"].mkdir(parents=True, exist_ok=True)
-    susp_store = EmployeeSuspensionStore(
-        owner_suspensions_dir=paths["owner_suspensions"],
-        owner_keys_path=paths["trust_keys"],
-        key_store=eff_key_store,
-        key_id=eff_key_id,
-    )
-    susp_store.write_state(
-        employee=employee,
-        employee_id=emp_id,
-        employee_suspension_path=paths["suspension"],
-        suspended=False,
-        reason="Active probation",
-        by="terminal",
-        trigger="hire",
-        count=0,
-        decision_seq=int(hire_res.envelope["seq"]),
-        since=ts,
-    )
-    report_path: Path | None = None
-    if apply_provisioning_report:
-        ids = allocate_account_ids(employee=employee)
-        iso = verify_isolation(employee=employee, owner=owner_name, base_dir=paths["base"])
-        rep = build_provisioning_report(
-            hire=load_and_verify_hire(
-                control_dir=paths["control_dir"],
-                owner_keys_path=paths["trust_keys"],
-                decisions_path=paths["decisions"],
-                hire_json_path=paths["hire_json"],
-                config_path=paths["config_toml"],
-                now=ts,
-            ),
-            compiled=compiled,
-            account_ids=ids,
-            isolation=iso,
+
+    emp_root_existed = paths["emp_root"].exists()
+    arm_state = _arm_state_path(paths["base"], emp_id)
+    owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
+    try:
+        compiled = compile_role_template(
+            effective_tpl,
+            employee=employee,
+            employee_id=emp_id,
+            base_dir=paths["base"],
+            output_path=paths["config_toml"],
         )
-        write_provisioning_report(rep, json_path=paths["report"], text_path=paths["control_dir"] / "provisioning-report.txt")
-        report_path = paths["report"]
+        hire_res = sign_and_write_hire(
+            control_dir=paths["control_dir"],
+            decisions_path=paths["decisions"],
+            signer=signer,
+            key_id=eff_key_id,
+            spec=spec,
+            compiled_config_path=paths["config_toml"],
+        )
+        paths["armed_dir"].mkdir(parents=True, exist_ok=True)
+        paths["work_dir"].mkdir(parents=True, exist_ok=True)
+        ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
+        arm_tripwire_token(
+            paths["armed_dir"],
+            key_store=eff_key_store,
+            owner_keys_path=paths["trust_keys"],
+            key_id=eff_key_id,
+            employee_id=emp_id,
+            armed_for_seq=int(hire_res.envelope["seq"]),
+            armed_for_suspension_count=0,
+            issued_at=ts,
+            owner_arm_state_path=arm_state,
+        )
+        paths["owner_suspensions"].mkdir(parents=True, exist_ok=True)
+        susp_store = EmployeeSuspensionStore(
+            owner_suspensions_dir=paths["owner_suspensions"],
+            owner_keys_path=paths["trust_keys"],
+            key_store=eff_key_store,
+            key_id=eff_key_id,
+        )
+        susp_store.write_state(
+            employee=employee,
+            employee_id=emp_id,
+            employee_suspension_path=paths["suspension"],
+            suspended=False,
+            reason="Active probation",
+            by="terminal",
+            trigger="hire",
+            count=0,
+            decision_seq=int(hire_res.envelope["seq"]),
+            since=ts,
+        )
+        report_path: Path | None = None
+        if apply_provisioning_report:
+            ids = allocate_account_ids(employee=employee)
+            iso = verify_isolation(employee=employee, owner=owner_name, base_dir=paths["base"])
+            rep = build_provisioning_report(
+                hire=load_and_verify_hire(
+                    control_dir=paths["control_dir"],
+                    owner_keys_path=paths["trust_keys"],
+                    decisions_path=paths["decisions"],
+                    hire_json_path=paths["hire_json"],
+                    config_path=paths["config_toml"],
+                    now=ts,
+                ),
+                compiled=compiled,
+                account_ids=ids,
+                isolation=iso,
+            )
+            write_provisioning_report(
+                rep, json_path=paths["report"], text_path=paths["control_dir"] / "provisioning-report.txt"
+            )
+            report_path = paths["report"]
+    except BaseException:
+        if not emp_root_existed:
+            shutil.rmtree(paths["emp_root"], ignore_errors=True)
+        else:
+            shutil.rmtree(paths["control_dir"], ignore_errors=True)
+            shutil.rmtree(paths["armed_dir"], ignore_errors=True)
+            for p in (paths["events_jsonl"],):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        for owner_artifact in (arm_state, owner_susp):
+            try:
+                owner_artifact.unlink()
+            except OSError:
+                pass
+        raise
     return {
         "employee": employee,
         "employee_id": emp_id,
@@ -432,8 +468,10 @@ def emp_suspend(
     key_store: KeyStore | None = None,
     base_dir: Path = Path("/Library/Atlas"),
     now: int | None = None,
+    broker: Any = None,
+    control_server: Any = None,
 ) -> dict[str, Any]:
-    """Write a signed owner suspension record for an employee."""
+    """Write a signed owner suspension record and suspend any live broker/worker."""
     assert_owner_cli_account()
     paths = _employee_paths(base_dir, employee)
     verifier = DecisionVerifier(paths["trust_keys"])
@@ -458,18 +496,40 @@ def emp_suspend(
         employee_suspension_path=paths["suspension"],
     )
     ts = int(time.time()) if now is None else int(now)
-    rec = store.write_state(
-        employee=employee,
-        employee_id=hire.spec.employee_id,
-        employee_suspension_path=paths["suspension"],
-        suspended=True,
-        reason=reason,
-        by="terminal",
-        trigger="",
-        count=(0 if prev.fail_closed else prev.count) + 1,
-        decision_seq=int(hire.envelope["seq"]),
-        since=ts,
+    live_broker = (
+        broker
+        if broker is not None
+        else get_active_owner_broker(paths["base"], hire.spec.employee_id)
     )
+    live_server = (
+        control_server
+        if control_server is not None
+        else get_active_control_server(paths["base"], employee)
+    )
+    if live_broker is not None:
+        live_broker.suspend_employee(hire.spec.employee_id, reason=reason, trigger="owner")
+        rec = json.loads(paths["suspension"].read_text(encoding="utf-8"))
+    else:
+        rec = store.write_state(
+            employee=employee,
+            employee_id=hire.spec.employee_id,
+            employee_suspension_path=paths["suspension"],
+            suspended=True,
+            reason=reason,
+            by="terminal",
+            trigger="",
+            count=(0 if prev.fail_closed else prev.count) + 1,
+            decision_seq=int(hire.envelope["seq"]),
+            since=ts,
+        )
+    if live_server is not None:
+        live_server.push_to_worker("suspend", {"reason": reason, "signed_state": rec})
+    if live_broker is None and live_server is None and _control_socket_has_active_listener(paths["socket"]):
+        raise RuntimeError(
+            f"Signed suspension was persisted for {employee!r}, but an active external control process "
+            f"is listening on {paths['socket']}; stop or signal the live control service to cancel "
+            "in-flight calls and revoke leases"
+        )
     return rec
 
 
@@ -482,8 +542,10 @@ def emp_resume(
     key_store: KeyStore | None = None,
     base_dir: Path = Path("/Library/Atlas"),
     now: int | None = None,
+    broker: Any = None,
+    control_server: Any = None,
 ) -> dict[str, Any]:
-    """Sign a resume decision and clear suspension state on `<owner>` (terminal/computer only)."""
+    """Sign a resume decision, clear suspension state, and notify live broker/worker."""
     assert_owner_cli_account()
     ttl = int(duration_seconds)
     if ttl <= 0 or ttl > 3600:
@@ -497,6 +559,21 @@ def emp_resume(
         hire_json_path=paths["hire_json"],
         require_active=False,
     )
+    live_broker = (
+        broker
+        if broker is not None
+        else get_active_owner_broker(paths["base"], hire.spec.employee_id)
+    )
+    live_server = (
+        control_server
+        if control_server is not None
+        else get_active_control_server(paths["base"], employee)
+    )
+    if live_broker is None and _control_socket_has_active_listener(paths["socket"]):
+        raise RuntimeError(
+            f"Active owner control process is listening on {paths['socket']}; "
+            "run resume through the live control service so the running OwnerKeyBroker clears its suspended state"
+        )
     eff_key_store = key_store if key_store is not None else KeychainKeyStore()
     eff_key_id = _default_signing_key_id(paths["trust_keys"], key_id)
     signer = DecisionSigner(eff_key_store, verifier)
@@ -551,7 +628,7 @@ def emp_resume(
         issued_at=ts,
         owner_arm_state_path=_arm_state_path(paths["base"], hire.spec.employee_id),
     )
-    store.write_state(
+    cleared_rec = store.write_state(
         employee=employee,
         employee_id=hire.spec.employee_id,
         employee_suspension_path=paths["suspension"],
@@ -565,6 +642,10 @@ def emp_resume(
         history=list(prev.history),
         acknowledged_tripwire_hashes=ack_hashes,
     )
+    if live_broker is not None:
+        live_broker.resume_employee(hire.spec.employee_id)
+    if live_server is not None:
+        live_server.push_to_worker("resume", {"decision": env, "signed_state": cleared_rec})
     return env
 
 

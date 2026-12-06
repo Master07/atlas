@@ -1745,3 +1745,457 @@ def test_redact_canary_payload_redacts_canary_in_mapping_keys(tmp_path: Path) ->
     assert all(secret not in json.dumps(d, default=str) for _, d in emitted)
 
 
+def test_emp_suspend_cancels_live_broker_and_notifies_worker() -> None:
+    import shutil
+    import socket
+    import tempfile
+
+    from atlas.employees.cli_ops import (
+        _employee_paths,
+        emp_hire,
+        emp_suspend,
+        register_active_control_server,
+        register_active_owner_broker,
+        unregister_active_control_server,
+        unregister_active_owner_broker,
+    )
+    from atlas.employees.protocol import PROTOCOL_VERSION, ControlSocketClient, ControlSocketServer
+
+    now = int(time.time())
+    short_root = Path(tempfile.mkdtemp(prefix="atlas-f5s-", dir="/tmp"))
+    try:
+        base_dir = short_root / "atlas"
+        (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+        ks = InMemoryKeyStore()
+        kek = InMemoryKekStore()
+        pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+        hired = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 60,
+        )
+        emp_id = hired["employee_id"]
+        import tomllib
+
+        paths = _employee_paths(base_dir, "juno")
+        verifier = DecisionVerifier(paths["trust_keys"])
+        susp_store = EmployeeSuspensionStore(
+            owner_suspensions_dir=paths["owner_suspensions"],
+            owner_keys_path=paths["trust_keys"],
+            key_store=ks,
+            key_id=pub.key_id,
+        )
+        settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+        broker = OwnerKeyBroker(
+            control_dir=paths["owner_control"],
+            task_starts=TaskStartsStore(paths["owner_control"] / "task-starts.db"),
+            lease_store=LeaseStore(paths["owner_control"], kek),
+            verifier=verifier,
+            suspension_store=susp_store,
+            clock=lambda: float(now),
+        )
+        broker.register_employee(
+            EmployeeBrokerContext(
+                employee="juno",
+                employee_id=emp_id,
+                employee_dir=paths["emp_root"],
+                decisions_path=paths["decisions"],
+                suspension_path=paths["suspension"],
+                settings=settings,
+                provider_client_factory=lambda _m, _t, _ev: (None, None),
+                owner_uid=os.geteuid(),
+                owner_arm_state_path=base_dir / "control" / "arm-state" / f"{emp_id}.json",
+            )
+        )
+        cancelled: list[str] = []
+        broker._get_state(emp_id).in_flight["c1"] = lambda: cancelled.append("c1")
+
+        pushed: list[tuple[str, dict]] = []
+        srv = ControlSocketServer(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda body: {
+                "protocol_version": PROTOCOL_VERSION,
+                "employee": "juno",
+                "employee_id": emp_id,
+                "highest_seq": body["highest_seq"],
+                "signed_state": {"suspended": False},
+            },
+        )
+        worker_cli = ControlSocketClient(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_owner_uid=os.geteuid(),
+            on_push=lambda t, b: pushed.append((t, b)),
+        )
+        srv.start()
+        try:
+            worker_cli.connect(highest_seq=1, worker_state="running")
+            register_active_owner_broker(base_dir, emp_id, broker)
+            register_active_control_server(base_dir, "juno", srv)
+            try:
+                rec = emp_suspend(
+                    employee="juno",
+                    reason="stop now",
+                    key_id=pub.key_id,
+                    key_store=ks,
+                    base_dir=base_dir,
+                    now=now,
+                )
+            finally:
+                unregister_active_control_server(base_dir, "juno", srv)
+                unregister_active_owner_broker(base_dir, emp_id, broker)
+
+            assert cancelled == ["c1"]
+            assert broker.verify_hello_admission(emp_id)["signed_state"]["suspended"] is True
+            assert rec["count"] == 1
+            deadline = time.time() + 2.0
+            while not any(t == "suspend" for t, _ in pushed) and time.time() < deadline:
+                time.sleep(0.02)
+            assert any(t == "suspend" for t, _ in pushed), pushed
+        finally:
+            worker_cli.close()
+            srv.close()
+
+        # Unregistered external listener on control.sock must persist disk suspension AND raise RuntimeError
+        paths["run_dir"].mkdir(parents=True, exist_ok=True)
+        ext_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            ext_sock.bind(str(paths["socket"]))
+            ext_sock.listen(1)
+            with pytest.raises(RuntimeError, match="control"):
+                emp_suspend(
+                    employee="juno",
+                    reason="stop again",
+                    key_id=pub.key_id,
+                    key_store=ks,
+                    base_dir=base_dir,
+                    now=now + 5,
+                )
+            on_disk = json.loads(paths["suspension"].read_text(encoding="utf-8"))
+            assert on_disk["suspended"] is True
+            assert on_disk["count"] == 2
+        finally:
+            ext_sock.close()
+    finally:
+        shutil.rmtree(short_root, ignore_errors=True)
+
+
+def test_emp_resume_resumes_live_broker_and_notifies_worker() -> None:
+    import shutil
+    import socket
+    import tempfile
+
+    from atlas.employees.cli_ops import (
+        _employee_paths,
+        emp_hire,
+        emp_resume,
+        register_active_control_server,
+        register_active_owner_broker,
+        unregister_active_control_server,
+        unregister_active_owner_broker,
+    )
+    from atlas.employees.protocol import PROTOCOL_VERSION, ControlSocketClient, ControlSocketServer
+
+    now = int(time.time())
+    short_root = Path(tempfile.mkdtemp(prefix="atlas-f5r-", dir="/tmp"))
+    try:
+        base_dir = short_root / "atlas"
+        (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+        ks = InMemoryKeyStore()
+        kek = InMemoryKekStore()
+        pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+        hired = emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 60,
+        )
+        emp_id = hired["employee_id"]
+        import tomllib
+
+        paths = _employee_paths(base_dir, "juno")
+        verifier = DecisionVerifier(paths["trust_keys"])
+        susp_store = EmployeeSuspensionStore(
+            owner_suspensions_dir=paths["owner_suspensions"],
+            owner_keys_path=paths["trust_keys"],
+            key_store=ks,
+            key_id=pub.key_id,
+        )
+        settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+
+        class _FakeProviderClient:
+            def chat(self, messages, specs=None, max_tokens=None) -> LLMResponse:
+                return LLMResponse(
+                    text="resumed-ok",
+                    tool_calls=[],
+                    usage=Usage(input_tokens=5, cached_input_tokens=0, output_tokens=5),
+                )
+
+        task_starts = TaskStartsStore(paths["owner_control"] / "task-starts.db")
+        broker = OwnerKeyBroker(
+            control_dir=paths["owner_control"],
+            task_starts=task_starts,
+            lease_store=LeaseStore(paths["owner_control"], kek),
+            verifier=verifier,
+            suspension_store=susp_store,
+            clock=lambda: float(now + 10),
+        )
+        broker.register_employee(
+            EmployeeBrokerContext(
+                employee="juno",
+                employee_id=emp_id,
+                employee_dir=paths["emp_root"],
+                decisions_path=paths["decisions"],
+                suspension_path=paths["suspension"],
+                settings=settings,
+                provider_client_factory=lambda _m, _t, _ev: (_FakeProviderClient(), "fake-key"),
+                owner_uid=os.geteuid(),
+                owner_arm_state_path=base_dir / "control" / "arm-state" / f"{emp_id}.json",
+            )
+        )
+        broker.suspend_employee(emp_id, reason="broker trip", trigger="owner")
+        assert broker._get_state(emp_id).admission_state == "suspended"
+
+        # If an external AF_UNIX listener is active while no live broker is registered, refuse before mutating
+        paths["run_dir"].mkdir(parents=True, exist_ok=True)
+        ext_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            ext_sock.bind(str(paths["socket"]))
+            ext_sock.listen(1)
+            dec_before = paths["decisions"].read_bytes()
+            with pytest.raises(RuntimeError, match="control"):
+                emp_resume(
+                    employee="juno",
+                    reason="cannot resume externally",
+                    duration_seconds=1800,
+                    key_id=pub.key_id,
+                    key_store=ks,
+                    base_dir=base_dir,
+                    now=now + 10,
+                )
+            assert paths["decisions"].read_bytes() == dec_before
+        finally:
+            ext_sock.close()
+
+        # With live broker & server registered: emp_resume unblocks in-memory broker & pushes resume to worker
+        pushed: list[tuple[str, dict]] = []
+        srv = ControlSocketServer(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_employee_uid=os.geteuid(),
+            on_hello=lambda body: {
+                "protocol_version": PROTOCOL_VERSION,
+                "employee": "juno",
+                "employee_id": emp_id,
+                "highest_seq": body["highest_seq"],
+                "signed_state": {"suspended": False},
+            },
+        )
+        worker_cli = ControlSocketClient(
+            paths["socket"],
+            employee="juno",
+            employee_id=emp_id,
+            expected_owner_uid=os.geteuid(),
+            on_push=lambda t, b: pushed.append((t, b)),
+        )
+        srv.start()
+        try:
+            worker_cli.connect(highest_seq=1, worker_state="suspended")
+            register_active_owner_broker(base_dir, emp_id, broker)
+            register_active_control_server(base_dir, "juno", srv)
+            try:
+                env = emp_resume(
+                    employee="juno",
+                    reason="all clear",
+                    duration_seconds=1800,
+                    key_id=pub.key_id,
+                    key_store=ks,
+                    base_dir=base_dir,
+                    now=now + 10,
+                )
+            finally:
+                unregister_active_control_server(base_dir, "juno", srv)
+                unregister_active_owner_broker(base_dir, emp_id, broker)
+
+            assert env["kind"] == "resume"
+            assert broker._get_state(emp_id).admission_state == "active"
+            new_gen = broker.current_lifecycle_gen(emp_id)
+            task_starts.approve_task(
+                task_id="after_resume",
+                employee_id=emp_id,
+                session_id="s_res",
+                lifecycle_gen=new_gen,
+                repos=["acme/app"],
+                allowed_actions=["github_read"],
+                max_spend_usd="5.00",
+                started_at=float(now + 10),
+            )
+            rep = broker.proxy_model_call(
+                task_id="after_resume",
+                session_id="s_res",
+                lifecycle_gen=new_gen,
+                source="chat",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[],
+            )
+            assert rep.text == "resumed-ok"
+            deadline = time.time() + 2.0
+            while not any(t == "resume" for t, _ in pushed) and time.time() < deadline:
+                time.sleep(0.02)
+            assert any(t == "resume" for t, _ in pushed), pushed
+        finally:
+            worker_cli.close()
+            srv.close()
+    finally:
+        shutil.rmtree(short_root, ignore_errors=True)
+
+
+def test_emp_hire_rolls_back_on_failure_and_allows_retry(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+    paths = _employee_paths(base_dir, "juno")
+
+    # 1) Invalid duration_days must fail BEFORE creating control_dir / config.toml
+    with pytest.raises(Exception):
+        emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            duration_days=0,
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now - 20,
+        )
+    assert not paths["config_toml"].exists()
+    assert not paths["control_dir"].exists()
+
+    # 2) Missing signing key in key_store must leave zero partial files on disk
+    empty_ks = InMemoryKeyStore()
+    with pytest.raises(Exception):
+        emp_hire(
+            employee="juno",
+            client="acme",
+            role="swe",
+            listed_people=(1001,),
+            targets=("acme/app",),
+            key_id=pub.key_id,
+            key_store=empty_ks,
+            base_dir=base_dir,
+            now=now - 10,
+        )
+    assert not paths["config_toml"].exists()
+    assert not paths["hire_json"].exists()
+    assert not paths["decisions"].exists()
+    assert not paths["control_dir"].exists()
+
+    # 3) Retry with valid key & duration succeeds cleanly
+    res = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        duration_days=30,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now,
+    )
+    assert res["seq"] == 1
+    assert paths["config_toml"].is_file()
+    assert paths["hire_json"].is_file()
+
+
+def test_emp_hire_applies_budget_override_to_compiled_config(tmp_path: Path) -> None:
+    import tomllib
+
+    from atlas.employees.cli_ops import _employee_paths, emp_hire
+    from atlas.employees.runtime_guard import enforce_employee_pre_action
+    from atlas.usage import commit_employee_usage
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        monthly_budget_usd=Decimal("75.00"),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    paths = _employee_paths(base_dir, "juno")
+    parsed_cfg = tomllib.loads(paths["config_toml"].read_text(encoding="utf-8"))
+    assert parsed_cfg["lifecycle"]["monthly_budget_usd"] == 75.0
+
+    verified = load_and_verify_hire(
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        decisions_path=paths["decisions"],
+        hire_json_path=paths["hire_json"],
+        config_path=paths["config_toml"],
+        now=now,
+        require_config_match=True,
+    )
+    assert verified.spec.employee_id == hired["employee_id"]
+
+    cfg_settings = Settings(**parsed_cfg)
+    tokens_for_40_usd = int(
+        (Decimal("40.00") * Decimal("1000000")) / JUNO_PILOT_TEMPLATE.model_price_usd.input
+    )
+    commit_employee_usage(
+        cfg_settings,
+        {
+            "ts": float(now - 5),
+            "source": "chat",
+            "session_id": "s_budget_ovr",
+            "model": cfg_settings.model,
+            "input": tokens_for_40_usd,
+            "cached": 0,
+            "output": 0,
+            "cache_write": 0,
+        },
+        call_id="seed-override-40",
+    )
+
+    gate = enforce_employee_pre_action(
+        surface="interactive",
+        settings=cfg_settings,
+        now=now,
+    )
+    assert gate is not None and gate.allowed is True, gate
+    assert gate.monthly_budget_usd == Decimal("75.00")
+
+
+
