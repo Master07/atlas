@@ -29,8 +29,40 @@ from ._filelock import exclusive_lock
 from .config import ModelPrice, Settings, _default_prices
 
 _lock = threading.Lock()
+_active_lock = threading.Lock()
+_active_calls: dict[str, dict[str, Decimal]] = {}
 _LOCAL_HOSTS = {"localhost"}
 _MILLION = Decimal("1000000")
+
+
+def _active_key(settings: Settings) -> str:
+    return str(_folder(settings).resolve())
+
+
+def register_active_call(settings: Settings, call_id: str, estimated_max_cost_usd: Decimal) -> None:
+    """Register an in-flight model call in this process so live spend reads do not misclassify it."""
+    est = _to_decimal(estimated_max_cost_usd, "estimated_max_cost_usd")
+    with _active_lock:
+        _active_calls.setdefault(_active_key(settings), {})[call_id] = est
+
+
+def unregister_active_call(settings: Settings, call_id: str) -> None:
+    """Remove a finished in-flight model call from the active registry."""
+    key = _active_key(settings)
+    with _active_lock:
+        bucket = _active_calls.get(key)
+        if bucket is not None:
+            bucket.pop(call_id, None)
+            if not bucket:
+                _active_calls.pop(key, None)
+
+
+def active_call_cost(settings: Settings, call_id: str | None) -> Decimal | None:
+    """Return reserved estimate if ``call_id`` is currently in flight in this process, else None."""
+    if not call_id:
+        return None
+    with _active_lock:
+        return _active_calls.get(_active_key(settings), {}).get(call_id)
 
 
 class UsageIntegrityError(RuntimeError):
@@ -300,6 +332,13 @@ def reconcile_pending_call(
 def commit_employee_usage(settings: Settings, row: dict[str, Any], *, call_id: str | None = None) -> None:
     """Append one usage row and update usage-state.json atomically for managed employees."""
     payload = dict(row)
+    for field_name in ("input", "cached", "output"):
+        val = payload.get(field_name)
+        if type(val) is not int or val < 0:
+            raise UsageIntegrityError("usage_corrupt", f"invalid {field_name} token count: {val!r}")
+    cw = payload.get("cache_write", 0)
+    if cw is not None and (type(cw) is not int or cw < 0):
+        raise UsageIntegrityError("usage_corrupt", f"invalid cache_write token count: {cw!r}")
     if call_id is not None:
         payload["call_id"] = call_id
     ym = time.strftime("%Y-%m", time.localtime(payload["ts"]))
@@ -368,6 +407,7 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
     if month_file.exists():
         rows, _count, _digest = _strict_parse_month_file(month_file, expected_month_state=month_state)
 
+    reconciled = [r for r in (state or {}).get("reconciled_calls", []) if r.get("ym") == ym]
     pending = (state or {}).get("pending_call")
     if pending is not None:
         p_call_id = pending.get("call_id")
@@ -378,9 +418,16 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
             p_state = (state or {}).get("months", {}).get(p_ym)
             p_rows = _strict_parse_month_file(p_file, expected_month_state=p_state)[0] if p_file.exists() else []
         if not any(r.get("call_id") == p_call_id for r in p_rows):
-            raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {p_call_id}")
+            est_active = active_call_cost(settings, p_call_id)
+            if est_active is None:
+                raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {p_call_id}")
+            if p_ym == ym:
+                reserve = _to_decimal(
+                    pending.get("estimated_max_cost_usd", str(est_active)),
+                    "pending.estimated_max_cost_usd",
+                )
+                reconciled.append({"ym": ym, "cost_usd": str(reserve)})
 
-    reconciled = [r for r in (state or {}).get("reconciled_calls", []) if r.get("ym") == ym]
     return rows, reconciled
 
 
@@ -425,7 +472,14 @@ def employee_task_spend(settings: Settings, session_id: str, since: float) -> De
             if row.get("session_id") == session_id and row["ts"] >= since:
                 total += decimal_cost(price, row["input"], row["cached"], row["output"], cache_write_count(row))
     if pending is not None and not seen_pending:
-        raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {pending.get('call_id')}")
+        est_active = active_call_cost(settings, pending.get("call_id"))
+        if est_active is None:
+            raise UsageIntegrityError("unreconciled_call", f"unreconciled pending call {pending.get('call_id')}")
+        if pending.get("session_id") == session_id and float(pending.get("ts", 0.0)) >= since:
+            total += _to_decimal(
+                pending.get("estimated_max_cost_usd", str(est_active)),
+                "pending.estimated_max_cost_usd",
+            )
     for item in (state or {}).get("reconciled_calls", []):
         if item.get("session_id") == session_id and float(item.get("ts", 0.0)) >= since:
             total += _to_decimal(item.get("cost_usd", "0"), "reconciled.cost_usd")

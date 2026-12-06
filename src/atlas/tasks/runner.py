@@ -289,17 +289,16 @@ class TaskRunner:
                 return None  # the step was counted before the approval
             if getattr(getattr(self.settings, "employee", None), "enabled", False):
                 from decimal import Decimal
-                from ..lifecycle.triggers import _call_serial_lock, check_budget_before_action
+                from ..lifecycle.triggers import check_budget_before_action
                 from ..usage import UsageIntegrityError, employee_task_spend
 
-                with _call_serial_lock(self.settings):
-                    monthly_reason = check_budget_before_action(self.settings)
-                    if monthly_reason is not None:
-                        return monthly_reason
-                    try:
-                        t_cost = employee_task_spend(self.settings, session_id, since=task.created)
-                    except UsageIntegrityError as exc:
-                        return f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+                monthly_reason = check_budget_before_action(self.settings)
+                if monthly_reason is not None:
+                    return monthly_reason
+                try:
+                    t_cost = employee_task_spend(self.settings, session_id, since=task.created)
+                except UsageIntegrityError as exc:
+                    return f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 self.store.update(task_id, cost_usd=round(float(t_cost), 6), cost_complete=True)
                 cap = Decimal(str(limits["spend_usd"]))
                 if (cap == 0 and t_cost > 0) or (cap > 0 and t_cost >= cap):
@@ -378,9 +377,18 @@ class TaskRunner:
             # Any request of this task still waiting (a learned tool's inner request can outlive its call) is
             # withdrawn, so a late answer can't touch a finished task.
             self.broker.withdraw_session(session_id)
-        from ..usage import session_cost
-        cost, complete = session_cost(self.settings, session_id, since=task.created)
-        self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
+        if getattr(getattr(self.settings, "employee", None), "enabled", False):
+            from ..usage import UsageIntegrityError, employee_task_spend
+
+            try:
+                t_cost = employee_task_spend(self.settings, session_id, since=task.created)
+                self.store.update(task_id, cost_usd=round(float(t_cost), 6), cost_complete=True)
+            except UsageIntegrityError:
+                self.store.update(task_id, cost_complete=False)
+        else:
+            from ..usage import session_cost
+            cost, complete = session_cost(self.settings, session_id, since=task.created)
+            self.store.update(task_id, cost_usd=round(cost, 6), cost_complete=complete)
         from ..lifecycle.suspension import is_suspended
         if is_suspended(self.settings):
             self._finish(task_id, "stopped", reason=SUSPENDED, report=reply)

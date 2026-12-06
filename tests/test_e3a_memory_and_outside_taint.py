@@ -251,3 +251,53 @@ def test_task_runner_binds_employee_task_dir_onto_scoped_settings(tmp_path: Path
     tr._stops[task.id] = ev
     tr._run_task(task.id, ev)
     assert seen_task_dirs == [home_dir(settings, task)]
+
+
+def test_large_tool_output_does_not_evict_task_outside_taint_and_resume_checks_cleared(tmp_path: Path) -> None:
+    from atlas.tasks.store import TaskStore
+
+    ws, st = tmp_path / "ws_64k", tmp_path / "st_64k"
+    ws.mkdir()
+    st.mkdir()
+    settings = Settings(
+        workspace=ws,
+        state_dir=st,
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read", "web_fetch"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=ModelPrice(input=0.25, cached_input=0.025, output=2.0),
+        ),
+    )
+    sessions = SessionStore(settings.db_path)
+    store = TaskStore(settings)
+    secret_url = "https://tainted-goal-url.example/secret-path-123456"
+    task = store.propose("Outside goal", f"Investigate {secret_url}", outside=True, outside_source="webhook")
+    store.start(task.id)
+    sid = sessions.new()
+    store.update(task.id, session_id=sid, state="done", report="ok", ended=time.time())
+    store.clear(task.id)
+    sessions.save(sid, [{"role": "system", "content": "sys"}, {"role": "user", "content": "later turn"}])
+
+    resumed = Agent(_ScriptedClient([]), settings, sessions, all_tools(), interactive=True)
+    resumed.resume(sid)
+    assert resumed.task_outside is True
+    assert secret_url in resumed._conversation_outside()
+
+    # Overwrite _tool_result_record and _outside_text with >64 KB of unrelated output
+    big = "x" * 70_000
+    resumed._tool_result_record = big[-65536:]
+    resumed._outside_text = big[-65536:]
+    assert secret_url in resumed._conversation_outside()
+
+    from atlas.taint import flags
+
+    outside_corpus = (
+        f"{resumed._task_outside_text}\n{resumed._tool_result_record}"
+        if resumed._task_outside_text
+        else resumed._tool_result_record
+    )
+    taint = flags({"url": secret_url}, outside_corpus)
+    assert taint["tainted"] is True
+    assert "url" in taint["tainted_args"]

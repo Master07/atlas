@@ -166,8 +166,13 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
         t.name for t in tools
         if t.risk != "safe" and not is_hidden(t.name, settings) and tool_allowed(t.name, settings)
     )
+    display_cwd = (
+        settings.employee.task_dir or settings.workspace
+        if getattr(getattr(settings, "employee", None), "enabled", False)
+        else Path.cwd()
+    )
     env = (
-        f"cwd: {Path.cwd()}\n"
+        f"cwd: {display_cwd}\n"
         f"platform: {platform.system()} {platform.release()}\n"
         f"date: {date.today().isoformat()}\n"
         f"workspace: {settings.workspace}"
@@ -195,7 +200,11 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
         "persona": f"## Who you are\n{persona}" if persona else "",
         "memory": f"## Memory\n{memory}" if memory else "",
     }
-    if effective_platform() == "darwin":
+    macos_tools_allowed = settings.policy.tool_allowlist is None or any(
+        tool_allowed(n, settings)
+        for n in ("privacy_settings_open", "screen_capture", "screen_list", "screen_click")
+    )
+    if effective_platform() == "darwin" and macos_tools_allowed:
         try:
             parts["macos"] = _macos_section()
         except Exception:  # noqa: BLE001 - the prompt must always build

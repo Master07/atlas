@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -91,11 +91,25 @@ def _allowed(url: str, allow: list[str], *, default_deny: bool = False) -> bool:
     return in_scope(url, allow)
 
 
+def _unsafe_url_error(url: str) -> str | None:
+    if any(ord(ch) < 0x20 for ch in url) or "\\" in url:
+        return f"ERROR unsafe URL blocked: {url}"
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return f"ERROR malformed URL blocked: {url}"
+    if parsed.username is not None or parsed.password is not None:
+        return f"ERROR URL credentials are not allowed: {url}"
+    return None
+
+
 def _fetch(url: str, *, restrict_hosts: list[str] | None = None):
     """GET, checking the initial host and each redirect hop against the active settings' allowlist."""
     from .paths import http_url_error
 
     if error := http_url_error(url):
+        return None, error
+    if error := _unsafe_url_error(url):
         return None, error
     policy = _active_settings().policy
     allow = policy.browser_allowlist
@@ -113,6 +127,8 @@ def _fetch(url: str, *, restrict_hosts: list[str] | None = None):
         if resp.is_redirect and location:
             nxt = urljoin(current, location)
             if error := http_url_error(nxt):
+                return None, f"ERROR redirect blocked: {error}"
+            if error := _unsafe_url_error(nxt):
                 return None, f"ERROR redirect blocked: {error}"
             if not _allowed(nxt, allow, default_deny=default_deny):
                 return None, f"ERROR redirect blocked by browser_allowlist: {nxt}"

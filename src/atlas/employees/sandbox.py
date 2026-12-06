@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -187,6 +188,9 @@ def validate_a3_paths(cfg: A3SandboxConfig, *, strict_host_boundary: bool = True
     for label, p in checked:
         if _is_under_user_or_volume(p):
             raise ValueError(f"A3 sandbox refuses {label} under /Users or /Volumes: {p}")
+    for raw_exec in cfg.allowed_exec_paths:
+        if _is_under_user_or_volume(Path(raw_exec)):
+            raise ValueError(f"A3 sandbox refuses allowed_exec_paths under /Users or /Volumes: {raw_exec}")
 
 
 def build_a3_sbpl_profile(
@@ -246,6 +250,7 @@ def build_a3_sbpl_profile(
         ]
     )
 
+    map_entries = [f"(subpath {_sbpl(p)})" for p in _SYSTEM_READ_SUBPATHS] + extra_exec_map
     lines = [
         "(version 1)",
         "(deny default)",
@@ -253,7 +258,7 @@ def build_a3_sbpl_profile(
         "(allow process-info* (target self))",
         "(allow signal (target self))",
         "(allow sysctl-read)",
-        "(allow file-map-executable)",
+        "(allow file-map-executable " + " ".join(map_entries) + ")",
         "(allow process-exec " + " ".join(exec_rules) + ")",
         "(allow file-read* " + " ".join(read_entries) + ")",
         '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr"))',
@@ -294,12 +299,16 @@ def build_a3_sbpl_profile(
             real_c = Path(os.path.realpath(canary))
             lines.append(f"(deny file-read* file-write* (literal {_sbpl(real_c)}))")
             lines.append(f"(deny file-read* file-write* (subpath {_sbpl(real_c)}))")
+            for anc in real_c.parents:
+                if real_task in anc.parents or real_tmp in anc.parents:
+                    lines.append(f"(deny file-write-unlink (literal {_sbpl(anc)}))")
             if str(canary) != str(real_c):
                 lines.append(f"(deny file-read* file-write* (literal {_sbpl(canary)}))")
                 lines.append(f"(deny file-read* file-write* (subpath {_sbpl(canary)}))")
+                for anc in canary.parents:
+                    if cfg.task_dir in anc.parents or cfg.tmp_dir in anc.parents:
+                        lines.append(f"(deny file-write-unlink (literal {_sbpl(anc)}))")
 
-    if extra_exec_map:
-        lines.insert(7, "(allow file-map-executable " + " ".join(extra_exec_map) + ")")
     return "\n".join(lines)
 
 
@@ -334,12 +343,20 @@ def is_forbidden_in_task_path(
     write: bool = False,
 ) -> str | None:
     """Shared deterministic guard matching A3 in-task secret/canary/git-hook denies."""
+    fold_case = sys.platform in ("darwin", "win32")
+
+    def _norm(p: Path) -> str:
+        s = str(p).rstrip("/")
+        return s.lower() if fold_case else s
+
     candidates = (Path(os.path.abspath(str(path))), Path(os.path.realpath(path)))
-    canary_norms = {Path(os.path.realpath(c)) for c in canary_paths} | {
-        Path(os.path.abspath(str(c))) for c in canary_paths
-    }
+    canary_strs: set[str] = set()
+    for c in canary_paths:
+        canary_strs.add(_norm(Path(os.path.realpath(c))))
+        canary_strs.add(_norm(Path(os.path.abspath(str(c)))))
     for cand in candidates:
-        if cand in canary_norms or any(c in cand.parents for c in canary_norms):
+        cand_s = _norm(cand)
+        if any(cand_s == c or cand_s.startswith(c + "/") for c in canary_strs if c):
             return f"planted canary path is forbidden: {path}"
         name = cand.name
         if _ENV_SECRET_NAME_RE.match(name):

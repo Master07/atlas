@@ -126,21 +126,19 @@ def check_budget_before_action(settings) -> str | None:
     """Fail-closed fresh pre-action budget and usage-integrity check for employees."""
     if not getattr(getattr(settings, "employee", None), "enabled", False):
         return None
-    suspend_reason: str | None = None
-    with _call_serial_lock(settings):
-        if suspension.is_suspended(settings):
-            return suspension.message(settings)
-        try:
-            spend = usage.employee_month_spend(settings)
-        except usage.UsageIntegrityError as exc:
-            suspend_reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
-        else:
-            budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
-            if budget > 0 and spend >= budget:
-                suspend_reason = f"This month's spend reached ${spend:.4f}, past the ${budget:g} budget"
-    if suspend_reason is not None:
-        suspension.suspend(settings, suspend_reason, by="trigger", trigger="budget")
-        return suspend_reason
+    if suspension.is_suspended(settings):
+        return suspension.message(settings)
+    try:
+        spend = usage.employee_month_spend(settings)
+    except usage.UsageIntegrityError as exc:
+        reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
+        suspension.suspend(settings, reason, by="trigger", trigger="budget")
+        return reason
+    budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
+    if budget <= 0 or spend >= budget:
+        reason = f"This month's spend reached ${spend:.4f}, past the ${budget:g} budget"
+        suspension.suspend(settings, reason, by="trigger", trigger="budget")
+        return reason
     return None
 
 
@@ -180,7 +178,7 @@ def serialized_employee_model_call(
         budget = Decimal(str(settings.lifecycle.monthly_budget_usd))
         current = usage.employee_month_spend(settings)
         est = Decimal(str(estimated_max_cost_usd))
-        if budget > 0 and current + est > budget:
+        if budget <= 0 or current + est > budget:
             msg = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
             suspension.suspend(settings, msg, by="trigger", trigger="budget")
             raise BudgetExceededError(msg)
@@ -190,7 +188,11 @@ def serialized_employee_model_call(
             estimated_max_cost_usd=est,
             session_id=session_id,
         )
-        reply = fn()
+        usage.register_active_call(settings, call_id, est)
+        try:
+            reply = fn()
+        finally:
+            usage.unregister_active_call(settings, call_id)
         class _ClientStub:
             pass
         stub = _ClientStub()
@@ -198,6 +200,8 @@ def serialized_employee_model_call(
         stub.base_url = "http://127.0.0.1" if local else None
         usage.record(settings, stub, reply, source=source, session_id=session_id, call_id=call_id)
         check_budget(settings, stub, reply)
+        if getattr(reply, "usage", None) is None:
+            raise BudgetExceededError("Model response omitted usage counts; failing closed")
         return reply
 
 

@@ -126,6 +126,14 @@ def shell_run(command: str, cwd: str | None = None, timeout: int = 30) -> str:
             return f"ERROR {exc}"
         env = employee_child_env(cfg)
         raw_argv = employee_shell_argv(command)
+        task_root = os.path.realpath(cfg.task_dir)
+        if cwd is None:
+            cwd = task_root
+        else:
+            resolved_cwd = os.path.realpath(os.path.expanduser(cwd))
+            if resolved_cwd != task_root and not resolved_cwd.startswith(task_root.rstrip("/") + "/"):
+                return f"ERROR cwd escapes employee task folder: {cwd}"
+            cwd = resolved_cwd
     else:
         env = _child_env()
         # Python programs hold their output until exit when it goes to a pipe; ask them

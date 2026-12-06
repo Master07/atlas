@@ -164,7 +164,7 @@ class Agent:
                 reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 suspension.suspend(settings, reason, by="trigger", trigger="budget")
                 return ("stopped", reason)
-            if budget > 0 and current + est > budget:
+            if budget <= 0 or current + est > budget:
                 reason = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
                 suspension.suspend(settings, reason, by="trigger", trigger="budget")
                 return ("stopped", reason)
@@ -179,7 +179,11 @@ class Agent:
                 reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 suspension.suspend(settings, reason, by="trigger", trigger="budget")
                 return ("stopped", reason)
-            reply = client.chat(messages, specs)
+            usage.register_active_call(settings, call_id, est)
+            try:
+                reply = client.chat(messages, specs)
+            finally:
+                usage.unregister_active_call(settings, call_id)
             try:
                 record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)
                 check_budget(settings, client, reply)
@@ -187,6 +191,8 @@ class Agent:
                 reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                 suspension.suspend(settings, reason, by="trigger", trigger="budget")
                 return ("stopped", reason)
+            if getattr(reply, "usage", None) is None:
+                return ("stopped", "Model response omitted usage counts; failing closed")
             return ("ok", reply)
 
     def _chat(self, messages, specs):
@@ -257,9 +263,9 @@ class Agent:
             results = [m.get("content") or "" for m in self.messages
                        if m.get("role") == "tool" and m.get("name") not in OWN_RESULTS]
             base = "\n".join(r for r in results if not r.startswith(NOT_OK))
-            if self._task_outside_text:
-                base = (self._task_outside_text + "\n" + base).strip()
             self._outside_text = base[-65536:]
+        if self._task_outside_text:
+            return (self._task_outside_text + "\n" + self._outside_text).strip()
         return self._outside_text
 
     def _stopped(self) -> bool:
@@ -327,7 +333,7 @@ class Agent:
         self.session_id = self.store.new()
         self._loaded_groups = set()
         self._outside_text = ""
-        self.messages = [{"role": "system", "content": build_system_prompt(self.settings, self.tools)}]
+        self.messages = [{"role": "system", "content": build_system_prompt(self.settings, self._current_tools())}]
         self._ended = False
         self.store.save(self.session_id, self.messages)
         return self.session_id
@@ -372,7 +378,7 @@ class Agent:
         try:
             from ..tasks.store import TaskStore
 
-            for task in TaskStore(self.settings).list():
+            for task in TaskStore(self.settings).list(include_cleared=True):
                 if task.session_id == session_id and task.outside:
                     self.task_outside = True
                     self._task_outside_text = f"{task.title}\n{task.goal}"
@@ -731,12 +737,22 @@ class Agent:
                         description=review_skill.description,
                         code=review_skill.code,
                     ))
-                taint = flags(args, self._tool_result_record)
+                outside_corpus = (
+                    f"{self._task_outside_text}\n{self._tool_result_record}"
+                    if self._task_outside_text
+                    else self._tool_result_record
+                )
+                taint = flags(args, outside_corpus)
                 if name == "browser_allow_site" and browser_review is not None:
                     # Site names are short, so the 12-character overlap check misses them, and it also
                     # counts Atlas's own "not allowed to use <site>" message. A site counts as coming from
                     # outside when a page, file or command output (not Atlas's own refusal) named it.
-                    from_outside = _names_site(self._outside_text, browser_review.site)
+                    site_corpus = (
+                        f"{self._task_outside_text}\n{self._outside_text}"
+                        if self._task_outside_text
+                        else self._outside_text
+                    )
+                    from_outside = _names_site(site_corpus, browser_review.site)
                     taint = dict(tainted=from_outside, tainted_args=["site"] if from_outside else [],
                                  query_has_tainted_text=False)
                 confirmation = Confirmation(
@@ -860,7 +876,11 @@ class Agent:
                 group = args.get("group")
                 if not group:
                     from ..tools.groups import GROUPS, hidden_groups
-                    lines = [f"{g}: {GROUPS[g][0]}" for g in hidden_groups(self.settings)]
+                    lines = [
+                        f"{g}: {GROUPS[g][0]}"
+                        for g in hidden_groups(self.settings)
+                        if self._group_allowed(g)
+                    ]
                     return ("Tools available on request (call tools_more with a group name to load one):\n" + "\n".join(lines)) if lines else "No tool groups are hidden."
                 return self._load_group(str(group))
             if name == "skill_use":

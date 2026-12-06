@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 from pathlib import Path
 
 from .. import platform
@@ -396,6 +397,77 @@ def fs_mkdir(path: str) -> str:
     return f"created directory {d}"
 
 
+def _has_protected_descendant(
+    task_root: Path,
+    rel_parts: tuple[str, ...],
+    parent_fd: int,
+    leaf: str,
+    canary_paths,
+) -> str | None:
+    """Reject moving/deleting directories containing a canary path or protected entry."""
+    from ..employees.sandbox import is_forbidden_in_task_path
+
+    fold_case = sys.platform in ("darwin", "win32")
+
+    def _norm(p: Path) -> str:
+        s = str(p).rstrip("/")
+        return s.lower() if fold_case else s
+
+    target_norm = _norm(task_root.joinpath(*rel_parts))
+    for raw_c in canary_paths:
+        for c_path in (Path(os.path.realpath(raw_c)), Path(os.path.abspath(str(raw_c)))):
+            c_norm = _norm(c_path)
+            if c_norm == target_norm or c_norm.startswith(target_norm + "/"):
+                return f"operation affects planted canary path: {c_path}"
+
+    st = os.lstat(leaf, dir_fd=parent_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+
+    def _scan_dir(cur_fd: int, cur_rel: tuple[str, ...]) -> str | None:
+        for child in os.listdir(cur_fd):
+            if child.lower() == ".git":
+                return "directory contains protected .git metadata"
+            child_rel = (*cur_rel, child)
+            cand = task_root.joinpath(*child_rel)
+            if reason := is_forbidden_in_task_path(cand, canary_paths=canary_paths, write=True):
+                return reason
+            c_st = os.lstat(child, dir_fd=cur_fd)
+            if stat.S_ISLNK(c_st.st_mode):
+                return f"directory contains symlink: {child}"
+            if stat.S_ISDIR(c_st.st_mode):
+                sub_fd = os.open(child, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=cur_fd)
+                try:
+                    if err := _scan_dir(sub_fd, child_rel):
+                        return err
+                finally:
+                    os.close(sub_fd)
+        return None
+
+    leaf_fd = os.open(leaf, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        return _scan_dir(leaf_fd, rel_parts)
+    finally:
+        os.close(leaf_fd)
+
+
+def _unlink_tree_dir_fd(parent_fd: int, leaf: str) -> None:
+    """Delete a file or verified non-symlink directory tree strictly within ``parent_fd``."""
+    st = os.lstat(leaf, dir_fd=parent_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise _EmployeeDeny(f"DENIED by employee boundary: symlinks cannot be deleted in employee mode ({leaf})")
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(leaf, dir_fd=parent_fd)
+        return
+    sub_fd = os.open(leaf, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        for child in os.listdir(sub_fd):
+            _unlink_tree_dir_fd(sub_fd, child)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(leaf, dir_fd=parent_fd)
+
+
 @tool(
     "fs_move",
     "Move or rename a file or directory.",
@@ -431,6 +503,10 @@ def fs_move(src: str, dst: str) -> str:
                         return f"ERROR no such path: {s}"
                     if stat.S_ISLNK(s_st.st_mode):
                         return "DENIED by employee boundary: symlinks cannot be moved in employee mode"
+                    if err := _has_protected_descendant(
+                        task_root, rel_s, src_pfd, rel_s[-1], emp_settings.employee.canary_paths
+                    ):
+                        return f"DENIED by employee boundary: {err}"
                     try:
                         d_st = os.lstat(rel_d[-1], dir_fd=dst_pfd)
                         if stat.S_ISLNK(d_st.st_mode):
@@ -572,7 +648,12 @@ def fs_delete(path: str) -> str:
                         return f"ERROR no such path: {p}"
                     if stat.S_ISLNK(st.st_mode):
                         return "DENIED by employee boundary: symlinks cannot be deleted in employee mode"
-                    return platform.current().trash(task_root.joinpath(*rel))
+                    if err := _has_protected_descendant(
+                        task_root, rel, dfd, rel[-1], emp_settings.employee.canary_paths
+                    ):
+                        return f"DENIED by employee boundary: {err}"
+                    _unlink_tree_dir_fd(dfd, rel[-1])
+                    return f"deleted {p}"
         except _EmployeeDeny as exc:
             return str(exc)
         except (FileNotFoundError, NotADirectoryError):

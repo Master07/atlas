@@ -375,3 +375,102 @@ def test_employee_budget_threshold_always_ignores_auto_rearm(tmp_path: Path) -> 
     triggers.check_budget(forced_rearm, client, resp)
     suspension.resume(forced_rearm, "owner resumed", by="cockpit")
     assert triggers._threshold(forced_rearm) == 0.05
+
+
+def test_inflight_call_unbilled_refusal_and_task_runner_final_employee_cost(tmp_path: Path) -> None:
+    from atlas import usage
+    from atlas.agent.runner import AgentRunner
+    from atlas.tasks.runner import TaskRunner
+    from atlas.tasks.store import TaskStore
+
+    class _LocalBroker:
+        def __init__(self) -> None:
+            self.confirmations: list = []
+
+        def decide(self, surface, conf, *, stop=None, timeout=None, on_wait=None) -> bool:
+            self.confirmations.append(conf)
+            return False
+
+        def withdraw_session(self, session_id: str) -> None:
+            pass
+
+    settings = _emp_settings(tmp_path / "inflight", budget=1.00, price=ModelPrice(input=10.0, cached_input=1.0, output=20.0))
+    entered = threading.Event()
+    release = threading.Event()
+    observed: dict[str, object] = {}
+
+    class _BlockedClient(LLMClient):
+        model = "custom-local-model"
+        base_url = "http://127.0.0.1:11434/v1"
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+            entered.set()
+            release.wait(timeout=3.0)
+            return LLMResponse(text="ok", usage=Usage(input_tokens=1000, cached_input_tokens=0, output_tokens=500))
+
+    agent = Agent(_BlockedClient(), settings, SessionStore(settings.db_path), all_tools(), confirm_fn=lambda _: True)
+    t = threading.Thread(target=lambda: observed.setdefault("reply", agent.run("hi")))
+    t.start()
+    assert entered.wait(timeout=2.0)
+
+    # While call is in flight, cockpit status/spend and pre-tool budget check succeed without blocking or crashing
+    observed["pre"] = triggers.check_budget_before_action(settings)
+    observed["status"] = triggers.budget_status(settings)
+    observed["spend"] = usage.employee_month_spend(settings)
+    release.set()
+    t.join(timeout=5.0)
+
+    assert observed["pre"] is None
+    assert observed["status"]["spend_usd"] > 0
+    assert observed["spend"] > Decimal("0")
+    assert observed["reply"] == "ok"
+
+    # serialized_employee_model_call must raise BudgetExceededError (never return reply) when usage is None
+    s_omit = _emp_settings(tmp_path / "ser_omit", budget=10.0)
+    with pytest.raises(triggers.BudgetExceededError):
+        triggers.serialized_employee_model_call(
+            s_omit,
+            call_id="c-omit-1",
+            model="gpt-5-mini",
+            estimated_max_cost_usd=Decimal("0.01"),
+            fn=lambda: LLMResponse(text="unbilled", usage=None),
+        )
+    assert suspension.is_suspended(s_omit) is True
+
+    # TaskRunner preserves employee_task_spend (even on loopback base_url) on completion instead of session_cost $0
+    emp_root = tmp_path / "tr_cost"
+    ws, st = emp_root / "work", emp_root / "state"
+    ws.mkdir(parents=True)
+    st.mkdir(parents=True)
+    tr_settings = Settings(
+        workspace=ws,
+        state_dir=st,
+        lifecycle=LifecycleConfig(monthly_budget_usd=5.0),
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=ModelPrice(input=1000.0, cached_input=100.0, output=2000.0),
+        ),
+    )
+    sessions = SessionStore(tr_settings.db_path)
+    store = TaskStore(tr_settings)
+    task = store.propose("Cost check", "Check final employee cost")
+    store.start(task.id)
+
+    def make_agent(scoped: Settings, sid: str) -> AgentRunner:
+        c = _DummyClient([LLMResponse(text="done", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))])
+        ag = Agent(c, scoped, sessions, all_tools(), interactive=True)
+        ag.session_id = sid
+        ag.messages = [{"role": "system", "content": "sys"}]
+        return AgentRunner(ag)
+
+    tr = TaskRunner(tr_settings, store, broker=_LocalBroker(), make_agent=make_agent, new_session=sessions.new)
+    ev = threading.Event()
+    tr._stops[task.id] = ev
+    tr._run_task(task.id, ev)
+    done_task = store.get(task.id)
+    assert done_task.cost_complete is True
+    # 10 * 1000 / 1e6 + 5 * 2000 / 1e6 = 0.01 + 0.01 = 0.02 USD (not $0 from loopback session_cost)
+    assert done_task.cost_usd == pytest.approx(0.02)

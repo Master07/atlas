@@ -225,7 +225,10 @@ def status(settings, platform_name: str | None = None, has_sandbox_exec: bool | 
     """
     name, has_exec, has_wrap = _detect(platform_name, has_sandbox_exec, has_bwrap)
     mode = settings.policy.shell_sandbox
-    kind = None if mode == "off" else _capability(name, has_exec, has_wrap)
+    if mode == "employee":
+        kind = "macOS A3 sandbox" if (name == "darwin" and has_exec) else None
+    else:
+        kind = None if mode == "off" else _capability(name, has_exec, has_wrap)
     wrapped = kind is not None
     label = {"standard": "Standard", "strict": "Strict", "off": "Off"}.get(mode, mode)
     if wrapped:

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..config import Settings
 
@@ -74,10 +76,18 @@ def load_scope(settings: Settings) -> list[str]:
 
 def host_of(target: str) -> str:
     """Extract the host from a URL / host:port / bare host or IP."""
-    text = (target or "").strip().lower()
+    raw = target or ""
+    if any(ord(ch) < 0x20 for ch in raw) or "\\" in raw:
+        return ""
+    text = raw.strip().lower()
+    if not text:
+        return ""
     if "://" in text:
-        text = text.split("://", 1)[1]
-    text = text.split("/", 1)[0]
+        try:
+            return (urlsplit(text).hostname or "").strip().lower()
+        except ValueError:
+            return ""
+    text = re.split(r"[/?#]", text, maxsplit=1)[0]
     if "@" in text:
         text = text.rsplit("@", 1)[1]
     if text.startswith("["):  # [2001:db8::1]:443

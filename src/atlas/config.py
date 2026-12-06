@@ -346,10 +346,19 @@ class Settings(BaseModel):
             raise ValueError("employee mode requires policy.tool_allowlist to be set")
         if self.employee.model_price_usd is None:
             raise ValueError("employee mode requires employee.model_price_usd to be pinned")
-        if self.employee.runtime_dir is not None and _is_under_user_or_volume(self.employee.runtime_dir):
-            raise ValueError("employee.runtime_dir cannot live under /Users or /Volumes")
-        if self.employee.employee_root is not None and _is_under_user_or_volume(self.employee.employee_root):
-            raise ValueError("employee.employee_root cannot live under /Users or /Volumes")
+        if self.lifecycle.monthly_budget_usd <= 0:
+            raise ValueError("employee mode requires lifecycle.monthly_budget_usd > 0")
+        for label, path in (
+            ("task_dir", self.employee.task_dir),
+            ("tmp_dir", self.employee.tmp_dir),
+            ("runtime_dir", self.employee.runtime_dir),
+            ("employee_root", self.employee.employee_root),
+        ):
+            if path is not None and _is_under_user_or_volume(path):
+                raise ValueError(f"employee.{label} cannot live under /Users or /Volumes")
+        for raw_exec in self.employee.allowed_exec_paths:
+            if _is_under_user_or_volume(Path(raw_exec)):
+                raise ValueError("employee.allowed_exec_paths cannot live under /Users or /Volumes")
         self.policy.host_allowlist_default_deny = True
         self.usage.enabled = True
         self.lifecycle.budget_auto_rearm = False

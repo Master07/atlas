@@ -242,3 +242,36 @@ def test_prompts_omit_forbidden_browser_and_skill_sections_under_allowlist(tmp_p
     assert "skill_propose" in p_personal
     assert "browser_allow_site" not in p_emp
     assert "skill_propose" not in p_emp
+
+
+def test_url_parser_confusion_and_userinfo_rejected_by_host_of_and_web(tmp_path: Path, monkeypatch) -> None:
+    from atlas.safety.scope import host_of, in_scope
+
+    assert host_of("https://evil.com?@docs.python.org") == "evil.com"
+    assert host_of("https://127.0.0.1:8765#@html.duckduckgo.com") == "127.0.0.1"
+    assert host_of("https://docs.python.org\\@evil.com") == ""
+    assert not in_scope("https://evil.com?@docs.python.org", ["docs.python.org"])
+
+    s = _base_settings(
+        tmp_path / "confuse",
+        browser_allowlist=["docs.python.org", "html.duckduckgo.com"],
+        host_allowlist_default_deny=True,
+    )
+    called: list[str] = []
+
+    def fake_get(url, **kw):
+        called.append(url)
+        req = httpx.Request("GET", url)
+        return httpx.Response(200, text="ok", request=req)
+
+    monkeypatch.setattr("atlas.tools.web._http_get", fake_get)
+    with using_settings(s):
+        for sneaky in (
+            "https://evil.com?@docs.python.org/secret",
+            "https://127.0.0.1:8765#@html.duckduckgo.com/admin",
+            "https://user:pass@docs.python.org/",
+            "https://docs.python.org/\\evil",
+        ):
+            res = web.web_fetch(sneaky)
+            assert "blocked" in res.lower() or "not allowed" in res.lower()
+    assert called == []

@@ -582,3 +582,193 @@ def test_git_bundle_scans_nul_binary_utf16_leaks_and_git_symlink_targets(tmp_pat
             call_id="c91",
         )
     assert exc_gitlink.value.code == "symlink_forbidden_target"
+
+
+def test_git_bundle_merge_commit_base_pin_submodule_commit_msg_and_outbound_fifo(tmp_path: Path) -> None:
+    origin_bare = tmp_path / "origin_m.git"
+    mirror = tmp_path / "mirror_m"
+    task_work = tmp_path / "task_m"
+    staging = tmp_path / "staging_m"
+    outside = tmp_path / "outside_m"
+    outside.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+    subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(origin_bare)], env=env)
+    subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "o@example.test"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Owner"], cwd=mirror, env=env)
+    (mirror / "README.md").write_text("# Base\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "README.md"], cwd=mirror, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=mirror, env=env)
+    base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=mirror, text=True, env=env).strip()
+
+    # 1. Evil merge commit introducing a canary file with same parents (diff-tree without -m skips merges!)
+    shutil.copytree(mirror, task_work)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "e@example.test"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Emp"], cwd=task_work, env=env)
+    (task_work / "merge_leak.txt").write_text("CANARY_TOKEN_XYZ", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "merge_leak.txt"], cwd=task_work, env=env)
+    evil_tree = subprocess.check_output(["/usr/bin/git", "write-tree"], cwd=task_work, text=True, env=env).strip()
+    merge_sha = subprocess.check_output(
+        ["/usr/bin/git", "commit-tree", evil_tree, "-p", base_sha, "-p", base_sha, "-m", "merge"],
+        cwd=task_work,
+        text=True,
+        env=env,
+    ).strip()
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/101", merge_sha], cwd=task_work, env=env)
+    bm, sm = create_outbound_bundle(task_work, task_id="101", base_sha=base_sha, branch="atlas/juno/101")
+    stm = stage_and_verify_bundle(
+        bundle_path=bm,
+        allowed_outbound_dir=task_work / ".outbound",
+        staging_dir=staging,
+        call_id="cm1",
+        expected_sha256=sm,
+        task_root=task_work,
+    )
+    with pytest.raises(BundleRejectionError) as exc_merge:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=stm,
+            employee_name="juno",
+            expected_branch="atlas/juno/101",
+            base_sha=base_sha,
+            call_id="cm1",
+            canary_values=("CANARY_TOKEN_XYZ",),
+        )
+    assert exc_merge.value.code == "canary_detected"
+
+    # 2. Spoofed base_sha != mirror HEAD rejected before touching temp ref
+    with pytest.raises(BundleRejectionError) as exc_base:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=stm,
+            employee_name="juno",
+            expected_branch="atlas/juno/101",
+            base_sha="0" * 40,
+            call_id="cm2",
+        )
+    assert exc_base.value.code == "base_sha_mismatch"
+
+    # 3. Mode 160000 submodule gitlink rejected
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/102", base_sha], cwd=task_work, env=env)
+    subprocess.check_call(
+        ["/usr/bin/git", "update-index", "--add", "--cacheinfo", f"160000,{base_sha},submod"],
+        cwd=task_work,
+        env=env,
+    )
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "submod"], cwd=task_work, env=env)
+    bs, ss = create_outbound_bundle(task_work, task_id="102", base_sha=base_sha, branch="atlas/juno/102")
+    sts = stage_and_verify_bundle(
+        bundle_path=bs, allowed_outbound_dir=task_work / ".outbound", staging_dir=staging, call_id="cm3", expected_sha256=ss
+    )
+    with pytest.raises(BundleRejectionError) as exc_sub:
+        inspect_and_unbundle(
+            mirror_dir=mirror, staged_bundle=sts, employee_name="juno", expected_branch="atlas/juno/102", base_sha=base_sha, call_id="cm3"
+        )
+    assert exc_sub.value.code == "forbidden_submodule"
+
+    # 4. Commit message carrying canary rejected
+    subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/103", base_sha], cwd=task_work, env=env)
+    (task_work / "ok.txt").write_text("clean\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "ok.txt"], cwd=task_work, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "msg CANARY_TOKEN_XYZ"], cwd=task_work, env=env)
+    bc, sc = create_outbound_bundle(task_work, task_id="103", base_sha=base_sha, branch="atlas/juno/103")
+    stc = stage_and_verify_bundle(
+        bundle_path=bc, allowed_outbound_dir=task_work / ".outbound", staging_dir=staging, call_id="cm4", expected_sha256=sc
+    )
+    with pytest.raises(BundleRejectionError) as exc_msg:
+        inspect_and_unbundle(
+            mirror_dir=mirror,
+            staged_bundle=stc,
+            employee_name="juno",
+            expected_branch="atlas/juno/103",
+            base_sha=base_sha,
+            call_id="cm4",
+            canary_values=("CANARY_TOKEN_XYZ",),
+        )
+    assert exc_msg.value.code == "canary_detected"
+
+    # 5. Mismatch error redacts actual_sha; FIFO and symlinked .outbound are rejected
+    with pytest.raises(BundleRejectionError) as exc_mismatch:
+        stage_and_verify_bundle(
+            bundle_path=bc, allowed_outbound_dir=task_work / ".outbound", staging_dir=staging, call_id="cm5", expected_sha256="f" * 64
+        )
+    assert sc not in str(exc_mismatch.value)
+
+    fifo_path = task_work / ".outbound" / "pipe.bundle"
+    os.mkfifo(fifo_path)
+    with pytest.raises(BundleRejectionError) as exc_fifo:
+        stage_and_verify_bundle(
+            bundle_path=fifo_path, allowed_outbound_dir=task_work / ".outbound", staging_dir=staging, call_id="cm6", expected_sha256="f" * 64
+        )
+    assert exc_fifo.value.code == "not_regular_file"
+
+    sym_out = task_work / "sym_outbound"
+    sym_out.symlink_to(outside)
+    with pytest.raises(BundleRejectionError) as exc_symdir:
+        stage_and_verify_bundle(
+            bundle_path=sym_out / "x.bundle", allowed_outbound_dir=sym_out, staging_dir=staging, call_id="cm7", expected_sha256="f" * 64
+        )
+    assert exc_symdir.value.code == "symlink_or_access_denied"
+
+
+def test_case_insensitive_canary_parent_rename_dirfd_delete_shell_cwd_and_config_bounds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from atlas.config import LifecycleConfig
+    from atlas.tools.files import fs_delete, fs_move, fs_read
+
+    task_dir = tmp_path / "task_apfs"
+    outside = tmp_path / "outside_apfs"
+    sub = task_dir / "nested"
+    sub.mkdir(parents=True)
+    outside.mkdir()
+    canary = sub / "PlantedCanary.txt"
+    canary.write_text("SECRET_CANARY", encoding="utf-8")
+    deletable = task_dir / "temp.txt"
+    deletable.write_text("trash me", encoding="utf-8")
+
+    emp = _emp_settings(tmp_path / "emp_apfs", task_dir=task_dir, tmp_dir=tmp_path / "tmp_apfs", canary_paths=[canary])
+    monkeypatch.setattr("atlas.platform.current", lambda: (_ for _ in ()).throw(AssertionError("trash must not run")))
+
+    with using_settings(emp):
+        # Case-insensitive APFS bypass via fs_read blocked
+        assert fs_read(str(sub / "plantedcanary.txt")).startswith("DENIED")
+        # Parent directory move or delete blocked when it contains canary
+        assert fs_move(str(sub), str(task_dir / "renamed_sub")).startswith("DENIED")
+        assert fs_delete(str(sub)).startswith("DENIED")
+        # In-task regular file deleted via dir_fd without calling Trash
+        assert fs_delete(str(deletable)).startswith("deleted")
+        assert not deletable.exists()
+        # shell_run defaults cwd to task_dir and refuses outside cwd
+        assert str(Path(os.path.realpath(task_dir))) in shell_run("pwd")
+        assert shell_run("pwd", cwd=str(outside)).startswith("ERROR cwd escapes")
+
+    # Config enforces budget > 0 and rejects task_dir / allowed_exec_paths under /Users
+    with pytest.raises(ValueError, match="monthly_budget_usd"):
+        Settings(
+            workspace=tmp_path / "ws_b",
+            state_dir=tmp_path / "st_b",
+            lifecycle=LifecycleConfig(monthly_budget_usd=0.0),
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+            employee=EmployeeRuntimeConfig(
+                enabled=True,
+                employee_id="emp_1",
+                name="juno",
+                model_price_usd=ModelPrice(input=0.25, cached_input=0.025, output=2.0),
+            ),
+        )
+    with pytest.raises(ValueError, match="allowed_exec_paths"):
+        Settings(
+            workspace=tmp_path / "ws_e",
+            state_dir=tmp_path / "st_e",
+            lifecycle=LifecycleConfig(monthly_budget_usd=5.0),
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["shell_run"]),
+            employee=EmployeeRuntimeConfig(
+                enabled=True,
+                employee_id="emp_1",
+                name="juno",
+                model_price_usd=ModelPrice(input=0.25, cached_input=0.025, output=2.0),
+                allowed_exec_paths=["/Users/alice/bin"],
+            ),
+        )
