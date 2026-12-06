@@ -154,15 +154,27 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
+    managed = plan.get("mode") == "managed-employee"
+    state_dir = str(plan.get("state_dir", ""))
+
     for proc in psutil.process_iter(["pid", "cmdline", "username"]):
         try:
             pid = proc.info["pid"]
             if pid in skip_pids:
                 continue
             cmdline = proc.info.get("cmdline") or []
+            joined = " ".join(cmdline)
             user = proc.info.get("username") or ""
-            if employee and user == f"_atlas_{employee}":
-                _add_with_children(proc)
+            if managed:
+                # Strictly scope to this employee's OS account or explicit runtime paths/daemon label;
+                # never fall through to the generic single-install Atlas matcher.
+                if (
+                    (employee and user == f"_atlas_{employee}")
+                    or (browser_dir and browser_dir in joined)
+                    or (state_dir and state_dir in joined)
+                    or (employee and f"dev.atlas.emp.{employee}" in joined)
+                ):
+                    _add_with_children(proc)
                 continue
             if _cmdline_is_atlas_process(cmdline, browser_dir=browser_dir):
                 _add_with_children(proc)
@@ -256,6 +268,19 @@ def stop_everything(
             save_frozen_plan(plan_path, plan)
             return OffboardHookResult(ok=False, detail=detail, items=(f"{host}:{port}",))
 
+    # Capture final settled audit chain anchor now that suspension & process shutdown stopped writers.
+    from .. import audit as audit_mod
+    state_p = Path(plan["state_dir"])
+    if state_p.is_dir():
+        c_ok, c_detail, c_count, first_h, last_h = audit_mod.verify_chain(state_p)
+        plan["audit_anchor"] = {
+            "ok": c_ok,
+            "detail": c_detail,
+            "count": c_count,
+            "first_hash": first_h,
+            "last_hash": last_h,
+        }
+
     plan["stages"]["stop_everything"] = {"status": "done", "at": time.time()}
     save_frozen_plan(plan_path, plan)
     return OffboardHookResult(ok=True, detail="stopped")
@@ -263,34 +288,45 @@ def stop_everything(
 
 # --- Step 3: Revoke and test every key --------------------------------------------------------
 
-def _default_key_tester(key_name: str, *, role: str = "") -> tuple[int | None, str]:
-    """Test a single-install key against its service.
+def _read_dotenv_values(env_files: list[Path], key_name: str) -> list[str]:
+    """Read raw values for ``key_name`` from Atlas's frozen ``.env`` files (never logged)."""
+    values: list[str] = []
+    for ef in env_files:
+        if not ef.is_file():
+            continue
+        try:
+            for raw in ef.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[len("export "):].strip()
+                if k == key_name:
+                    v = v.strip().strip('"').strip("'")
+                    if v and v not in values:
+                        values.append(v)
+        except OSError:
+            continue
+    return values
 
-    Returns:
-    - ``(None, "absent")`` when confirmed absent from BOTH the keyring and environment;
-    - ``(401, ...)`` only when the provider returns raw HTTP 401 (or local web cockpit token);
-    - ``(0, error_detail)`` on keyring failure, network error, or non-401 status (fails closed).
-    """
-    from ..secrets import probe_keyring_secret
 
-    ok, kr_val, err = probe_keyring_secret(key_name)
-    if not ok:
-        return 0, f"keyring error checking {key_name}: {err}"
-    val = kr_val or os.environ.get(key_name) or None
-    if not val:
-        return None, "absent"
+def _frozen_dotenv_files(plan: dict[str, Any]) -> list[Path]:
+    locs = plan.get("locations") or {}
+    out: list[Path] = []
+    for ef in locs.get("extra_files") or []:
+        p = Path(ef)
+        if p.name == ".env" and p not in out:
+            out.append(p)
+    for cdir in locs.get("config_dirs") or []:
+        p = Path(cdir) / ".env"
+        if p not in out:
+            out.append(p)
+    return out
 
-    effective_role = role
-    if not effective_role:
-        if key_name == "ATLAS_WEB_TOKEN":
-            effective_role = "web"
-        elif key_name == "TELEGRAM_BOT_TOKEN":
-            effective_role = "telegram"
-        elif key_name == "OPENAI_API_KEY":
-            effective_role = "openai"
-        elif key_name == "ANTHROPIC_API_KEY":
-            effective_role = "anthropic"
 
+def _verify_single_secret_value(key_name: str, val: str, *, effective_role: str) -> tuple[int, str]:
     if effective_role == "web":
         return 401, "local cockpit stopped"
 
@@ -303,6 +339,18 @@ def _default_key_tester(key_name: str, *, role: str = "") -> tuple[int | None, s
         if effective_role == "openai":
             r = httpx.get("https://api.openai.com/v1/models", headers={"Authorization": f"Bearer {val}"}, timeout=10.0)
             return r.status_code, f"openai HTTP {r.status_code}"
+        if effective_role == "grok":
+            r = httpx.get("https://api.x.ai/v1/models", headers={"Authorization": f"Bearer {val}"}, timeout=10.0)
+            return r.status_code, f"grok HTTP {r.status_code}"
+        if effective_role == "gemini":
+            r = httpx.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                headers={"x-goog-api-key": val},
+                timeout=10.0,
+            )
+            if r.status_code == 401 or (r.status_code == 400 and "API_KEY_INVALID" in r.text):
+                return 401, f"gemini invalid key (HTTP {r.status_code})"
+            return r.status_code, f"gemini HTTP {r.status_code}"
         if effective_role == "anthropic":
             r = httpx.get(
                 "https://api.anthropic.com/v1/models",
@@ -314,6 +362,60 @@ def _default_key_tester(key_name: str, *, role: str = "") -> tuple[int | None, s
         return 0, f"network error verifying {key_name}: {type(exc).__name__}"
 
     return 0, f"no automatic verifier for {key_name}; revoke manually or pass --keep-key {key_name}"
+
+
+def _default_key_tester(
+    key_name: str,
+    *,
+    role: str = "",
+    env_files: list[Path] | None = None,
+    value_verifier: Callable[[str, str, str], tuple[int, str]] | None = None,
+) -> tuple[int | None, str]:
+    """Test every distinct value of ``key_name`` across keyring, env, and ``.env`` files.
+
+    Returns:
+    - ``(None, "absent")`` when confirmed absent from keyring, env, and ``.env``;
+    - ``(401, ...)`` only when EVERY distinct value returns verified revocation (HTTP 401);
+    - ``(0/non-401, detail)`` on keyring failure, network error, or any live value.
+    """
+    from ..secrets import probe_keyring_secret
+
+    ok, kr_val, err = probe_keyring_secret(key_name)
+    if not ok:
+        return 0, f"keyring error checking {key_name}: {err}"
+
+    distinct_values: list[str] = []
+    for candidate in [kr_val, os.environ.get(key_name), *_read_dotenv_values(env_files or [], key_name)]:
+        if candidate and candidate not in distinct_values:
+            distinct_values.append(candidate)
+
+    if not distinct_values:
+        return None, "absent"
+
+    effective_role = role
+    if not effective_role:
+        if key_name == "ATLAS_WEB_TOKEN":
+            effective_role = "web"
+        elif key_name == "TELEGRAM_BOT_TOKEN":
+            effective_role = "telegram"
+        elif key_name == "OPENAI_API_KEY":
+            effective_role = "openai"
+        elif key_name == "XAI_API_KEY":
+            effective_role = "grok"
+        elif key_name == "GEMINI_API_KEY":
+            effective_role = "gemini"
+        elif key_name == "ANTHROPIC_API_KEY":
+            effective_role = "anthropic"
+
+    for val in distinct_values:
+        if value_verifier is not None:
+            status_code, detail = value_verifier(key_name, val, effective_role)
+        else:
+            status_code, detail = _verify_single_secret_value(key_name, val, effective_role=effective_role)
+        if status_code != 401:
+            return status_code, detail
+
+    return 401, f"verified {len(distinct_values)} distinct value(s)"
 
 
 def revoke_and_test_keys(
@@ -352,7 +454,9 @@ def revoke_and_test_keys(
         if key_tester is not None:
             http_status, detail = key_tester(key_name)
         else:
-            http_status, detail = _default_key_tester(key_name, role=key_roles.get(key_name, ""))
+            http_status, detail = _default_key_tester(
+                key_name, role=key_roles.get(key_name, ""), env_files=_frozen_dotenv_files(plan)
+            )
 
         if http_status is None and detail == "absent":
             results[key_name] = {"status": "absent", "at": time.time()}
@@ -457,6 +561,23 @@ def _decode_supported_text(raw: bytes) -> str | None:
         return None
 
 
+def _register_all_discovered_secrets(plan: dict[str, Any]) -> None:
+    """Register every discovered credential value (including kept custom keys & .env) before scrubbing."""
+    from ..providers.errors import register_secret
+    from ..secrets import probe_keyring_secret
+
+    env_files = _frozen_dotenv_files(plan)
+    for key_name in plan.get("key_names") or []:
+        ok, kr_val, _ = probe_keyring_secret(key_name)
+        if ok and kr_val:
+            register_secret(kr_val)
+        env_val = os.environ.get(key_name)
+        if env_val:
+            register_secret(env_val)
+        for dv in _read_dotenv_values(env_files, key_name):
+            register_secret(dv)
+
+
 def export_archive(
     settings,
     plan: dict[str, Any],
@@ -468,11 +589,28 @@ def export_archive(
 
     Fails closed if any required source file or SQLite database cannot be read or dumped.
     Never copies unscreened binary bytes into the scrubbed archive.
+    Never regenerates a missing archive once wipe has started or completed.
     """
+    existing_arch = plan.get("archive") or {}
+    existing_path = existing_arch.get("path")
+    existing_sha = existing_arch.get("sha256")
+    wipe_status = (plan.get("stages") or {}).get("wipe", {}).get("status", "pending")
+
     if plan["stages"]["export"].get("status") == "done":
-        existing_path = plan.get("archive", {}).get("path")
-        if existing_path and Path(existing_path).is_file():
-            return OffboardHookResult(ok=True, detail="already exported")
+        if existing_path and existing_sha and Path(existing_path).is_file():
+            if _sha256_file(Path(existing_path)) == existing_sha:
+                return OffboardHookResult(ok=True, detail="already exported")
+        if wipe_status in ("done", "failed"):
+            detail = "Original export archive is missing or modified after wipe started; refusing to regenerate."
+            _log_offboard_error(plan, detail)
+            return OffboardHookResult(ok=False, detail=detail)
+
+    if wipe_status in ("done", "failed"):
+        detail = "Wipe has already started; refusing to rebuild export archive from wiped sources."
+        _log_offboard_error(plan, detail)
+        return OffboardHookResult(ok=False, detail=detail)
+
+    _register_all_discovered_secrets(plan)
 
     export_dir = Path(plan["export_dir"])
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -497,7 +635,17 @@ def export_archive(
         if cp.is_dir() and cp.resolve(strict=False) != state_p.resolve(strict=False):
             sources.append((f"config_{idx}", cp))
 
+    # Also archive verified config files outside config_dirs (e.g. repo-local atlas.toml), skipping .env.
+    for extra in locs.get("extra_files") or []:
+        ep = Path(extra)
+        if ep.name == ".env" or ep.name.endswith(".env"):
+            continue
+        if os.path.lexists(ep):
+            parent_hash = hashlib.sha256(str(ep.parent).encode("utf-8")).hexdigest()[:8]
+            sources.append((f"config_extra/{parent_hash}/{ep.name}", ep))
+
     ws_p = Path(plan["workspace"])
+    allowed_roots = [Path(r).resolve(strict=False) for r in (plan.get("allowed_roots") or [])]
     if ws_p.is_dir():
         for name in ("IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md", "MEMORY.proposed.md",
                      "HEARTBEAT.md", "scope.txt", "memory", "skills", "tasks"):
@@ -511,7 +659,14 @@ def export_archive(
                     rel = cp.relative_to(ws_p)
                     arc = f"workspace/{rel.as_posix()}"
                 except ValueError:
-                    arc = f"external/{cp.name}"
+                    # Include allowed-root identity + relative path so same basenames in different roots never collide.
+                    matched_root = next((r for r in allowed_roots if r in cp.parents), None)
+                    if matched_root is not None:
+                        root_tag = hashlib.sha256(str(matched_root).encode("utf-8")).hexdigest()[:8]
+                        arc = f"external/{root_tag}/{cp.relative_to(matched_root).as_posix()}"
+                    else:
+                        parent_tag = hashlib.sha256(str(cp.parent).encode("utf-8")).hexdigest()[:8]
+                        arc = f"external/{parent_tag}/{cp.name}"
                 sources.append((arc, cp))
 
     staging = plan.get("managed", {}).get("staging_dir")
@@ -597,6 +752,8 @@ def export_archive(
             arcname = arc_prefix
 
         if arcname in archived_members:
+            if archived_members[arcname] != data:
+                errors.append(f"archive member collision at {arcname}")
             return
         digest = hashlib.sha256(data).hexdigest()
         archived_members[arcname] = data
@@ -771,13 +928,24 @@ def wipe_targets(
         save_frozen_plan(plan_path, plan)
         return OffboardHookResult(ok=False, detail=detail)
 
+    # 1b. Verify audit chain BEFORE wiping anything so a corrupt/tampered audit log halts before deletion!
+    from .. import audit as audit_mod
+    state_p = Path(plan["state_dir"])
+    if state_p.is_dir() and ((state_p / "audit.jsonl").is_file() or (state_p / "audit.jsonl.1").is_file()):
+        ok_chain, chain_detail, *_ = audit_mod.verify_chain(state_p)
+        if not ok_chain:
+            detail = f"Audit log failed chain verification before wipe: {chain_detail}"
+            _log_offboard_error(plan, detail)
+            plan["stages"]["wipe"] = {"status": "failed", "detail": detail, "at": time.time()}
+            save_frozen_plan(plan_path, plan)
+            return OffboardHookResult(ok=False, detail=detail)
+
     rec_dir = Path(plan["records_dir"])
     rec_dir.mkdir(parents=True, exist_ok=True)
     deleted_count = 0
 
     # 2. Move both audit logs to records_dir and record their full SHA-256 checksums (idempotent).
     audit_checksums = dict(plan.get("audit_checksums") or {})
-    state_p = Path(plan["state_dir"])
     for fname in ("audit.jsonl", "audit.jsonl.1"):
         src = state_p / fname
         dst = rec_dir / fname
@@ -1104,6 +1272,32 @@ def verify_nothing_left(
         elif os.path.lexists(sp):
             leftovers.append(f"recorded startup entry still exists: {sp}")
 
+    # 7b. Also scan live scheduler entries for pre-existing Atlas references when scheduler_reader is provided
+    # or during live verification (catching cron/at jobs created before startup_record existed).
+    if scheduler_reader is not None:
+        if sched_snap is None:
+            try:
+                sched_snap = scheduler_reader() or {}
+            except Exception:  # noqa: BLE001
+                sched_snap = {}
+        needles = [
+            str(plan.get("state_dir", "")),
+            str(plan.get("browser_dir", "")),
+            "atlas ",
+            "atlas.cli",
+            "atlas.service",
+        ]
+        for sname, body in (sched_snap or {}).items():
+            if not isinstance(body, str) or not body.strip():
+                continue
+            low = body.lower()
+            for needle in needles:
+                if needle and needle.lower() in low:
+                    msg = f"existing scheduler entry ({sname}) still references Atlas ({needle.strip()})"
+                    if msg not in leftovers:
+                        leftovers.append(msg)
+                    break
+
     # 8. Atlas temp folders
     troot = temp_root if temp_root is not None else Path(tempfile.gettempdir())
     if troot.is_dir():
@@ -1269,16 +1463,35 @@ def purge_expired_records(
         arch_path_str = arch.get("path", "")
         arch_sha = arch.get("sha256", "")
         archive_purged = False
+        archive_pending = False
 
-        if not dry_run and arch_path_str and arch_sha:
+        if arch_path_str:
             ap = Path(arch_path_str)
-            if ap.is_file() and not _is_link_or_junction(ap):
-                try:
-                    if _sha256_file(ap) == arch_sha:
-                        ap.unlink()
-                        archive_purged = True
-                except OSError:
-                    pass
+            inside_rec = False
+            try:
+                ap.resolve(strict=False).relative_to(rec_dir.resolve(strict=False))
+                inside_rec = True
+            except ValueError:
+                inside_rec = False
+
+            if not inside_rec:
+                # External export archive: if its parent volume/folder isn't mounted, or deletion/checksum fails,
+                # KEEP the record so a later purge can retry instead of orphaning the expired archive.
+                if not ap.parent.exists():
+                    archive_pending = True
+                elif ap.is_file() and not _is_link_or_junction(ap):
+                    if not dry_run:
+                        try:
+                            if arch_sha and _sha256_file(ap) == arch_sha:
+                                ap.unlink()
+                                archive_purged = True
+                            else:
+                                archive_pending = True
+                        except OSError:
+                            archive_pending = True
+
+        if archive_pending:
+            continue
 
         entry = {
             "purged_at": time.time(),

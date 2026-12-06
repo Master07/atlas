@@ -51,12 +51,32 @@ class SingleInstallServiceHook:
             return OffboardHookResult(ok=False, detail=str(exc))
 
     def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
+        from ..platform.base import effective_platform
+        from ..service.common import LABEL, TASK_NAME, UNIT_NAME, current_uid, default_runner
         from ..service.manage import plist_path, task_xml_path, unit_path
 
         home = self._home if self._home is not None else Path.home()
         leftovers = [str(p) for p in (plist_path(home), unit_path(home), task_xml_path(self._settings)) if p.exists()]
+        name = self._platform_name or effective_platform()
+        run = self._runner or default_runner
+        try:
+            if name == "darwin":
+                code, _out = run(["launchctl", "print", f"gui/{current_uid()}/{LABEL}"])
+                if code == 0:
+                    leftovers.append(f"launchd still has {LABEL} loaded")
+            elif name == "linux":
+                code_a, _ = run(["systemctl", "--user", "is-active", UNIT_NAME])
+                code_e, _ = run(["systemctl", "--user", "is-enabled", UNIT_NAME])
+                if code_a == 0 or code_e == 0:
+                    leftovers.append(f"systemd still reports {UNIT_NAME} active or enabled")
+            elif name == "win32":
+                code, _out = run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+                if code == 0:
+                    leftovers.append(f"Windows Task Scheduler still has task {TASK_NAME} registered")
+        except Exception as exc:  # noqa: BLE001
+            leftovers.append(f"could not verify OS service manager state: {exc}")
         if leftovers:
-            return OffboardHookResult(ok=False, detail="service entry files remain", items=tuple(leftovers))
+            return OffboardHookResult(ok=False, detail="service entry or registration remains", items=tuple(leftovers))
         return OffboardHookResult(ok=True, detail="no service entries")
 
 

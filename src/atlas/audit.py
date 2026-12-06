@@ -94,6 +94,7 @@ def verify_chain(settings_or_dir) -> tuple[bool, str, int, str, str]:
     prev = ""
     first_hash = ""
     count = 0
+    seen_hashed = False
     for fpath in files:
         try:
             lines = fpath.read_text(encoding="utf-8").splitlines()
@@ -112,14 +113,17 @@ def verify_chain(settings_or_dir) -> tuple[bool, str, int, str, str]:
             recorded_prev = row.get("prev_hash")
             recorded_hash = row.get("hash")
             if not isinstance(recorded_hash, str) or not recorded_hash:
-                return False, f"missing hash at {fpath.name}:{idx}", count, first_hash, prev
-            # On the very first line of audit.jsonl.1 (after an earlier rotation dropped .2),
-            # recorded_prev may point to the rotated-out predecessor; accept it as chain anchor.
-            if count > 0 and recorded_prev != prev:
+                # Pre-L2 legacy unhashed lines are tolerated ONLY before the first hashed line.
+                if seen_hashed:
+                    return False, f"missing hash after chain start at {fpath.name}:{idx}", count, first_hash, prev
+                count += 1
+                continue
+            if seen_hashed and recorded_prev != prev:
                 return False, f"broken hash chain at {fpath.name}:{idx}", count, first_hash, prev
             expected = _canonical_entry_hash(row)
             if recorded_hash != expected:
                 return False, f"hash mismatch at {fpath.name}:{idx}", count, first_hash, prev
+            seen_hashed = True
             if not first_hash:
                 first_hash = recorded_hash
             prev = recorded_hash

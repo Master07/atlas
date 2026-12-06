@@ -141,20 +141,26 @@ def is_id_offboarded(tombstones_path: Path, target_id: str) -> bool:
     return False
 
 
+def _platform_default_records_root() -> Path:
+    return Path(os.path.expanduser(str(Path.home() / "AtlasRecords"))).resolve(strict=False)
+
+
 def find_existing_in_progress_plan(
     settings,
     *,
     records_root: Path | None = None,
     employee_id: str | None = None,
 ) -> tuple[dict[str, Any], Path] | None:
-    """Recover an existing in-progress frozen plan via durable pointers (survives state_dir wipe)."""
+    """Recover an existing in-progress frozen plan via durable pointers (survives state_dir & config wipe)."""
     resolved_state = str(Path(settings.state_dir).resolve(strict=False))
     roots_to_check: list[Path] = []
-    for cand in (records_root, settings.records_root):
+    for cand in (records_root, settings.records_root, _platform_default_records_root()):
         if cand is not None:
-            p = Path(cand)
+            p = Path(cand).resolve(strict=False)
             if p not in roots_to_check:
                 roots_to_check.append(p)
+
+    fallback_single_install: list[tuple[dict[str, Any], Path]] = []
 
     for root in roots_to_check:
         if not root.is_dir():
@@ -168,12 +174,6 @@ def find_existing_in_progress_plan(
                 continue
             if not isinstance(pdata, dict):
                 continue
-            if employee_id:
-                if pdata.get("target_id") != employee_id:
-                    continue
-            else:
-                if pdata.get("state_dir") != resolved_state:
-                    continue
             plan_path = Path(str(pdata.get("plan_path", "")))
             if not plan_path.is_file():
                 continue
@@ -181,8 +181,25 @@ def find_existing_in_progress_plan(
                 plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if isinstance(plan_data, dict) and plan_data.get("status") == "in progress":
-                return plan_data, plan_path
+            if not (isinstance(plan_data, dict) and plan_data.get("status") == "in progress"):
+                continue
+
+            if employee_id:
+                if pdata.get("target_id") == employee_id:
+                    return plan_data, plan_path
+            else:
+                if pdata.get("state_dir") == resolved_state:
+                    return plan_data, plan_path
+                # After custom config.toml is deleted in Step 6, a bare retry sees the default
+                # state_dir instead of the deleted custom state_dir; track unique in-progress
+                # single-install plans from the durable pointer so retry recovers cleanly.
+                if plan_data.get("mode") == "single-install" and not os.path.exists(str(pdata.get("state_dir", ""))):
+                    pair = (plan_data, plan_path)
+                    if all(existing_p != plan_path for _, existing_p in fallback_single_install):
+                        fallback_single_install.append(pair)
+
+    if not employee_id and len(fallback_single_install) == 1:
+        return fallback_single_install[0]
     return None
 
 
@@ -546,16 +563,17 @@ def freeze_plan(
         "records_dir": str(rec_dir),
         "state_dir": plan["state_dir"],
     }
-    default_root = settings.records_root
-    if Path(records_root).resolve(strict=False) != Path(default_root).resolve(strict=False):
+    ptr_roots: list[Path] = [Path(records_root).resolve(strict=False)]
+    for extra_root in (settings.records_root, _platform_default_records_root()):
+        er = Path(extra_root).resolve(strict=False)
+        if er not in ptr_roots:
+            ptr_roots.append(er)
+    for proot in ptr_roots:
         try:
-            ensure_records_dir(default_root)
-            ptr = pointer_path_for(default_root, target_id)
-            _atomic_write_json(ptr, ptr_payload)
+            ensure_records_dir(proot)
+            _atomic_write_json(pointer_path_for(proot, target_id), ptr_payload)
         except OSError:
             pass
-    ptr_in_root = pointer_path_for(records_root, target_id)
-    _atomic_write_json(ptr_in_root, ptr_payload)
 
     if not managed:
         _atomic_write_json(state_marker_path(settings), {

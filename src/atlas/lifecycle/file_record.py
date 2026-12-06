@@ -78,20 +78,37 @@ def _append(settings, entry: dict[str, Any]) -> None:
         pass
 
 
-def record_file_write(settings, path: Path, *, existed_before: bool) -> None:
+def capture_file_identity(path: Path) -> tuple[list[int] | None, str]:
+    """Snapshot ``([st_dev, st_ino], sha256)`` before an overwrite or move."""
+    return _stat_info(Path(os.path.expanduser(str(path))))
+
+
+def record_file_write(
+    settings,
+    path: Path,
+    *,
+    existed_before: bool,
+    prev_file_id: list[int] | None = None,
+    prev_sha256: str = "",
+) -> None:
     """Record a file written (created or modified) by an Atlas tool."""
     if settings is None:
         return
     p = Path(os.path.expanduser(str(path)))
     file_id, digest = _stat_info(p)
-    _append(settings, {
+    entry: dict[str, Any] = {
         "ts": time.time(),
         "action": "write",
         "path": _canonical_no_follow(p),
         "existed_before": bool(existed_before),
         "file_id": file_id,
         "sha256": digest,
-    })
+    }
+    if prev_file_id is not None:
+        entry["prev_file_id"] = prev_file_id
+    if prev_sha256:
+        entry["prev_sha256"] = prev_sha256
+    _append(settings, entry)
 
 
 def record_dir_create(settings, path: Path, *, existed_before: bool) -> None:
@@ -110,14 +127,22 @@ def record_dir_create(settings, path: Path, *, existed_before: bool) -> None:
     })
 
 
-def record_file_move(settings, src: Path, dst: Path, *, dst_existed_before: bool = False) -> None:
+def record_file_move(
+    settings,
+    src: Path,
+    dst: Path,
+    *,
+    dst_existed_before: bool = False,
+    prev_file_id: list[int] | None = None,
+    prev_sha256: str = "",
+) -> None:
     """Record a move/rename so history follows the moved path."""
     if settings is None:
         return
     src_p = Path(os.path.expanduser(str(src)))
     dst_p = Path(os.path.expanduser(str(dst)))
     file_id, digest = _stat_info(dst_p)
-    _append(settings, {
+    entry: dict[str, Any] = {
         "ts": time.time(),
         "action": "move",
         "src": _canonical_no_follow(src_p),
@@ -125,7 +150,12 @@ def record_file_move(settings, src: Path, dst: Path, *, dst_existed_before: bool
         "existed_before": bool(dst_existed_before),
         "file_id": file_id,
         "sha256": digest,
-    })
+    }
+    if prev_file_id is not None:
+        entry["prev_file_id"] = prev_file_id
+    if prev_sha256:
+        entry["prev_sha256"] = prev_sha256
+    _append(settings, entry)
 
 
 def record_file_delete(settings, path: Path) -> None:
@@ -189,6 +219,20 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
     # Track per-path provenance state: {origin: "atlas"|"user", file_id, sha256, deleted}
     tracked: dict[str, dict[str, Any]] = {}
 
+    def _prev_matches_recorded(prev_state: dict[str, Any], row: dict[str, Any]) -> bool:
+        """True if pre-operation identity matches previously recorded Atlas file (or wasn't captured)."""
+        p_id = row.get("prev_file_id")
+        p_sha = row.get("prev_sha256") or ""
+        if p_id is None and not p_sha:
+            return True
+        r_id = prev_state.get("file_id")
+        r_sha = prev_state.get("sha256") or ""
+        if r_id is not None and p_id is not None and r_id == p_id:
+            return True
+        if r_sha and p_sha and r_sha == p_sha:
+            return True
+        return False
+
     for row in records:
         action = row.get("action")
         path = str(row.get("path", ""))
@@ -197,8 +241,11 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
         if action in ("write", "mkdir"):
             prev = tracked.get(path)
             if prev is not None and not prev.get("deleted"):
-                # Keep original owner if it was already user-owned.
-                origin = prev["origin"]
+                # Only inherit "atlas" ownership if the file was still Atlas's before overwrite.
+                if prev["origin"] == "atlas" and _prev_matches_recorded(prev, row):
+                    origin = "atlas"
+                else:
+                    origin = "user"
             else:
                 origin = "user" if row.get("existed_before") else "atlas"
             tracked[path] = {
@@ -212,7 +259,10 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
             src = str(row.get("src", ""))
             prev = tracked.pop(src, None)
             if prev is not None and not prev.get("deleted"):
-                origin = prev["origin"]
+                if prev["origin"] == "atlas" and _prev_matches_recorded(prev, row):
+                    origin = "atlas"
+                else:
+                    origin = "user"
             else:
                 # Moving an untracked file means it existed before Atlas moved it -> user's file.
                 origin = "user"

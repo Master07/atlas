@@ -79,13 +79,14 @@ def fs_read(path: str) -> str:
 )
 def fs_write(path: str, content: str, overwrite: bool = False) -> str:
     from ..browser.actions import active_settings
-    from ..lifecycle.file_record import record_file_write
+    from ..lifecycle.file_record import capture_file_identity, record_file_write
     from ..tasks.locks import PathBusy, Stopped, writing
 
     f = _p(path)
     try:
         with writing(f):
             existed_before = os.path.lexists(f)
+            prev_id, prev_sha = capture_file_identity(f) if existed_before else (None, "")
             if f.exists() and not overwrite:
                 return f"ERROR {f} already exists; pass overwrite=true to replace it"
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -107,7 +108,13 @@ def fs_write(path: str, content: str, overwrite: bool = False) -> str:
                 except OSError:
                     pass
                 raise
-            record_file_write(active_settings(), f, existed_before=existed_before)
+            record_file_write(
+                active_settings(),
+                f,
+                existed_before=existed_before,
+                prev_file_id=prev_id,
+                prev_sha256=prev_sha,
+            )
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:
@@ -148,7 +155,7 @@ def fs_mkdir(path: str) -> str:
 )
 def fs_move(src: str, dst: str) -> str:
     from ..browser.actions import active_settings
-    from ..lifecycle.file_record import record_file_move
+    from ..lifecycle.file_record import capture_file_identity, record_file_move
     from ..tasks.locks import PathBusy, Stopped, writing
 
     s, d = _p(src), _p(dst)
@@ -158,11 +165,19 @@ def fs_move(src: str, dst: str) -> str:
         with writing(s, d, d / s.name):
             if not s.exists():
                 return f"ERROR no such path: {s}"
+            prev_id, prev_sha = capture_file_identity(s)
             final_dst = (d / s.name) if d.is_dir() else d
             dst_existed = os.path.lexists(final_dst)
             d.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(s), str(d))
-            record_file_move(active_settings(), s, final_dst, dst_existed_before=dst_existed)
+            record_file_move(
+                active_settings(),
+                s,
+                final_dst,
+                dst_existed_before=dst_existed,
+                prev_file_id=prev_id,
+                prev_sha256=prev_sha,
+            )
     except Stopped as exc:
         return str(exc)
     except PathBusy as exc:

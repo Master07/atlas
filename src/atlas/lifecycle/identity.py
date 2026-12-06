@@ -130,9 +130,12 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
             extra_files.append(ec)
 
     def _dedup(paths: list[Path]) -> list[str]:
+        """Preserve the final path component so symlinked legacy dirs stay links during wipe."""
         seen: list[str] = []
         for p in paths:
-            s = str(Path(os.path.expanduser(str(p))).resolve(strict=False))
+            expanded = Path(os.path.expanduser(str(p)))
+            parent = expanded.parent.resolve(strict=False)
+            s = str(parent / expanded.name) if expanded.name else str(expanded.resolve(strict=False))
             if s not in seen:
                 seen.append(s)
         return seen
