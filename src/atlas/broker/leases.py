@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import base64
 import errno
+import http.client
 import json
 import os
+import ssl
 import stat
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -120,20 +121,37 @@ class UrllibRevocationHttpClient:
         self.timeout_s = float(timeout_s)
 
     def _raw_status(self, method: str, path: str, token: str) -> int:
-        req = urllib.request.Request(
-            url=f"{self.api_base}{path}",
-            method=method,
-            headers={
-                "Authorization": f"token {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "atlas-broker",
-            },
-        )
+        parts = urllib.parse.urlsplit(f"{self.api_base}{path}")
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"Unsupported revocation URL scheme: {self.api_base!r}")
+        host = parts.hostname
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        req_target = parts.path or "/"
+        if parts.query:
+            req_target = f"{req_target}?{parts.query}"
+        conn: http.client.HTTPConnection
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout_s, context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout_s)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                return int(resp.status)
-        except urllib.error.HTTPError as err:
-            return int(err.code)
+            conn.request(
+                method,
+                req_target,
+                headers={
+                    "Authorization": f"token {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "atlas-broker",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            return int(resp.status)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def revoke_installation_token(self, token: str) -> int:
         return self._raw_status("DELETE", "/installation/token", token)

@@ -351,7 +351,20 @@ _AUTH_HEADER = re.compile(r"(?im)(\bauthorization[ \t]{0,8}:[ \t]{0,8})([^\r\n]+
 _AUTH_SCHEME = re.compile(
     r"(?i)\b(?:(Bearer)[ \t]{1,8}([^\s\"'&,;}<]+)|(Basic)[ \t]{1,8}([A-Za-z0-9+/=]{12,}))"
 )
-_PREFIXES = ("sk-proj-", "sk-ant-", "sk-", "xai-", "gsk_", "hf_", "ghp_", "gho_", "ghs_", "ghu_", "AIza")
+_PREFIXES = (
+    "sk-proj-",
+    "sk-ant-",
+    "sk-",
+    "xai-",
+    "gsk_",
+    "hf_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "AIza",
+)
 _PREFIX_ALTERNATION = "|".join(re.escape(p) for p in sorted(_PREFIXES, key=len, reverse=True))
 _PREFIXED_KEY = re.compile(
     rf"(?<![A-Za-z0-9_])(?:{_PREFIX_ALTERNATION})[A-Za-z0-9+/_-]{{16,}}"

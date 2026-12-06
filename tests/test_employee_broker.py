@@ -3235,3 +3235,256 @@ def test_broker_round12_regressions(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_broker_round13_regressions(tmp_path: Path) -> None:
+    from atlas.broker.leases import UrllibRevocationHttpClient
+    from atlas.providers.errors import mask_everything
+
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_600_000.0]
+
+        # 1. Grok P2-1: Raw canary string NEVER leaked into employee suspension.json or signed_state on model/connector canary
+        def _out_canary_factory(_m, _o, _c):
+            class _C:
+                def chat(self, messages, tools, *, max_tokens=None):
+                    return LLMResponse(text="leak ATLAS_CANARY_XYZ", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))
+
+            return _C(), None
+
+        brk1, ctx1, ts1, _ls1, _ss1, _k1 = _build_env(
+            tmp_path / "r13_1", budget=10.0, clock_box=clock_box, provider_factory=_out_canary_factory, api_base=api_base
+        )
+        ts1.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "github_pr", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        with pytest.raises(BrokerError, match="Canary") as exc_mo:
+            brk1.proxy_model_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, source="chat", messages=[{"role": "user", "content": "hi"}], tools=[]
+            )
+        assert "ATLAS_CANARY_XYZ" not in str(exc_mo.value)
+        assert "ATLAS_CANARY_XYZ" not in ctx1.suspension_path.read_text(encoding="utf-8")
+        ack1 = brk1.verify_hello_admission("emp_1")
+        assert "ATLAS_CANARY_XYZ" not in json.dumps(ack1["signed_state"])
+
+        # Same non-leak property for github_comment response canary
+        brk1b, ctx1b, ts1b, ls1b, _ss1b, _k1b = _build_env(tmp_path / "r13_1b", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts1b.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_comment", "github_pr", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        brk1b._github_api_call = lambda *_a, **_kw: {"html_url": "https://github.com/x", "body": "oops ATLAS_CANARY_XYZ"}  # type: ignore[method-assign]
+        with pytest.raises(BrokerError, match="Canary"):
+            brk1b.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_comment",
+                repo="owner/repo-a",
+                payload={"issue_number": 3, "body": "clean body"},
+            )
+        assert "ATLAS_CANARY_XYZ" not in ctx1b.suspension_path.read_text(encoding="utf-8")
+        assert ls1b.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # 2. Claude P2-1: git_push / push_bundle branch canary + secret scan, and github_pr head secret scan (zero mints)
+        brk2, ctx2, ts2, _ls2, _ss2, _k2 = _build_env(tmp_path / "r13_2", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts2.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "github_pr", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        mints2 = srv.state["mint_count"]
+        with pytest.raises(BrokerError, match="secret") as exc_prs:
+            brk2.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_pr",
+                repo="owner/repo-a",
+                payload={"head": "atlas/juno/sk-secret1234567890abcdef1234", "base": "main"},
+            )
+        assert exc_prs.value.code == "scope_denied"
+        with pytest.raises(BrokerError, match="secret") as exc_gsec:
+            brk2.push_bundle(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/ghs_secret1234567890abcdef1234",
+                bundle_path=tmp_path / "none.b",
+                bundle_sha256="0" * 64,
+            )
+        assert exc_gsec.value.code == "scope_denied"
+        assert srv.state["mint_count"] == mints2
+
+        with pytest.raises(BrokerError, match="Canary") as exc_pcan:
+            brk2.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="git_push",
+                repo="owner/repo-a",
+                payload={
+                    "branch": "atlas/juno/fix-ATLAS_CANARY_XYZ",
+                    "bundle_path": str(tmp_path / "none.b"),
+                    "bundle_sha256": "0" * 64,
+                },
+            )
+        assert exc_pcan.value.code == "suspended"
+        assert brk2._get_state("emp_1").admission_state == "suspended"
+        assert "ATLAS_CANARY_XYZ" not in ctx2.suspension_path.read_text(encoding="utf-8")
+
+        # 3. Claude P2-2: Broker-internal task-cap stop cancels in-flight github_read & bumps epoch
+        brk3, ctx3, ts3, ls3, _ss3, _k3 = _build_env(tmp_path / "r13_3", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts3.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="0.50",
+            started_at=clock_box[0],
+        )
+        srv.state["get_entered"] = threading.Event()
+        srv.state["get_delay_ev"] = threading.Event()
+        rd_cap_errs: list[BrokerError] = []
+        th_rcap = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk3.connector_call(
+                    task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+                ),
+                rd_cap_errs,
+            ),
+            daemon=True,
+        )
+        th_rcap.start()
+        assert srv.state["get_entered"].wait(timeout=2.0)
+        usage.begin_pending_call(ctx3.settings, call_id="c-cap13", estimated_max_cost_usd=Decimal("0.50"), session_id="s1", now=clock_box[0])
+        usage.commit_employee_usage(
+            ctx3.settings,
+            {"ts": clock_box[0], "source": "chat", "session_id": "s1", "call_id": "c-cap13", "model": "signed-model", "local": False, "input": 500, "cached": 0, "output": 0, "reasoning": 0, "cache_write": 0},
+            call_id="c-cap13",
+        )
+        with pytest.raises(BrokerError, match="cap"):
+            brk3.proxy_model_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, source="chat", messages=[{"role": "user", "content": "hi"}], tools=[]
+            )
+        srv.state["get_delay_ev"].set()
+        th_rcap.join(timeout=3.0)
+        srv.state["get_entered"] = None
+        srv.state["get_delay_ev"] = None
+        assert rd_cap_errs and rd_cap_errs[0].code == "suspended"
+        assert ls3.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # 4. Grok P2-2: Missing KEK blocks mint before calling GitHub; unrevoked emergency failure suspends fail-closed
+        brk4, _ctx4, ts4, ls4, _ss4, k4 = _build_env(tmp_path / "r13_4", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts4.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        k4.drop_key()
+        mints4 = srv.state["mint_count"]
+        with pytest.raises(BrokerError, match="KEK unavailable") as exc_kek:
+            brk4.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        assert exc_kek.value.code == "broker_locked"
+        assert srv.state["mint_count"] == mints4
+
+        # Restore KEK, force record_minted_lease error + 403 probe failure -> must suspend fail-closed
+        k4._key = os.urandom(32)
+        ls4.record_minted_lease = lambda **_kw: (_ for _ in ()).throw(RuntimeError("sk-leaked1234567890abcdef123456 disk full"))  # type: ignore[method-assign]
+        srv.state["probe_status_override"] = 403
+        with pytest.raises(BrokerError, match="emergency_revoked_401=False") as exc_emg:
+            brk4.connector_call(
+                task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+            )
+        srv.state["probe_status_override"] = None
+        assert exc_emg.value.code == "internal_error"
+        assert "sk-leaked1234567890abcdef123456" not in str(exc_emg.value)
+        assert brk4._get_state("emp_1").admission_state == "suspended"
+
+        # 5. P3 checks: github_pat_ masking, non-redirecting UrllibRevocationHttpClient, and accurate verified_401 on ephemeral read
+        assert mask_everything("pat=github_pat_11ABCDEF0123456789abcdef") != "pat=github_pat_11ABCDEF0123456789abcdef"
+
+        class _RedirHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/installation/repositories":
+                    self.send_response(302)
+                    self.send_header("Location", "/fake-401")
+                    self.end_headers()
+                    return
+                self.send_response(401)
+                self.end_headers()
+
+            def do_DELETE(self):
+                self.send_response(204)
+                self.end_headers()
+
+        r_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirHandler)
+        r_th = threading.Thread(target=r_srv.serve_forever, daemon=True)
+        r_th.start()
+        try:
+            r_cli = UrllibRevocationHttpClient(f"http://127.0.0.1:{r_srv.server_port}")
+            assert r_cli.verify_revoked_401("tok") == 302
+        finally:
+            r_srv.shutdown()
+            r_srv.server_close()
+
+        # Ephemeral read during active write returns verified_401=True
+        brk5, _ctx5, ts5, ls5, _ss5, _k5 = _build_env(tmp_path / "r13_5", budget=10.0, clock_box=clock_box, api_base=api_base)
+        ts5.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        st5 = brk5._get_state("emp_1")
+        with st5.state_lock:
+            st5.active_writes["t1"] = 1
+        ephem_rep = brk5.connector_call(
+            task_id="t1", session_id="s1", lifecycle_gen=1, connector="github", action="github_read", repo="owner/repo-a", payload={}
+        )
+        with st5.state_lock:
+            st5.active_writes.pop("t1", None)
+        assert ephem_rep.ok is True and ephem_rep.verified_401 is True
+        assert ls5.unrevoked_lease_ids(employee_id="emp_1") == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
