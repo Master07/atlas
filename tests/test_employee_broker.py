@@ -1885,6 +1885,190 @@ def test_broker_round7_regressions(tmp_path: Path) -> None:
                 bundle_sha256="0" * 64,
             )
         assert exc_cap.value.code == "budget_exceeded"
+        assert brk_cap._get_state("emp_1").admission_state == "suspended"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_broker_round8_regressions(tmp_path: Path) -> None:
+    srv, api_base = _start_fake_github()
+    try:
+        clock_box = [1_797_100_000.0]
+
+        # 1. Live in-flight model reserve ($0.60 on $1.00 cap) is NOT double-counted as $1.20 on connector_call
+        brk, ctx, ts, ls, ss, _kek = _build_env(tmp_path / "e1", budget=1.0, clock_box=clock_box, api_base=api_base)
+        ts.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s1",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read", "git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        usage.register_active_call(ctx.settings, "c-live", Decimal("0.60"))
+        try:
+            usage.begin_pending_call(
+                ctx.settings,
+                call_id="c-live",
+                estimated_max_cost_usd=Decimal("0.60"),
+                session_id="s1",
+                now=clock_box[0],
+            )
+            rep_ok = brk.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_read",
+                repo="owner/repo-a",
+                payload={},
+            )
+            assert rep_ok.ok is True
+            usage.reconcile_pending_call(ctx.settings, call_id="c-live", book_conservative=False, owner_reason="test")
+        finally:
+            usage.unregister_active_call(ctx.settings, "c-live")
+
+        # 2. connector_call exceeding monthly budget raises budget_exceeded AND persists signed budget suspension
+        usage.begin_pending_call(
+            ctx.settings, call_id="c-cap", estimated_max_cost_usd=Decimal("1.00"), session_id="s1", now=clock_box[0]
+        )
+        usage.commit_employee_usage(
+            ctx.settings,
+            {
+                "ts": clock_box[0],
+                "source": "chat",
+                "session_id": "s1",
+                "call_id": "c-cap",
+                "model": "signed-model",
+                "local": False,
+                "input": 1000,
+                "cached": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache_write": 0,
+            },
+            call_id="c-cap",
+        )
+        with pytest.raises(BrokerError, match="budget") as exc_cb:
+            brk.connector_call(
+                task_id="t1",
+                session_id="s1",
+                lifecycle_gen=1,
+                connector="github",
+                action="github_read",
+                repo="owner/repo-a",
+                payload={},
+            )
+        assert exc_cb.value.code == "budget_exceeded"
+        assert brk._get_state("emp_1").admission_state == "suspended"
+        assert ss.read_authoritative(employee="juno", employee_id="emp_1", employee_suspension_path=ctx.suspension_path).trigger == "budget"
+
+        # 3. github_read aborted/suspended mid-request revokes & 401-verifies minted read lease cleanly
+        brk2, ctx2, ts2, ls2, _ss2, _kek2 = _build_env(tmp_path / "e2", budget=5.0, clock_box=clock_box, api_base=api_base)
+        ts2.approve_task(
+            task_id="t2",
+            employee_id="emp_1",
+            session_id="s2",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        srv.state["revoked"].clear()
+        srv.state["get_entered"] = threading.Event()
+        srv.state["get_delay_ev"] = threading.Event()
+        read_errs: list[BrokerError] = []
+        th = threading.Thread(
+            target=lambda: _run_catch(
+                lambda: brk2.connector_call(
+                    task_id="t2",
+                    session_id="s2",
+                    lifecycle_gen=1,
+                    connector="github",
+                    action="github_read",
+                    repo="owner/repo-a",
+                    payload={},
+                ),
+                read_errs,
+            ),
+            daemon=True,
+        )
+        th.start()
+        assert srv.state["get_entered"].wait(timeout=2.0)
+        brk2.suspend_employee("emp_1", reason="mid-read suspend", trigger="owner")
+        srv.state["get_delay_ev"].set()
+        th.join(timeout=3.0)
+        srv.state["get_entered"] = None
+        srv.state["get_delay_ev"] = None
+        assert ls2.unrevoked_lease_ids(employee_id="emp_1") == []
+        assert len(srv.state["revoked"]) >= 1
+
+        # 4. push_bundle mint site calls _record_minted_lease_or_revoke and revokes token if record_minted_lease fails
+        brk3, ctx3, ts3, ls3, _ss3, _kek3 = _build_env(tmp_path / "e3", budget=5.0, clock_box=clock_box, api_base=api_base)
+        ts3.approve_task(
+            task_id="t1",
+            employee_id="emp_1",
+            session_id="s3",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["git_push"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        env_git = {
+            "PATH": "/usr/bin:/bin",
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e.com",
+        }
+        origin_bare = tmp_path / "origin3.git"
+        work_repo = ctx3.employee_dir / "work" / "tasks" / "t1"
+        mirror = ctx3.git_mirror_dir
+        assert mirror is not None
+        subprocess.check_call(["/usr/bin/git", "init", "--bare", "-q", str(origin_bare)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "init", "-q", str(work_repo)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "remote", "add", "origin", str(origin_bare)], cwd=work_repo, env=env_git)
+        (work_repo / "a.txt").write_text("base\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "a.txt"], cwd=work_repo, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "base"], cwd=work_repo, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "push", "-q", "origin", "HEAD:refs/heads/main"], cwd=work_repo, env=env_git)
+        base_sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=work_repo, text=True, env=env_git).strip()
+        subprocess.check_call(["/usr/bin/git", "clone", "-q", str(origin_bare), str(mirror)], env=env_git)
+        subprocess.check_call(["/usr/bin/git", "checkout", "-q", "-b", "atlas/juno/b8"], cwd=work_repo, env=env_git)
+        (work_repo / "b.txt").write_text("change\n", encoding="utf-8")
+        subprocess.check_call(["/usr/bin/git", "add", "b.txt"], cwd=work_repo, env=env_git)
+        subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "c"], cwd=work_repo, env=env_git)
+        b_path, b_sha = create_outbound_bundle(work_repo, task_id="t1", base_sha=base_sha, branch="atlas/juno/b8")
+
+        srv.state["revoked"].clear()
+        ls3.record_minted_lease = lambda **_kw: (_ for _ in ()).throw(RuntimeError("kek failure"))  # type: ignore[method-assign]
+        with pytest.raises(BrokerError, match="emergency_revoked_401=True"):
+            brk3.push_bundle(
+                task_id="t1",
+                session_id="s3",
+                lifecycle_gen=1,
+                repo="owner/repo-a",
+                branch="atlas/juno/b8",
+                bundle_path=b_path,
+                bundle_sha256=b_sha,
+                base_sha=base_sha,
+            )
+        assert len(srv.state["revoked"]) == 1
+        assert ls3.unrevoked_lease_ids(employee_id="emp_1") == []
+
+        # 5. startup_reconcile_usage persists signed suspension when usage-state.json is corrupt
+        brk4, ctx4, _t4, _ls4, ss4, _k4 = _build_env(tmp_path / "e4", budget=5.0, clock_box=clock_box, api_base=api_base)
+        u_dir = ctx4.settings.state_dir / "usage"
+        u_dir.mkdir(parents=True, exist_ok=True)
+        (u_dir / "usage-state.json").write_text("{corrupt", encoding="utf-8")
+        hello4 = brk4.verify_hello_admission("emp_1")
+        assert hello4["signed_state"]["suspended"] is True
+        assert ss4.read_authoritative(employee="juno", employee_id="emp_1", employee_suspension_path=ctx4.suspension_path).suspended is True
     finally:
         srv.shutdown()
         srv.server_close()

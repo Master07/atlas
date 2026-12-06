@@ -5,7 +5,6 @@ import hashlib
 import os
 import posixpath
 import re
-import shutil
 import stat
 import subprocess
 import tempfile

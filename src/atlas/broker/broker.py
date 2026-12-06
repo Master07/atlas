@@ -620,36 +620,52 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         self.lease_store.recover_and_revoke_all(revocation_client=rev_client, employee_id=employee_id)
 
         unreconciled_cid: str | None = None
+        integrity_err: tuple[str, str] | None = None
         handles: list[Callable[[], None]] = []
         with st.state_lock:
-            u_state = usage.read_usage_state_checked(ctx.settings)
-            if u_state is None:
-                return
-            pending = dict(u_state.get("pending_calls") or {})
-            if not pending:
-                return
-            folder = ctx.settings.state_dir / "usage"
-            for cid, entry in pending.items():
-                ym = str(entry.get("ym") or "")
-                mfile = folder / f"{ym}.jsonl"
-                found = False
-                if mfile.exists():
-                    rows, _cnt, _dig = usage.strict_parse_usage_month(
-                        mfile, expected_month_state=u_state["months"].get(ym)
-                    )
-                    if rows and rows[-1].get("call_id") == cid:
-                        found = True
-                if found:
-                    usage.reconcile_pending_call(
-                        ctx.settings,
-                        call_id=cid,
-                        book_conservative=False,
-                        owner_reason="startup_recovered_trailing_jsonl_row",
-                    )
-                else:
-                    unreconciled_cid = cid
-                    handles = self._mark_suspended_unlocked(st)
-                    break
+            try:
+                u_state = usage.read_usage_state_checked(ctx.settings)
+                if u_state is not None:
+                    pending = dict(u_state.get("pending_calls") or {})
+                    folder = ctx.settings.state_dir / "usage"
+                    for cid, entry in pending.items():
+                        ym = str(entry.get("ym") or "")
+                        mfile = folder / f"{ym}.jsonl"
+                        found = False
+                        if mfile.exists():
+                            rows, _cnt, _dig = usage.strict_parse_usage_month(
+                                mfile, expected_month_state=u_state["months"].get(ym)
+                            )
+                            if rows and rows[-1].get("call_id") == cid:
+                                found = True
+                        if found:
+                            usage.reconcile_pending_call(
+                                ctx.settings,
+                                call_id=cid,
+                                book_conservative=False,
+                                owner_reason="startup_recovered_trailing_jsonl_row",
+                            )
+                        else:
+                            unreconciled_cid = cid
+                            handles = self._mark_suspended_unlocked(st)
+                            break
+            except usage.UsageIntegrityError as exc:
+                integrity_err = (exc.code, exc.detail)
+                handles = self._mark_suspended_unlocked(st)
+
+        if integrity_err is not None:
+            for cancel in handles:
+                try:
+                    cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._persist_suspension(
+                ctx,
+                st,
+                reason=f"Startup usage integrity failure ({integrity_err[0]}): {integrity_err[1]}",
+                trigger="budget",
+            )
+            return
 
         if unreconciled_cid is not None:
             for cancel in handles:
@@ -1180,8 +1196,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             )
         try:
             u_state = usage.read_usage_state_checked(eff_settings)
-            pending_est = Decimal("0")
-            for cid, entry in ((u_state or {}).get("pending_calls") or {}).items():
+            for cid in ((u_state or {}).get("pending_calls") or {}):
                 if usage.active_call_cost(eff_settings, cid) is None:
                     return (
                         "unreconciled_call",
@@ -1189,12 +1204,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         "budget",
                         self._mark_suspended_unlocked(st),
                     )
-                pending_est += Decimal(str((entry or {}).get("estimated_max_cost_usd") or "0"))
             month_spend = usage.employee_month_spend(eff_settings, now=self.clock())
         except usage.UsageIntegrityError as exc:
             return (exc.code, exc.detail, "budget", self._mark_suspended_unlocked(st))
-        if (month_spend + pending_est) >= budget_cap:
-            raise BrokerError("budget_exceeded", "Monthly budget exhausted")
+        if month_spend >= budget_cap:
+            return (
+                "budget_exceeded",
+                f"Month spend ${month_spend:.4f} reached budget ${budget_cap}",
+                "budget",
+                self._mark_suspended_unlocked(st),
+            )
         return None
 
     def _record_minted_lease_or_revoke(
@@ -1323,6 +1342,18 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         try:
             # Read-only caching inside owner broker vs write invalidation (§6.2)
             if action == "github_read":
+                issue_num = payload.get("issue_number")
+                if issue_num is not None:
+                    try:
+                        issue_num_i = int(issue_num)
+                    except (TypeError, ValueError) as exc:
+                        raise BrokerError("bad_request", "issue_number must be a positive integer") from exc
+                    if issue_num_i <= 0:
+                        raise BrokerError("bad_request", "issue_number must be positive")
+                    api_path = f"/repos/{repo}/issues/{issue_num_i}"
+                else:
+                    api_path = f"/repos/{repo}/issues"
+
                 for expired_lid in self.lease_store.cached_read_lease_ids(
                     employee_id=ctx.employee_id, task_id=task_id, expired_only=True, now=self.clock()
                 ):
@@ -1358,27 +1389,64 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         expires_at=exp,
                         cache_read_only=True,
                     )
-                if cancel_ev.is_set():
-                    raise BrokerError("suspended", "Connector call cancelled")
-                issue_num = payload.get("issue_number")
-                if issue_num is not None:
-                    issue_num_i = int(issue_num)
-                    if issue_num_i <= 0:
-                        raise BrokerError("bad_request", "issue_number must be positive")
-                    api_path = f"/repos/{repo}/issues/{issue_num_i}"
-                else:
-                    api_path = f"/repos/{repo}/issues"
-                resp_data = self._github_api_call(
-                    ctx,
-                    token=token,
-                    method="GET",
-                    path=api_path,
-                    close_holder=client_close_holder,
-                    cancel_ev=cancel_ev,
-                )
+
+                def _revoke_read_lease_on_abort() -> None:
+                    targets_lids = set(
+                        self.lease_store.cached_read_lease_ids(employee_id=ctx.employee_id, task_id=task_id)
+                    )
+                    if lease_id:
+                        targets_lids.add(lease_id)
+                    for r_lid in sorted(targets_lids):
+                        try:
+                            if r_lid == lease_id or r_lid in self.lease_store.unrevoked_lease_ids(
+                                employee_id=ctx.employee_id
+                            ):
+                                self.lease_store.revoke_lease_verified_401(r_lid, revocation_client=rev_client)
+                        except Exception:  # noqa: BLE001
+                            pass
+
                 with st.state_lock:
-                    if cancel_ev.is_set() or st.offboarding_sealed or st.lifecycle_gen != call_gen or st.admission_state != "active":
-                        raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
+                    pre_inv = (
+                        cancel_ev.is_set()
+                        or st.offboarding_sealed
+                        or st.lifecycle_gen != call_gen
+                        or st.admission_state != "active"
+                    )
+                if pre_inv:
+                    _revoke_read_lease_on_abort()
+                    raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
+
+                try:
+                    resp_data = self._github_api_call(
+                        ctx,
+                        token=token,
+                        method="GET",
+                        path=api_path,
+                        close_holder=client_close_holder,
+                        cancel_ev=cancel_ev,
+                    )
+                except BaseException:
+                    with st.state_lock:
+                        aborted = (
+                            cancel_ev.is_set()
+                            or st.offboarding_sealed
+                            or st.lifecycle_gen != call_gen
+                            or st.admission_state != "active"
+                        )
+                    if aborted:
+                        _revoke_read_lease_on_abort()
+                    raise
+
+                with st.state_lock:
+                    post_inv = (
+                        cancel_ev.is_set()
+                        or st.offboarding_sealed
+                        or st.lifecycle_gen != call_gen
+                        or st.admission_state != "active"
+                    )
+                if post_inv:
+                    _revoke_read_lease_on_abort()
+                    raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
                 return BrokerConnectorReply(
                     ok=True,
                     status="ok",
@@ -1560,6 +1628,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             mirror_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(mirror_dir, 0o700)
 
+            if staging_dir.is_symlink():
+                raise BrokerError("scope_denied", f"Owner staging dir cannot be a symlink: {staging_dir}")
             staging_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(staging_dir, 0o700)
 
@@ -1801,7 +1871,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             real_mirror = Path(os.path.realpath(mirror_dir))
             if real_mirror == real_root or real_root not in real_mirror.parents:
                 return OffboardHookResult(ok=False, detail=f"Mirror path {mirror_dir} escapes mirrors_root")
-            shutil.rmtree(mirror_dir)
+            try:
+                shutil.rmtree(mirror_dir)
+            except OSError as exc:
+                return OffboardHookResult(ok=False, detail=f"Failed removing mirror {mirror_dir}: {exc}")
             removed.append(str(mirror_dir))
 
         staging_root = self.control_dir / "staging"
@@ -1813,7 +1886,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             real_staging = Path(os.path.realpath(staging_dir))
             if real_staging == real_staging_root or real_staging_root not in real_staging.parents:
                 return OffboardHookResult(ok=False, detail=f"Staging path {staging_dir} escapes staging root")
-            shutil.rmtree(staging_dir)
+            try:
+                shutil.rmtree(staging_dir)
+            except OSError as exc:
+                return OffboardHookResult(ok=False, detail=f"Failed removing staging dir {staging_dir}: {exc}")
             removed.append(str(staging_dir))
 
         if not removed:

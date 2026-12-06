@@ -736,7 +736,7 @@ class EmployeeWorker:
                                 else:
                                     act = 1 if self.work_active else 0
                                     st_name = self.state
-                                    hb_cli = cli
+                                    hb_cli = self.client
                             if hb_cli is None:
                                 continue
                             hb_cli.request("heartbeat", {"state": st_name, "active_tasks": act}, timeout=5.0)
