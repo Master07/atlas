@@ -18,7 +18,7 @@ from .hire import HireSpec, ModelPriceSpec, hire_spec_from_envelope, load_and_ve
 from .provisioning import EmployeeAccountHook, allocate_account_ids, verify_isolation
 from .registry import EmployeeSuspensionStore, OwnerRegistry
 from .report import build_provisioning_report, render_provisioning_report_text, write_provisioning_report
-from .runtime_guard import _resolve_expected_owner_uid
+from .runtime_guard import _make_readonly_task_counter, _resolve_expected_owner_uid
 from .signing import DecisionSigner, DecisionVerifier, KeyStore, KeychainKeyStore, load_owner_keys, validate_safe_identifier
 from .templates import JUNO_PILOT_TEMPLATE, compile_role_template
 from .tripwire import (
@@ -236,6 +236,39 @@ def emp_status(
     }
     if paths["trust_keys"].exists() and paths["decisions"].exists():
         try:
+            owner_uid = _resolve_expected_owner_uid(paths["control_dir"], paths["trust_keys"])
+            task_counter = _make_readonly_task_counter(
+                paths["owner_control"] / "task-starts.db", owner_uid
+            )
+            emp_id_hint = out["employee_id"]
+            if not emp_id_hint and paths["hire_json"].is_file():
+                try:
+                    hire_doc = json.loads(paths["hire_json"].read_text(encoding="utf-8"))
+                    if isinstance(hire_doc, dict):
+                        emp_id_hint = str(hire_doc.get("employee_id") or "")
+                except (OSError, ValueError):
+                    emp_id_hint = ""
+            susp_store: EmployeeSuspensionStore | None = None
+            pre_susp = None
+            susp_count: int | None = None
+            if emp_id_hint:
+                owner_susp_hint = paths["owner_suspensions"] / f"{emp_id_hint}.json"
+                if paths["suspension"].exists() or owner_susp_hint.exists():
+                    susp_store = EmployeeSuspensionStore(
+                        owner_suspensions_dir=paths["owner_suspensions"],
+                        owner_keys_path=paths["trust_keys"],
+                        key_store=KeychainKeyStore(),
+                        key_id="",
+                    )
+                    pre_susp = susp_store.read_authoritative(
+                        employee=employee,
+                        employee_id=emp_id_hint,
+                        employee_suspension_path=paths["suspension"],
+                        expected_owner_uid=owner_uid,
+                    )
+                    if not pre_susp.fail_closed:
+                        susp_count = int(pre_susp.count)
+
             hire = load_and_verify_hire(
                 control_dir=paths["control_dir"],
                 owner_keys_path=paths["trust_keys"],
@@ -243,6 +276,9 @@ def emp_status(
                 hire_json_path=paths["hire_json"],
                 config_path=paths["config_toml"],
                 offboarded_ids_path=paths["offboarded_ids"],
+                expected_owner_uid=owner_uid,
+                task_counter=task_counter,
+                owner_verified_suspensions_since_hire=susp_count,
             )
             out["status"] = hire.effective_state.status
             out["employee_id"] = out["employee_id"] or hire.spec.employee_id
@@ -251,17 +287,22 @@ def emp_status(
             out["valid_until"] = hire.spec.valid_until
             owner_susp_file = paths["owner_suspensions"] / f"{hire.spec.employee_id}.json"
             if paths["suspension"].exists() or owner_susp_file.exists():
-                susp_store = EmployeeSuspensionStore(
-                    owner_suspensions_dir=paths["owner_suspensions"],
-                    owner_keys_path=paths["trust_keys"],
-                    key_store=KeychainKeyStore(),
-                    key_id="",
-                )
-                susp = susp_store.read_authoritative(
-                    employee=employee,
-                    employee_id=hire.spec.employee_id,
-                    employee_suspension_path=paths["suspension"],
-                )
+                if pre_susp is not None and emp_id_hint == hire.spec.employee_id:
+                    susp = pre_susp
+                else:
+                    if susp_store is None:
+                        susp_store = EmployeeSuspensionStore(
+                            owner_suspensions_dir=paths["owner_suspensions"],
+                            owner_keys_path=paths["trust_keys"],
+                            key_store=KeychainKeyStore(),
+                            key_id="",
+                        )
+                    susp = susp_store.read_authoritative(
+                        employee=employee,
+                        employee_id=hire.spec.employee_id,
+                        employee_suspension_path=paths["suspension"],
+                        expected_owner_uid=owner_uid,
+                    )
                 if susp.fail_closed or susp.suspended:
                     out["status"] = "suspended"
                     out["suspension_reason"] = susp.reason
@@ -588,8 +629,8 @@ def emp_resume(
         employee_id=hire.spec.employee_id,
         employee_suspension_path=paths["suspension"],
     )
-    if prev.fail_closed or int(prev.count) < 1:
-        raise ValueError("Employee has no valid suspension record to resume from")
+    if prev.fail_closed or not prev.suspended or int(prev.count) < 1:
+        raise ValueError("Employee is not currently suspended; cannot resume an active employee")
     ack_hashes = list(prev.acknowledged_tripwire_hashes)
     if paths["events_jsonl"].exists():
         scan = read_tripwire_events(paths["events_jsonl"], acknowledged_hashes=frozenset(ack_hashes))

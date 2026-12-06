@@ -2311,5 +2311,164 @@ def test_streaming_tool_output_redacts_and_stops_on_canary(tmp_path: Path) -> No
     assert (fx["control_dir"] / "suspension.json").is_file()
 
 
+def test_emp_resume_rejects_already_active_without_corrupting_decisions(tmp_path: Path) -> None:
+    import tomllib
+
+    from atlas.employees.cli_ops import _employee_paths, emp_hire, emp_resume, emp_suspend
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 120,
+    )
+    emp_id = hired["employee_id"]
+    paths = _employee_paths(base_dir, "juno")
+    susp_store = EmployeeSuspensionStore(
+        owner_suspensions_dir=paths["owner_suspensions"],
+        owner_keys_path=paths["trust_keys"],
+        key_store=ks,
+        key_id=pub.key_id,
+    )
+    settings = Settings(**tomllib.loads(paths["config_toml"].read_text(encoding="utf-8")))
+
+    emp_suspend(
+        employee="juno",
+        reason="suspend once",
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 60,
+    )
+    emp_resume(
+        employee="juno",
+        reason="resume once",
+        duration_seconds=3600,
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 20,
+    )
+
+    pre = check_employee_action(
+        surface="interactive",
+        settings=settings,
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        tripwire_dir=paths["tripwire_dir"],
+        work_dir=paths["work_dir"],
+        suspension_store=susp_store,
+        owner_arm_state_path=paths["owner_control"] / "arm-state" / f"{emp_id}.json",
+        verify_tripwire=True,
+        now=now - 10,
+    )
+    assert pre.allowed is True, pre
+
+    snap_decisions = paths["decisions"].read_bytes()
+    snap_susp = paths["suspension"].read_bytes()
+
+    with pytest.raises(ValueError, match="not currently suspended|suspended"):
+        emp_resume(
+            employee="juno",
+            reason="double resume",
+            duration_seconds=3600,
+            key_id=pub.key_id,
+            key_store=ks,
+            base_dir=base_dir,
+            now=now,
+        )
+
+    assert paths["decisions"].read_bytes() == snap_decisions
+    assert paths["suspension"].read_bytes() == snap_susp
+
+    post = check_employee_action(
+        surface="interactive",
+        settings=settings,
+        control_dir=paths["control_dir"],
+        owner_keys_path=paths["trust_keys"],
+        tripwire_dir=paths["tripwire_dir"],
+        work_dir=paths["work_dir"],
+        suspension_store=susp_store,
+        owner_arm_state_path=paths["owner_control"] / "arm-state" / f"{emp_id}.json",
+        verify_tripwire=True,
+        now=now + 5,
+    )
+    assert post.allowed is True, post
+
+
+def test_emp_status_reports_earned_widening_with_task_starts_db(tmp_path: Path) -> None:
+    from atlas.employees.cli_ops import _employee_paths, emp_hire, emp_status
+
+    now = int(time.time())
+    base_dir = tmp_path / "atlas"
+    (base_dir / "trust").mkdir(parents=True, exist_ok=True)
+    ks = InMemoryKeyStore()
+    pub = generate_owner_ed25519_key(ks, base_dir / "trust" / "owner-keys.json")
+
+    hired = emp_hire(
+        employee="juno",
+        client="acme",
+        role="swe",
+        listed_people=(1001,),
+        targets=("acme/app",),
+        key_id=pub.key_id,
+        key_store=ks,
+        base_dir=base_dir,
+        now=now - 120,
+    )
+    emp_id = hired["employee_id"]
+    paths = _employee_paths(base_dir, "juno")
+
+    task_starts = TaskStartsStore(paths["owner_control"] / "task-starts.db")
+    for idx in range(20):
+        tid = f"status_prob_{idx}"
+        task_starts.approve_task(
+            task_id=tid,
+            employee_id=emp_id,
+            session_id=f"st_sess_{idx}",
+            lifecycle_gen=1,
+            repos=["acme/app"],
+            allowed_actions=["github_read"],
+            started_at=float(now - 90 + idx),
+        )
+        task_starts.set_status(tid, "completed", finished_at=float(now - 85 + idx))
+
+    signer = DecisionSigner(ks, DecisionVerifier(paths["trust_keys"]))
+    signer.append_decision(
+        paths["decisions"],
+        kind="widening",
+        employee="juno",
+        employee_id=emp_id,
+        valid_until=now + 86400 * 7,
+        payload={
+            "autonomy_level": "earned",
+            "budget_usd": "100.00",
+            "tasks_completed": 20,
+            "suspensions_since_hire": 0,
+            "reason": "Earned widening for status check",
+        },
+        key_id=pub.key_id,
+        now=now - 5,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+    )
+
+    st = emp_status(employee="juno", base_dir=base_dir)
+    assert st["status"] == "active", st
+    assert st["autonomy_level"] == "earned", st
+
+
+
 
 
