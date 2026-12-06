@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import socket
 import sqlite3
 import tarfile
@@ -383,28 +382,24 @@ def _frozen_dotenv_files(plan: dict[str, Any]) -> list[Path]:
 
 
 def _strip_atlas_keys_from_shared_env(env_path: Path, key_names: list[str]) -> bool:
-    """Remove only lines defining Atlas keys from a shared repo ``.env`` file, preserving other keys."""
-    if not env_path.is_file() or not key_names:
+    """Remove only Atlas keys from a shared repo ``.env`` file (including multiline values), preserving others."""
+    if not env_path.is_file() or _is_link_or_junction(env_path) or not key_names:
         return False
-    targets = set(key_names)
+    from dotenv import dotenv_values, unset_key
+
     try:
-        orig_lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        present = dotenv_values(env_path)
     except OSError:
         return False
-    kept_lines: list[str] = []
     changed = False
-    for line in orig_lines:
-        s = line.strip()
-        if s and not s.startswith("#") and "=" in s:
-            k = s.split("=", 1)[0].strip()
-            if k.startswith("export "):
-                k = k[len("export "):].strip()
-            if k in targets:
-                changed = True
+    for key_name in key_names:
+        if key_name in present:
+            try:
+                ok, _ = unset_key(str(env_path), key_name)
+                if ok:
+                    changed = True
+            except OSError:
                 continue
-        kept_lines.append(line)
-    if changed:
-        env_path.write_text("".join(kept_lines), encoding="utf-8")
     return changed
 
 

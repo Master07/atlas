@@ -446,3 +446,48 @@ def test_r4_p3_1_purge_dry_run_checks_external_archive_checksum(tmp_path: Path):
     assert dry == []
     assert real == []
     assert Path(res.plan["records_dir"]).is_dir()
+
+
+# Self-audit polish: multiline Atlas keys in shared .env stripped cleanly + symlinked state_dir preserves target
+def test_audit_multiline_shared_env_and_symlinked_state_dir(tmp_path: Path):
+    from atlas.lifecycle.offboard_ops import _strip_atlas_keys_from_shared_env
+
+    shared = tmp_path / "repo.env"
+    shared.write_text(
+        'DATABASE_URL=postgres://keep\n'
+        'export ATLAS_PEM="-----BEGIN KEY-----\nline-two\n-----END KEY-----"\n'
+        'OTHER_VAR=stay\n',
+        encoding="utf-8",
+    )
+    assert _strip_atlas_keys_from_shared_env(shared, ["ATLAS_PEM"]) is True
+    remaining = shared.read_text(encoding="utf-8")
+    assert "DATABASE_URL=postgres://keep" in remaining
+    assert "OTHER_VAR=stay" in remaining
+    assert "ATLAS_PEM" not in remaining
+    assert "line-two" not in remaining
+
+    # Symlinked state_dir unlinks only the symlink, preserving target directory contents
+    real_target = tmp_path / "external_state_target"
+    real_target.mkdir()
+    precious = real_target / "do_not_delete.txt"
+    precious.write_text("precious", encoding="utf-8")
+    ws = tmp_path / "ws2"
+    ws.mkdir()
+    state_link = tmp_path / "state_link"
+    os.symlink(real_target, state_link)
+    s = Settings(
+        workspace=ws,
+        state_dir=state_link,
+        lifecycle=LifecycleConfig(records_dir=str(tmp_path / "rec2")),
+    )
+    plan = build_plan(s)
+    plan["key_names"] = []
+    assert Path(plan["state_dir"]).name == "state_link"
+    res = run_offboard(
+        s, plan, hooks=OffboardHooks.noop(),
+        port_checker=lambda _h, _p: False, process_finder=lambda _p: [],
+        shell_rc_files=[], scheduler_reader=lambda: {}, temp_root=tmp_path / "empty_tmp2",
+    )
+    assert res.ok, res.detail
+    assert not os.path.lexists(state_link)
+    assert precious.read_text(encoding="utf-8") == "precious"

@@ -439,7 +439,7 @@ def build_plan(
     if not managed:
         locations = {
             "config_dirs": [d for d in locations["config_dirs"] if os.path.lexists(d)],
-            "state_dirs": [d for d in locations["state_dirs"] if os.path.lexists(d) or d == str(Path(settings.state_dir).resolve(strict=False))],
+            "state_dirs": [d for d in locations["state_dirs"] if os.path.lexists(d) or d == _preserve_leaf_path(Path(settings.state_dir))],
             "legacy_dirs": [d for d in locations["legacy_dirs"] if os.path.lexists(d)],
             "extra_files": [f for f in locations["extra_files"] if os.path.lexists(f)],
             "shared_env_files": [f for f in (locations.get("shared_env_files") or []) if os.path.lexists(f)],
@@ -506,7 +506,7 @@ def build_plan(
         "retention_days": days,
         "delete_by": delete_by,
         "workspace": str(Path(settings.workspace).resolve(strict=False)),
-        "state_dir": str(Path(settings.state_dir).resolve(strict=False)),
+        "state_dir": _preserve_leaf_path(Path(settings.state_dir)),
         "browser_dir": _preserve_leaf_path(Path(settings.browser_dir)),
         "browser_dir_resolved": str(Path(settings.browser_dir).resolve(strict=False)),
         "allowed_roots": [str(Path(r).resolve(strict=False)) for r in settings.allowed_roots()],
