@@ -68,7 +68,9 @@ from .leases import (
 )
 from .task_starts import TaskStartRecord, TaskStartsStore, UnapprovedTaskError
 
-_ALLOWED_GITHUB_ACTIONS = frozenset({"github_read", "github_comment", "github_pr", "git_push"})
+_ALLOWED_GITHUB_ACTIONS = frozenset(
+    {"github_read", "github_comment", "github_pr", "github_request_review", "github_pr_reply", "git_push"}
+)
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -239,9 +241,9 @@ def _mint_github_app_jwt(app_id: str, private_key_pem: bytes, *, now: int | None
 def _github_permissions_for_action(action: str) -> dict[str, str]:
     if action == "github_read":
         return {"contents": "read", "issues": "read", "pull_requests": "read"}
-    if action == "github_comment":
+    if action in ("github_comment", "github_pr_reply"):
         return {"contents": "read", "issues": "write", "pull_requests": "read"}
-    if action == "github_pr":
+    if action in ("github_pr", "github_request_review"):
         return {"contents": "read", "issues": "read", "pull_requests": "write"}
     if action == "git_push":
         return {"contents": "write", "issues": "read", "pull_requests": "read"}
@@ -1675,7 +1677,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             self.suspend_employee(ctx.employee_id, reason="Canary string detected in connector payload", trigger="canary")
             raise BrokerError("suspended", "Canary string detected in connector payload")
 
-        is_write = action in ("github_comment", "github_pr")
+        is_write = action in ("github_comment", "github_pr", "github_request_review", "github_pr_reply")
         call_id = f"conn-{uuid.uuid4().hex[:12]}"
         cancel_ev = threading.Event()
         client_close_holder: list[Callable[[], None]] = []
@@ -1699,6 +1701,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
+            listed_people = frozenset(
+                int(x) for x in ((eff.latest_hire or {}).get("payload", {}).get("listed_people") or []) if type(x) is int
+            )
             if lifecycle_gen != st.lifecycle_gen:
                 raise BrokerError(
                     "unapproved_task",
@@ -1753,10 +1758,21 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         try:
             # Read-only caching inside owner broker vs write invalidation (§6.2)
             if action == "github_read":
+                pr_num = payload.get("pr_number")
                 issue_num = payload.get("issue_number")
-                if issue_num is not None:
+                wants_comments = bool(payload.get("comments"))
+                if pr_num is not None:
+                    pr_num_i = _parse_positive_int(pr_num, "pr_number")
+                    api_path = (
+                        f"/repos/{repo}/issues/{pr_num_i}/comments" if wants_comments else f"/repos/{repo}/pulls/{pr_num_i}"
+                    )
+                elif issue_num is not None:
                     issue_num_i = _parse_positive_int(issue_num, "issue_number")
-                    api_path = f"/repos/{repo}/issues/{issue_num_i}"
+                    api_path = (
+                        f"/repos/{repo}/issues/{issue_num_i}/comments"
+                        if wants_comments
+                        else f"/repos/{repo}/issues/{issue_num_i}"
+                    )
                 else:
                     api_path = f"/repos/{repo}/issues"
 
@@ -1938,6 +1954,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
 
             # Validate write-action inputs BEFORE revoking read leases or minting a write token
             write_issue_num = 0
+            write_pr_num = 0
+            write_employee_actor_id = 0
+            write_reviewers: list[str] = []
             write_head_branch = ""
             write_base_branch = ""
             write_body = str(payload.get("body") or "")
@@ -1946,6 +1965,26 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 raise BrokerError("scope_denied", "Potential secret detected in connector payload")
             if action == "github_comment":
                 write_issue_num = _parse_positive_int(payload.get("issue_number"), "issue_number")
+            elif action == "github_pr_reply":
+                write_pr_num = _parse_positive_int(payload.get("pr_number"), "pr_number")
+                write_employee_actor_id = _parse_positive_int(payload.get("employee_actor_id"), "employee_actor_id")
+                if not write_body.strip():
+                    raise BrokerError("bad_request", "PR reply body must be non-empty")
+            elif action == "github_request_review":
+                write_pr_num = _parse_positive_int(payload.get("pr_number"), "pr_number")
+                raw_rev_ids = payload.get("reviewer_ids")
+                raw_rev_logins = payload.get("reviewers")
+                if not isinstance(raw_rev_ids, (list, tuple)) or not raw_rev_ids:
+                    raise BrokerError("scope_denied", "reviewer_ids must be a non-empty list of listed numeric IDs")
+                for rid in raw_rev_ids:
+                    if type(rid) is not int or rid <= 0 or rid not in listed_people:
+                        raise BrokerError("scope_denied", f"Reviewer ID {rid!r} is not in signed hire listed_people")
+                if not isinstance(raw_rev_logins, (list, tuple)) or not raw_rev_logins:
+                    raise BrokerError("bad_request", "reviewers must be a non-empty list of logins")
+                for login_val in raw_rev_logins:
+                    if not isinstance(login_val, str) or not login_val.strip() or mask_everything(login_val) != login_val:
+                        raise BrokerError("bad_request", "Invalid reviewer login in request")
+                    write_reviewers.append(login_val.strip())
             else:  # github_pr (draft pull request only!)
                 write_head_branch = str(payload.get("head") or "")
                 if not write_head_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(
@@ -1995,6 +2034,42 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         method="POST",
                         path=f"/repos/{repo}/issues/{write_issue_num}/comments",
                         payload={"body": write_body},
+                        close_holder=client_close_holder,
+                        cancel_ev=cancel_ev,
+                    )
+                elif action == "github_pr_reply":
+                    pr_meta = self._github_api_call(
+                        ctx,
+                        token=token,
+                        method="GET",
+                        path=f"/repos/{repo}/pulls/{write_pr_num}",
+                        close_holder=client_close_holder,
+                        cancel_ev=cancel_ev,
+                    )
+                    pr_user_id = (pr_meta.get("user") or {}).get("id") if isinstance(pr_meta, dict) else None
+                    if (
+                        not isinstance(pr_meta, dict)
+                        or pr_meta.get("state") != "open"
+                        or pr_meta.get("draft") is not True
+                        or pr_user_id != write_employee_actor_id
+                    ):
+                        raise BrokerError("scope_denied", "PR reply restricted to own open draft PR")
+                    resp_data = self._github_api_call(
+                        ctx,
+                        token=token,
+                        method="POST",
+                        path=f"/repos/{repo}/issues/{write_pr_num}/comments",
+                        payload={"body": write_body},
+                        close_holder=client_close_holder,
+                        cancel_ev=cancel_ev,
+                    )
+                elif action == "github_request_review":
+                    resp_data = self._github_api_call(
+                        ctx,
+                        token=token,
+                        method="POST",
+                        path=f"/repos/{repo}/pulls/{write_pr_num}/requested_reviewers",
+                        payload={"reviewers": write_reviewers},
                         close_holder=client_close_holder,
                         cancel_ev=cancel_ev,
                     )

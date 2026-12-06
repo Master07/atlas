@@ -1,6 +1,12 @@
-"""GitHub App connector intake, cursor storage, and provisioning verification."""
+"""GitHub App connector intake, cursor storage, provisioning checks, and broker-backed client."""
 from __future__ import annotations
 
+from .client import (
+    BranchProvenanceError,
+    GitHubConnector,
+    OperationLedgerStore,
+    compute_operation_id,
+)
 from .intake import (
     GitHubHttpError,
     GitHubRateLimitError,
@@ -15,12 +21,16 @@ from .provisioning import (
 )
 
 __all__ = [
+    "BranchProvenanceError",
     "FORBIDDEN_APP_PERMISSIONS",
+    "GitHubConnector",
     "GitHubHttpError",
     "GitHubProvisioningError",
     "GitHubRateLimitError",
     "GitHubVerifiedIntake",
     "HttpGitHubIntakeClient",
     "IntakeCursorStore",
+    "OperationLedgerStore",
+    "compute_operation_id",
     "verify_github_provisioning",
 ]

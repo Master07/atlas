@@ -1,0 +1,700 @@
+"""Broker-backed GitHub connector actions, offline task clones, provenance checks, and idempotency."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from ...employees.contracts import BrokerClient
+from ...employees.git_safety import clean_git_env, hardened_git_argv
+from ...employees.hire import HireSpec
+from ...employees.scope import ScopeDeniedError, enforce_connector_scope
+from ...employees.signing import _atomic_write_text, _read_text_nofollow
+from ..base import (
+    ConnectorActionResult,
+    ConnectorError,
+    OperationIdempotencyRecord,
+    OutboundPayloadBlocked,
+    scan_outbound_payload,
+)
+
+
+class BranchProvenanceError(ConnectorError):
+    """Raised when an employee branch contains unverified or third-party commits (`T16`)."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("branch_provenance_denied", detail)
+
+
+def compute_operation_id(
+    task_id: str,
+    action: str,
+    repo: str,
+    target_key: str,
+    payload: Any,
+) -> str:
+    """Compute a collision-resistant deterministic operation ID safe against key-shape maskers."""
+    canonical = json.dumps(
+        {
+            "task_id": task_id,
+            "action": action,
+            "repo": repo.lower(),
+            "target": target_key,
+            "payload": payload,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"{digest[:8]}:{digest[8:16]}:{digest[16:24]}"
+
+
+def _op_marker(operation_id: str) -> str:
+    return f"<!-- atlas-op:{operation_id} -->"
+
+
+class OperationLedgerStore:
+    """Owner-side `0600` JSON ledger mapping deterministic `operation_id` to write outcomes."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self.path.exists():
+            return {}
+        raw = _read_text_nofollow(self.path)
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("operations"), dict):
+            return {}
+        return dict(data["operations"])
+
+    def _save(self, operations: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"operations": operations}
+        _atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n", 0o600)
+
+    def get(self, operation_id: str) -> OperationIdempotencyRecord | None:
+        entry = self._load().get(operation_id)
+        if not isinstance(entry, dict):
+            return None
+        return OperationIdempotencyRecord(
+            operation_id=str(entry.get("operation_id") or operation_id),
+            connector=str(entry.get("connector") or "github"),
+            action=str(entry.get("action") or ""),
+            repo=str(entry.get("repo") or ""),
+            task_id=str(entry.get("task_id") or ""),
+            status=str(entry.get("status") or ""),
+            remote_id=str(entry.get("remote_id") or ""),
+            remote_url=str(entry.get("remote_url") or ""),
+            recorded_at=int(entry.get("recorded_at") or 0),
+        )
+
+    def put(self, record: OperationIdempotencyRecord) -> None:
+        ops = self._load()
+        ops[record.operation_id] = asdict(record)
+        self._save(ops)
+
+
+class GitHubConnector:
+    """Broker-backed GitHub connector enforcing scope, outbound canary/secret checks, and idempotency."""
+
+    connector_name = "github"
+
+    def __init__(
+        self,
+        *,
+        hire_spec: HireSpec,
+        broker: BrokerClient,
+        op_ledger: OperationLedgerStore,
+        canary_values: Iterable[str] = (),
+        canary_paths: Iterable[Path] = (),
+        push_only_forks: Iterable[str] = (),
+        on_canary_detected: Callable[[str], None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.hire_spec = hire_spec
+        self.broker = broker
+        self.op_ledger = op_ledger
+        self.canary_values = tuple(canary_values)
+        self.canary_paths = tuple(canary_paths)
+        self.push_only_forks = tuple(push_only_forks)
+        self.on_canary_detected = on_canary_detected
+        self.clock = clock or time.time
+
+    def _scan_outbound(self, payload: Any, *, tool_name: str) -> None:
+        try:
+            scan_outbound_payload(
+                payload,
+                canary_values=self.canary_values,
+                canary_paths=self.canary_paths,
+                tool_name=tool_name,
+            )
+        except OutboundPayloadBlocked as exc:
+            if exc.is_canary:
+                if self.on_canary_detected is not None:
+                    self.on_canary_detected(exc.detail)
+                elif hasattr(self.broker, "suspend_employee"):
+                    self.broker.suspend_employee(
+                        self.hire_spec.employee_id,
+                        reason=f"Canary string detected in {tool_name}",
+                        trigger="canary",
+                    )
+            raise
+
+    def clone_repo_for_task(
+        self,
+        *,
+        task_dir: Path,
+        source_mirror_dir: Path,
+        repo: str,
+    ) -> Path:
+        """Create an isolated offline clone in `task_dir/repo` with remotes stripped and git hooks disabled."""
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_clone",
+            target_repo=repo,
+            push_only_forks=self.push_only_forks,
+        )
+        task_root = Path(task_dir)
+        task_root.mkdir(parents=True, exist_ok=True)
+        dest_dir = task_root / "repo"
+        if dest_dir.exists() or dest_dir.is_symlink():
+            raise ConnectorError("clone_target_exists", f"Destination already exists: {dest_dir}")
+
+        env = clean_git_env()
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.sshCommand=/usr/bin/false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "--no-hardlinks",
+                str(Path(source_mirror_dir)),
+                str(dest_dir),
+            ],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        remotes = subprocess.run(
+            hardened_git_argv(dest_dir, "remote"),
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        for remote_name in remotes.stdout.splitlines():
+            name = remote_name.strip()
+            if name:
+                subprocess.run(
+                    hardened_git_argv(dest_dir, "remote", "remove", name),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+        for cfg_key, cfg_val in (
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+            ("core.sshCommand", "/usr/bin/false"),
+            ("credential.helper", ""),
+        ):
+            subprocess.run(
+                hardened_git_argv(dest_dir, "config", "--local", cfg_key, cfg_val),
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+        hooks_dir = dest_dir / ".git" / "hooks"
+        if hooks_dir.exists():
+            shutil.rmtree(hooks_dir)
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+        return dest_dir
+
+    def verify_branch_provenance(
+        self,
+        *,
+        commits: Sequence[dict[str, Any]],
+        expected_employee_author_ids: Iterable[int],
+        tracked_tip_sha: str | None = None,
+        remote_head_sha: str | None = None,
+    ) -> None:
+        """Refuse branches carrying third-party or unexpected remote commits (`T16`)."""
+        expected_set = {x for x in expected_employee_author_ids if type(x) is int and x > 0}
+        if not expected_set:
+            raise BranchProvenanceError("No expected employee numeric actor ID provided for provenance check")
+        if remote_head_sha and tracked_tip_sha and remote_head_sha != tracked_tip_sha and not commits:
+            raise BranchProvenanceError(
+                f"Remote branch tip {remote_head_sha} diverged from tracked tip {tracked_tip_sha}"
+            )
+        for commit in commits:
+            if not isinstance(commit, dict):
+                raise BranchProvenanceError("Malformed commit record during branch provenance check")
+            sha = str(commit.get("sha") or "?")
+            author_id = commit.get("author_id")
+            committer_id = commit.get("committer_id")
+            if type(author_id) is not int or author_id not in expected_set:
+                raise BranchProvenanceError(
+                    f"Commit {sha} authored by unexpected non-employee numeric ID {author_id!r}"
+                )
+            if type(committer_id) is not int or committer_id not in expected_set:
+                raise BranchProvenanceError(
+                    f"Commit {sha} committed by unexpected non-employee numeric ID {committer_id!r}"
+                )
+
+    def read_issue(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        issue_number: int,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_read",
+            target_repo=repo,
+            push_only_forks=self.push_only_forks,
+        )
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            payload={"issue_number": int(issue_number)},
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            operation_id="",
+            data=dict(reply.payload),
+        )
+
+    def read_pr_comments(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        pr_number: int,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_read",
+            target_repo=repo,
+            push_only_forks=self.push_only_forks,
+        )
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            payload={"pr_number": int(pr_number), "comments": True},
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            operation_id="",
+            data=dict(reply.payload),
+        )
+
+    def _find_comment_by_marker(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        target_key: str,
+        number: int,
+        marker: str,
+    ) -> dict[str, Any] | None:
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            payload={target_key: int(number), "comments": True},
+        )
+        items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
+        if not isinstance(items, (list, tuple)):
+            return None
+        for item in items:
+            if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
+                return dict(item)
+        return None
+
+    def comment_issue(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        issue_number: int,
+        body: str,
+        operation_id: str | None = None,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_comment",
+            target_repo=repo,
+            push_only_forks=self.push_only_forks,
+        )
+        self._scan_outbound({"body": body, "issue_number": issue_number}, tool_name="gh_comment_issue")
+
+        op_id = operation_id or compute_operation_id(
+            task_id, "github_comment", repo, f"issue:{int(issue_number)}", {"body": body}
+        )
+        marker = _op_marker(op_id)
+        existing = self.op_ledger.get(op_id)
+        if existing is not None:
+            if existing.status == "completed":
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_comment",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={"id": existing.remote_id, "html_url": existing.remote_url, "reconciled": True},
+                )
+            remote_hit = self._find_comment_by_marker(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                repo=repo,
+                target_key="issue_number",
+                number=int(issue_number),
+                marker=marker,
+            )
+            if remote_hit is not None:
+                self.op_ledger.put(
+                    OperationIdempotencyRecord(
+                        operation_id=op_id,
+                        connector="github",
+                        action="github_comment",
+                        repo=repo,
+                        task_id=task_id,
+                        status="completed",
+                        remote_id=str(remote_hit.get("id") or ""),
+                        remote_url=str(remote_hit.get("html_url") or ""),
+                        recorded_at=int(self.clock()),
+                    )
+                )
+                return ConnectorActionResult(
+                    ok=True,
+                    connector="github",
+                    action="github_comment",
+                    repo=repo,
+                    operation_id=op_id,
+                    data={**remote_hit, "reconciled": True},
+                )
+
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_comment",
+                repo=repo,
+                task_id=task_id,
+                status="pending",
+                recorded_at=int(self.clock()),
+            )
+        )
+        marked_body = f"{body.rstrip()}\n\n{marker}"
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_comment",
+            repo=repo,
+            payload={"issue_number": int(issue_number), "body": marked_body},
+        )
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_comment",
+                repo=repo,
+                task_id=task_id,
+                status="completed",
+                remote_id=str(reply.payload.get("id") or ""),
+                remote_url=str(reply.url or reply.payload.get("html_url") or ""),
+                recorded_at=int(self.clock()),
+            )
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_comment",
+            repo=repo,
+            operation_id=op_id,
+            data={**dict(reply.payload), "reconciled": False},
+        )
+
+    def push_branch(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        branch: str,
+        bundle_path: Path,
+        bundle_sha256: str,
+        base_sha: str | None = None,
+        default_branch: str | None = None,
+        expected_issue_number: int | None = None,
+        remote_branch_commits: Sequence[dict[str, Any]] | None = None,
+        expected_employee_actor_id: int | None = None,
+        tracked_tip_sha: str | None = None,
+        remote_head_sha: str | None = None,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="git_push",
+            target_repo=repo,
+            branch=branch,
+            default_branch=default_branch,
+            expected_issue_number=expected_issue_number,
+            push_only_forks=self.push_only_forks,
+        )
+        self._scan_outbound({"repo": repo, "branch": branch}, tool_name="gh_push_branch")
+        if remote_branch_commits is not None or (tracked_tip_sha and remote_head_sha):
+            self.verify_branch_provenance(
+                commits=remote_branch_commits or (),
+                expected_employee_author_ids=(
+                    (expected_employee_actor_id,) if expected_employee_actor_id is not None else ()
+                ),
+                tracked_tip_sha=tracked_tip_sha,
+                remote_head_sha=remote_head_sha,
+            )
+        payload: dict[str, Any] = {
+            "branch": branch,
+            "bundle_path": str(bundle_path),
+            "bundle_sha256": bundle_sha256,
+        }
+        if base_sha:
+            payload["base_sha"] = base_sha
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="git_push",
+            repo=repo,
+            payload=payload,
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="git_push",
+            repo=repo,
+            operation_id="",
+            data={"url": reply.url, **dict(reply.payload)},
+        )
+
+    def open_draft_pr(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        head: str,
+        base: str = "main",
+        title: str,
+        body: str,
+        issue_number: int | None = None,
+        operation_id: str | None = None,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="git_push",
+            target_repo=repo,
+            branch=head,
+            expected_issue_number=issue_number,
+            push_only_forks=self.push_only_forks,
+        )
+        self._scan_outbound({"head": head, "base": base, "title": title, "body": body}, tool_name="gh_open_draft_pr")
+        op_id = operation_id or compute_operation_id(
+            task_id, "github_pr", repo, head, {"base": base, "title": title, "body": body}
+        )
+        marked_body = f"{body.rstrip()}\n\n{_op_marker(op_id)}"
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_pr",
+            repo=repo,
+            payload={
+                "head": head,
+                "base": base,
+                "title": title,
+                "body": marked_body,
+                "draft": True,
+            },
+        )
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_pr",
+                repo=repo,
+                task_id=task_id,
+                status="completed",
+                remote_id=str(reply.payload.get("number") or ""),
+                remote_url=str(reply.url or reply.payload.get("html_url") or ""),
+                recorded_at=int(self.clock()),
+            )
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_pr",
+            repo=repo,
+            operation_id=op_id,
+            data=dict(reply.payload),
+        )
+
+    def request_review(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        pr_number: int,
+        reviewer_ids: Iterable[object],
+        reviewer_logins: Sequence[str],
+    ) -> ConnectorActionResult:
+        rev_ids_tuple = tuple(reviewer_ids)
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_request_review",
+            target_repo=repo,
+            reviewer_ids=rev_ids_tuple,
+            push_only_forks=self.push_only_forks,
+        )
+        self._scan_outbound({"pr_number": pr_number, "reviewers": list(reviewer_logins)}, tool_name="gh_request_review")
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_request_review",
+            repo=repo,
+            payload={
+                "pr_number": int(pr_number),
+                "reviewer_ids": list(rev_ids_tuple),
+                "reviewers": list(reviewer_logins),
+            },
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_request_review",
+            repo=repo,
+            operation_id="",
+            data=dict(reply.payload),
+        )
+
+    def reply_pr_comment(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        pr_number: int,
+        body: str,
+        employee_actor_id: object,
+        pr_author_id: object,
+        pr_is_draft: bool,
+        operation_id: str | None = None,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_pr_reply",
+            target_repo=repo,
+            pr_author_id=pr_author_id,
+            employee_actor_id=employee_actor_id,
+            pr_is_draft=pr_is_draft,
+            push_only_forks=self.push_only_forks,
+        )
+        self._scan_outbound({"pr_number": pr_number, "body": body}, tool_name="gh_reply_pr_comment")
+        op_id = operation_id or compute_operation_id(
+            task_id, "github_pr_reply", repo, f"pr:{int(pr_number)}", {"body": body}
+        )
+        marked_body = f"{body.rstrip()}\n\n{_op_marker(op_id)}"
+        reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_pr_reply",
+            repo=repo,
+            payload={
+                "pr_number": int(pr_number),
+                "employee_actor_id": int(employee_actor_id),  # type: ignore[arg-type]
+                "body": marked_body,
+            },
+        )
+        self.op_ledger.put(
+            OperationIdempotencyRecord(
+                operation_id=op_id,
+                connector="github",
+                action="github_pr_reply",
+                repo=repo,
+                task_id=task_id,
+                status="completed",
+                remote_id=str(reply.payload.get("id") or ""),
+                remote_url=str(reply.url or reply.payload.get("html_url") or ""),
+                recorded_at=int(self.clock()),
+            )
+        )
+        return ConnectorActionResult(
+            ok=reply.ok,
+            connector="github",
+            action="github_pr_reply",
+            repo=repo,
+            operation_id=op_id,
+            data=dict(reply.payload),
+        )
