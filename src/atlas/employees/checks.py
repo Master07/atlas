@@ -60,10 +60,11 @@ class PreActionCheckResult:
 
 
 def _has_dot_or_bad_segments(path_str: str) -> bool:
-    if "\\" in path_str:
-        return True
-    decoded = unquote(unquote(path_str))
-    for variant in (path_str, decoded):
+    decoded1 = unquote(path_str)
+    decoded2 = unquote(decoded1)
+    for variant in (path_str, decoded1, decoded2):
+        if "\\" in variant or "\x00" in variant:
+            return True
         for seg in variant.split("/"):
             if seg in (".", ".."):
                 return True
@@ -316,6 +317,30 @@ def check_employee_action(
             autonomy_level=eff.autonomy_level,
         )
 
+    if susp.count > 0:
+        resumes = list(getattr(hire, "resumes", ()) or ())
+        if not resumes or int((resumes[-1].get("payload") or {}).get("resumes_suspension_count", -1)) != susp.count:
+            return PreActionCheckResult(
+                allowed=False,
+                code="suspended",
+                detail=f"Cleared suspension count {susp.count} lacks matching resume decision in chain",
+                surface=surface,
+                autonomy_level=eff.autonomy_level,
+            )
+        expected_since: int | None = None
+        for hist in reversed(getattr(susp, "history", ()) or ()):
+            if isinstance(hist, dict) and hist.get("count") == susp.count and hist.get("since") is not None:
+                expected_since = int(hist["since"])
+                break
+        if expected_since is not None and int((resumes[-1].get("payload") or {}).get("resumes_since", -1)) != expected_since:
+            return PreActionCheckResult(
+                allowed=False,
+                code="suspended",
+                detail=f"Cleared suspension resumes_since mismatch for count={susp.count}",
+                surface=surface,
+                autonomy_level=eff.autonomy_level,
+            )
+
     if verify_tripwire:
         t_dir = tripwire_dir if tripwire_dir is not None else (control_dir.parent / "tripwire")
         w_dir = work_dir if work_dir is not None else (control_dir.parent / "work")
@@ -460,6 +485,17 @@ def check_employee_action(
                 month_spend_usd=spend,
                 monthly_budget_usd=effective_budget,
             )
+
+    if surface == "outbound" and (target is None or not str(target).strip()):
+        return PreActionCheckResult(
+            allowed=False,
+            code="target_out_of_scope",
+            detail="outbound surface requires a non-empty target",
+            surface=surface,
+            autonomy_level=eff.autonomy_level,
+            month_spend_usd=spend,
+            monthly_budget_usd=effective_budget,
+        )
 
     if target is not None:
         if surface == "outbound" and "://" in target and not _host_allowed(target, settings):

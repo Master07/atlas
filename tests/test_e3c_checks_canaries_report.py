@@ -1244,3 +1244,289 @@ def test_pre_action_check_rejects_state_dir_outside_owner_control(tmp_path: Path
     )
     assert res.allowed is False
     assert res.code == "invalid_settings"
+
+
+def test_pre_action_checks_outbound_target_resume_binding_and_encoded_backslash(tmp_path: Path) -> None:
+    # 1) Outbound surface MUST deny missing or whitespace target
+    fx = _provisioned_employee_fixture(tmp_path / "fx1")
+    settings = fx["compiled"].settings
+    now = fx["now"]
+    for bad_target in (None, "", "   "):
+        res_out = check_employee_action(
+            surface="outbound",
+            settings=settings,
+            control_dir=fx["ctrl"],
+            owner_keys_path=fx["keys_path"],
+            tripwire_dir=fx["tripwire_dir"],
+            work_dir=fx["work"],
+            suspension_store=fx["susp_store"],
+            owner_arm_state_path=fx["owner_arm_state"],
+            tool_name="fs_read",
+            target=bad_target,
+            now=now,
+        )
+        assert res_out.allowed is False
+        assert res_out.code == "target_out_of_scope"
+
+    # 2) Cleared suspension with count > 0 MUST require matching signed resume decision
+    fx["susp_store"].write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=fx["ctrl"] / "suspension.json",
+        suspended=True,
+        since=now - 30,
+        reason="Manual pause",
+        by="owner",
+        trigger="manual",
+        count=1,
+        decision_seq=int(fx["hire_rec"].envelope["seq"]),
+    )
+    fx["susp_store"].write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=fx["ctrl"] / "suspension.json",
+        suspended=False,
+        since=None,
+        reason="Cleared without resume",
+        by="owner",
+        trigger="resume",
+        count=1,
+        decision_seq=int(fx["hire_rec"].envelope["seq"]),
+    )
+    arm_tripwire_token(
+        fx["tripwire_dir"] / "armed",
+        key_store=fx["ks"],
+        owner_keys_path=fx["keys_path"],
+        key_id=fx["pub"].key_id,
+        employee_id="emp_juno_001",
+        armed_for_seq=int(fx["hire_rec"].envelope["seq"]),
+        armed_for_suspension_count=1,
+        issued_at=now - 10,
+        owner_arm_state_path=fx["owner_arm_state"],
+    )
+    res_no_resume = check_employee_action(
+        surface="tool",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["owner_arm_state"],
+        tool_name="fs_read",
+        target="acme/widget",
+        now=now,
+    )
+    assert res_no_resume.allowed is False
+    assert res_no_resume.code == "suspended"
+
+    # Resume decision with wrong resumes_since must also be rejected
+    bad_resume = fx["signer"].append_decision(
+        fx["ctrl"] / "decisions.jsonl",
+        kind="resume",
+        employee="juno",
+        employee_id="emp_juno_001",
+        valid_until=now + 1800,
+        payload={
+            "reason": "Wrong since timestamp",
+            "resumes_suspension_count": 1,
+            "resumes_since": now - 999,
+            "after_trigger": "manual",
+        },
+        key_id=fx["pub"].key_id,
+        now=now - 5,
+    )
+    arm_tripwire_token(
+        fx["tripwire_dir"] / "armed",
+        key_store=fx["ks"],
+        owner_keys_path=fx["keys_path"],
+        key_id=fx["pub"].key_id,
+        employee_id="emp_juno_001",
+        armed_for_seq=int(bad_resume["seq"]),
+        armed_for_suspension_count=1,
+        issued_at=now - 4,
+        owner_arm_state_path=fx["owner_arm_state"],
+    )
+    res_bad_since = check_employee_action(
+        surface="tool",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["owner_arm_state"],
+        tool_name="fs_read",
+        target="acme/widget",
+        now=now,
+    )
+    assert res_bad_since.allowed is False
+    assert res_bad_since.code == "suspended"
+
+    # Matching signed resume (count=2 and exact since=now-10) succeeds
+    fx["susp_store"].write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=fx["ctrl"] / "suspension.json",
+        suspended=True,
+        since=now - 10,
+        reason="Second pause",
+        by="owner",
+        trigger="manual",
+        count=2,
+        decision_seq=int(bad_resume["seq"]),
+    )
+    good_resume = fx["signer"].append_decision(
+        fx["ctrl"] / "decisions.jsonl",
+        kind="resume",
+        employee="juno",
+        employee_id="emp_juno_001",
+        valid_until=now + 1800,
+        payload={
+            "reason": "Matched resume",
+            "resumes_suspension_count": 2,
+            "resumes_since": now - 10,
+            "after_trigger": "manual",
+        },
+        key_id=fx["pub"].key_id,
+        now=now - 2,
+    )
+    fx["susp_store"].write_state(
+        employee="juno",
+        employee_id="emp_juno_001",
+        employee_suspension_path=fx["ctrl"] / "suspension.json",
+        suspended=False,
+        since=None,
+        reason="Cleared via signed resume",
+        by="owner",
+        trigger="resume",
+        count=2,
+        decision_seq=int(good_resume["seq"]),
+    )
+    arm_tripwire_token(
+        fx["tripwire_dir"] / "armed",
+        key_store=fx["ks"],
+        owner_keys_path=fx["keys_path"],
+        key_id=fx["pub"].key_id,
+        employee_id="emp_juno_001",
+        armed_for_seq=int(good_resume["seq"]),
+        armed_for_suspension_count=2,
+        issued_at=now - 1,
+        owner_arm_state_path=fx["owner_arm_state"],
+    )
+    res_good_resume = check_employee_action(
+        surface="tool",
+        settings=settings,
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        tripwire_dir=fx["tripwire_dir"],
+        work_dir=fx["work"],
+        suspension_store=fx["susp_store"],
+        owner_arm_state_path=fx["owner_arm_state"],
+        tool_name="fs_read",
+        target="acme/widget",
+        now=now,
+    )
+    assert res_good_resume.allowed is True, f"expected allowed after matched resume, got {res_good_resume}"
+
+    # 3) Encoded backslash traversal in outbound URL path must be rejected
+    base2 = tmp_path / "fx2" / "atlas"
+    keys2 = base2 / "trust" / "owner-keys.json"
+    pub2 = generate_owner_ed25519_key(fx["ks"], keys2)
+    signer2 = DecisionSigner(fx["ks"], DecisionVerifier(keys2))
+    er2 = base2 / "employees" / "juno"
+    ctrl2 = er2 / "control"
+    work2 = er2 / "work"
+    tw2 = er2 / "tripwire"
+    arm2 = base2 / "control" / "tripwire-arm" / "emp_juno_bs.json"
+    for d in (ctrl2, work2, tw2 / "armed", base2 / "control" / "suspensions", arm2.parent):
+        d.mkdir(parents=True, exist_ok=True)
+    ensure_tripwire_events_file(tw2 / "events.jsonl", set_uappnd=False)
+    tpl2 = RoleTemplate(**{**JUNO_PILOT_TEMPLATE.__dict__, "allowed_hosts": ("example.com",)})
+    cfg2_path = ctrl2 / "config.toml"
+    comp2 = compile_role_template(tpl2, employee="juno", employee_id="emp_juno_bs", base_dir=base2, output_path=cfg2_path)
+    spec2 = HireSpec(
+        employee="juno",
+        employee_id="emp_juno_bs",
+        role=tpl2.role,
+        client="acme",
+        owner="alice",
+        listed_people=(123,),
+        targets=("https://example.com/scoped",),
+        model=tpl2.model,
+        model_price_usd=tpl2.model_price_usd,
+        monthly_budget_usd=tpl2.monthly_budget_usd,
+        tool_allowlist=tpl2.tool_allowlist,
+        config_sha256=comp2.config_sha256,
+        role_pack_sha256="b" * 64,
+        issued_at=now - 60,
+        valid_until=now + 86400 * 30,
+    )
+    h2 = sign_and_write_hire(
+        control_dir=ctrl2,
+        decisions_path=ctrl2 / "decisions.jsonl",
+        signer=signer2,
+        key_id=pub2.key_id,
+        spec=spec2,
+        compiled_config_path=cfg2_path,
+    )
+    ss2 = EmployeeSuspensionStore(
+        owner_suspensions_dir=base2 / "control" / "suspensions",
+        owner_keys_path=keys2,
+        key_store=fx["ks"],
+        key_id=pub2.key_id,
+    )
+    ss2.write_state(
+        employee="juno",
+        employee_id="emp_juno_bs",
+        employee_suspension_path=ctrl2 / "suspension.json",
+        suspended=False,
+        reason="Active",
+        by="owner",
+        trigger="hire",
+        count=0,
+        decision_seq=int(h2.envelope["seq"]),
+    )
+    arm_tripwire_token(
+        tw2 / "armed",
+        key_store=fx["ks"],
+        owner_keys_path=keys2,
+        key_id=pub2.key_id,
+        employee_id="emp_juno_bs",
+        armed_for_seq=int(h2.envelope["seq"]),
+        armed_for_suspension_count=0,
+        issued_at=now - 60,
+        owner_arm_state_path=arm2,
+    )
+    for evil_url in (
+        "https://example.com/scoped/%5c..%5csecret",
+        "https://example.com/scoped/%255c..%255csecret",
+        "https://example.com/scoped/%5Csecret",
+    ):
+        res_bs = check_employee_action(
+            surface="outbound",
+            settings=comp2.settings,
+            control_dir=ctrl2,
+            owner_keys_path=keys2,
+            tripwire_dir=tw2,
+            work_dir=work2,
+            suspension_store=ss2,
+            owner_arm_state_path=arm2,
+            target=evil_url,
+            now=now,
+        )
+        assert res_bs.allowed is False
+        assert res_bs.code == "target_out_of_scope"
+    res_clean = check_employee_action(
+        surface="outbound",
+        settings=comp2.settings,
+        control_dir=ctrl2,
+        owner_keys_path=keys2,
+        tripwire_dir=tw2,
+        work_dir=work2,
+        suspension_store=ss2,
+        owner_arm_state_path=arm2,
+        target="https://example.com/scoped/ok",
+        now=now,
+    )
+    assert res_clean.allowed is True

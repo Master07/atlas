@@ -334,6 +334,7 @@ class VerifiedHireRecord:
     config_sha256_verified: bool
     armed_seq: int = 1
     effective_config_sha256: str = ""
+    resumes: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.effective_config_sha256:
@@ -680,6 +681,10 @@ def load_and_verify_hire(
         (int(e["seq"]) for e in envelopes if e.get("kind") in ("hire", "resume")),
         default=int(eff.latest_hire["seq"]),
     )
+    hire_seq = int(hire_doc["seq"])
+    resumes_after_hire = tuple(
+        e for e in envelopes if int(e["seq"]) > hire_seq and e.get("kind") == "resume"
+    )
 
     return VerifiedHireRecord(
         spec=spec,
@@ -688,6 +693,7 @@ def load_and_verify_hire(
         config_sha256_verified=cfg_verified,
         armed_seq=armed_seq,
         effective_config_sha256=expected_config_sha256,
+        resumes=resumes_after_hire,
     )
 
 
