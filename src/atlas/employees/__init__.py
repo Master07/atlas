@@ -139,6 +139,13 @@ from .sandbox import (
     is_forbidden_in_task_path,
     validate_a3_paths,
 )
+from .scope import (
+    PROTECTED_BRANCH_NAMES,
+    ScopeCheckResult,
+    ScopeDeniedError,
+    check_connector_scope,
+    enforce_connector_scope,
+)
 from .signing import (
     DECISION_KINDS,
     ClockSkewError,
@@ -238,6 +245,7 @@ __all__ = [
     "OwnerKeyRecord",
     "OwnerRegistry",
     "PRE_ACTION_SURFACES",
+    "PROTECTED_BRANCH_NAMES",
     "PROTOCOL_VERSION",
     "PreActionCheckResult",
     "ProtocolError",
@@ -246,6 +254,8 @@ __all__ = [
     "ProvisioningReport",
     "RegistryEntry",
     "RoleTemplate",
+    "ScopeCheckResult",
+    "ScopeDeniedError",
     "ServiceHook",
     "SignedSuspensionRecord",
     "SigningError",
@@ -276,6 +286,7 @@ __all__ = [
     "build_provisioning_report",
     "build_template_change_payload",
     "canonical_args_sha256",
+    "check_connector_scope",
     "check_employee_action",
     "check_first_widening_gate",
     "clean_git_env",
@@ -295,6 +306,7 @@ __all__ = [
     "emp_status",
     "emp_suspend",
     "encode_frame",
+    "enforce_connector_scope",
     "enforce_employee_pre_action",
     "ensure_tripwire_events_file",
     "extract_action_target",
