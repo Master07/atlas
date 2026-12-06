@@ -51,7 +51,7 @@ def get_secret(name: str | None, default: str | None = None) -> str | None:
     return value
 
 
-def set_secret(name: str, value: str) -> None:
+def set_secret(name: str, value: str, *, settings=None) -> None:
     backend = _keyring()
     if backend is None:
         from .config import default_config_dir
@@ -61,6 +61,7 @@ def set_secret(name: str, value: str) -> None:
             f"{default_config_dir() / '.env'} instead"
         )
     backend.set_password(SERVICE, name, value)
+    record_key_name(name, settings=settings)
 
 
 def delete_secret(name: str) -> bool:
@@ -122,6 +123,55 @@ def key_name_index_path(settings) -> "Path":
     from pathlib import Path
 
     return Path(settings.state_dir) / KEY_NAMES_FILENAME
+
+
+def record_key_name(name: str, *, settings=None) -> None:
+    """Append ``name`` (never a value!) to ``state/key-names.json`` (L2b)."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from ._filelock import exclusive_lock
+
+    if not name or not name.strip():
+        return
+    clean = name.strip()
+    try:
+        if settings is not None:
+            state_dir = Path(settings.state_dir)
+        else:
+            from .config import default_state_dir
+            state_dir = default_state_dir()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        p = state_dir / KEY_NAMES_FILENAME
+        with exclusive_lock(state_dir / ".key-names.lock"):
+            existing: list[str] = []
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and isinstance(data.get("names"), list):
+                        existing = [str(x) for x in data["names"] if isinstance(x, str) and x.strip()]
+                except (OSError, ValueError):
+                    existing = []
+            if clean not in existing:
+                existing.append(clean)
+            fd, tmp = tempfile.mkstemp(prefix=".key-names.", suffix=".writing", dir=state_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"names": existing}, indent=2) + "\n")
+                if os.name != "nt":
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                os.replace(tmp, p)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+    except OSError:
+        pass
 
 
 def read_key_name_index(settings) -> list[str]:

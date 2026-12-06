@@ -651,6 +651,8 @@ def existing_engine(settings) -> BrowserEngine | None:
 
 def engine_for(settings) -> BrowserEngine:
     """The one browser for this state folder (one profile can't be opened twice)."""
+    from ..lifecycle import suspension
+
     key = Path(settings.state_dir).resolve()
     with _engines_lock:
         engine = _engines.get(key)
@@ -659,6 +661,14 @@ def engine_for(settings) -> BrowserEngine:
                                    launch_args=settings.browser.launch_args,
                                    timeout_seconds=settings.browser.action_timeout_seconds)
             _engines[key] = engine
+
+            def _close_on_suspend(_before=None, _key=key) -> None:
+                with _engines_lock:
+                    eng = _engines.pop(_key, None)
+                if eng is not None:
+                    eng.close()
+
+            suspension.when_suspended(settings, _close_on_suspend)
         return engine
 
 
