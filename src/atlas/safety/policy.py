@@ -2872,7 +2872,7 @@ def tool_allowed(name: str, settings: Settings) -> bool:
 
 def _host_allowed(url: str, settings: Settings) -> bool:
     """Whether ``url``'s host is permitted by ``browser_allowlist`` and default-deny settings."""
-    allow = settings.policy.browser_allowlist
+    allow = [entry.strip().lower() for entry in settings.policy.browser_allowlist if entry and entry.strip()]
     if not allow:
         return not getattr(settings.policy, "host_allowlist_default_deny", False)
     return in_scope(url, allow)

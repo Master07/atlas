@@ -51,7 +51,7 @@ class _DummyClient(LLMClient):
     def __init__(self, responses: list[LLMResponse] | None = None) -> None:
         self._responses = list(responses or [])
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
         return self._responses.pop(0) if self._responses else LLMResponse(text="done")
 
 
@@ -63,7 +63,7 @@ def test_loopback_base_url_bills_decimal_price_and_ignores_usage_disabled(tmp_pa
     client = _DummyClient()
     resp = LLMResponse(text="ok", usage=Usage(input_tokens=30, cached_input_tokens=0, output_tokens=20))
     # 30 * 1000 / 1e6 + 20 * 2000 / 1e6 = 0.03 + 0.04 = 0.07 >= 0.05
-    usage.record(settings, client, resp, source="chat", session_id="s1")
+    usage.record(settings, client, resp, source="chat", session_id="s1", call_id="c-loopback-1")
     spend = usage.employee_month_spend(settings)
     assert spend == Decimal("0.07")
     assert triggers.check_budget(settings, client, resp) is True
@@ -120,8 +120,8 @@ def test_truncated_committed_usage_prefix_detected_by_hash_chain(tmp_path: Path)
     settings = _emp_settings(tmp_path, budget=100.0)
     client = _DummyClient()
     resp = LLMResponse(text="ok", usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=10))
-    usage.record(settings, client, resp, source="chat", session_id="s1")
-    usage.record(settings, client, resp, source="chat", session_id="s1")
+    usage.record(settings, client, resp, source="chat", session_id="s1", call_id="c-trunc-1")
+    usage.record(settings, client, resp, source="chat", session_id="s1", call_id="c-trunc-2")
 
     month_file = next((settings.state_dir / "usage").glob("*.jsonl"))
     # Truncate one previously committed line -> state hash/line count mismatch must fail closed.
@@ -144,7 +144,7 @@ def test_direct_usage_append_stops_next_mutating_tool_immediately_bypassing_cach
     # Append a costly row directly on disk -> very next check/action must see it immediately (no 30s TTL wait)
     client = _DummyClient()
     resp = LLMResponse(text="ok", usage=Usage(input_tokens=100, cached_input_tokens=0, output_tokens=0))
-    usage.record(settings, client, resp, source="chat", session_id="s1")
+    usage.record(settings, client, resp, source="chat", session_id="s1", call_id="c-direct-1")
     reason = triggers.check_budget_before_action(settings)
     assert reason is not None
     assert suspension.is_suspended(settings) is True
@@ -235,6 +235,7 @@ def test_crash_recovery_pending_call_and_offboarding_seal(tmp_path: Path) -> Non
             _DummyClient(),
             LLMResponse(text="x", usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1)),
             source="chat",
+            call_id="c-sealed-1",
         )
     assert exc2.value.code == "offboarding_sealed"
     assert not (sealed.state_dir / "usage").exists()
@@ -247,7 +248,7 @@ def test_employee_resume_after_budget_suspend_does_not_auto_rearm(tmp_path: Path
     assert settings.lifecycle.budget_auto_rearm is False
     client = _DummyClient()
     resp = LLMResponse(text="ok", usage=Usage(input_tokens=60, cached_input_tokens=0, output_tokens=0))
-    usage.record(settings, client, resp, source="chat", session_id="s1")
+    usage.record(settings, client, resp, source="chat", session_id="s1", call_id="c-rearm-1")
     assert triggers.check_budget(settings, client, resp) is True
     suspension.resume(settings, "owner resumed without widening budget", by="cockpit")
     # Must NOT get +budget/4 headroom! Still over $0.05 budget -> blocks immediately.
@@ -273,7 +274,7 @@ def test_agent_run_serializes_concurrent_calls_and_omitted_usage_keeps_pending_c
         model = "gpt-5-mini"
         base_url = None
 
-        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
             nonlocal entered
             with enter_lock:
                 entered += 1
@@ -317,7 +318,7 @@ def test_agent_run_serializes_concurrent_calls_and_omitted_usage_keeps_pending_c
         model = "gpt-5-mini"
         base_url = None
 
-        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
             nonlocal entered_ample
             with ample_lock:
                 entered_ample += 1
@@ -371,7 +372,7 @@ def test_employee_budget_threshold_always_ignores_auto_rearm(tmp_path: Path) -> 
     )
     client = _DummyClient()
     resp = LLMResponse(text="ok", usage=Usage(input_tokens=60, cached_input_tokens=0, output_tokens=0))
-    usage.record(forced_rearm, client, resp, source="chat", session_id="s1")
+    usage.record(forced_rearm, client, resp, source="chat", session_id="s1", call_id="c-rearm-2")
     triggers.check_budget(forced_rearm, client, resp)
     suspension.resume(forced_rearm, "owner resumed", by="cockpit")
     assert triggers._threshold(forced_rearm) == 0.05
@@ -403,7 +404,7 @@ def test_inflight_call_unbilled_refusal_and_task_runner_final_employee_cost(tmp_
         model = "custom-local-model"
         base_url = "http://127.0.0.1:11434/v1"
 
-        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
             entered.set()
             release.wait(timeout=3.0)
             return LLMResponse(text="ok", usage=Usage(input_tokens=1000, cached_input_tokens=0, output_tokens=500))
@@ -491,7 +492,7 @@ def test_concurrent_calls_run_without_holding_lock_across_io_and_prior_month_del
         model = "gpt-5-mini"
         base_url = None
 
-        def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
             barrier.wait()
             return LLMResponse(text="ok", usage=Usage(input_tokens=100, cached_input_tokens=0, output_tokens=50))
 
@@ -630,3 +631,148 @@ def test_provider_payload_caps_employee_max_output_tokens_and_validates_schema(t
             model_price_usd=ModelPrice(input=1.0, cached_input=0.0, output=1.0),
             max_call_cost_usd=float("inf"),
         )
+
+
+def test_e3a_second_pass_budget_and_usage_regressions(tmp_path: Path) -> None:
+    from atlas import memory_maintenance, triage, usage
+
+    price = ModelPrice(input=1000.0, cached_input=100.0, output=2000.0)
+
+    # 1. Missing usage-state.json while month *.jsonl exists fails closed in both month & task readers
+    s_miss = _emp_settings(tmp_path / "miss_state", budget=10.0, price=price)
+    usage.begin_pending_call(s_miss, call_id="c-miss-1", estimated_max_cost_usd=Decimal("0.50"), session_id="s1")
+    usage.reconcile_pending_call(s_miss, call_id="c-miss-1", book_conservative=True)
+    mf = s_miss.state_dir / "usage" / (time.strftime("%Y-%m") + ".jsonl")
+    mf.write_text('{"ts":1765000000.0,"source":"chat","session_id":"s1","call_id":"c-x","model":"gpt-5-mini","local":false,"input":1,"cached":0,"output":0}\n', encoding="utf-8")
+    usage.usage_state_path(s_miss).unlink()
+    with pytest.raises(usage.UsageIntegrityError, match="usage-state.json missing"):
+        usage.employee_month_spend(s_miss)
+    with pytest.raises(usage.UsageIntegrityError, match="usage-state.json missing"):
+        usage.employee_task_spend(s_miss, "s1", since=0.0)
+
+    # 2. commit_employee_usage(call_id=None) fails closed and never wipes an in-flight pending_call
+    s_cid = _emp_settings(tmp_path / "cid_req", budget=10.0, price=price)
+    usage.register_active_call(s_cid, "live-1", Decimal("0.10"))
+    try:
+        usage.begin_pending_call(s_cid, call_id="live-1", estimated_max_cost_usd=Decimal("0.10"), session_id="s1")
+        with pytest.raises(usage.UsageIntegrityError):
+            usage.record(
+                s_cid,
+                _DummyClient(),
+                LLMResponse(text="x", usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1)),
+                source="chat",
+                session_id="s1",
+            )
+        state = json.loads(usage.usage_state_path(s_cid).read_text(encoding="utf-8"))
+        assert "live-1" in state["pending_calls"]
+    finally:
+        usage.unregister_active_call(s_cid, "live-1")
+
+    # 3. Client lacking max_tokens kwarg is refused fail-closed in employee mode (Agent, triage, memory distill)
+    class _NoMaxClient:
+        model = "gpt-5-mini"
+        base_url = None
+        called = False
+
+        def chat(self, messages: list[dict], tools: list[dict]) -> LLMResponse:
+            self.called = True
+            return LLMResponse(text="oops", usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1))
+
+    s_nomax = _emp_settings(tmp_path / "nomax", budget=10.0, price=price)
+    bad_client = _NoMaxClient()
+    ag = Agent(bad_client, s_nomax, SessionStore(s_nomax.db_path), all_tools(), confirm_fn=lambda _: True)
+    rep = ag.run("hi")
+    assert "output limit" in rep.lower() and bad_client.called is False
+
+    with pytest.raises(triggers.BudgetExceededError):
+        triage.triage(bad_client, "bug report", settings=s_nomax)
+    assert bad_client.called is False
+
+    notes_dir = s_nomax.workspace / "memory"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    (notes_dir / (time.strftime("%Y-%m-%d") + ".md")).write_text("note line\n", encoding="utf-8")
+    # Default forced note_days=0 disables daily note distill for employees
+    assert memory_maintenance.distill(bad_client, s_nomax) is None
+    s_nomax_notes = s_nomax.model_copy(update={"memory": s_nomax.memory.model_copy(update={"note_days": 1})})
+    with pytest.raises(triggers.BudgetExceededError):
+        memory_maintenance.distill(bad_client, s_nomax_notes)
+    assert bad_client.called is False
+
+    # 4. triage and memory distill (with note_days > 0) route through serialized_employee_model_call and enforce max_tokens
+    seen_max: list[int | None] = []
+
+    class _CapCheckClient:
+        model = "gpt-5-mini"
+        base_url = "http://127.0.0.1:11434/v1"
+
+        def chat(self, messages: list[dict], tools: list[dict], *, max_tokens: int | None = None) -> LLMResponse:
+            seen_max.append(max_tokens)
+            return LLMResponse(text="# Memory\n- item", usage=Usage(input_tokens=2000, cached_input_tokens=0, output_tokens=5))
+
+    s_tri = _emp_settings(tmp_path / "tri", budget=2.80, price=price)
+    s_tri = s_tri.model_copy(
+        update={
+            "employee": s_tri.employee.model_copy(update={"max_output_tokens": 333}),
+            "memory": s_tri.memory.model_copy(update={"note_days": 1}),
+        }
+    )
+    (s_tri.workspace / "memory").mkdir(parents=True, exist_ok=True)
+    (s_tri.workspace / "memory" / (time.strftime("%Y-%m-%d") + ".md")).write_text("note line\n", encoding="utf-8")
+    triage.triage(_CapCheckClient(), "bug report", settings=s_tri)
+    assert seen_max == [333]
+    # Budget is $2.80 with $2.01 spent -> second call projected (~$0.90+ + $2.01 > $2.80) fails closed before chat
+    with pytest.raises(triggers.BudgetExceededError):
+        memory_maintenance.distill(_CapCheckClient(), s_tri)
+    assert seen_max == [333]
+
+    # 5. Cache-write conservative cost estimation (>= 1.25x input rate and ~2 chars/token)
+    est = triggers.estimate_employee_call_cost_usd(
+        _emp_settings(tmp_path / "est_cw", budget=10.0, price=ModelPrice(input=100.0, cached_input=0.0, output=0.0)),
+        [{"role": "user", "content": "a" * 200}],
+    )
+    # 200 chars -> 100 tokens * 1.25 * $100 / 1e6 = $0.0125
+    assert est >= Decimal("0.0125")
+
+    # 6. reconcile_pending_call sealed & unauth book_conservative=False refusal; budget_status corrupt fallback
+    s_seal_rec = _emp_settings(tmp_path / "seal_rec", budget=10.0, price=price)
+    usage.begin_pending_call(s_seal_rec, call_id="c-sr-1", estimated_max_cost_usd=Decimal("0.10"), session_id="s1")
+    with pytest.raises(usage.UsageIntegrityError):
+        usage.reconcile_pending_call(s_seal_rec, call_id="c-sr-1", book_conservative=False)
+    usage.seal_usage(s_seal_rec)
+    with pytest.raises(usage.UsageIntegrityError, match="sealed"):
+        usage.reconcile_pending_call(s_seal_rec, call_id="c-sr-1", book_conservative=True)
+    assert triggers.budget_status(s_seal_rec)["complete"] is False
+
+    # 7. Employee workspace/state_dir under /Users refused
+    with pytest.raises(ValueError, match="/Users or /Volumes"):
+        Settings(
+            workspace=Path("/Users/alice/ws"),
+            state_dir=tmp_path / "st_ws",
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+            employee=EmployeeRuntimeConfig(enabled=True, employee_id="e1", name="juno", model_price_usd=price),
+        )
+    with pytest.raises(ValueError, match="/Users or /Volumes"):
+        Settings(
+            workspace=tmp_path / "ws_st",
+            state_dir=Path("/Users/alice/st"),
+            policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read"]),
+            employee=EmployeeRuntimeConfig(enabled=True, employee_id="e1", name="juno", model_price_usd=price),
+        )
+
+    # 8. Element-level corruption inside usage-state.json fails closed as UsageIntegrityError,
+    #    and corrupt optional detail token counts fail closed as usage=None.
+    from atlas.providers.base import anthropic_usage, openai_usage
+
+    for bad_state in (
+        {"version": 1, "months": {"2026-12": 5}, "pending_calls": {}, "reconciled_calls": []},
+        {"version": 1, "months": {}, "pending_calls": {"c1": "bad"}, "reconciled_calls": []},
+        {"version": 1, "months": {}, "pending_calls": {}, "reconciled_calls": ["bad"]},
+    ):
+        s_el = _emp_settings(tmp_path / f"el_{len(str(bad_state))}", budget=10.0, price=price)
+        (s_el.state_dir / "usage").mkdir(parents=True, exist_ok=True)
+        usage.usage_state_path(s_el).write_text(json.dumps(bad_state), encoding="utf-8")
+        with pytest.raises(usage.UsageIntegrityError, match="invalid"):
+            usage.employee_month_spend(s_el)
+
+    assert openai_usage({"usage": {"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": -1}}}) is None
+    assert anthropic_usage({"usage": {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": "bad"}}) is None

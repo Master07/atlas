@@ -196,6 +196,14 @@ def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
         months = {}
     elif not isinstance(months, dict):
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json months field")
+    for m_key, m_val in months.items():
+        if not isinstance(m_key, str) or not m_key or not isinstance(m_val, dict):
+            raise UsageIntegrityError("usage_corrupt", f"invalid usage-state.json month entry: {m_key!r}")
+        m_lines = m_val.get("lines", 0)
+        if type(m_lines) is not int or m_lines < 0:
+            raise UsageIntegrityError("usage_corrupt", f"invalid month lines for {m_key!r}")
+        if not isinstance(m_val.get("chain_sha256", ""), str):
+            raise UsageIntegrityError("usage_corrupt", f"invalid month chain hash for {m_key!r}")
     raw_pending_calls = data.get("pending_calls")
     if raw_pending_calls is not None and not isinstance(raw_pending_calls, dict):
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json pending_calls field")
@@ -205,11 +213,23 @@ def _read_state_checked(settings: Settings) -> dict[str, Any] | None:
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json pending_call field")
     if isinstance(legacy_pending, dict) and legacy_pending.get("call_id"):
         pending_calls.setdefault(str(legacy_pending["call_id"]), legacy_pending)
+    for p_key, p_val in pending_calls.items():
+        if not isinstance(p_key, str) or not p_key or not isinstance(p_val, dict):
+            raise UsageIntegrityError("usage_corrupt", f"invalid usage-state.json pending_calls entry: {p_key!r}")
+        if "ym" in p_val and p_val["ym"] is not None and not isinstance(p_val["ym"], str):
+            raise UsageIntegrityError("usage_corrupt", f"invalid pending call ym for {p_key!r}")
+        _to_decimal(p_val.get("estimated_max_cost_usd", "0"), "pending.estimated_max_cost_usd")
     reconciled_calls = data.get("reconciled_calls")
     if reconciled_calls is None:
         reconciled_calls = []
     elif not isinstance(reconciled_calls, list):
         raise UsageIntegrityError("usage_corrupt", "invalid usage-state.json reconciled_calls field")
+    for idx, r_val in enumerate(reconciled_calls):
+        if not isinstance(r_val, dict):
+            raise UsageIntegrityError("usage_corrupt", f"invalid reconciled_calls entry at index {idx}")
+        if "ym" in r_val and r_val["ym"] is not None and not isinstance(r_val["ym"], str):
+            raise UsageIntegrityError("usage_corrupt", f"invalid reconciled call ym at index {idx}")
+        _to_decimal(r_val.get("cost_usd", "0"), "reconciled.cost_usd")
     return {
         "version": 1,
         "sealed": bool(data.get("sealed", False)),
@@ -338,11 +358,13 @@ def reconcile_pending_call(
     *,
     call_id: str,
     book_conservative: bool = True,
+    owner_reason: str | None = None,
 ) -> None:
     """Clear an interrupted pending_call, conservatively booking its max estimate by default."""
     folder = _folder(settings)
     with _lock, exclusive_lock(folder / ".lock"):
         state = _read_state_checked(settings)
+        _ensure_not_sealed(settings, state)
         if state is None:
             raise UsageIntegrityError("usage_corrupt", "usage-state.json missing during reconciliation")
         pending_calls = dict(state.get("pending_calls") or {})
@@ -358,14 +380,21 @@ def reconcile_pending_call(
             )
             found_in_jsonl = any(r.get("call_id") == call_id for r in rows)
             state["months"][ym] = {"lines": count, "chain_sha256": digest}
-        if book_conservative and not found_in_jsonl:
-            state["reconciled_calls"].append({
-                "call_id": call_id,
-                "ts": float(pending.get("ts") or time.time()),
-                "ym": ym,
-                "session_id": pending.get("session_id"),
-                "cost_usd": str(_to_decimal(pending.get("estimated_max_cost_usd", "0"), "estimated_max_cost_usd")),
-            })
+        if not found_in_jsonl:
+            if not book_conservative:
+                if not isinstance(owner_reason, str) or not owner_reason.strip():
+                    raise UsageIntegrityError(
+                        "usage_corrupt",
+                        "clearing an uncommitted pending_call without booking requires explicit owner_reason",
+                    )
+            else:
+                state["reconciled_calls"].append({
+                    "call_id": call_id,
+                    "ts": float(pending.get("ts") or time.time()),
+                    "ym": ym,
+                    "session_id": pending.get("session_id"),
+                    "cost_usd": str(_to_decimal(pending.get("estimated_max_cost_usd", "0"), "estimated_max_cost_usd")),
+                })
         state["pending_calls"] = pending_calls
         state["pending_call"] = next(iter(pending_calls.values()), None)
         _atomic_write_json(usage_state_path(settings), state)
@@ -373,6 +402,8 @@ def reconcile_pending_call(
 
 def commit_employee_usage(settings: Settings, row: dict[str, Any], *, call_id: str | None = None) -> None:
     """Append one usage row and update usage-state.json atomically for managed employees."""
+    if not isinstance(call_id, str) or not call_id.strip():
+        raise UsageIntegrityError("usage_corrupt", "employee usage commit requires call_id")
     payload = dict(row)
     for field_name in ("input", "cached", "output"):
         val = payload.get(field_name)
@@ -414,10 +445,7 @@ def commit_employee_usage(settings: Settings, row: dict[str, Any], *, call_id: s
             new_hex = _chain_step(prev_hex, raw_line.encode("utf-8"))
             state["months"][ym] = {"lines": count + 1, "chain_sha256": new_hex}
             pending_calls = dict(state.get("pending_calls") or {})
-            if call_id is not None:
-                pending_calls.pop(call_id, None)
-            elif len(pending_calls) <= 1:
-                pending_calls.clear()
+            pending_calls.pop(call_id, None)
             state["pending_calls"] = pending_calls
             state["pending_call"] = next(iter(pending_calls.values()), None)
             _atomic_write_json(usage_state_path(settings), state)
@@ -444,6 +472,8 @@ def _load_employee_rows_and_reconciled(settings: Settings, ym: str) -> tuple[lis
         return [], []
     if folder.is_symlink() or not folder.is_dir():
         raise UsageIntegrityError("usage_corrupt", "usage path is not a regular directory")
+    if state is None and any(folder.glob("*.jsonl")):
+        raise UsageIntegrityError("usage_corrupt", "usage-state.json missing while usage history exists")
     month_file = folder / f"{ym}.jsonl"
     month_state = (state or {}).get("months", {}).get(ym)
     if month_state and int(month_state.get("lines", 0)) > 0 and not month_file.exists():
@@ -502,6 +532,8 @@ def employee_task_spend(settings: Settings, session_id: str, since: float) -> De
         return Decimal("0")
     if folder.is_symlink() or not folder.is_dir():
         raise UsageIntegrityError("usage_corrupt", "usage path is not a regular directory")
+    if state is None and any(folder.glob("*.jsonl")):
+        raise UsageIntegrityError("usage_corrupt", "usage-state.json missing while usage history exists")
     start = time.localtime(since)
     year, month = (start.tm_year, start.tm_mon - 1) if start.tm_mon > 1 else (start.tm_year - 1, 12)
     first_month = f"{year:04d}-{month:02d}"

@@ -234,9 +234,9 @@ class TaskRunner:
             base_tmp = scoped.employee.tmp_dir or (scoped.state_dir / "tmp")
             emp_tmp = base_tmp / task.id
             emp_tmp.mkdir(parents=True, exist_ok=True)
-            emp_root = scoped.employee.employee_root
-            if emp_root is None and task_root.parent.name == "tasks":
-                emp_root = task_root.parent.parent
+            from ..employees.sandbox import derive_employee_root
+
+            emp_root = derive_employee_root(task_root, scoped.employee.employee_root)
             scoped = scoped.model_copy(
                 update={
                     "employee": scoped.employee.model_copy(

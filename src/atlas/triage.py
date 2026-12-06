@@ -71,10 +71,42 @@ def build_triage_prompt(report: str, target: str | None = None) -> list[dict]:
 
 
 def triage(client: LLMClient, report: str, target: str | None = None, settings=None) -> str:
+    messages = build_triage_prompt(report, target)
     if settings is not None:
         from .lifecycle.suspension import ensure_running
+
         ensure_running(settings)  # no model call while suspended (L1)
-    response = client.chat(build_triage_prompt(report, target), [])
+        if getattr(getattr(settings, "employee", None), "enabled", False):
+            import inspect
+            import uuid
+
+            from . import usage
+            from .lifecycle.triggers import (
+                BudgetExceededError,
+                estimate_employee_call_cost_usd,
+                serialized_employee_model_call,
+            )
+
+            sig = inspect.signature(client.chat)
+            accepts_max = "max_tokens" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not accepts_max:
+                raise BudgetExceededError("This model client cannot enforce the employee output limit")
+            max_out = int(getattr(settings.employee, "max_output_tokens", 1024) or 1024)
+            call_id = f"triage-{uuid.uuid4().hex[:12]}"
+            est = estimate_employee_call_cost_usd(settings, messages)
+            response = serialized_employee_model_call(
+                settings,
+                call_id=call_id,
+                model=str(getattr(client, "model", "") or ""),
+                estimated_max_cost_usd=est,
+                fn=lambda: client.chat(messages, [], max_tokens=max_out),
+                source="triage",
+                local=usage.is_local(getattr(client, "base_url", None)),
+            )
+            return (response.text or "").strip()
+    response = client.chat(messages, [])
     if settings is not None:
         from .usage import record
         from .lifecycle.triggers import check_budget

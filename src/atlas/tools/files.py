@@ -28,9 +28,18 @@ def _p(path: str) -> Path:
 
 def _emp_settings():
     from ..browser.actions import _settings
+    from ..config import load_settings
 
     settings = _settings.get()
-    if settings is None or not getattr(getattr(settings, "employee", None), "enabled", False):
+    if settings is None:
+        try:
+            cur = platform.current()
+        except Exception:  # noqa: BLE001 - unsupported platform mock in unit tests
+            return None
+        if not hasattr(cur, "config_dir"):
+            return None
+        settings = load_settings()
+    if not getattr(getattr(settings, "employee", None), "enabled", False):
         return None
     return settings
 
@@ -424,7 +433,9 @@ def _has_protected_descendant(
     if not stat.S_ISDIR(st.st_mode):
         return None
 
-    def _scan_dir(cur_fd: int, cur_rel: tuple[str, ...]) -> str | None:
+    def _scan_dir(cur_fd: int, cur_rel: tuple[str, ...], depth: int = 0) -> str | None:
+        if depth > 64:
+            return "directory nesting depth exceeds employee limit (64)"
         for child in os.listdir(cur_fd):
             if child.lower() == ".git":
                 return "directory contains protected .git metadata"
@@ -438,7 +449,7 @@ def _has_protected_descendant(
             if stat.S_ISDIR(c_st.st_mode):
                 sub_fd = os.open(child, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=cur_fd)
                 try:
-                    if err := _scan_dir(sub_fd, child_rel):
+                    if err := _scan_dir(sub_fd, child_rel, depth + 1):
                         return err
                 finally:
                     os.close(sub_fd)
@@ -451,8 +462,10 @@ def _has_protected_descendant(
         os.close(leaf_fd)
 
 
-def _unlink_tree_dir_fd(parent_fd: int, leaf: str) -> None:
+def _unlink_tree_dir_fd(parent_fd: int, leaf: str, *, depth: int = 0) -> None:
     """Delete a file or verified non-symlink directory tree strictly within ``parent_fd``."""
+    if depth > 64:
+        raise _EmployeeDeny("DENIED by employee boundary: directory nesting depth exceeds employee limit (64)")
     st = os.lstat(leaf, dir_fd=parent_fd)
     if stat.S_ISLNK(st.st_mode):
         raise _EmployeeDeny(f"DENIED by employee boundary: symlinks cannot be deleted in employee mode ({leaf})")
@@ -462,7 +475,7 @@ def _unlink_tree_dir_fd(parent_fd: int, leaf: str) -> None:
     sub_fd = os.open(leaf, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=parent_fd)
     try:
         for child in os.listdir(sub_fd):
-            _unlink_tree_dir_fd(sub_fd, child)
+            _unlink_tree_dir_fd(sub_fd, child, depth=depth + 1)
     finally:
         os.close(sub_fd)
     os.rmdir(leaf, dir_fd=parent_fd)
@@ -575,7 +588,9 @@ def fs_search(pattern: str, root: str = ".") -> str:
             rx = _glob_to_regex(pattern)
             hits: list[str] = []
 
-            def walk(cur_fd: int, sub_parts: tuple[str, ...]) -> None:
+            def walk(cur_fd: int, sub_parts: tuple[str, ...], depth: int = 0) -> None:
+                if depth > 64:
+                    raise _EmployeeDeny("DENIED by employee boundary: directory nesting depth exceeds employee limit (64)")
                 if len(hits) >= 200:
                     return
                 for name in sorted(os.listdir(cur_fd)):
@@ -600,7 +615,7 @@ def fs_search(pattern: str, root: str = ".") -> str:
                         except OSError:
                             continue
                         try:
-                            walk(sub_fd, entry_rel)
+                            walk(sub_fd, entry_rel, depth + 1)
                         finally:
                             os.close(sub_fd)
 

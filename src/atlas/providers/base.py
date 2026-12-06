@@ -47,24 +47,42 @@ def openai_usage(data: Any) -> Usage | None:
     if prompt is None or completion is None:
         return None
     details = raw.get("prompt_tokens_details")
-    cached = _count(details.get("cached_tokens")) if isinstance(details, dict) else None
-    cached = min(cached or 0, prompt)
+    cached = 0
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        parsed_cached = _count(details.get("cached_tokens"))
+        if parsed_cached is None:
+            return None
+        cached = min(parsed_cached, prompt)
     out_details = raw.get("completion_tokens_details")
-    reasoning = _count(out_details.get("reasoning_tokens")) if isinstance(out_details, dict) else None
-    return Usage(prompt - cached, cached, completion, min(reasoning or 0, completion))
+    reasoning = 0
+    if isinstance(out_details, dict) and out_details.get("reasoning_tokens") is not None:
+        parsed_reasoning = _count(out_details.get("reasoning_tokens"))
+        if parsed_reasoning is None:
+            return None
+        reasoning = min(parsed_reasoning, completion)
+    return Usage(prompt - cached, cached, completion, reasoning)
 
 
 def anthropic_usage(data: Any) -> Usage | None:
-    """``usage`` from an Anthropic response. Cache writes count as (uncached) input."""
+    """``usage`` from an Anthropic response. Cache writes are reported separately without double-counting."""
     raw = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(raw, dict):
         return None
     fresh, output = _count(raw.get("input_tokens")), _count(raw.get("output_tokens"))
     if fresh is None or output is None:
         return None
-    written = _count(raw.get("cache_creation_input_tokens")) or 0
-    read = _count(raw.get("cache_read_input_tokens")) or 0
-    # Cache writes are reported separately (priced at 1.25x input by default); not double-counted as input.
+    written = 0
+    if raw.get("cache_creation_input_tokens") is not None:
+        parsed_written = _count(raw.get("cache_creation_input_tokens"))
+        if parsed_written is None:
+            return None
+        written = parsed_written
+    read = 0
+    if raw.get("cache_read_input_tokens") is not None:
+        parsed_read = _count(raw.get("cache_read_input_tokens"))
+        if parsed_read is None:
+            return None
+        read = parsed_read
     return Usage(fresh, read, output, cache_write_tokens=written)
 
 
@@ -77,7 +95,13 @@ class LLMResponse:
 
 
 class LLMClient(Protocol):
-    def chat(self, messages: list[dict], tools: list[ToolSpec]) -> LLMResponse:
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[ToolSpec],
+        *,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
         """Send a normalized conversation and return a normalized response.
 
         Normalized message shapes:

@@ -23,7 +23,7 @@ class _ScriptedClient(LLMClient):
     def __init__(self, responses: list[LLMResponse]) -> None:
         self._responses = list(responses)
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
         return self._responses.pop(0) if self._responses else LLMResponse(
             text="done",
             usage=Usage(input_tokens=1, cached_input_tokens=0, output_tokens=1),

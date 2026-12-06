@@ -81,7 +81,20 @@ def month_spend(settings, *, fresh: bool = False) -> tuple[float, bool]:
 def budget_status(settings) -> dict:
     """For the cockpit: the budget, this month's spend, and whether to warn."""
     budget = float(settings.lifecycle.monthly_budget_usd)
-    spend, complete = month_spend(settings)
+    try:
+        spend, complete = month_spend(settings)
+    except usage.UsageIntegrityError:
+        warn_at = float(settings.lifecycle.budget_warn_at)
+        return {
+            "budget_usd": budget,
+            "spend_usd": 0.0,
+            "complete": False,
+            "warn_at": warn_at,
+            "warn_usd": round(budget * warn_at, 4) if budget > 0 else 0.0,
+            "warn": True,
+            "reached": True,
+            "note": "Spending can't be checked right now; work is paused.",
+        }
     warn_at = float(settings.lifecycle.budget_warn_at)
     return {"budget_usd": budget, "spend_usd": round(spend, 4), "complete": complete,
             "warn_at": warn_at, "warn_usd": round(budget * warn_at, 4) if budget > 0 else 0.0,
@@ -166,9 +179,13 @@ def estimate_employee_call_cost_usd(
                 chars += len(str(getattr(sp, "name", "") or ""))
                 chars += len(str(getattr(sp, "description", "") or ""))
                 chars += len(json.dumps(getattr(sp, "parameters", None) or {}, default=str))
-    est_in = max(1, chars // 3)
+    # Conservative token heuristic (~2 chars/token) + worst-case 1.25x cache-write pricing.
+    est_in = max(1, (chars + 1) // 2)
     est_out = int(getattr(emp, "max_output_tokens", 1024) or 1024)
-    est = usage.decimal_cost(emp.model_price_usd, est_in, 0, est_out)
+    est = max(
+        usage.decimal_cost(emp.model_price_usd, est_in, 0, est_out, 0),
+        usage.decimal_cost(emp.model_price_usd, 0, 0, est_out, est_in),
+    )
     est = est if est > Decimal("0") else Decimal("0.0001")
     if getattr(emp, "max_call_cost_usd", None) is not None:
         return max(est, Decimal(str(emp.max_call_cost_usd)))
@@ -198,13 +215,17 @@ def serialized_employee_model_call(
             msg = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
             suspension.suspend(settings, msg, by="trigger", trigger="budget")
             raise BudgetExceededError(msg)
-        usage.begin_pending_call(
-            settings,
-            call_id=call_id,
-            estimated_max_cost_usd=est,
-            session_id=session_id,
-        )
         usage.register_active_call(settings, call_id, est)
+        try:
+            usage.begin_pending_call(
+                settings,
+                call_id=call_id,
+                estimated_max_cost_usd=est,
+                session_id=session_id,
+            )
+        except BaseException:
+            usage.unregister_active_call(settings, call_id)
+            raise
 
     class _ClientStub:
         pass

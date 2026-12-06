@@ -202,8 +202,13 @@ def build_a3_sbpl_profile(
 ) -> str:
     """Build the A3 ``(deny default)`` macOS Seatbelt profile for one active task invocation."""
     validate_a3_paths(cfg, strict_host_boundary=strict_host_boundary)
+    if cfg.employee_root is None:
+        raise ValueError("A3 sandbox requires employee_root to be configured")
     real_task = Path(os.path.realpath(cfg.task_dir))
     real_tmp = Path(os.path.realpath(cfg.tmp_dir))
+    real_emp_root = Path(os.path.realpath(cfg.employee_root))
+    if real_task == real_emp_root or real_task == real_emp_root / "work":
+        raise ValueError(f"A3 sandbox refuses task_dir pointing at employee_root or work root: {real_task}")
 
     exec_rules = [f"(literal {_sbpl(p)})" for p in _SAFE_BIN_LITERALS]
     for path in _APPLE_TOOLCHAIN_EXEC_SUBPATHS:
@@ -269,19 +274,23 @@ def build_a3_sbpl_profile(
         # Late-ordered explicit denies (SBPL last-match-wins precedence).
         "(deny process-info* (target others))",
         "(deny mach-lookup " + " ".join(f'(global-name "{svc}")' for svc in _DENIED_MACH_SERVICES) + ")",
-        '(deny file-read* file-write* (subpath "/Users") (subpath "/var/root") (subpath "/Volumes") (subpath "/Library/Atlas/control") (subpath "/Library/Atlas/run"))',
+        '(deny file-read* file-write* '
+        '(subpath "/Users") (subpath "/System/Volumes/Data/Users") '
+        '(subpath "/var/root") (subpath "/private/var/root") '
+        '(subpath "/Volumes") (subpath "/System/Volumes/Data/Volumes") '
+        '(subpath "/Library/Atlas/control") (subpath "/System/Volumes/Data/Library/Atlas/control") '
+        '(subpath "/Library/Atlas/run") (subpath "/System/Volumes/Data/Library/Atlas/run"))',
     ]
 
-    if cfg.employee_root is not None:
-        emp_root = Path(os.path.realpath(cfg.employee_root))
-        deny_subpaths = [
-            emp_root / "control",
-            emp_root / "logs",
-            emp_root / "tripwire",
-            emp_root / "home",
-            emp_root / "work" / "sessions.db",
-        ]
-        lines.append("(deny file-read* file-write* " + " ".join(f"(subpath {_sbpl(p)})" for p in deny_subpaths) + ")")
+    emp_root = Path(os.path.realpath(cfg.employee_root))
+    deny_subpaths = [
+        emp_root / "control",
+        emp_root / "logs",
+        emp_root / "tripwire",
+        emp_root / "home",
+        emp_root / "work" / "sessions.db",
+    ]
+    lines.append("(deny file-read* file-write* " + " ".join(f"(subpath {_sbpl(p)})" for p in deny_subpaths) + ")")
 
     if include_in_task_denies:
         lines.extend(
@@ -377,6 +386,18 @@ def is_forbidden_in_task_path(
     return None
 
 
+def derive_employee_root(task_dir: Path, configured_root: Path | None = None) -> Path:
+    """Resolve employee root explicitly or from the canonical ``<root>/work/tasks/<id>`` layout."""
+    if configured_root is not None:
+        return Path(configured_root)
+    parents = Path(task_dir).parents
+    if len(parents) >= 3 and parents[0].name == "tasks" and parents[1].name == "work":
+        return parents[2]
+    raise ValueError(
+        "employee mode requires employee.employee_root when task_dir is not <root>/work/tasks/<id>"
+    )
+
+
 def build_a3_config_from_settings(settings: Settings, cwd: str | Path | None = None) -> A3SandboxConfig:
     """Resolve A3SandboxConfig from Settings for an employee shell_run invocation."""
     del cwd  # Employee commands must always bind explicitly to employee.task_dir, never cwd/workspace.
@@ -384,12 +405,14 @@ def build_a3_config_from_settings(settings: Settings, cwd: str | Path | None = N
     if emp.task_dir is None:
         raise ValueError("employee mode requires employee.task_dir to be set to the active task folder")
     task_dir = Path(emp.task_dir)
-    tmp_dir = emp.tmp_dir or (settings.state_dir / "tmp" / task_dir.name)
-    Path(tmp_dir).mkdir(parents=True, exist_ok=True)
-    emp_root = emp.employee_root or (task_dir.parent.parent if task_dir.parent.name == "tasks" else None)
+    tmp_dir = Path(emp.tmp_dir or (settings.state_dir / "tmp" / task_dir.name))
+    if _is_under_user_or_volume(tmp_dir):
+        raise ValueError(f"A3 sandbox refuses tmp_dir under /Users or /Volumes: {tmp_dir}")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    emp_root = derive_employee_root(task_dir, emp.employee_root)
     return A3SandboxConfig(
         task_dir=task_dir,
-        tmp_dir=Path(tmp_dir),
+        tmp_dir=tmp_dir,
         runtime_dir=emp.runtime_dir,
         employee_root=emp_root,
         allowed_exec_paths=tuple(emp.allowed_exec_paths),

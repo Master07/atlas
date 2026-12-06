@@ -26,7 +26,7 @@ class _OneShotClient(LLMClient):
     def __init__(self, responses: list[LLMResponse]) -> None:
         self._responses = list(responses)
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *, max_tokens: int | None = None) -> LLMResponse:
         return self._responses.pop(0) if self._responses else LLMResponse(text="done")
 
 
@@ -275,3 +275,14 @@ def test_url_parser_confusion_and_userinfo_rejected_by_host_of_and_web(tmp_path:
             res = web.web_fetch(sneaky)
             assert "blocked" in res.lower() or "not allowed" in res.lower()
     assert called == []
+
+    # Uppercase browser_allowlist entries still match in _host_allowed
+    from atlas.safety.policy import _host_allowed
+
+    upper_settings = _base_settings(
+        tmp_path / "upper",
+        browser_allowlist=["Docs.Python.Org"],
+        host_allowlist_default_deny=True,
+    )
+    assert _host_allowed("https://docs.python.org/3/", upper_settings) is True
+    assert _host_allowed("https://evil.example/", upper_settings) is False

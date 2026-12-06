@@ -153,6 +153,12 @@ class Agent:
         call_id = f"chat-{uuid.uuid4().hex[:12]}"
         est = estimate_employee_call_cost_usd(settings, messages, specs=specs)
         max_out = int(getattr(settings.employee, "max_output_tokens", 1024) or 1024)
+        sig = inspect.signature(client.chat)
+        accepts_max = "max_tokens" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not accepts_max:
+            return ("stopped", "This model client cannot enforce the employee output limit")
         try:
             with _call_serial_lock(settings):
                 if self._stopped():
@@ -171,6 +177,7 @@ class Agent:
                     reason = f"Projected spend ${current + est:.4f} would exceed the ${budget:g} budget"
                     suspension.suspend(settings, reason, by="trigger", trigger="budget")
                     return ("stopped", reason)
+                usage.register_active_call(settings, call_id, est)
                 try:
                     usage.begin_pending_call(
                         settings,
@@ -182,13 +189,8 @@ class Agent:
                     reason = f"Usage accounting failed closed ({exc.code}): {exc.detail}"
                     suspension.suspend(settings, reason, by="trigger", trigger="budget")
                     return ("stopped", reason)
-                usage.register_active_call(settings, call_id, est)
 
-            sig = inspect.signature(client.chat)
-            accepts_max = "max_tokens" in sig.parameters or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            reply = client.chat(messages, specs, max_tokens=max_out) if accepts_max else client.chat(messages, specs)
+            reply = client.chat(messages, specs, max_tokens=max_out)
             try:
                 with _call_serial_lock(settings):
                     record_usage(settings, client, reply, source="chat", session_id=session_id, call_id=call_id)

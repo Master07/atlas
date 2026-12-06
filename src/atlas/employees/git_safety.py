@@ -147,6 +147,15 @@ def create_outbound_bundle(
         )
     outbound_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = outbound_dir / f"{task_id}.bundle"
+    try:
+        st_existing = os.lstat(bundle_path)
+    except FileNotFoundError:
+        st_existing = None
+    if st_existing is not None:
+        if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
+            raise BundleRejectionError(
+                "symlink_or_access_denied", f"Outbound bundle target cannot be a symlink or special file: {bundle_path}"
+            )
     env = {**clean_git_env(), "HOME": str(outbound_dir), "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0"}
     proc = subprocess.run(
         hardened_git_argv(
@@ -325,6 +334,10 @@ def _check_path_forbidden(rel_path: str, *, flagged: set[str]) -> None:
 
 
 def _check_blob_text(data: bytes, path: str, canary_values: Iterable[str]) -> None:
+    if len(data) > 16 * 1024 * 1024:
+        raise BundleRejectionError(
+            "blob_too_large", f"Blob exceeds 16 MiB secret-scan limit in {path}"
+        )
     canaries = [c for c in canary_values if c]
     raw_views = [
         data.decode("utf-8", errors="replace"),
@@ -535,7 +548,15 @@ def inspect_and_unbundle(
                 _check_blob_text(blob_proc.stdout, obj_path, canaries)
                 scanned_blobs.add(oid)
 
-        staged_sha = hashlib.sha256(staged_bundle.read_bytes()).hexdigest()
+        sfd = os.open(staged_bundle, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        hasher = hashlib.sha256()
+        with os.fdopen(sfd, "rb") as sfh:
+            while True:
+                chunk = sfh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        staged_sha = hasher.hexdigest()
         return BundleInspectionResult(
             staged_bundle=staged_bundle,
             sha256=staged_sha,

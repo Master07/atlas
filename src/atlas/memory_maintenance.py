@@ -71,14 +71,47 @@ def build_prompt(settings: Settings, notes: str) -> list[dict]:
 def distill(client: LLMClient, settings: Settings, days: int = 7) -> str | None:
     from .lifecycle.suspension import ensure_running
     ensure_running(settings)  # no model call while suspended (L1)
+    if getattr(getattr(settings, "employee", None), "enabled", False) and int(settings.memory.note_days) <= 0:
+        return None
     notes = recent_notes(settings.workspace, days)
     if not notes.strip():
         return None
-    response = client.chat(build_prompt(settings, notes), [])
-    from .usage import record
-    from .lifecycle.triggers import check_budget
-    record(settings, client, response, source="memory")
-    check_budget(settings, client, response)  # trigger A counts this call like any other (L1)
+    messages = build_prompt(settings, notes)
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        import inspect
+        import uuid
+
+        from . import usage
+        from .lifecycle.triggers import (
+            BudgetExceededError,
+            estimate_employee_call_cost_usd,
+            serialized_employee_model_call,
+        )
+
+        sig = inspect.signature(client.chat)
+        accepts_max = "max_tokens" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not accepts_max:
+            raise BudgetExceededError("This model client cannot enforce the employee output limit")
+        max_out = int(getattr(settings.employee, "max_output_tokens", 1024) or 1024)
+        call_id = f"memory-{uuid.uuid4().hex[:12]}"
+        est = estimate_employee_call_cost_usd(settings, messages)
+        response = serialized_employee_model_call(
+            settings,
+            call_id=call_id,
+            model=str(getattr(client, "model", "") or ""),
+            estimated_max_cost_usd=est,
+            fn=lambda: client.chat(messages, [], max_tokens=max_out),
+            source="memory",
+            local=usage.is_local(getattr(client, "base_url", None)),
+        )
+    else:
+        response = client.chat(messages, [])
+        from .usage import record
+        from .lifecycle.triggers import check_budget
+        record(settings, client, response, source="memory")
+        check_budget(settings, client, response)  # trigger A counts this call like any other (L1)
     ensure_running(settings)  # suspended while the model answered: nothing is written or proposed
     text = (response.text or "").strip()
     return text or None

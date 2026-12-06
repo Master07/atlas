@@ -37,6 +37,7 @@ def _emp_settings(
     task_dir: Path,
     tmp_dir: Path,
     canary_paths: list[Path] | None = None,
+    employee_root: Path | None = None,
 ) -> Settings:
     ws = root / "ws"
     st = root / "state"
@@ -53,6 +54,7 @@ def _emp_settings(
             model_price_usd=ModelPrice(input=1.0, cached_input=0.1, output=2.0),
             task_dir=task_dir,
             tmp_dir=tmp_dir,
+            employee_root=employee_root if employee_root is not None else root,
             canary_paths=canary_paths or [],
         ),
     )
@@ -211,7 +213,7 @@ def test_a3_macos_sandbox_blocks_network_keychain_and_in_task_secrets_with_negat
         )
 
         # Removing late-ordered in-task denies allows secret/p8/jks/keystore/canary reads (proving OS rule works)
-        cfg = A3SandboxConfig(task_dir=task_dir, tmp_dir=tmp_dir, canary_paths=(canary,))
+        cfg = A3SandboxConfig(task_dir=task_dir, tmp_dir=tmp_dir, employee_root=tmp_path / "emp_meta", canary_paths=(canary,))
         prof_no_secret_denies = build_a3_sbpl_profile(cfg, include_in_task_denies=False)
         for sample in (".env", "AuthKey.p8", "release.jks", "app.keystore", "planted_canary.txt"):
             r = subprocess.run(
@@ -838,3 +840,80 @@ def test_create_outbound_bundle_rejects_invalid_branch_refnames(tmp_path: Path) 
         with pytest.raises(BundleRejectionError) as exc:
             create_outbound_bundle(task_work, task_id="42", base_sha=sha, branch=bad_branch)
         assert exc.value.code == "invalid_branch"
+
+
+def test_e3a_second_pass_sandbox_root_and_git_symlink_regressions(tmp_path: Path) -> None:
+    from atlas.employees.sandbox import build_a3_config_from_settings, build_a3_sbpl_profile
+    from atlas.tools.files import fs_delete
+
+    # 1. employee_root derivation from <root>/work/tasks/<id> emits exact <root>/{control,logs,tripwire,home,work/sessions.db}
+    emp_root = tmp_path / "juno_root"
+    task_dir = emp_root / "work" / "tasks" / "t_01"
+    tmp_dir = emp_root / "work" / "tmp" / "t_01"
+    ws = emp_root / "work"
+    st = emp_root / "control"
+    task_dir.mkdir(parents=True)
+    tmp_dir.mkdir(parents=True)
+    st.mkdir(parents=True)
+    s_derived = Settings(
+        workspace=ws,
+        state_dir=st,
+        policy=PolicyConfig(shell_sandbox="employee", tool_allowlist=["fs_read", "fs_delete", "shell_run"]),
+        employee=EmployeeRuntimeConfig(
+            enabled=True,
+            employee_id="emp_1",
+            name="juno",
+            model_price_usd=ModelPrice(input=0.25, cached_input=0.025, output=2.0),
+            task_dir=task_dir,
+            tmp_dir=tmp_dir,
+            employee_root=None,
+        ),
+    )
+    cfg = build_a3_config_from_settings(s_derived)
+    real_root = Path(os.path.realpath(emp_root))
+    assert Path(os.path.realpath(cfg.employee_root)) == real_root
+    prof = build_a3_sbpl_profile(cfg)
+    for sub in ("control", "logs", "tripwire", "home"):
+        assert f'(subpath "{real_root / sub}")' in prof
+    assert f'(subpath "{real_root / "work" / "sessions.db"}")' in prof
+    assert "/System/Volumes/Data/Users" in prof
+    assert "/private/var/root" in prof
+    assert employee_shell_argv("echo hi") == ["/bin/zsh", "-f", "--no-globalrcs", "-c", "echo hi"]
+
+    # Refuses task_dir == <root>/work when employee_root is unset or set
+    s_bad_task = s_derived.model_copy(
+        update={"employee": s_derived.employee.model_copy(update={"task_dir": ws, "employee_root": None})}
+    )
+    with pytest.raises(ValueError, match="employee_root"):
+        build_a3_config_from_settings(s_bad_task)
+    with pytest.raises(ValueError, match="work root"):
+        build_a3_sbpl_profile(A3SandboxConfig(task_dir=ws, tmp_dir=tmp_dir, employee_root=emp_root))
+
+    # 2. Pre-existing symlink at .outbound/<task_id>.bundle is rejected before git bundle create
+    repo = tmp_path / "sym_bundle_repo"
+    repo.mkdir()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    subprocess.check_call(["/usr/bin/git", "init", "-q"], cwd=repo, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.email", "e@example.test"], cwd=repo, env=env)
+    subprocess.check_call(["/usr/bin/git", "config", "user.name", "Emp"], cwd=repo, env=env)
+    (repo / "f.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.check_call(["/usr/bin/git", "add", "f.txt"], cwd=repo, env=env)
+    subprocess.check_call(["/usr/bin/git", "commit", "-q", "-m", "init"], cwd=repo, env=env)
+    sha = subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], cwd=repo, text=True, env=env).strip()
+    br = subprocess.check_output(["/usr/bin/git", "branch", "--show-current"], cwd=repo, text=True, env=env).strip()
+    (repo / ".outbound").mkdir()
+    victim = tmp_path / "victim.bundle"
+    victim.write_bytes(b"KEEP_ME")
+    (repo / ".outbound" / "t1.bundle").symlink_to(victim)
+    with pytest.raises(BundleRejectionError) as exc_sym:
+        create_outbound_bundle(repo, task_id="t1", base_sha=sha, branch=br)
+    assert exc_sym.value.code == "symlink_or_access_denied"
+    assert victim.read_bytes() == b"KEEP_ME"
+
+    # 3. Excessive directory depth in fs_delete raises bounded employee denial rather than RecursionError
+    deep = task_dir
+    for i in range(70):
+        deep = deep / f"d{i}"
+    deep.mkdir(parents=True)
+    with using_settings(s_derived):
+        assert fs_delete(str(task_dir / "d0")).startswith("DENIED")

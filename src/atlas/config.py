@@ -351,13 +351,16 @@ class Settings(BaseModel):
         if self.lifecycle.monthly_budget_usd <= 0:
             raise ValueError("employee mode requires lifecycle.monthly_budget_usd > 0")
         for label, path in (
+            ("workspace", self.workspace),
+            ("state_dir", self.state_dir),
             ("task_dir", self.employee.task_dir),
             ("tmp_dir", self.employee.tmp_dir),
             ("runtime_dir", self.employee.runtime_dir),
             ("employee_root", self.employee.employee_root),
         ):
             if path is not None and _is_under_user_or_volume(path):
-                raise ValueError(f"employee.{label} cannot live under /Users or /Volumes")
+                prefix = "employee." if label not in ("workspace", "state_dir") else ""
+                raise ValueError(f"{prefix}{label} cannot live under /Users or /Volumes")
         for raw_exec in self.employee.allowed_exec_paths:
             if _is_under_user_or_volume(Path(raw_exec)):
                 raise ValueError("employee.allowed_exec_paths cannot live under /Users or /Volumes")
