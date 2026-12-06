@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import os
 import stat
@@ -38,14 +37,17 @@ class TripwireDisarmError(RuntimeError):
 
 def full_fsync(fd: int) -> None:
     """Flush buffered data and metadata to disk using macOS F_FULLFSYNC when available."""
-    f_fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
-    if f_fullfsync is not None:
-        try:
-            fcntl.fcntl(fd, f_fullfsync)
-            return
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EINVAL):
-                raise
+    if os.name != "nt":
+        import fcntl
+
+        f_fullfsync = getattr(fcntl, "F_FULLFSYNC", None)
+        if f_fullfsync is not None:
+            try:
+                fcntl.fcntl(fd, f_fullfsync)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EINVAL):
+                    raise
     os.fsync(fd)
 
 
