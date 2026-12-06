@@ -1283,21 +1283,54 @@ def offboard(
         raise typer.Exit(1)
 
     ws_files = plan.get("workspace_files") or {}
-    console.print(
-        Panel.fit(
-            f"[bold]Atlas Offboarding Plan[/bold]\n"
-            f"Target: [cyan]{escape(plan['target_id'])}[/cyan] ({escape(plan['mode'])})\n"
-            f"Records folder: {escape(plan['records_dir'])}\n"
-            f"Export folder:  {escape(plan['export_dir'])}\n"
-            f"Retain until:   {escape(plan['delete_by'])}\n"
-            f"Keys to check:  {len(plan['key_names'])} (kept: {len(plan['kept_keys'])})\n"
-            f"Workspace files: {len(ws_files.get('atlas_created', []))} created by Atlas (will delete), "
-            f"{len(ws_files.get('changed_by_atlas', []))} changed by Atlas (kept), "
-            f"{len(ws_files.get('changed_while_atlas_worked', []))} changed while Atlas worked (kept), "
-            f"{len(ws_files.get('not_atlas', []))} other (kept)",
-            border_style="yellow",
-        )
+    locs = plan.get("locations") or {}
+    effective_kept = sorted(set(plan.get("kept_keys") or []) | set(plan.get("pending_keep_keys") or []))
+    revoke_keys_list = [k for k in (plan.get("key_names") or []) if k not in set(effective_kept)]
+
+    def _fmt_list(items: list[str], *, cap: int = 12) -> str:
+        if not items:
+            return "  (none)"
+        shown = [f"  - {escape(x)}" for x in items[:cap]]
+        if len(items) > cap:
+            shown.append(f"  ... and {len(items) - cap} more")
+        return "\n".join(shown)
+
+    wipe_targets_list: list[str] = []
+    for p in (
+        [plan.get("state_dir", ""), plan.get("browser_dir", "")]
+        + list(locs.get("config_dirs") or [])
+        + list(locs.get("state_dirs") or [])
+        + list(locs.get("legacy_dirs") or [])
+        + list(locs.get("extra_files") or [])
+    ):
+        if p and p not in wipe_targets_list:
+            wipe_targets_list.append(p)
+    shared_envs = list(locs.get("shared_env_files") or [])
+    atlas_created_files = list(ws_files.get("atlas_created") or [])
+    resuming_note = " [resuming in-progress offboarding]" if plan.get("status") == "in progress" else ""
+
+    summary_lines = [
+        f"[bold]Atlas Offboarding Plan[/bold]{resuming_note}",
+        f"Target: [cyan]{escape(plan['target_id'])}[/cyan] ({escape(plan['mode'])})",
+        f"Records folder: {escape(plan['records_dir'])}",
+        f"Export folder:  {escape(plan['export_dir'])}",
+        f"Retain until:   {escape(plan['delete_by'])}",
+        f"Keys to revoke ({len(revoke_keys_list)}): {escape(', '.join(revoke_keys_list) or '(none)')}",
+        f"Keys marked kept ({len(effective_kept)}): {escape(', '.join(effective_kept) or '(none)')}",
+        f"Directories & config files to remove ({len(wipe_targets_list)}):",
+        _fmt_list(wipe_targets_list),
+    ]
+    if shared_envs:
+        summary_lines.append(f"Shared .env files (Atlas keys stripped only, {len(shared_envs)}):")
+        summary_lines.append(_fmt_list(shared_envs))
+    summary_lines.append(f"Atlas-created workspace files to delete ({len(atlas_created_files)}):")
+    summary_lines.append(_fmt_list(atlas_created_files))
+    summary_lines.append(
+        f"Workspace files kept: {len(ws_files.get('changed_by_atlas', []))} changed by Atlas, "
+        f"{len(ws_files.get('changed_while_atlas_worked', []))} changed while Atlas worked, "
+        f"{len(ws_files.get('not_atlas', []))} other"
     )
+    console.print(Panel.fit("\n".join(summary_lines), border_style="yellow"))
     if plan_only:
         return
 

@@ -32,6 +32,8 @@ def read_install_identity(settings) -> InstallIdentity | None:
     p = install_identity_path(settings)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         install_id = data.get("install_id")
         first_started_at = data.get("first_started_at")
         if (
@@ -121,6 +123,14 @@ def candidate_config_and_state_locations(settings, *, cwd: Path | None = None) -
     found_cfg = find_config_file()
     if found_cfg is not None and found_cfg.exists():
         extra_files.append(found_cfg)
+    # Also discover repo-local / workspace atlas.toml independently of runtime precedence
+    # so wiping the preferred config never leaves a fallback config behind to reactivate.
+    for fallback_cfg in (
+        launch_dir / "atlas.toml",
+        Path(settings.workspace) / "atlas.toml",
+    ):
+        if fallback_cfg.exists():
+            extra_files.append(fallback_cfg)
     for cdir in config_dirs:
         cfg_env = cdir / ".env"
         if cfg_env.exists():

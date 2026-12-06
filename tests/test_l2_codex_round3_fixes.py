@@ -161,7 +161,7 @@ def test_r3_p2_1_service_hook_turns_off_phone_access(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(phone_access, "turn_off", fake_turn_off)
 
-    hook = SingleInstallServiceHook(s, runner=lambda _argv: (1, ""), home=tmp_path)
+    hook = SingleInstallServiceHook(s, runner=lambda _argv: (113, "Could not find service"), home=tmp_path, platform_name="darwin")
     res = hook.stop_and_unload({})
     assert res.ok, res.detail
     assert state["called"] is True

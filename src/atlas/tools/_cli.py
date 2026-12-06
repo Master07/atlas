@@ -5,6 +5,7 @@ import signal
 import subprocess
 import threading
 import time
+import time
 
 DEFAULT_MAX_OUTPUT = 20000
 
@@ -97,12 +98,15 @@ def run_cli(argv: list[str], timeout: int = 30, max_output: int = DEFAULT_MAX_OU
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
 
+    started_at = time.time()
     try:
         proc = subprocess.Popen(wrapped, **popen_kwargs)
     except FileNotFoundError:
         return f"ERROR '{argv[0]}' is not installed"
 
-    def _on_suspend(_before=None) -> None:
+    def _on_suspend(before=None) -> None:
+        if before is not None and started_at >= before:
+            return
         suspended_stop.set()
         _kill_proc_group(proc)
 

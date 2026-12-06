@@ -93,7 +93,12 @@ def _default_port_open(host: str, port: int) -> bool:
         return False
 
 
-def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
+def _cmdline_is_atlas_process(
+    cmdline: list[str],
+    *,
+    browser_dir: str,
+    browser_dir_resolved: str = "",
+) -> bool:
     """Match Atlas runtime processes by actual executable/interpreter invocation or browser profile flag.
 
     Never matches unrelated programs (such as editors) that merely take a path ending in ``atlas``.
@@ -102,8 +107,13 @@ def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
         return False
 
     # 1. Browser profile flag match: --user-data-dir=<browser_dir> or --user-data-dir <browser_dir>
-    if browser_dir:
-        norm_b = os.path.normcase(os.path.realpath(browser_dir)).rstrip(os.sep)
+    browser_targets = []
+    for cand in (browser_dir, browser_dir_resolved):
+        if cand:
+            norm = os.path.normcase(os.path.realpath(cand)).rstrip(os.sep)
+            if norm and norm not in browser_targets:
+                browser_targets.append(norm)
+    if browser_targets:
         for idx, arg in enumerate(cmdline):
             val = ""
             if arg.startswith("--user-data-dir="):
@@ -112,8 +122,9 @@ def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
                 val = cmdline[idx + 1]
             if val:
                 norm_val = os.path.normcase(os.path.realpath(val)).rstrip(os.sep)
-                if norm_val == norm_b or norm_val.startswith(norm_b + os.sep):
-                    return True
+                for norm_b in browser_targets:
+                    if norm_val == norm_b or norm_val.startswith(norm_b + os.sep):
+                        return True
 
     # 2. Direct `atlas` console script at argv[0]
     exe = os.path.basename(cmdline[0]).lower()
@@ -123,19 +134,34 @@ def _cmdline_is_atlas_process(cmdline: list[str], *, browser_dir: str) -> bool:
             return False
         return sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub
 
-    # 3. `python -m atlas ...` (checking argv[0] is a Python interpreter)
+    # 3. `python -m atlas ...` OR POSIX installed console script `python /path/to/bin/atlas ...`
     if re.match(r"^python[0-9.]*(?:\.exe)?$", exe):
-        for i in range(1, len(cmdline) - 1):
-            if cmdline[i] == "-m":
-                mod = cmdline[i + 1].lower()
-                if mod == "atlas" or mod.startswith("atlas."):
-                    sub = cmdline[i + 2].lower() if i + 2 < len(cmdline) else ""
-                    if sub in ("offboard", "records"):
-                        return False
-                    return True
+        i = 1
+        while i < len(cmdline):
+            tok = cmdline[i]
+            if tok == "-m":
+                if i + 1 < len(cmdline):
+                    mod = cmdline[i + 1].lower()
+                    if mod == "atlas" or mod.startswith("atlas."):
+                        sub = cmdline[i + 2].lower() if i + 2 < len(cmdline) else ""
+                        if sub in ("offboard", "records"):
+                            return False
+                        return True
                 return False
-            if not cmdline[i].startswith("-"):
+            if tok in ("-W", "-X"):
+                i += 2
+                continue
+            if tok == "-c":
                 return False
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if os.path.basename(tok).lower() in ("atlas", "atlas.exe"):
+                sub = cmdline[i + 1].lower() if i + 1 < len(cmdline) else ""
+                if sub in ("offboard", "records"):
+                    return False
+                return sub in _ATLAS_RUNTIME_SUBCOMMANDS or not sub
+            return False
 
     # 4. `uv run atlas ...`
     if exe in ("uv", "uv.exe") and len(cmdline) >= 3 and cmdline[1] == "run":
@@ -170,6 +196,7 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
         skip_pids.add(os.getpid())
 
     browser_dir = str(plan.get("browser_dir", ""))
+    browser_dir_resolved = str(plan.get("browser_dir_resolved", ""))
     employee = plan.get("employee", "")
     matched: list[int] = []
     seen: set[int] = set()
@@ -204,12 +231,13 @@ def _default_find_atlas_processes(plan: dict[str, Any]) -> list[int]:
                 if (
                     (employee and user == f"_atlas_{employee}")
                     or (browser_dir and browser_dir in joined)
+                    or (browser_dir_resolved and browser_dir_resolved in joined)
                     or (state_dir and state_dir in joined)
                     or (employee and f"dev.atlas.emp.{employee}" in joined)
                 ):
                     _add_with_children(proc)
                 continue
-            if _cmdline_is_atlas_process(cmdline, browser_dir=browser_dir):
+            if _cmdline_is_atlas_process(cmdline, browser_dir=browser_dir, browser_dir_resolved=browser_dir_resolved):
                 _add_with_children(proc)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -319,26 +347,20 @@ def stop_everything(
 # --- Step 3: Revoke and test every key --------------------------------------------------------
 
 def _read_dotenv_values(env_files: list[Path], key_name: str) -> list[str]:
-    """Read raw values for ``key_name`` from Atlas's frozen ``.env`` files (never logged)."""
+    """Read parsed values for ``key_name`` from Atlas's frozen ``.env`` files using python-dotenv."""
+    from dotenv import dotenv_values
+
     values: list[str] = []
     for ef in env_files:
         if not ef.is_file():
             continue
         try:
-            for raw in ef.read_text(encoding="utf-8", errors="replace").splitlines():
-                s = raw.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                if k.startswith("export "):
-                    k = k[len("export "):].strip()
-                if k == key_name:
-                    v = v.strip().strip('"').strip("'")
-                    if v and v not in values:
-                        values.append(v)
+            parsed = dotenv_values(ef)
         except OSError:
             continue
+        val = parsed.get(key_name)
+        if isinstance(val, str) and val and val not in values:
+            values.append(val)
     return values
 
 
@@ -659,6 +681,10 @@ def export_archive(
     if plan["stages"]["export"].get("status") == "done":
         if existing_path and existing_sha and Path(existing_path).is_file():
             if _sha256_file(Path(existing_path)) == existing_sha:
+                # Retry staged-export cleanup even when reusing an already-verified archive.
+                staging_retry = plan.get("managed", {}).get("staging_dir")
+                if staging_retry and os.path.lexists(staging_retry):
+                    _safe_unlink_or_rmdir(Path(staging_retry))
                 return OffboardHookResult(ok=True, detail="already exported")
         if wipe_status in ("done", "failed"):
             detail = "Original export archive is missing or modified after wipe started; refusing to regenerate."
@@ -682,18 +708,46 @@ def export_archive(
 
     target_id = plan["target_id"]
     final_archive = export_dir / f"export-{target_id}.tar.gz"
-    browser_dir = str(Path(plan["browser_dir"]).resolve(strict=False))
+    browser_excluded: list[str] = []
+    for b_cand in (plan.get("browser_dir", ""), plan.get("browser_dir_resolved", "")):
+        if b_cand:
+            b_norm = str(Path(b_cand).resolve(strict=False)).rstrip(os.sep)
+            if b_norm and b_norm not in browser_excluded:
+                browser_excluded.append(b_norm)
+            b_raw = os.path.abspath(b_cand).rstrip(os.sep)
+            if b_raw and b_raw not in browser_excluded:
+                browser_excluded.append(b_raw)
 
     sources: list[tuple[str, Path]] = []
+    exported_dirs: set[str] = set()
     state_p = Path(plan["state_dir"])
-    if state_p.is_dir():
+    if state_p.is_dir() and not _is_link_or_junction(state_p):
         sources.append(("state", state_p))
+        exported_dirs.add(str(state_p.resolve(strict=False)))
 
     locs = plan.get("locations") or {}
     for idx, cdir in enumerate(locs.get("config_dirs") or []):
         cp = Path(cdir)
-        if cp.is_dir() and cp.resolve(strict=False) != state_p.resolve(strict=False):
-            sources.append((f"config_{idx}", cp))
+        if cp.is_dir() and not _is_link_or_junction(cp):
+            res_c = str(cp.resolve(strict=False))
+            if res_c not in exported_dirs:
+                sources.append((f"config_{idx}", cp))
+                exported_dirs.add(res_c)
+
+    # Export every fallback state directory and legacy directory scheduled for deletion before Step 6 wipes them.
+    for prefix, group in (("fallback_state", "state_dirs"), ("legacy", "legacy_dirs")):
+        for idx, d_str in enumerate(locs.get(group) or []):
+            dp = Path(d_str)
+            if not os.path.lexists(dp):
+                continue
+            if _is_link_or_junction(dp):
+                sources.append((f"{prefix}_{idx}", dp))
+                continue
+            if dp.is_dir():
+                res_d = str(dp.resolve(strict=False))
+                if res_d not in exported_dirs:
+                    sources.append((f"{prefix}_{idx}", dp))
+                    exported_dirs.add(res_d)
 
     # Also archive verified config files outside config_dirs (e.g. repo-local atlas.toml), skipping .env.
     for extra in locs.get("extra_files") or []:
@@ -753,9 +807,16 @@ def export_archive(
                 "sha256": "",
             })
             return
-        resolved = str(path.resolve(strict=False))
-        if resolved == browser_dir or resolved.startswith(browser_dir + os.sep):
-            return
+        resolved = str(path.resolve(strict=False)).rstrip(os.sep)
+        raw_abs = os.path.abspath(str(path)).rstrip(os.sep)
+        for b_ex in browser_excluded:
+            if (
+                resolved == b_ex
+                or resolved.startswith(b_ex + os.sep)
+                or raw_abs == b_ex
+                or raw_abs.startswith(b_ex + os.sep)
+            ):
+                return
         if path.name == ".env" or path.name.endswith(".env") or path.name.endswith(".lock"):
             return
         if path.is_dir():
@@ -898,8 +959,8 @@ def export_archive(
     plan["stages"]["export"] = {"status": "done", "at": time.time()}
     save_frozen_plan(plan_path, plan)
 
-    if staging and Path(staging).is_dir():
-        _safe_remove_tree(Path(staging))
+    if staging and os.path.lexists(staging):
+        _safe_unlink_or_rmdir(Path(staging))
 
     return OffboardHookResult(ok=True, detail=f"exported {len(archived_members)} files")
 
@@ -1187,11 +1248,16 @@ def verify_nothing_left(
     """Step 7: Driven strictly by the frozen plan; fails and names every leftover found."""
     leftovers: list[str] = []
 
-    # 1. Records volume prerequisite still holds
+    # 1. Records volume prerequisite still holds (preserve frozen records_volume_pin across config wipe!)
+    effective_pin = (
+        pin_path
+        or (Path(plan["records_volume_pin"]) if plan.get("records_volume_pin") else None)
+        or (Path(settings.lifecycle.records_volume_pin) if settings.lifecycle.records_volume_pin else None)
+    )
     try:
         check_records_volume(
             Path(plan["records_root"]),
-            pin_path=pin_path or (Path(settings.lifecycle.records_volume_pin) if settings.lifecycle.records_volume_pin else None),
+            pin_path=effective_pin,
             require_external_check=require_external_check,
             probe_fn=probe_fn,
         )
@@ -1264,6 +1330,10 @@ def verify_nothing_left(
     usage_dir = plan.get("managed", {}).get("usage_dir")
     if usage_dir and os.path.lexists(usage_dir):
         leftovers.append(f"control/usage/ reappeared after wipe: {usage_dir}")
+
+    staging_dir = plan.get("managed", {}).get("staging_dir")
+    if staging_dir and os.path.lexists(staging_dir):
+        leftovers.append(f"managed staging directory still exists: {staging_dir}")
 
     # 4. Keys & shell startup files (single-install; fail closed on keyring errors!)
     if plan.get("mode") == "single-install":
@@ -1347,11 +1417,12 @@ def verify_nothing_left(
             except (OSError, ValueError):
                 leftovers.append("registry.json unreadable during verification")
 
-    # 7. Recorded startup entries (files AND scheduler entries like crontab/atq)
+    # 7. Recorded startup entries (files grouped by path so pre-Atlas baseline passes after multiple edits, plus schedulers)
     from .startup_record import _file_fingerprint
 
     reader = scheduler_reader or default_scheduler_reader
     sched_snap: dict[str, str] | None = None
+    file_history: dict[str, list[dict[str, Any]]] = {}
     for row in (startup_entries if startup_entries is not None else plan.get("recorded_startup_entries") or []):
         sp = row.get("path", "")
         if not sp:
@@ -1369,12 +1440,19 @@ def verify_nothing_left(
                 cur_fp = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
                 if cur_fp == row.get("fingerprint") or "atlas" in body.lower():
                     leftovers.append(f"recorded scheduler startup entry still present: {sp}")
-        elif os.path.lexists(sp):
-            # If a pre-existing file (e.g. .zshrc) was modified and later restored to its original content, accept it.
-            before_fp = row.get("before_fingerprint")
-            if row.get("kind") == "modified" and before_fp and _file_fingerprint(Path(sp)) == before_fp:
-                continue
-            leftovers.append(f"recorded startup entry still exists: {sp}")
+        else:
+            file_history.setdefault(sp, []).append(row)
+
+    for sp, rows in file_history.items():
+        if not os.path.lexists(sp):
+            continue
+        # Compare against the pre-Atlas baseline (earliest recorded transition for this path):
+        # if the file existed before Atlas touched it and has been restored to that baseline, accept it.
+        first_row = rows[0]
+        before_fp = first_row.get("before_fingerprint")
+        if first_row.get("kind") == "modified" and before_fp and _file_fingerprint(Path(sp)) == before_fp:
+            continue
+        leftovers.append(f"recorded startup entry still exists: {sp}")
 
     # 7b. Always scan live scheduler entries (crontab/atq) for pre-existing Atlas references or query errors.
     if sched_snap is None:
@@ -1602,15 +1680,15 @@ def purge_expired_records(
                 if not ap.parent.exists():
                     archive_pending = True
                 elif ap.is_file() and not _is_link_or_junction(ap):
-                    if not dry_run:
-                        try:
-                            if arch_sha and _sha256_file(ap) == arch_sha:
+                    try:
+                        if arch_sha and _sha256_file(ap) == arch_sha:
+                            if not dry_run:
                                 ap.unlink()
-                                archive_purged = True
-                            else:
-                                archive_pending = True
-                        except OSError:
+                            archive_purged = True
+                        else:
                             archive_pending = True
+                    except OSError:
+                        archive_pending = True
 
         if archive_pending:
             continue

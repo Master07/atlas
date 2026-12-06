@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import subprocess
 from typing import Any, Callable
 
 from ..employees.contracts import OffboardHookResult, OffboardHooks
@@ -22,6 +23,7 @@ from .offboard_plan import (
     offboarding_block_reason,
     pointer_path_for,
     state_marker_path,
+    target_offboard_lock,
 )
 from .records_volume import VolumeProbeInfo
 from .startup_record import read_startup_records
@@ -66,29 +68,69 @@ class SingleInstallServiceHook:
         except ServiceError as exc:
             return OffboardHookResult(ok=False, detail=str(exc))
 
+    def _query_service_manager(self, argv: list[str]) -> tuple[int, str, str]:
+        """Run a service-manager query while preserving stderr and distinguishing exec/timeout failures."""
+        if self._runner is not None:
+            code, out = self._runner(argv)
+            return code, out or "", ""
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+
     def verify_removed(self, frozen_plan: dict[str, Any]) -> OffboardHookResult:
         from ..platform.base import effective_platform
-        from ..service.common import LABEL, TASK_NAME, UNIT_NAME, current_uid, default_runner
+        from ..service.common import LABEL, TASK_NAME, UNIT_NAME, current_uid
         from ..service.manage import plist_path, task_xml_path, unit_path
 
         home = self._home if self._home is not None else Path.home()
         leftovers = [str(p) for p in (plist_path(home), unit_path(home), task_xml_path(self._settings)) if p.exists()]
         name = self._platform_name or effective_platform()
-        run = self._runner or default_runner
         try:
             if name == "darwin":
-                code, _out = run(["launchctl", "print", f"gui/{current_uid()}/{LABEL}"])
+                code, out, err = self._query_service_manager(["launchctl", "print", f"gui/{current_uid()}/{LABEL}"])
+                combined = f"{out}\n{err}".lower()
                 if code == 0:
                     leftovers.append(f"launchd still has {LABEL} loaded")
+                elif code not in (3, 113) and "could not find service" not in combined:
+                    leftovers.append(
+                        f"could not confirm launchd service absence (exit {code}): {(out or err).strip() or 'no output'}"
+                    )
             elif name == "linux":
-                code_a, _ = run(["systemctl", "--user", "is-active", UNIT_NAME])
-                code_e, _ = run(["systemctl", "--user", "is-enabled", UNIT_NAME])
+                code_a, out_a, err_a = self._query_service_manager(["systemctl", "--user", "is-active", UNIT_NAME])
+                code_e, out_e, err_e = self._query_service_manager(["systemctl", "--user", "is-enabled", UNIT_NAME])
+                act = out_a.strip().lower()
+                ena = out_e.strip().lower()
+                comb_a = f"{out_a}\n{err_a}".lower()
+                comb_e = f"{out_e}\n{err_e}".lower()
                 if code_a == 0 or code_e == 0:
                     leftovers.append(f"systemd still reports {UNIT_NAME} active or enabled")
+                else:
+                    confirmed_inactive = code_a in (3, 4) or act in ("inactive", "dead", "failed", "unknown") or "not-found" in comb_a
+                    confirmed_disabled = (
+                        ena in ("disabled", "masked", "static", "indirect", "not-found")
+                        or "not-found" in comb_e
+                        or "no such file" in comb_e
+                    )
+                    if not confirmed_inactive:
+                        leftovers.append(f"could not confirm systemd active state for {UNIT_NAME} (exit {code_a})")
+                    if not confirmed_disabled:
+                        leftovers.append(f"could not confirm systemd enabled state for {UNIT_NAME} (exit {code_e})")
             elif name == "win32":
-                code, _out = run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+                code, out, err = self._query_service_manager(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+                combined = f"{out}\n{err}".lower()
                 if code == 0:
                     leftovers.append(f"Windows Task Scheduler still has task {TASK_NAME} registered")
+                elif not any(phrase in combined for phrase in ("cannot find", "does not exist", "cannot locate")):
+                    leftovers.append(
+                        f"could not confirm Windows Task Scheduler absence (exit {code}): {(out or err).strip() or 'no output'}"
+                    )
         except Exception as exc:  # noqa: BLE001
             leftovers.append(f"could not verify OS service manager state: {exc}")
         try:
@@ -177,60 +219,68 @@ def run_offboard(
     """Execute staged L2 offboarding (Steps 1–8), resuming cleanly from the first unfinished stage."""
     effective_hooks = hooks if hooks is not None else single_install_hooks(settings)
 
-    # Snapshot recorded startup entries into the plan before Step 6 deletes state_dir
-    if "recorded_startup_entries" not in plan:
-        plan = dict(plan)
-        plan["recorded_startup_entries"] = read_startup_records(settings)
+    # Serialize concurrent offboarding runs for the same target outside the wipe tree.
+    managed = plan.get("mode") == "managed-employee"
+    lock_records_root = Path(plan["records_root"]).expanduser().resolve(strict=False)
+    with target_offboard_lock(
+        lock_records_root,
+        employee_id=plan.get("employee_id") if managed else None,
+        state_dir=plan.get("state_dir") or settings.state_dir,
+    ):
+        # Snapshot recorded startup entries into the plan before Step 6 deletes state_dir
+        if "recorded_startup_entries" not in plan:
+            plan = dict(plan)
+            plan["recorded_startup_entries"] = read_startup_records(settings)
 
-    frozen, plan_path = freeze_plan(
-        settings,
-        plan,
-        pin_path=pin_path,
-        probe_fn=probe_fn,
-        require_external_check=require_external_check,
-        tombstones_path=tombstones_path,
-        registry_path=registry_path,
-        by=by,
-    )
-
-    steps: list[tuple[str, Callable[[], OffboardHookResult]]] = [
-        ("stop_everything", lambda: stop_everything(
-            settings, frozen, plan_path, hooks=effective_hooks,
-            port_checker=port_checker, process_finder=process_finder,
-        )),
-        ("revoke_keys", lambda: revoke_and_test_keys(
-            settings, frozen, plan_path, hooks=effective_hooks, key_tester=key_tester,
-        )),
-        ("accounts", lambda: prepare_accounts(settings, frozen, plan_path, hooks=effective_hooks)),
-        ("export", lambda: export_archive(settings, frozen, plan_path, scrub_pii=scrub_pii)),
-        ("wipe", lambda: wipe_targets(
-            settings, frozen, plan_path, hooks=effective_hooks,
-            tombstones_path=tombstones_path, registry_path=registry_path,
-        )),
-        ("verify_nothing_left", lambda: verify_nothing_left(
-            settings, frozen, plan_path, hooks=effective_hooks,
-            pin_path=pin_path, probe_fn=probe_fn,
+        frozen, plan_path = freeze_plan(
+            settings,
+            plan,
+            pin_path=pin_path,
+            probe_fn=probe_fn,
             require_external_check=require_external_check,
-            port_checker=port_checker, process_finder=process_finder,
-            shell_rc_files=shell_rc_files, scheduler_reader=scheduler_reader,
             tombstones_path=tombstones_path,
-            registry_path=registry_path, temp_root=temp_root,
-        )),
-        ("certificate", lambda: write_certificate(
-            settings, frozen, plan_path, hooks=effective_hooks,
-            attested_by=attested_by, reason=reason,
-        )),
-    ]
+            registry_path=registry_path,
+            by=by,
+        )
 
-    for stage_name, fn in steps:
-        res = fn()
-        if not res.ok:
-            return OffboardResult(
-                ok=False, stage=stage_name, detail=res.detail,
-                plan=frozen, plan_path=plan_path, items=res.items,
-            )
+        steps: list[tuple[str, Callable[[], OffboardHookResult]]] = [
+            ("stop_everything", lambda: stop_everything(
+                settings, frozen, plan_path, hooks=effective_hooks,
+                port_checker=port_checker, process_finder=process_finder,
+            )),
+            ("revoke_keys", lambda: revoke_and_test_keys(
+                settings, frozen, plan_path, hooks=effective_hooks, key_tester=key_tester,
+            )),
+            ("accounts", lambda: prepare_accounts(settings, frozen, plan_path, hooks=effective_hooks)),
+            ("export", lambda: export_archive(settings, frozen, plan_path, scrub_pii=scrub_pii)),
+            ("wipe", lambda: wipe_targets(
+                settings, frozen, plan_path, hooks=effective_hooks,
+                tombstones_path=tombstones_path, registry_path=registry_path,
+            )),
+            ("verify_nothing_left", lambda: verify_nothing_left(
+                settings, frozen, plan_path, hooks=effective_hooks,
+                pin_path=pin_path, probe_fn=probe_fn,
+                require_external_check=require_external_check,
+                port_checker=port_checker, process_finder=process_finder,
+                shell_rc_files=shell_rc_files, scheduler_reader=scheduler_reader,
+                tombstones_path=tombstones_path,
+                registry_path=registry_path, temp_root=temp_root,
+            )),
+            ("certificate", lambda: write_certificate(
+                settings, frozen, plan_path, hooks=effective_hooks,
+                attested_by=attested_by, reason=reason,
+            )),
+        ]
 
-    return OffboardResult(
-        ok=True, stage="certificate", detail="Offboarding complete.",
-        plan=frozen, plan_path=plan_path,
-    )
+        for stage_name, fn in steps:
+            res = fn()
+            if not res.ok:
+                return OffboardResult(
+                    ok=False, stage=stage_name, detail=res.detail,
+                    plan=frozen, plan_path=plan_path, items=res.items,
+                )
+
+        return OffboardResult(
+            ok=True, stage="certificate", detail="Offboarding complete.",
+            plan=frozen, plan_path=plan_path,
+        )

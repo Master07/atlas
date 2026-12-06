@@ -257,16 +257,24 @@ def classify_tracked_files(settings, *, first_started_at: float = 0.0) -> dict[s
             }
         elif action == "move":
             src = str(row.get("src", ""))
-            prev = tracked.pop(src, None)
-            if prev is not None and not prev.get("deleted"):
-                if prev["origin"] == "atlas" and _prev_matches_recorded(prev, row):
+            prev_src = tracked.pop(src, None)
+            prev_dst = tracked.get(path)
+            if prev_src is not None and not prev_src.get("deleted"):
+                if prev_src["origin"] == "atlas" and _prev_matches_recorded(prev_src, row):
                     origin = "atlas"
                 else:
                     origin = "user"
             else:
                 # Moving an untracked file means it existed before Atlas moved it -> user's file.
                 origin = "user"
-            is_dir_move = bool(prev.get("is_dir", False)) if prev else (Path(path).is_dir() and not os.path.islink(path))
+            # Preserve the user's destination: overwriting an existing user file (tracked or untracked)
+            # makes the destination `changed_by_atlas` (origin="user"), never `atlas_created`.
+            if row.get("existed_before"):
+                if not (prev_dst is not None and not prev_dst.get("deleted") and prev_dst["origin"] == "atlas"):
+                    origin = "user"
+            elif prev_dst is not None and not prev_dst.get("deleted") and prev_dst["origin"] == "user":
+                origin = "user"
+            is_dir_move = bool(prev_src.get("is_dir", False)) if prev_src else (Path(path).is_dir() and not os.path.islink(path))
             tracked[path] = {
                 "origin": origin,
                 "file_id": row.get("file_id"),
