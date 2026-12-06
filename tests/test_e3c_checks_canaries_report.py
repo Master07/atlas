@@ -24,7 +24,13 @@ from atlas.employees.checks import (
     PreActionCheckResult,
     check_employee_action,
 )
-from atlas.employees.hire import HireSpec, HireValidationError, ModelPriceSpec, sign_and_write_hire
+from atlas.employees.hire import (
+    HireSpec,
+    HireValidationError,
+    ModelPriceSpec,
+    load_and_verify_hire,
+    sign_and_write_hire,
+)
 from atlas.employees.provisioning import (
     ProvisioningAccountIds,
     SystemAccountRecord,
@@ -48,6 +54,7 @@ from atlas.employees.templates import (
     JUNO_PILOT_TEMPLATE,
     RoleTemplate,
     TemplateJobSpec,
+    apply_template_update,
     compile_role_template,
 )
 from atlas.employees.tripwire import arm_tripwire_token, ensure_tripwire_events_file, read_tripwire_events
@@ -1037,3 +1044,181 @@ def test_url_target_preserves_path_case_while_normalizing_scheme_and_host(tmp_pa
         )
         assert res.allowed is False
         assert res.code == "target_out_of_scope"
+
+
+def test_provisioning_report_reflects_effective_grants_after_narrowing_and_widening(tmp_path: Path) -> None:
+    fx = _provisioned_employee_fixture(tmp_path)
+    b = fx["base"]
+    er = b / "employees" / "juno"
+    uappnd = getattr(stat, "UF_APPEND", 0x00040000)
+
+    def _fake_stat(uid=0, gid=0, mode=0o755, is_dir=True, flags=0):
+        ftype = stat.S_IFDIR if is_dir else stat.S_IFREG
+        return SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=ftype | mode, st_flags=flags)
+
+    users = {
+        "alice": SystemAccountRecord("alice", 501, 20, "/bin/zsh", "/Users/alice", False),
+        "_atlas_juno": SystemAccountRecord(
+            "_atlas_juno", 351, 351, "/usr/bin/false", str(er / "home"), True
+        ),
+        "_atlas_verify": SystemAccountRecord("_atlas_verify", 350, 350, "/usr/bin/false", "/var/empty", True),
+    }
+    groups = {
+        "admin": SystemGroupRecord("admin", 80, ("root", "alice")),
+        "staff": SystemGroupRecord("staff", 20, ("root", "alice")),
+        "wheel": SystemGroupRecord("wheel", 0, ("root",)),
+        "_atlas_juno": SystemGroupRecord("_atlas_juno", 351, ("_atlas_juno",)),
+        "_atlas_ctl_juno": SystemGroupRecord("_atlas_ctl_juno", 352, ("alice", "_atlas_juno")),
+        "_atlas_verify": SystemGroupRecord("_atlas_verify", 350, ("_atlas_verify",)),
+    }
+    stat_map = {
+        b: _fake_stat(0, 0, 0o755),
+        b / "runtime": _fake_stat(0, 0, 0o755),
+        b / "control": _fake_stat(501, 20, 0o700),
+        b / "control" / "eval-archive": _fake_stat(501, 20, 0o700),
+        b / "run": _fake_stat(0, 0, 0o755),
+        b / "run" / "juno": _fake_stat(501, 352, 0o750),
+        b / "employees": _fake_stat(0, 0, 0o755),
+        er: _fake_stat(0, 0, 0o755),
+        er / "control": _fake_stat(501, 352, 0o750),
+        er / "logs": _fake_stat(501, 352, 0o750),
+        er / "tripwire": _fake_stat(501, 352, 0o710),
+        er / "tripwire" / "armed": _fake_stat(501, 352, 0o770),
+        er / "tripwire" / "events.jsonl": _fake_stat(501, 352, 0o660, is_dir=False, flags=uappnd),
+        er / "home": _fake_stat(351, 351, 0o700),
+        er / "tmp": _fake_stat(351, 351, 0o700),
+        er / "work": _fake_stat(351, 352, 0o2750),
+    }
+    iso_report = verify_isolation(
+        employee="juno",
+        owner="alice",
+        base_dir=b,
+        user_resolver=users.get,
+        group_resolver=groups.get,
+        all_groups_provider=lambda: list(groups.values()),
+        all_users_provider=lambda: list(users.values()),
+        lstat_fn=lambda p: stat_map[p],
+    )
+    assert iso_report.ok is True
+
+    # 1) Signed template narrowing: budget $25 -> $15 and drop shell_run
+    cfg_path = fx["ctrl"] / "config.toml"
+    shared_decisions = b / "control" / "template-decisions.jsonl"
+    narrow_tools = tuple(t for t in fx["tpl"].tool_allowlist if t != "shell_run")
+    narrow_tpl = RoleTemplate(
+        **{
+            **fx["tpl"].__dict__,
+            "template_version": "2",
+            "monthly_budget_usd": Decimal("15.00"),
+            "tool_allowlist": narrow_tools,
+            "shell_allowlist": (),
+        }
+    )
+    narrow_compiled = apply_template_update(
+        old_template=fx["tpl"],
+        new_template=narrow_tpl,
+        employee="juno",
+        employee_id="emp_juno_001",
+        base_dir=b,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=fx["signer"],
+        key_id=fx["pub"].key_id,
+        summary="Narrow budget to $15 and drop shell_run",
+        now=fx["now"] + 5,
+    )
+    hire_narrow = load_and_verify_hire(
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        now=fx["now"] + 10,
+    )
+    rep_narrow = build_provisioning_report(
+        hire=hire_narrow,
+        template=narrow_tpl,
+        compiled=narrow_compiled,
+        isolation=iso_report,
+        generated_at=fx["now"] + 10,
+    )
+    assert rep_narrow.grants["monthly_budget_usd"] == "15.00"
+    assert "shell_run" not in rep_narrow.grants["tool_allowlist"]
+    assert rep_narrow.grants["tool_allowlist"] == list(narrow_tools)
+    txt_narrow = render_provisioning_report_text(rep_narrow)
+    assert "$15.00 USD" in txt_narrow
+    tool_line = next(line for line in txt_narrow.splitlines() if line.startswith("- Tool allowlist:"))
+    assert "shell_run" not in tool_line
+
+    # 2) Signed widening decision: raise budget to $40 and promote to earned
+    fx["signer"].append_decision(
+        fx["ctrl"] / "decisions.jsonl",
+        kind="widening",
+        employee="juno",
+        employee_id="emp_juno_001",
+        valid_until=fx["now"] + 86400 * 15,
+        payload={
+            "autonomy_level": "earned",
+            "tasks_completed": 20,
+            "suspensions_since_hire": 0,
+            "reason": "Raise budget to $40 after clean probation",
+            "budget_usd": "40.00",
+        },
+        key_id=fx["pub"].key_id,
+        now=fx["now"] + 15,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+    )
+    widen_tpl = RoleTemplate(
+        **{
+            **narrow_tpl.__dict__,
+            "template_version": "3",
+            "monthly_budget_usd": Decimal("40.00"),
+        }
+    )
+    widen_compiled = apply_template_update(
+        old_template=narrow_tpl,
+        new_template=widen_tpl,
+        employee="juno",
+        employee_id="emp_juno_001",
+        base_dir=b,
+        output_path=cfg_path,
+        decisions_path=shared_decisions,
+        signer=fx["signer"],
+        key_id=fx["pub"].key_id,
+        summary="Update budget cap in config.toml after signed widening",
+        employee_decisions_path=fx["ctrl"] / "decisions.jsonl",
+        owner_keys_path=fx["keys_path"],
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+        now=fx["now"] + 20,
+    )
+    hire_wide = load_and_verify_hire(
+        control_dir=fx["ctrl"],
+        owner_keys_path=fx["keys_path"],
+        config_path=cfg_path,
+        template_decisions_path=shared_decisions,
+        require_config_match=True,
+        owner_verified_tasks_completed=20,
+        owner_verified_suspensions_since_hire=0,
+        now=fx["now"] + 25,
+    )
+    rep_wide = build_provisioning_report(
+        hire=hire_wide,
+        template=widen_tpl,
+        compiled=widen_compiled,
+        isolation=iso_report,
+        generated_at=fx["now"] + 25,
+    )
+    assert rep_wide.grants["monthly_budget_usd"] == "40.00"
+    assert rep_wide.probation_stage == "earned"
+
+    # 3) Mismatched template vs compiled config must fail closed
+    with pytest.raises(HireValidationError):
+        build_provisioning_report(
+            hire=hire_wide,
+            template=narrow_tpl,
+            compiled=widen_compiled,
+            isolation=iso_report,
+            generated_at=fx["now"] + 30,
+        )

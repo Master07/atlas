@@ -5,6 +5,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from .canaries import CanaryBundle, redact_canary_text
 from .hire import HireValidationError, VerifiedHireRecord, decimal_to_str
 from .provisioning import IsolationVerificationReport
 from .signing import _atomic_write_text
-from .templates import CompiledEmployeeConfig, RoleTemplate
+from .templates import CompiledEmployeeConfig, RoleTemplate, template_sha256
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,30 @@ def build_provisioning_report(
         raise HireValidationError(
             f"Canary bundle ({canaries.employee}, {canaries.employee_id}) != hire ({spec.employee}, {spec.employee_id})"
         )
+    actual_tpl_sha = template_sha256(template)
+    if actual_tpl_sha != compiled.template_sha256:
+        raise HireValidationError(
+            f"Template SHA-256 ({actual_tpl_sha}) != compiled template_sha256 ({compiled.template_sha256})",
+            code="template_sha256_mismatch",
+        )
+    if compiled.settings.model != spec.model:
+        raise HireValidationError(
+            f"Compiled model {compiled.settings.model!r} != signed hire model {spec.model!r}",
+            code="model_mismatch",
+        )
+
+    eff = hire.effective_state
+    signed_budget = eff.monthly_budget_usd
+    compiled_budget = Decimal(str(compiled.settings.lifecycle.monthly_budget_usd))
+    local_budget = template.monthly_budget_usd if compiled_budget > 0 else Decimal("0")
+    effective_budget = (
+        min(signed_budget, local_budget)
+        if signed_budget > 0 and local_budget > 0
+        else Decimal("0")
+    )
+    compiled_tools_set = set(compiled.settings.policy.tool_allowlist or ())
+    effective_tools = [t for t in spec.tool_allowlist if t in compiled_tools_set]
+    effective_autonomy = eff.autonomy_level or spec.probation_stage
 
     ts = int(generated_at) if generated_at is not None else int(time.time())
     bdir = isolation.base_dir
@@ -105,10 +130,10 @@ def build_provisioning_report(
         "provider": template.provider,
         "model": spec.model,
         "model_price_usd": spec.model_price_usd.to_payload_dict(),
-        "monthly_budget_usd": decimal_to_str(spec.monthly_budget_usd),
+        "monthly_budget_usd": decimal_to_str(effective_budget),
         "listed_people": list(spec.listed_people),
         "targets": list(spec.targets),
-        "tool_allowlist": list(spec.tool_allowlist),
+        "tool_allowlist": effective_tools,
         "shell_allowlist": list(compiled.programs),
         "allowed_hosts": list(compiled.hosts),
         "host_allowlist_default_deny": True,
@@ -165,7 +190,7 @@ def build_provisioning_report(
         role=spec.role,
         client=spec.client,
         owner=spec.owner,
-        probation_stage=spec.probation_stage,
+        probation_stage=effective_autonomy,
         issued_at=spec.issued_at,
         valid_until=spec.valid_until,
         config_sha256=expected_cfg_sha,
