@@ -1711,6 +1711,37 @@ def test_broker_round5_regressions(tmp_path: Path) -> None:
         ls3._save_enc_unlocked(enc_doc)
         with pytest.raises(LeaseRecoveryError, match="lease_alpha"):
             ls3.recover_and_revoke_all(revocation_client=UrllibRevocationHttpClient(api_base), employee_id="emp_1")
+
+        # 4. LLMResponse with tool_calls=None handled cleanly without TypeError
+        def _none_tc_factory(_m, _o, _c):
+            class _C:
+                def chat(self, messages, tools, *, max_tokens=None):
+                    return LLMResponse(text="ok-none-tc", tool_calls=None, usage=Usage(input_tokens=10, cached_input_tokens=0, output_tokens=5))  # type: ignore[arg-type]
+
+            return _C(), None
+
+        brk3, _ctx3, ts3, _ls3, _ss3, _kek3 = _build_env(
+            tmp_path / "env3", clock_box=clock_box, provider_factory=_none_tc_factory, api_base=api_base
+        )
+        ts3.approve_task(
+            task_id="t4",
+            employee_id="emp_1",
+            session_id="s4",
+            lifecycle_gen=1,
+            repos=["owner/repo-a"],
+            allowed_actions=["github_read"],
+            max_spend_usd="5.00",
+            started_at=clock_box[0],
+        )
+        rep_none_tc = brk3.proxy_model_call(
+            task_id="t4",
+            session_id="s4",
+            lifecycle_gen=1,
+            source="chat",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[],
+        )
+        assert rep_none_tc.text == "ok-none-tc" and rep_none_tc.tool_calls == ()
     finally:
         srv.shutdown()
         srv.server_close()

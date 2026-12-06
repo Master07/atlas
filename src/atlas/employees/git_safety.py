@@ -568,6 +568,12 @@ def inspect_and_unbundle(
             flagged_files=tuple(sorted(flagged)),
         )
     except BaseException:
-        cleanup_temp_ref(mirror_dir, temp_ref)
-        _run_git(mirror_dir, "prune", "--expire=now")
+        try:
+            cleanup_temp_ref(mirror_dir, temp_ref)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _run_git(mirror_dir, "prune", "--expire=now")
+        except Exception:  # noqa: BLE001
+            pass
         raise

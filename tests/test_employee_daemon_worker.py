@@ -807,6 +807,77 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         res_to1 = hook_to.stop_and_unload({"employee": "juno"})
         res_to2 = hook_to.verify_removed({"employee": "juno"})
         assert res_to1.ok is False and res_to2.ok is False
+
+        # Round-6 regressions:
+        # 1. Pre-handshake _suspend_epoch bump returns cleanly without self-deadlocking self._lock
+        arm_tripwire_token(
+            tripwire_dir / "armed",
+            key_store=ks,
+            owner_keys_path=keys_path,
+            key_id=rec.key_id,
+            employee_id="emp_1",
+            armed_for_seq=res2["seq"],
+            armed_for_suspension_count=1,
+            owner_arm_state_path=owner_arm_state,
+        )
+        worker_pre = EmployeeWorker(
+            employee="juno",
+            employee_id="emp_1",
+            role="software_engineer",
+            employee_root=emp_root,
+            owner_uid=os.geteuid(),
+            owner_keys_path=keys_path,
+            socket_path=sock_path,
+            clock=lambda: now_box[0],
+            owner_arm_state_path=owner_arm_state,
+        )
+        orig_load_dec = worker_pre.verifier.load_and_verify_decisions_file
+
+        def _suspend_during_step1(path, *, now=None):
+            res_tup = orig_load_dec(path, now=now)
+            worker_pre.handle_suspend({})
+            return res_tup
+
+        worker_pre.verifier.load_and_verify_decisions_file = _suspend_during_step1  # type: ignore[method-assign]
+        ok_pre, msg_pre = worker_pre.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_pre is False and "Suspended prior to owner handshake" in msg_pre and worker_pre.state == "suspended-idle"
+
+        # 2. _trip_in_progress blocks startup_safety_gate and on_start_work while tripwire kill/disarm is running
+        trip_started = threading.Event()
+        release_trip = threading.Event()
+        trip_work_calls: list[str] = []
+
+        def _blocking_cancel():
+            trip_started.set()
+            release_trip.wait(timeout=2.0)
+
+        worker_trip = EmployeeWorker(
+            employee="juno",
+            employee_id="emp_1",
+            role="software_engineer",
+            employee_root=emp_root,
+            owner_uid=os.geteuid(),
+            owner_keys_path=keys_path,
+            socket_path=sock_path,
+            on_start_work=lambda eff: trip_work_calls.append(eff.autonomy_level),
+            on_cancel_work=_blocking_cancel,
+            clock=lambda: now_box[0],
+            owner_arm_state_path=owner_arm_state,
+        )
+        trip_res_holder: list[int] = []
+        t_trip = threading.Thread(
+            target=lambda: trip_res_holder.append(
+                worker_trip.trigger_canary_or_safety_trip(trigger="canary", detail="mid-trip-race")
+            ),
+            daemon=True,
+        )
+        t_trip.start()
+        assert trip_started.wait(timeout=2.0) is True
+        ok_mid_trip, msg_mid_trip = worker_trip.startup_safety_gate(acknowledged_tripwire_hashes=frozenset({ev_hash}))
+        assert ok_mid_trip is False and "Safety trip" in msg_mid_trip and trip_work_calls == []
+        release_trip.set()
+        t_trip.join(timeout=3.0)
+        assert trip_res_holder == [0]
     finally:
         worker._close_client()
         srv.close()

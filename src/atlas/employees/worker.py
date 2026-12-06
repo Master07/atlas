@@ -164,6 +164,7 @@ class EmployeeWorker:
         self._lock = threading.Lock()
         self._procs: dict[Any, int | None] = {}
         self._suspend_epoch: int = 0
+        self._trip_in_progress: bool = False
         self._connecting_client: ControlSocketClient | None = None
         self.state: str = "initializing"
         self.work_active: bool = False
@@ -272,8 +273,14 @@ class EmployeeWorker:
         """Run the mandatory 4-step startup safety gate; ANY failure keeps worker in `suspended-idle`."""
         now_ts = int(self.clock())
         with self._lock:
-            self.work_active = False
-            gate_epoch = self._suspend_epoch
+            if self._trip_in_progress:
+                abort_trip = True
+            else:
+                abort_trip = False
+                self.work_active = False
+                gate_epoch = self._suspend_epoch
+        if abort_trip:
+            return self._park_suspended("Safety trip or exit in progress")
 
         # Step 1: Verify decisions.jsonl chain, hire.json (if present), and local signed suspension.json
         dec_res, chain = self.verifier.load_and_verify_decisions_file(self._decisions_path(), now=now_ts)
@@ -382,10 +389,14 @@ class EmployeeWorker:
             on_disconnect=self._on_socket_disconnect,
             peer_uid_getter=self.peer_uid_getter,
         )
+        aborted_pre_connect = False
         with self._lock:
-            if self._suspend_epoch != gate_epoch:
-                return self._park_suspended("Suspended prior to owner handshake")
-            self._connecting_client = cli
+            if self._suspend_epoch != gate_epoch or self._trip_in_progress:
+                aborted_pre_connect = True
+            else:
+                self._connecting_client = cli
+        if aborted_pre_connect:
+            return self._park_suspended("Suspended prior to owner handshake")
         try:
             ack = cli.connect(highest_seq=self.highest_seq, worker_state="initializing", timeout=3.0)
         except Exception as exc:  # noqa: BLE001
@@ -480,7 +491,7 @@ class EmployeeWorker:
 
         with self._lock:
             self._connecting_client = None
-            if self._suspend_epoch != gate_epoch or self.state == "offboarding":
+            if self._suspend_epoch != gate_epoch or self._trip_in_progress or self.state == "offboarding":
                 aborted = True
             else:
                 aborted = False
@@ -489,6 +500,7 @@ class EmployeeWorker:
                 self.suspension_since = owner_susp.since
                 self.state = "running"
                 self.work_active = True
+                self.exit_code = None
                 self.gate_error = ""
         if aborted:
             cli.close()
@@ -496,7 +508,7 @@ class EmployeeWorker:
         if self.on_start_work is not None:
             self.on_start_work(eff_for_work)
             with self._lock:
-                raced = self._suspend_epoch != gate_epoch or self.state == "offboarding"
+                raced = self._suspend_epoch != gate_epoch or self._trip_in_progress or self.state == "offboarding"
             if raced:
                 self._kill_tracked_children()
                 return self._park_suspended("Suspended during on_start_work callback")
@@ -618,42 +630,48 @@ class EmployeeWorker:
     ) -> int:
         """Cancel all running work, fire ENOSPC-safe tripwire, and return exit code (`0` clean, `1` double write fail)."""
         with self._lock:
+            self._trip_in_progress = True
             self._suspend_epoch += 1
             self.work_active = False
             if self.state != "offboarding":
                 self.state = "suspended-idle"
-        self._kill_tracked_children()
-        if self.on_cancel_work is not None:
-            try:
-                self.on_cancel_work()
-            except Exception:  # noqa: BLE001
-                pass
+        code = 1
+        try:
+            self._kill_tracked_children()
+            if self.on_cancel_work is not None:
+                try:
+                    self.on_cancel_work()
+                except Exception:  # noqa: BLE001
+                    pass
 
-        cli = self.client
+            cli = self.client
 
-        def _sock_notify(ev: dict[str, Any]) -> None:
-            if cli is not None:
-                cli.send_event(ev)
+            def _sock_notify(ev: dict[str, Any]) -> None:
+                if cli is not None:
+                    cli.send_event(ev)
 
-        kwargs: dict[str, Any] = {
-            "tripwire_dir": self.tripwire_dir,
-            "work_dir": self.work_dir,
-            "trigger": trigger,
-            "detail": detail,
-            "owner_arm_state_path": self.owner_arm_state_path,
-            "now": int(self.clock()),
-            "socket_notify": _sock_notify,
-        }
-        if append_fn is not None:
-            kwargs["append_fn"] = append_fn
-        if latch_write_fn is not None:
-            kwargs["latch_write_fn"] = latch_write_fn
+            kwargs: dict[str, Any] = {
+                "tripwire_dir": self.tripwire_dir,
+                "work_dir": self.work_dir,
+                "trigger": trigger,
+                "detail": detail,
+                "owner_arm_state_path": self.owner_arm_state_path,
+                "now": int(self.clock()),
+                "socket_notify": _sock_notify,
+            }
+            if append_fn is not None:
+                kwargs["append_fn"] = append_fn
+            if latch_write_fn is not None:
+                kwargs["latch_write_fn"] = latch_write_fn
 
-        tw: TripwireTriggerResult = trigger_local_tripwire(**kwargs)
-        code = 0 if tw.clean_exit_zero else 1
-        with self._lock:
-            self.exit_code = code
-        self._close_client()
+            tw: TripwireTriggerResult = trigger_local_tripwire(**kwargs)
+            code = 0 if tw.clean_exit_zero else 1
+        finally:
+            with self._lock:
+                self.exit_code = code
+                self._suspend_epoch += 1
+                self._trip_in_progress = False
+            self._close_client()
         return code
 
     def run_loop(
@@ -681,9 +699,18 @@ class EmployeeWorker:
                     cur_state = self.state
                     cli = self.client
                     exit_code = self.exit_code
+                    trip_in_progress = self._trip_in_progress
 
                 if exit_code is not None:
                     return int(exit_code)
+
+                if trip_in_progress:
+                    pause_s = min(0.05, poll_interval_s)
+                    if stop_event is not None:
+                        stop_event.wait(timeout=pause_s)
+                    else:
+                        time.sleep(pause_s)
+                    continue
 
                 if cur_state == "offboarding":
                     return 0
@@ -725,7 +752,13 @@ class EmployeeWorker:
                     expected_owner_uid=self.owner_uid,
                     max_mode=0o640,
                 )
-                if not local_susp.fail_closed and not local_susp.suspended:
+                with self._lock:
+                    skip_idle_gate = (
+                        self._trip_in_progress
+                        or self.exit_code is not None
+                        or self.state == "offboarding"
+                    )
+                if not skip_idle_gate and not local_susp.fail_closed and not local_susp.suspended:
                     ok, _msg = self.startup_safety_gate()
                     if ok:
                         backoff = reconnect_backoff(initial=max(0.05, min(1.0, poll_interval_s)), maximum=30.0)
@@ -736,7 +769,10 @@ class EmployeeWorker:
                         return int(self.exit_code)
                     if self.state == "offboarding":
                         return 0
-                wait_s = min(next(backoff), max(poll_interval_s, 30.0))
+                    if self._trip_in_progress:
+                        wait_s = min(0.05, poll_interval_s)
+                    else:
+                        wait_s = min(next(backoff), max(poll_interval_s, 30.0))
                 if stop_event is not None:
                     stop_event.wait(timeout=wait_s)
                 else:

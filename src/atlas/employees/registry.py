@@ -604,6 +604,7 @@ class EmployeeSuspensionStore:
                     expected_employee_id=employee_id,
                     expected_employee=employee,
                     expected_owner_uid=uid,
+                    max_mode=0o600,
                 )
         chosen = reconcile_external_suspension(
             internal,

@@ -1066,7 +1066,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     raise BrokerError("internal_error", f"Model provider error: {call_exc}") from call_exc
                 assert reply is not None and reply.usage is not None
                 out_canary_hit = _contains_canary(
-                    [reply.text, [(tc.name, tc.id, tc.arguments) for tc in reply.tool_calls]],
+                    [reply.text, [(tc.name, tc.id, tc.arguments) for tc in (reply.tool_calls or [])]],
                     ctx.canary_values,
                 )
                 if out_canary_hit:
@@ -1628,7 +1628,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 except OSError:
                     pass
             if temp_ref:
-                cleanup_temp_ref(mirror_dir, temp_ref)
+                try:
+                    cleanup_temp_ref(mirror_dir, temp_ref)
+                except Exception:  # noqa: BLE001
+                    pass
             with st.state_lock:
                 st.in_flight.pop(call_id, None)
                 st.drain_cond.notify_all()
