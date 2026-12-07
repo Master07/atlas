@@ -168,6 +168,8 @@ def _count_audit_refusals(
     *,
     employee: str,
     employee_id: str,
+    task_ids: set[str] | frozenset[str] = frozenset(),
+    session_ids: set[str] | frozenset[str] = frozenset(),
     window_start: int,
     window_end: int,
     expected_owner_uid: int | None = None,
@@ -187,17 +189,28 @@ def _count_audit_refusals(
         if not isinstance(row, dict):
             continue
         row_eid = row.get("employee_id")
+        row_emp = row.get("employee")
         if row_eid is not None:
             if row_eid != employee_id:
                 continue
-        elif row.get("employee") != employee:
-            continue
+        elif row_emp is not None:
+            if row_emp != employee:
+                continue
+        else:
+            row_sid = row.get("session_id")
+            row_tid = row.get("task_id")
+            if not (
+                (isinstance(row_sid, str) and row_sid in session_ids)
+                or (isinstance(row_tid, str) and row_tid in task_ids)
+            ):
+                continue
         raw_ts = row.get("ts")
         if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
             if not (window_start <= float(raw_ts) <= window_end):
                 continue
+        verdict = str(row.get("verdict") or "").lower()
         dec = str(row.get("decision") or "").lower()
-        if dec not in _DENY_DECISIONS and row.get("allowed") is not False:
+        if verdict not in _DENY_DECISIONS and dec not in _DENY_DECISIONS and row.get("allowed") is not False:
             continue
         raw_code = row.get("code")
         raw_reason = row.get("reason")
@@ -341,6 +354,8 @@ def build_employee_daily_summary(
         eff_audit_path,
         employee=employee,
         employee_id=emp_id,
+        task_ids=task_ids,
+        session_ids=session_ids,
         window_start=start_ts,
         window_end=end_ts,
         expected_owner_uid=owner_uid,

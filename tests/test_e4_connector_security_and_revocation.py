@@ -86,9 +86,32 @@ def _fake_revocation_server() -> Iterator[tuple[str, dict[str, Any]]]:
                     state["post_revoke_probe_statuses"].append(status)
                     self._send_json(status, {"repositories": []} if status == 200 else {"message": "Bad credentials"})
                     return
+                if method == "GET" and path.endswith("/events") and "/issues/" in path:
+                    self._send_json(200, [])
+                    return
                 if method == "GET" and "/issues/" in path:
                     num = int(path.rsplit("/", 1)[-1])
                     self._send_json(200, {"number": num, "title": "Issue title", "body": "Issue body"})
+                    return
+                if method == "POST" and path == "/graphql":
+                    self._send_json(
+                        200,
+                        {
+                            "data": {
+                                "repository": {
+                                    "issue": {
+                                        "number": 7,
+                                        "title": "Issue title",
+                                        "body": "Issue body",
+                                        "updatedAt": "2026-12-06T01:00:00Z",
+                                        "author": {"databaseId": 1001},
+                                        "userContentEdits": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                                        "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+                                    }
+                                }
+                            }
+                        },
+                    )
                     return
                 self._send_json(404, {"message": "Not Found"})
 

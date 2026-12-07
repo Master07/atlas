@@ -292,6 +292,39 @@ query PRCommentEdits($owner: String!, $name: String!, $number: Int!, $after: Str
 """.strip()
 
 
+_ISSUE_READ_EDITS_GRAPHQL = """
+query IssueReadEdits($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number
+      title
+      body
+      updatedAt
+      author { ... on User { databaseId } ... on Bot { databaseId } }
+      userContentEdits(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { editor { ... on User { databaseId } ... on Bot { databaseId } } }
+      }
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          databaseId
+          body
+          createdAt
+          updatedAt
+          author { ... on User { databaseId } ... on Bot { databaseId } }
+          userContentEdits(first: 100) {
+            pageInfo { hasNextPage }
+            nodes { editor { ... on User { databaseId } ... on Bot { databaseId } } }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
 def _assert_own_open_draft_pr(
     pr_obj: Any,
     *,
@@ -2020,7 +2053,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 pulls_head = payload.get("pulls_head")
                 prov_branch_raw = payload.get("branch_provenance")
                 wants_comments = bool(payload.get("comments"))
+                wants_events = bool(payload.get("events"))
                 wants_pr_comment_edits = bool(payload.get("pr_comment_edits"))
+                wants_issue_edits = bool(payload.get("issue_edits"))
                 wants_branch_provenance = prov_branch_raw is not None
                 http_method = "GET"
                 api_path = f"/repos/{repo}/issues"
@@ -2029,6 +2064,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 prov_base_ref: str | None = None
                 enforce_pr_comment_gql_owner = False
                 enforce_pr_comment_rest_owner = False
+                strip_gql_errors_data = False
                 pr_comment_pr_num: int | None = None
                 pr_owner_actor_id: int | None = None
                 if wants_branch_provenance:
@@ -2069,6 +2105,32 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             "after": after_cur,
                         },
                     }
+                elif issue_num is not None and wants_issue_edits:
+                    issue_num_i = _parse_positive_int(issue_num, "issue_number")
+                    strip_gql_errors_data = True
+                    raw_after = payload.get("after")
+                    after_cur = None
+                    if raw_after is not None:
+                        if (
+                            not isinstance(raw_after, str)
+                            or not raw_after.strip()
+                            or len(raw_after) > 256
+                            or any(ord(c) < 32 for c in raw_after)
+                        ):
+                            raise BrokerError("bad_request", "Invalid GraphQL pagination cursor")
+                        after_cur = raw_after.strip()
+                    owner_part, repo_part = repo.split("/", 1)
+                    http_method = "POST"
+                    api_path = "/graphql"
+                    api_payload = {
+                        "query": _ISSUE_READ_EDITS_GRAPHQL,
+                        "variables": {
+                            "owner": owner_part,
+                            "name": repo_part,
+                            "number": issue_num_i,
+                            "after": after_cur,
+                        },
+                    }
                 else:
                     if pr_num is not None:
                         pr_num_i = _parse_positive_int(pr_num, "pr_number")
@@ -2093,11 +2155,12 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         api_path = f"/repos/{repo}/pulls?state=all&head={encoded_head}"
                     elif issue_num is not None:
                         issue_num_i = _parse_positive_int(issue_num, "issue_number")
-                        api_path = (
-                            f"/repos/{repo}/issues/{issue_num_i}/comments"
-                            if wants_comments
-                            else f"/repos/{repo}/issues/{issue_num_i}"
-                        )
+                        if wants_comments:
+                            api_path = f"/repos/{repo}/issues/{issue_num_i}/comments"
+                        elif wants_events:
+                            api_path = f"/repos/{repo}/issues/{issue_num_i}/events"
+                        else:
+                            api_path = f"/repos/{repo}/issues/{issue_num_i}"
                     else:
                         api_path = f"/repos/{repo}/issues"
 
@@ -2263,6 +2326,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                     graphql=True,
                                     message="PR comment reads restricted to own open draft PR on employee branch",
                                 )
+                        elif strip_gql_errors_data:
+                            if not isinstance(resp_data, dict):
+                                raise BrokerError("internal_error", "Malformed GraphQL response for issue read")
+                            if resp_data.get("errors"):
+                                resp_data = {"errors": resp_data["errors"]}
                     with st.state_lock:
                         post_inv = (
                             cancel_ev.is_set()

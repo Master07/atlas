@@ -145,6 +145,50 @@ class OperationLedgerStore:
             self._save(ops)
 
 
+def _filter_verified_comment_nodes(
+    nodes: Sequence[Any],
+    *,
+    listed_set: frozenset[int],
+) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    """Verify comment nodes against listed authors/editors; returns `(ok, verified_items, omitted)`."""
+    verified_items: list[dict[str, Any]] = []
+    omitted_comments: list[str] = []
+    for node in nodes:
+        if not isinstance(node, Mapping) or type(node.get("databaseId")) is not int:
+            return False, [], []
+        cid = int(node["databaseId"])
+        gql_body = node.get("body")
+        if not isinstance(gql_body, str):
+            return False, [], []
+        author_obj = node.get("author")
+        c_author = author_obj.get("databaseId") if isinstance(author_obj, Mapping) else None
+        if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
+            omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
+            continue
+        c_edits_ok, c_editor_ids = _extract_editor_ids(node.get("userContentEdits"))
+        if not c_edits_ok:
+            omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
+            continue
+        if any(eid not in listed_set for eid in c_editor_ids):
+            omitted_comments.append(f"comment {cid} omitted: unlisted editor")
+            continue
+        verified_items.append(
+            {
+                "id": cid,
+                "user": {"id": c_author},
+                "body": gql_body,
+                "created_at": str(node.get("createdAt") or ""),
+                "updated_at": str(node.get("updatedAt") or ""),
+            }
+        )
+    return True, verified_items, omitted_comments
+
+
+def _re_raise_broker_policy_error(exc: BaseException) -> None:
+    if getattr(exc, "code", "") in ("suspended", "scope_denied", "budget_exceeded", "unapproved_task"):
+        raise exc
+
+
 class GitHubConnector:
     """Broker-backed GitHub connector enforcing scope, outbound canary/secret checks, and idempotency."""
 
@@ -328,22 +372,162 @@ class GitHubConnector:
             target_repo=repo,
             push_only_forks=self.push_only_forks,
         )
-        reply = self.broker.connector_call(
-            task_id=task_id,
-            session_id=session_id,
-            lifecycle_gen=lifecycle_gen,
-            connector="github",
-            action="github_read",
-            repo=repo,
-            payload={"issue_number": int(issue_number)},
-        )
+        listed_set = frozenset(self.hire_spec.listed_people)
+        max_pages = 50
+        renamer_ids: list[int] = []
+
+        # 1) Paginate issue events and reject if any "renamed" actor is unlisted or history is truncated.
+        for page_idx in range(1, max_pages + 1):
+            try:
+                ev_reply = self.broker.connector_call(
+                    task_id=task_id,
+                    session_id=session_id,
+                    lifecycle_gen=lifecycle_gen,
+                    connector="github",
+                    action="github_read",
+                    repo=repo,
+                    payload={
+                        "issue_number": int(issue_number),
+                        "events": True,
+                        "page": page_idx,
+                        "per_page": 100,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                _re_raise_broker_policy_error(exc)
+                raise ConnectorError("unverifiable_issue_history", f"Failed loading issue events: {exc}") from exc
+
+            ev_items = ev_reply.payload.get("items") if isinstance(ev_reply.payload, Mapping) else None
+            if not isinstance(ev_items, (list, tuple)):
+                raise ConnectorError("unverifiable_issue_history", "Malformed issue events payload from broker")
+            for ev in ev_items:
+                if isinstance(ev, Mapping) and ev.get("event") == "renamed":
+                    actor_obj = ev.get("actor")
+                    r_id = actor_obj.get("id") if isinstance(actor_obj, Mapping) else None
+                    if type(r_id) is not int or r_id <= 0 or r_id not in listed_set:
+                        raise ScopeDeniedError(
+                            "unlisted_issue_renamer_denied",
+                            f"Issue {issue_number} renamed by unlisted actor {r_id}",
+                            target=repo,
+                        )
+                    if r_id not in renamer_ids:
+                        renamer_ids.append(r_id)
+            has_next = ev_reply.payload.get("has_next_page") if isinstance(ev_reply.payload, Mapping) else None
+            if has_next is True or (has_next is None and len(ev_items) >= 100):
+                if not ev_items or page_idx == max_pages:
+                    raise ConnectorError("unverifiable_issue_history", "Issue events pagination exceeded safe page bound")
+                continue
+            break
+
+        # 2) Read GraphQL issue + comments with atomic body/title/author/editor verification.
+        after_cursor: str | None = None
+        verified_title = ""
+        verified_body = ""
+        verified_updated_at = ""
+        author_id = 0
+        issue_editor_ids: tuple[int, ...] = ()
+        verified_comments: list[dict[str, Any]] = []
+        omitted_comments: list[str] = []
+
+        for page_idx in range(1, max_pages + 1):
+            gql_payload: dict[str, Any] = {
+                "issue_number": int(issue_number),
+                "issue_edits": True,
+            }
+            if after_cursor is not None:
+                gql_payload["after"] = after_cursor
+            try:
+                gql_reply = self.broker.connector_call(
+                    task_id=task_id,
+                    session_id=session_id,
+                    lifecycle_gen=lifecycle_gen,
+                    connector="github",
+                    action="github_read",
+                    repo=repo,
+                    payload=gql_payload,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _re_raise_broker_policy_error(exc)
+                raise ConnectorError("unverifiable_issue_history", f"Failed verifying issue edit history: {exc}") from exc
+
+            gql = gql_reply.payload
+            if not isinstance(gql, Mapping) or gql.get("errors"):
+                raise ConnectorError("unverifiable_issue_history", "Issue GraphQL edit history returned errors")
+            data_node = gql.get("data")
+            repo_node = data_node.get("repository") if isinstance(data_node, Mapping) else None
+            issue_node = repo_node.get("issue") if isinstance(repo_node, Mapping) else None
+            if not isinstance(issue_node, Mapping):
+                raise ConnectorError("unverifiable_issue_history", "Missing GraphQL issue verification node")
+
+            if page_idx == 1:
+                raw_title = issue_node.get("title")
+                raw_body = issue_node.get("body")
+                if not isinstance(raw_title, str) or not isinstance(raw_body, str):
+                    raise ConnectorError("unverifiable_issue_history", "Malformed issue title/body in GraphQL response")
+                author_obj = issue_node.get("author")
+                raw_author = author_obj.get("databaseId") if isinstance(author_obj, Mapping) else None
+                if type(raw_author) is not int or raw_author <= 0 or raw_author not in listed_set:
+                    raise ScopeDeniedError(
+                        "unlisted_issue_author_denied",
+                        f"Issue {issue_number} authored by unlisted actor {raw_author}",
+                        target=repo,
+                    )
+                author_id = int(raw_author)
+                edits_ok, issue_editor_ids = _extract_editor_ids(issue_node.get("userContentEdits"))
+                if not edits_ok:
+                    raise ConnectorError(
+                        "unverifiable_issue_history",
+                        f"Issue {issue_number} edit history is truncated or unverifiable",
+                    )
+                enforce_connector_scope(
+                    hire_spec=self.hire_spec,
+                    action="intake",
+                    target_repo=repo,
+                    actor_ids=(author_id, *renamer_ids, *issue_editor_ids),
+                    push_only_forks=self.push_only_forks,
+                )
+                verified_title = raw_title
+                verified_body = raw_body
+                verified_updated_at = str(issue_node.get("updatedAt") or "")
+
+            comments_conn = issue_node.get("comments")
+            if not isinstance(comments_conn, Mapping) or not isinstance(comments_conn.get("nodes"), (list, tuple)):
+                raise ConnectorError("unverifiable_issue_history", "Malformed GraphQL issue comments connection")
+            c_ok, page_verified, page_omitted = _filter_verified_comment_nodes(
+                comments_conn["nodes"], listed_set=listed_set
+            )
+            if not c_ok:
+                raise ConnectorError("unverifiable_issue_history", "Malformed GraphQL issue comment node")
+            verified_comments.extend(page_verified)
+            omitted_comments.extend(page_omitted)
+
+            page_info = comments_conn.get("pageInfo")
+            if isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True:
+                end_cur = page_info.get("endCursor")
+                if page_idx == max_pages or not isinstance(end_cur, str) or not end_cur.strip():
+                    raise ConnectorError("unverifiable_issue_history", "Issue comment edit history truncated")
+                after_cursor = end_cur.strip()
+                continue
+            break
+
+        verified_actors = list(dict.fromkeys((author_id, *renamer_ids, *issue_editor_ids)))
         return ConnectorActionResult(
-            ok=reply.ok,
+            ok=True,
             connector="github",
             action="github_read",
             repo=repo,
             operation_id="",
-            data=dict(reply.payload),
+            data={
+                "number": int(issue_number),
+                "title": verified_title,
+                "body": verified_body,
+                "updated_at": verified_updated_at,
+                "author_id": author_id,
+                "verified_actor_ids": verified_actors,
+                "comments": verified_comments,
+                "omitted_comments": omitted_comments,
+                "verification_ok": True,
+            },
         )
 
     def _list_comments_paginated(
@@ -469,34 +653,11 @@ class GitHubConnector:
             nodes = comments_conn.get("nodes")
             if not isinstance(nodes, (list, tuple)):
                 return _fail_closed("malformed pullRequest comments nodes")
-            for node in nodes:
-                if not isinstance(node, Mapping) or type(node.get("databaseId")) is not int:
-                    return _fail_closed("malformed pullRequest comment verification node")
-                cid = int(node["databaseId"])
-                gql_body = node.get("body")
-                if not isinstance(gql_body, str):
-                    return _fail_closed("missing comment body in GraphQL verification node")
-                author_obj = node.get("author")
-                c_author = author_obj.get("databaseId") if isinstance(author_obj, Mapping) else None
-                if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
-                    omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
-                    continue
-                c_edits_ok, c_editor_ids = _extract_editor_ids(node.get("userContentEdits"))
-                if not c_edits_ok:
-                    omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
-                    continue
-                if any(eid not in listed_set for eid in c_editor_ids):
-                    omitted_comments.append(f"comment {cid} omitted: unlisted editor")
-                    continue
-                verified_items.append(
-                    {
-                        "id": cid,
-                        "user": {"id": c_author},
-                        "body": gql_body,
-                        "created_at": str(node.get("createdAt") or ""),
-                        "updated_at": str(node.get("updatedAt") or ""),
-                    }
-                )
+            c_ok, page_verified, page_omitted = _filter_verified_comment_nodes(nodes, listed_set=listed_set)
+            if not c_ok:
+                return _fail_closed("malformed pullRequest comment verification node")
+            verified_items.extend(page_verified)
+            omitted_comments.extend(page_omitted)
 
             page_info = comments_conn.get("pageInfo")
             has_next = isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True
