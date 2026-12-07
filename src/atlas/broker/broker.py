@@ -2239,20 +2239,30 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             close_holder=client_close_holder,
                             cancel_ev=cancel_ev,
                         )
-                        if (
-                            enforce_pr_comment_gql_owner
-                            and pr_owner_actor_id is not None
-                            and isinstance(resp_data, dict)
-                            and not resp_data.get("errors")
-                        ):
-                            gql_pr_node = ((resp_data.get("data") or {}).get("repository") or {}).get("pullRequest")
-                            _assert_own_open_draft_pr(
-                                gql_pr_node,
-                                expected_actor_id=pr_owner_actor_id,
-                                employee_slug=ctx.employee,
-                                graphql=True,
-                                message="PR comment reads restricted to own open draft PR on employee branch",
-                            )
+                        if enforce_pr_comment_gql_owner and pr_owner_actor_id is not None:
+                            if not isinstance(resp_data, dict):
+                                raise BrokerError("internal_error", "Malformed GraphQL response for PR comment read")
+                            gql_data = resp_data.get("data")
+                            gql_repo = gql_data.get("repository") if isinstance(gql_data, dict) else None
+                            gql_pr_node = gql_repo.get("pullRequest") if isinstance(gql_repo, dict) else None
+                            if resp_data.get("errors"):
+                                if isinstance(gql_pr_node, dict):
+                                    _assert_own_open_draft_pr(
+                                        gql_pr_node,
+                                        expected_actor_id=pr_owner_actor_id,
+                                        employee_slug=ctx.employee,
+                                        graphql=True,
+                                        message="PR comment reads restricted to own open draft PR on employee branch",
+                                    )
+                                resp_data = {"errors": resp_data["errors"]}
+                            else:
+                                _assert_own_open_draft_pr(
+                                    gql_pr_node,
+                                    expected_actor_id=pr_owner_actor_id,
+                                    employee_slug=ctx.employee,
+                                    graphql=True,
+                                    message="PR comment reads restricted to own open draft PR on employee branch",
+                                )
                     with st.state_lock:
                         post_inv = (
                             cancel_ev.is_set()

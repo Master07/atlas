@@ -58,20 +58,30 @@ def _is_ruleset_strong(rules: Any) -> bool:
     return has_non_ff and has_strong_pr
 
 
-def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: str) -> bool:
+def _check_branch_protected(
+    client: HttpGitHubIntakeClient,
+    repo: str,
+    branch: str,
+    *,
+    admin_client: HttpGitHubIntakeClient | None = None,
+) -> bool:
+    inspect_client = admin_client or client
     encoded_branch = quote(branch, safe="")
+    classic_forbidden = False
     try:
-        prot = client.get_json(f"/repos/{repo}/branches/{encoded_branch}/protection", repo_hint=repo)
+        prot = inspect_client.get_json(f"/repos/{repo}/branches/{encoded_branch}/protection", repo_hint=repo)
         if _is_classic_protection_strong(prot):
             return True
     except GitHubHttpError as exc:
-        if exc.status not in (403, 404):
+        if exc.status == 403:
+            classic_forbidden = True
+        elif exc.status != 404:
             raise GitHubProvisioningError(
                 f"Failed checking branch protection on {repo}@{branch}: HTTP {exc.status}"
             ) from exc
 
     try:
-        rules = client.get_json(f"/repos/{repo}/rules/branches/{encoded_branch}", repo_hint=repo)
+        rules = inspect_client.get_json(f"/repos/{repo}/rules/branches/{encoded_branch}", repo_hint=repo)
         if _is_ruleset_strong(rules):
             return True
     except GitHubHttpError as exc:
@@ -79,6 +89,11 @@ def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: s
             raise GitHubProvisioningError(
                 f"Failed checking branch rulesets on {repo}@{branch}: HTTP {exc.status}"
             ) from exc
+
+    if classic_forbidden and admin_client is None:
+        raise GitHubProvisioningError(
+            f"Repository {repo} branch {branch!r} classic branch protection returned HTTP 403 under employee App credentials; pass an owner-side read-only admin_client or protect the branch with a ruleset"
+        )
 
     return False
 
@@ -129,10 +144,16 @@ def _check_employee_branch_ruleset(
     *,
     employee: str,
     app_id: int,
+    admin_client: HttpGitHubIntakeClient | None = None,
 ) -> int | None:
+    inspect_client = admin_client or client
     try:
-        rulesets = client.list_repo_rulesets(repo, includes_parents=True)
+        rulesets = inspect_client.list_repo_rulesets(repo, includes_parents=True)
     except GitHubHttpError as exc:
+        if exc.status == 403 and admin_client is None:
+            raise GitHubProvisioningError(
+                f"Repository {repo} rulesets returned HTTP 403 under employee App credentials; pass an owner-side read-only admin_client"
+            ) from exc
         if exc.status in (403, 404):
             return None
         raise GitHubProvisioningError(f"Failed listing rulesets for {repo}: HTTP {exc.status}") from exc
@@ -150,7 +171,7 @@ def _check_employee_branch_ruleset(
             if type(rs_id) is not int or rs_id <= 0:
                 continue
             try:
-                detail = client.get_json(f"/repos/{repo}/rulesets/{rs_id}", repo_hint=repo)
+                detail = inspect_client.get_json(f"/repos/{repo}/rulesets/{rs_id}", repo_hint=repo)
             except GitHubHttpError as exc:
                 if exc.status in (403, 404):
                     continue
@@ -167,6 +188,7 @@ def verify_github_provisioning(
     *,
     hire_spec: HireSpec,
     client: HttpGitHubIntakeClient,
+    admin_client: HttpGitHubIntakeClient | None = None,
 ) -> dict[str, Any]:
     """Verify narrow GitHub App permissions, exact installed repos, default/`main` protection, and App-only employee branch ruleset."""
     app_info = client.get_json("/app", auth_kind="app")
@@ -228,12 +250,12 @@ def verify_github_provisioning(
             if main_exists:
                 branches_to_check.append("main")
         for branch in branches_to_check:
-            if not _check_branch_protected(client, repo, branch):
+            if not _check_branch_protected(client, repo, branch, admin_client=admin_client):
                 raise GitHubProvisioningError(
                     f"Repository {repo} branch {branch!r} is missing required PR review and force-push protection"
                 )
         emp_ruleset_id = _check_employee_branch_ruleset(
-            client, repo, employee=hire_spec.employee, app_id=app_id
+            client, repo, employee=hire_spec.employee, app_id=app_id, admin_client=admin_client
         )
         if emp_ruleset_id is None:
             raise GitHubProvisioningError(
@@ -248,4 +270,5 @@ def verify_github_provisioning(
         "verified_repos": list(hire_spec.targets),
         "verified_branches": verified_branches,
         "verified_employee_branch_rulesets": verified_emp_rulesets,
+        "used_admin_client": admin_client is not None,
     }
