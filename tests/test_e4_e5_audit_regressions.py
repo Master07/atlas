@@ -442,6 +442,10 @@ def test_intake_fails_closed_on_null_graphql_nodes_handles_403_ratelimit_reset_a
                     "data": {
                         "repository": {
                             "issue": {
+                                "title": "Issue title",
+                                "body": "Safe text",
+                                "updatedAt": "2026-12-06T02:00:00Z",
+                                "author": {"databaseId": 1001},
                                 "userContentEdits": {"nodes": [], "pageInfo": {"hasNextPage": False}},
                                 "comments": {"nodes": []},
                             }

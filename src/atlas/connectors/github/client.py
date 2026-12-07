@@ -388,7 +388,9 @@ class GitHubConnector:
                 },
             )
 
-        gql_comments: dict[int, tuple[int | None, Any]] = {}
+        listed_set = frozenset(self.hire_spec.listed_people)
+        verified_items: list[dict[str, Any]] = []
+        omitted_comments: list[str] = []
         after_cursor: str | None = None
         max_pages = 50
         for page_idx in range(1, max_pages + 1):
@@ -427,13 +429,30 @@ class GitHubConnector:
                 if not isinstance(node, Mapping) or type(node.get("databaseId")) is not int:
                     return _fail_closed("malformed pullRequest comment verification node")
                 cid = int(node["databaseId"])
+                gql_body = node.get("body")
+                if not isinstance(gql_body, str):
+                    return _fail_closed("missing comment body in GraphQL verification node")
                 author_obj = node.get("author")
-                gql_author_id: int | None = None
-                if isinstance(author_obj, Mapping) and author_obj.get("databaseId") is not None:
-                    if type(author_obj.get("databaseId")) is not int:
-                        return _fail_closed("invalid comment author databaseId")
-                    gql_author_id = int(author_obj["databaseId"])
-                gql_comments[cid] = (gql_author_id, node.get("userContentEdits"))
+                c_author = author_obj.get("databaseId") if isinstance(author_obj, Mapping) else None
+                if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
+                    omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
+                    continue
+                c_edits_ok, c_editor_ids = _extract_editor_ids(node.get("userContentEdits"))
+                if not c_edits_ok:
+                    omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
+                    continue
+                if any(eid not in listed_set for eid in c_editor_ids):
+                    omitted_comments.append(f"comment {cid} omitted: unlisted editor")
+                    continue
+                verified_items.append(
+                    {
+                        "id": cid,
+                        "user": {"id": c_author},
+                        "body": gql_body,
+                        "created_at": str(node.get("createdAt") or ""),
+                        "updated_at": str(node.get("updatedAt") or ""),
+                    }
+                )
 
             page_info = comments_conn.get("pageInfo")
             has_next = isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True
@@ -444,44 +463,6 @@ class GitHubConnector:
                 after_cursor = end_cur.strip()
                 continue
             break
-
-        try:
-            rest_comments = self._list_comments_paginated(
-                task_id=task_id,
-                session_id=session_id,
-                lifecycle_gen=lifecycle_gen,
-                repo=repo,
-                target_key="pr_number",
-                number=int(pr_number),
-            )
-        except ConnectorError:
-            return _fail_closed("truncated comment pagination")
-
-        listed_set = frozenset(self.hire_spec.listed_people)
-        verified_items: list[dict[str, Any]] = []
-        omitted_comments: list[str] = []
-        for comment in rest_comments:
-            cid = comment.get("id")
-            user_obj = comment.get("user")
-            c_author = user_obj.get("id") if isinstance(user_obj, Mapping) else None
-            if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
-                omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
-                continue
-            if type(cid) is not int or cid not in gql_comments:
-                omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
-                continue
-            gql_author_id, edit_conn = gql_comments[cid]
-            if gql_author_id is not None and (gql_author_id != c_author or gql_author_id not in listed_set):
-                omitted_comments.append(f"comment {cid} omitted: unlisted or mismatched author")
-                continue
-            c_edits_ok, c_editor_ids = _extract_editor_ids(edit_conn)
-            if not c_edits_ok:
-                omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
-                continue
-            if any(eid not in listed_set for eid in c_editor_ids):
-                omitted_comments.append(f"comment {cid} omitted: unlisted editor")
-                continue
-            verified_items.append(_unfreeze_json(comment))
 
         return ConnectorActionResult(
             ok=True,

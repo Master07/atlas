@@ -290,6 +290,10 @@ def test_intake_paginates_issue_events_and_rejects_unlisted_relabeller_on_page_2
                     "data": {
                         "repository": {
                             "issue": {
+                                "title": "Issue with >30 events",
+                                "body": "Body",
+                                "updatedAt": "2026-12-06T03:00:00Z",
+                                "author": {"databaseId": 1001},
                                 "userContentEdits": {"nodes": [], "pageInfo": {"hasNextPage": False}},
                                 "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
                             }
@@ -361,6 +365,36 @@ def test_read_pr_comments_filters_unlisted_authors_editors_and_fails_closed_on_u
         if method == "POST" and path == "/graphql":
             if gql_mode[0] != "ok":
                 return 500, {"errors": [{"message": "graphql outage"}]}, {}
+            after_cur = ((body or {}).get("variables") or {}).get("after")
+            if after_cur == "cur_p2":
+                return (
+                    200,
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "comments": {
+                                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                        "nodes": [
+                                            {
+                                                "databaseId": 103,
+                                                "body": "UNLISTED_EDITOR_INJECT",
+                                                "createdAt": "2026-12-06T01:02:00Z",
+                                                "updatedAt": "2026-12-06T01:02:00Z",
+                                                "author": {"databaseId": 1001},
+                                                "userContentEdits": {
+                                                    "pageInfo": {"hasNextPage": False},
+                                                    "nodes": [{"editor": {"databaseId": 8888}}],
+                                                },
+                                            },
+                                        ],
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {},
+                )
             return (
                 200,
                 {
@@ -368,10 +402,13 @@ def test_read_pr_comments_filters_unlisted_authors_editors_and_fails_closed_on_u
                         "repository": {
                             "pullRequest": {
                                 "comments": {
-                                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                    "pageInfo": {"hasNextPage": True, "endCursor": "cur_p2"},
                                     "nodes": [
                                         {
                                             "databaseId": 101,
+                                            "body": "Listed lead feedback kept",
+                                            "createdAt": "2026-12-06T01:00:00Z",
+                                            "updatedAt": "2026-12-06T01:00:00Z",
                                             "author": {"databaseId": 1001},
                                             "userContentEdits": {
                                                 "pageInfo": {"hasNextPage": False},
@@ -380,16 +417,11 @@ def test_read_pr_comments_filters_unlisted_authors_editors_and_fails_closed_on_u
                                         },
                                         {
                                             "databaseId": 102,
+                                            "body": "UNLISTED_AUTHOR_INJECT",
+                                            "createdAt": "2026-12-06T01:01:00Z",
+                                            "updatedAt": "2026-12-06T01:01:00Z",
                                             "author": {"databaseId": 9999},
                                             "userContentEdits": {"pageInfo": {"hasNextPage": False}, "nodes": []},
-                                        },
-                                        {
-                                            "databaseId": 103,
-                                            "author": {"databaseId": 1001},
-                                            "userContentEdits": {
-                                                "pageInfo": {"hasNextPage": False},
-                                                "nodes": [{"editor": {"databaseId": 8888}}],
-                                            },
                                         },
                                     ],
                                 }
@@ -485,6 +517,10 @@ def test_intake_persists_pending_event_for_replay_until_acknowledged(tmp_path: P
                     "data": {
                         "repository": {
                             "issue": {
+                                "title": "Crash-safe issue",
+                                "body": "Body",
+                                "updatedAt": "2026-12-06T01:02:03Z",
+                                "author": {"databaseId": 1001},
                                 "userContentEdits": {"nodes": [], "pageInfo": {"hasNextPage": False}},
                                 "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
                             }

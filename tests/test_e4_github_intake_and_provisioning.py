@@ -183,10 +183,15 @@ def _install_clean_issue_fixtures(
         comment_nodes = []
         for c in comments or []:
             cid = int(c["id"])
-            editors = c_edits.get(cid, [int(c["user"]["id"])])
+            c_uid = int(c["user"]["id"])
+            editors = c_edits.get(cid, [c_uid])
             comment_nodes.append(
                 {
                     "databaseId": cid,
+                    "body": str(c.get("body") or ""),
+                    "createdAt": str(c.get("created_at") or ""),
+                    "updatedAt": str(c.get("created_at") or ""),
+                    "author": {"databaseId": c_uid},
                     "userContentEdits": {
                         "nodes": [{"editor": {"databaseId": eid}} for eid in editors],
                         "pageInfo": {"hasNextPage": False},
@@ -199,6 +204,10 @@ def _install_clean_issue_fixtures(
                 "data": {
                     "repository": {
                         "issue": {
+                            "title": "Fix bug with config reload",
+                            "body": "Mentioning alice (@listed) does not bypass numeric ID check",
+                            "updatedAt": "2026-12-06T01:02:03Z",
+                            "author": {"databaseId": author_id},
                             "userContentEdits": {
                                 "nodes": [{"editor": {"databaseId": eid}} for eid in issue_editor_ids],
                                 "pageInfo": {"hasNextPage": has_next_page},

@@ -18,17 +18,25 @@ from ..base import VerifiedComment, VerifiedExternalEvent
 
 _MAX_PROCESSED_KEYS = 5000
 _ISSUE_EDITS_GRAPHQL = """
-query IssueAndCommentEdits($owner: String!, $name: String!, $number: Int!) {
+query IssueAndCommentEdits($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
+      title
+      body
+      updatedAt
+      author { ... on User { databaseId } ... on Bot { databaseId } }
       userContentEdits(first: 100) {
         pageInfo { hasNextPage }
         nodes { editor { ... on User { databaseId } ... on Actor { login } } }
       }
-      comments(first: 100) {
-        pageInfo { hasNextPage }
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           databaseId
+          body
+          createdAt
+          updatedAt
+          author { ... on User { databaseId } ... on Bot { databaseId } }
           userContentEdits(first: 100) {
             pageInfo { hasNextPage }
             nodes { editor { ... on User { databaseId } ... on Actor { login } } }
@@ -142,17 +150,18 @@ class IntakeCursorStore:
     def acknowledge_event(self, repo: str, dedup_key: str, *, since: str | None = None) -> None:
         data = self._load()
         entry = self._repo_entry(data, repo)
-        entry["pending_events"].pop(dedup_key, None)
+        pending_rec = entry["pending_events"].pop(dedup_key, None)
+        eff_since = pending_rec.get("since") if isinstance(pending_rec, dict) else since
         keys: list[str] = list(entry["processed_event_keys"])
         if dedup_key not in keys:
             keys.append(dedup_key)
         if len(keys) > _MAX_PROCESSED_KEYS:
             keys = keys[-_MAX_PROCESSED_KEYS:]
         entry["processed_event_keys"] = keys
-        if since:
+        if isinstance(eff_since, str) and eff_since:
             prev_since = entry.get("since")
-            if not isinstance(prev_since, str) or since > prev_since:
-                entry["since"] = since
+            if not isinstance(prev_since, str) or eff_since > prev_since:
+                entry["since"] = eff_since
         entry["backoff_until"] = 0
         self._save(data)
 
@@ -203,10 +212,12 @@ class HttpGitHubIntakeClient:
         *,
         api_base: str = "https://api.github.com",
         token_provider: Callable[[str], str] | None = None,
+        app_token_provider: Callable[[], str] | None = None,
         timeout: float = 10.0,
     ) -> None:
         self.api_base = api_base.rstrip("/")
         self.token_provider = token_provider
+        self.app_token_provider = app_token_provider
         self.timeout = float(timeout)
 
     def _request_json_with_headers(
@@ -217,6 +228,7 @@ class HttpGitHubIntakeClient:
         repo_hint: str = "",
         query: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
+        auth_kind: str | None = None,
     ) -> tuple[Any, dict[str, str]]:
         parsed = urlsplit(self.api_base)
         scheme = parsed.scheme.lower()
@@ -235,10 +247,17 @@ class HttpGitHubIntakeClient:
             "Accept": "application/vnd.github+json",
             "User-Agent": "atlas-employee-intake/1.0",
         }
-        if self.token_provider is not None:
-            token = self.token_provider(repo_hint)
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+        eff_auth = auth_kind or ("app" if path == "/app" or path.startswith("/app/") else "installation")
+        token = ""
+        if eff_auth == "app":
+            if self.app_token_provider is not None:
+                token = self.app_token_provider()
+            elif self.token_provider is not None:
+                token = self.token_provider("__app__")
+        elif self.token_provider is not None:
+            token = self.token_provider(repo_hint or "__installation__")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
 
         encoded: bytes | None = None
         if body is not None:
@@ -298,9 +317,10 @@ class HttpGitHubIntakeClient:
         repo_hint: str = "",
         query: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
+        auth_kind: str | None = None,
     ) -> Any:
         data, _hdrs = self._request_json_with_headers(
-            method, path, repo_hint=repo_hint, query=query, body=body
+            method, path, repo_hint=repo_hint, query=query, body=body, auth_kind=auth_kind
         )
         return data
 
@@ -346,8 +366,8 @@ class HttpGitHubIntakeClient:
             break
         return out
 
-    def get_json(self, path: str, *, repo_hint: str = "") -> Any:
-        return self._request_json("GET", path, repo_hint=repo_hint)
+    def get_json(self, path: str, *, repo_hint: str = "", auth_kind: str | None = None) -> Any:
+        return self._request_json("GET", path, repo_hint=repo_hint, auth_kind=auth_kind)
 
     def list_installation_repositories(
         self,
@@ -415,7 +435,13 @@ class HttpGitHubIntakeClient:
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
         return self._paginate_list(f"/repos/{repo}/issues/{int(issue_number)}/comments", repo_hint=repo)
 
-    def fetch_user_content_edits(self, repo: str, issue_number: int) -> dict[str, Any]:
+    def fetch_user_content_edits(
+        self,
+        repo: str,
+        issue_number: int,
+        *,
+        after: str | None = None,
+    ) -> dict[str, Any]:
         owner, name = repo.split("/", 1)
         return self._request_json(
             "POST",
@@ -423,7 +449,12 @@ class HttpGitHubIntakeClient:
             repo_hint=repo,
             body={
                 "query": _ISSUE_EDITS_GRAPHQL,
-                "variables": {"owner": owner, "name": name, "number": int(issue_number)},
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                    "number": int(issue_number),
+                    "after": after,
+                },
             },
         )
 
@@ -587,6 +618,7 @@ class GitHubVerifiedIntake:
                 self.cursor_store.acknowledge_event(repo, pending_key, since=pending_since)
             events_out.append(replayed)
 
+        cursor_blocked = False
         try:
             issues = self.client.list_labeled_issues(repo, label=self.trigger_label, since=since)
             for issue in issues:
@@ -614,6 +646,7 @@ class GitHubVerifiedIntake:
                 except GitHubHttpError as exc:
                     if isinstance(exc, GitHubRateLimitError):
                         raise
+                    cursor_blocked = True
                     self._audit("unverifiable_event_history", repo=repo, issue_number=issue_num, status=exc.status)
                     continue
                 label_events = [
@@ -648,91 +681,156 @@ class GitHubVerifiedIntake:
                 if dedup_key in seen_keys or self.cursor_store.is_processed(repo, dedup_key):
                     continue
 
-                try:
-                    gql = self.client.fetch_user_content_edits(repo, issue_num)
-                except GitHubHttpError as exc:
-                    if isinstance(exc, GitHubRateLimitError):
-                        raise
-                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, status=exc.status)
+                after_cursor: str | None = None
+                issue_node: dict[str, Any] | None = None
+                issue_editor_ids: tuple[int, ...] = ()
+                all_comment_nodes: list[dict[str, Any]] = []
+                gql_failed_retryable = False
+                gql_aborted = False
+                max_comment_pages = 50
+
+                for page_idx in range(1, max_comment_pages + 1):
+                    try:
+                        gql = self.client.fetch_user_content_edits(repo, issue_num, after=after_cursor)
+                    except GitHubHttpError as exc:
+                        if isinstance(exc, GitHubRateLimitError):
+                            raise
+                        self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, status=exc.status)
+                        gql_failed_retryable = True
+                        gql_aborted = True
+                        break
+
+                    if not isinstance(gql, dict) or gql.get("errors"):
+                        self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, reason="graphql_errors")
+                        gql_failed_retryable = True
+                        gql_aborted = True
+                        break
+
+                    cur_issue = ((gql.get("data") or {}).get("repository") or {}).get("issue")
+                    if not isinstance(cur_issue, dict):
+                        self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, reason="missing_issue_node")
+                        gql_failed_retryable = True
+                        gql_aborted = True
+                        break
+
+                    if page_idx == 1:
+                        issue_node = cur_issue
+                        if not isinstance(cur_issue.get("title"), str) or not isinstance(cur_issue.get("body"), str):
+                            self._audit(
+                                "unverifiable_edit_history",
+                                repo=repo,
+                                issue_number=issue_num,
+                                reason="missing_issue_body",
+                            )
+                            gql_failed_retryable = True
+                            gql_aborted = True
+                            break
+                        gql_author = cur_issue.get("author")
+                        if isinstance(gql_author, dict):
+                            gql_author_id = gql_author.get("databaseId")
+                            if (
+                                gql_author_id is not None
+                                and (type(gql_author_id) is not int or gql_author_id != author_id or gql_author_id not in listed_set)
+                            ):
+                                self._audit(
+                                    "unlisted_issue_author_denied",
+                                    repo=repo,
+                                    issue_number=issue_num,
+                                    actor_id=gql_author_id,
+                                )
+                                gql_aborted = True
+                                break
+
+                        edits_ok, issue_editor_ids = _extract_editor_ids(cur_issue.get("userContentEdits"))
+                        if not edits_ok:
+                            self._audit(
+                                "unverifiable_edit_history",
+                                repo=repo,
+                                issue_number=issue_num,
+                                reason="truncated_or_unverifiable_issue_edits",
+                            )
+                            gql_aborted = True
+                            break
+
+                        try:
+                            enforce_connector_scope(
+                                hire_spec=self.hire_spec,
+                                action="intake",
+                                target_repo=repo,
+                                actor_ids=(author_id, labeller_id, *issue_editor_ids),
+                                push_only_forks=self.push_only_forks,
+                            )
+                        except ScopeDeniedError:
+                            self._audit(
+                                "unlisted_issue_editor_denied",
+                                repo=repo,
+                                issue_number=issue_num,
+                                editor_ids=list(issue_editor_ids),
+                            )
+                            gql_aborted = True
+                            break
+
+                    comments_conn = cur_issue.get("comments")
+                    if not isinstance(comments_conn, dict):
+                        self._audit(
+                            "unverifiable_edit_history",
+                            repo=repo,
+                            issue_number=issue_num,
+                            reason="missing_comments_node",
+                        )
+                        gql_failed_retryable = True
+                        gql_aborted = True
+                        break
+                    nodes = comments_conn.get("nodes")
+                    if not isinstance(nodes, list):
+                        self._audit(
+                            "unverifiable_edit_history",
+                            repo=repo,
+                            issue_number=issue_num,
+                            reason="malformed_comments_nodes",
+                        )
+                        gql_failed_retryable = True
+                        gql_aborted = True
+                        break
+                    all_comment_nodes.extend(n for n in nodes if isinstance(n, dict))
+
+                    c_page_info = comments_conn.get("pageInfo")
+                    if isinstance(c_page_info, dict) and c_page_info.get("hasNextPage") is True:
+                        end_cur = c_page_info.get("endCursor")
+                        if page_idx == max_comment_pages or not isinstance(end_cur, str) or not end_cur.strip():
+                            self._audit(
+                                "unverifiable_edit_history",
+                                repo=repo,
+                                issue_number=issue_num,
+                                reason="truncated_comments_pagination",
+                            )
+                            gql_failed_retryable = True
+                            gql_aborted = True
+                            break
+                        after_cursor = end_cur.strip()
+                        continue
+                    break
+
+                if gql_aborted or issue_node is None:
+                    if gql_failed_retryable:
+                        cursor_blocked = True
                     continue
 
-                if not isinstance(gql, dict) or gql.get("errors"):
-                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, reason="graphql_errors")
-                    continue
-
-                issue_node = ((gql.get("data") or {}).get("repository") or {}).get("issue")
-                if not isinstance(issue_node, dict):
-                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, reason="missing_issue_node")
-                    continue
-
-                edits_ok, issue_editor_ids = _extract_editor_ids(issue_node.get("userContentEdits"))
-                if not edits_ok:
-                    self._audit(
-                        "unverifiable_edit_history",
-                        repo=repo,
-                        issue_number=issue_num,
-                        reason="truncated_or_unverifiable_issue_edits",
-                    )
-                    continue
-
-                try:
-                    enforce_connector_scope(
-                        hire_spec=self.hire_spec,
-                        action="intake",
-                        target_repo=repo,
-                        actor_ids=(author_id, labeller_id, *issue_editor_ids),
-                        push_only_forks=self.push_only_forks,
-                    )
-                except ScopeDeniedError:
-                    self._audit(
-                        "unlisted_issue_editor_denied",
-                        repo=repo,
-                        issue_number=issue_num,
-                        editor_ids=list(issue_editor_ids),
-                    )
-                    continue
-
-                comments_conn = issue_node.get("comments")
-                if not isinstance(comments_conn, dict):
-                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, reason="missing_comments_node")
-                    continue
-                if isinstance(comments_conn.get("pageInfo"), dict) and comments_conn["pageInfo"].get("hasNextPage") is True:
-                    self._audit(
-                        "unverifiable_edit_history",
-                        repo=repo,
-                        issue_number=issue_num,
-                        reason="truncated_comments_pagination",
-                    )
-                    continue
-
-                gql_comments: dict[int, Any] = {}
-                for node in comments_conn.get("nodes") or []:
-                    if isinstance(node, dict) and type(node.get("databaseId")) is int:
-                        gql_comments[int(node["databaseId"])] = node.get("userContentEdits")
-
-                try:
-                    rest_comments = self.client.list_issue_comments(repo, issue_num)
-                except GitHubHttpError as exc:
-                    if isinstance(exc, GitHubRateLimitError):
-                        raise
-                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, status=exc.status)
-                    continue
                 verified_comments: list[VerifiedComment] = []
                 omitted_comments: list[str] = []
-                for comment in rest_comments:
-                    if not isinstance(comment, dict):
-                        continue
-                    cid = comment.get("id")
-                    c_author = (comment.get("user") or {}).get("id")
+                for node in all_comment_nodes:
+                    cid = node.get("databaseId")
+                    c_author = (node.get("author") or {}).get("databaseId") if isinstance(node.get("author"), dict) else None
+                    c_body = node.get("body")
                     if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
                         omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
                         self._audit("omitted_unlisted_comment_author", repo=repo, issue_number=issue_num, comment_id=cid)
                         continue
-                    if type(cid) is not int or cid not in gql_comments:
+                    if type(cid) is not int or not isinstance(c_body, str):
                         omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
                         self._audit("omitted_unverifiable_comment", repo=repo, issue_number=issue_num, comment_id=cid)
                         continue
-                    c_edits_ok, c_editor_ids = _extract_editor_ids(gql_comments[cid])
+                    c_edits_ok, c_editor_ids = _extract_editor_ids(node.get("userContentEdits"))
                     if not c_edits_ok:
                         omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
                         self._audit("omitted_unverifiable_comment", repo=repo, issue_number=issue_num, comment_id=cid)
@@ -745,33 +843,34 @@ class GitHubVerifiedIntake:
                         VerifiedComment(
                             comment_id=str(cid),
                             author_id=c_author,
-                            body=str(comment.get("body") or ""),
-                            created_at=str(comment.get("created_at") or ""),
+                            body=c_body,
+                            created_at=str(node.get("createdAt") or ""),
                             editor_ids=c_editor_ids,
                         )
                     )
 
                 verified_actors = tuple(dict.fromkeys((author_id, labeller_id, *issue_editor_ids)))
-                updated_at = str(issue.get("updated_at") or "")
+                updated_at = str(issue_node.get("updatedAt") or issue.get("updated_at") or "")
                 ev_obj = VerifiedExternalEvent(
                     connector="github",
                     repo=repo,
                     item_kind="issue",
                     item_number=issue_num,
                     trigger_event_id=trigger_event_id,
-                    title=str(issue.get("title") or ""),
-                    body=str(issue.get("body") or ""),
+                    title=str(issue_node.get("title") or ""),
+                    body=str(issue_node.get("body") or ""),
                     outside_source="github_issue",
                     verified_actor_ids=verified_actors,
                     verified_comments=tuple(verified_comments),
                     omitted_comments=tuple(omitted_comments),
                     updated_at=updated_at,
                 )
+                effective_since = None if cursor_blocked else (updated_at or None)
                 seen_keys.add(dedup_key)
-                self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=updated_at or None)
+                self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=effective_since)
                 if on_event is not None:
                     on_event(ev_obj)
-                    self.cursor_store.acknowledge_event(repo, dedup_key, since=updated_at or None)
+                    self.cursor_store.acknowledge_event(repo, dedup_key, since=effective_since)
                 self._audit(
                     "verified_intake_accepted",
                     repo=repo,

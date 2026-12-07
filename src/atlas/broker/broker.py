@@ -272,6 +272,9 @@ query PRCommentEdits($owner: String!, $name: String!, $number: Int!, $after: Str
         pageInfo { hasNextPage endCursor }
         nodes {
           databaseId
+          body
+          createdAt
+          updatedAt
           author { ... on User { databaseId } ... on Bot { databaseId } }
           userContentEdits(first: 100) {
             pageInfo { hasNextPage }
@@ -1899,7 +1902,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         owner_prefix = repo.split("/", 1)[0]
                         head_param = head_ref if ":" in head_ref else f"{owner_prefix}:{head_ref}"
                         encoded_head = urllib.parse.quote(head_param, safe=":")
-                        api_path = f"/repos/{repo}/pulls?state=open&head={encoded_head}"
+                        api_path = f"/repos/{repo}/pulls?state=all&head={encoded_head}"
                     elif issue_num is not None:
                         issue_num_i = _parse_positive_int(issue_num, "issue_number")
                         api_path = (

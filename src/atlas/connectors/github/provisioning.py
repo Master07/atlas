@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from ...employees.hire import HireSpec
 from .intake import GitHubHttpError, HttpGitHubIntakeClient
@@ -42,8 +43,9 @@ def _is_ruleset_strong(rules: Any) -> bool:
 
 
 def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: str) -> bool:
+    encoded_branch = quote(branch, safe="")
     try:
-        prot = client.get_json(f"/repos/{repo}/branches/{branch}/protection", repo_hint=repo)
+        prot = client.get_json(f"/repos/{repo}/branches/{encoded_branch}/protection", repo_hint=repo)
         if _is_classic_protection_strong(prot):
             return True
     except GitHubHttpError as exc:
@@ -53,7 +55,7 @@ def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: s
             ) from exc
 
     try:
-        rules = client.get_json(f"/repos/{repo}/rules/branches/{branch}", repo_hint=repo)
+        rules = client.get_json(f"/repos/{repo}/rules/branches/{encoded_branch}", repo_hint=repo)
         if _is_ruleset_strong(rules):
             return True
     except GitHubHttpError as exc:
@@ -71,7 +73,7 @@ def verify_github_provisioning(
     client: HttpGitHubIntakeClient,
 ) -> dict[str, Any]:
     """Verify narrow GitHub App permissions, exact installed repos, and protected default/`main` branches."""
-    app_info = client.get_json("/app")
+    app_info = client.get_json("/app", auth_kind="app")
     if not isinstance(app_info, dict) or not isinstance(app_info.get("permissions"), dict):
         raise GitHubProvisioningError("Unable to verify GitHub App permissions metadata (/app)")
 
