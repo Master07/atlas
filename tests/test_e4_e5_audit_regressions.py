@@ -734,6 +734,21 @@ def test_provisioning_handles_master_default_branch_without_main_branch() -> Non
             return 200, {"repositories": [{"full_name": "acme/legacy"}]}, {}
         if method == "GET" and path == "/repos/acme/legacy":
             return 200, {"full_name": "acme/legacy", "default_branch": "master"}, {}
+        if method == "GET" and path == "/repos/acme/legacy/rulesets":
+            return (
+                200,
+                [
+                    {
+                        "id": 701,
+                        "target": "branch",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                        "bypass_actors": [{"actor_type": "Integration", "actor_id": 123, "bypass_mode": "always"}],
+                    }
+                ],
+                {},
+            )
         if method == "GET" and path == "/repos/acme/legacy/branches/master/protection":
             return (
                 200,

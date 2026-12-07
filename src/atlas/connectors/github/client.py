@@ -5,12 +5,14 @@ import hashlib
 import json
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from ..._filelock import exclusive_lock
 from ...employees.contracts import BrokerClient
 from ...employees.git_safety import clean_git_env, hardened_git_argv
 from ...employees.hire import HireSpec
@@ -69,11 +71,15 @@ def _op_marker(operation_id: str) -> str:
     return f"<!-- atlas-op:{operation_id} -->"
 
 
+_LEDGER_THREAD_LOCK = threading.Lock()
+
+
 class OperationLedgerStore:
     """Owner-side `0600` JSON ledger mapping deterministic `operation_id` to write outcomes."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self._lock_path = self.path.parent / f".{self.path.name}.lock"
 
     def _load(self) -> dict[str, dict[str, Any]]:
         if not self.path.exists():
@@ -92,7 +98,10 @@ class OperationLedgerStore:
         _atomic_write_text(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n", 0o600)
 
     def get(self, operation_id: str) -> OperationIdempotencyRecord | None:
-        entry = self._load().get(operation_id)
+        if not self.path.parent.exists():
+            return None
+        with _LEDGER_THREAD_LOCK, exclusive_lock(self._lock_path):
+            entry = self._load().get(operation_id)
         if not isinstance(entry, dict):
             return None
         return OperationIdempotencyRecord(
@@ -108,9 +117,10 @@ class OperationLedgerStore:
         )
 
     def put(self, record: OperationIdempotencyRecord) -> None:
-        ops = self._load()
-        ops[record.operation_id] = asdict(record)
-        self._save(ops)
+        with _LEDGER_THREAD_LOCK, exclusive_lock(self._lock_path):
+            ops = self._load()
+            ops[record.operation_id] = asdict(record)
+            self._save(ops)
 
 
 class GitHubConnector:
@@ -737,6 +747,10 @@ class GitHubConnector:
         tip_key = f"branch_tip:{repo.lower()}:{branch}"
         tip_rec = self.op_ledger.get(tip_key)
         recorded_tip = tracked_tip_sha or (tip_rec.remote_id if tip_rec is not None and tip_rec.remote_id else None)
+        prov_payload: dict[str, Any] = {"branch_provenance": branch}
+        explicit_base = str(base_sha or default_branch or "").strip()
+        if explicit_base:
+            prov_payload["base_ref"] = explicit_base
         prov_reply = self.broker.connector_call(
             task_id=task_id,
             session_id=session_id,
@@ -744,10 +758,7 @@ class GitHubConnector:
             connector="github",
             action="github_read",
             repo=repo,
-            payload={
-                "branch_provenance": branch,
-                "base_ref": base_sha or default_branch or "main",
-            },
+            payload=prov_payload,
         )
         prov = prov_reply.payload
         if not isinstance(prov, Mapping):

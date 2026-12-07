@@ -410,6 +410,21 @@ def test_provisioning_uses_distinct_app_jwt_and_installation_token_credentials()
             return 200, {"repositories": [{"full_name": "acme/app"}]}, {}
         if method == "GET" and path == "/repos/acme/app":
             return 200, {"full_name": "acme/app", "default_branch": "main"}, {}
+        if method == "GET" and path == "/repos/acme/app/rulesets":
+            return (
+                200,
+                [
+                    {
+                        "id": 701,
+                        "target": "branch",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                        "bypass_actors": [{"actor_type": "Integration", "actor_id": 1, "bypass_mode": "always"}],
+                    }
+                ],
+                {},
+            )
         if method == "GET" and path == "/repos/acme/app/branches/main/protection":
             return (
                 200,
@@ -552,6 +567,21 @@ def test_provisioning_url_encodes_slashed_branch_names() -> None:
             return 200, {"repositories": [{"full_name": "acme/app"}]}, {}
         if method == "GET" and path == "/repos/acme/app":
             return 200, {"full_name": "acme/app", "default_branch": "release/stable"}, {}
+        if method == "GET" and path == "/repos/acme/app/rulesets":
+            return (
+                200,
+                [
+                    {
+                        "id": 701,
+                        "target": "branch",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                        "bypass_actors": [{"actor_type": "Integration", "actor_id": 1, "bypass_mode": "always"}],
+                    }
+                ],
+                {},
+            )
         if method == "GET" and path == "/repos/acme/app/branches/release%2Fstable/protection":
             if use_ruleset[0]:
                 return 404, {"message": "Not Found"}, {}

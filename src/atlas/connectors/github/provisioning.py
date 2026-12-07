@@ -83,15 +83,98 @@ def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: s
     return False
 
 
+def _is_employee_branch_ruleset_strong(rs: Any, *, employee: str, app_id: int) -> bool:
+    """Verify an active branch ruleset restricts creation/update/non-FF on `atlas/<employee>/**` to `app_id` only."""
+    if not isinstance(rs, dict):
+        return False
+    if str(rs.get("target") or "").lower() != "branch":
+        return False
+    if str(rs.get("enforcement") or "").lower() != "active":
+        return False
+    conditions = rs.get("conditions")
+    ref_name = conditions.get("ref_name") if isinstance(conditions, dict) else None
+    if not isinstance(ref_name, dict):
+        return False
+    include = ref_name.get("include")
+    exclude = ref_name.get("exclude")
+    accepted_includes = {f"refs/heads/atlas/{employee}/**", f"refs/heads/atlas/{employee}/*"}
+    if not isinstance(include, list) or not any(item in accepted_includes for item in include):
+        return False
+    if exclude is not None and exclude != []:
+        return False
+    rules = rs.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return False
+    rule_types = {str(r.get("type") or "").lower() for r in rules if isinstance(r, dict)}
+    if not {"creation", "update", "non_fast_forward"}.issubset(rule_types):
+        return False
+    bypass_actors = rs.get("bypass_actors")
+    if not isinstance(bypass_actors, list) or not bypass_actors:
+        return False
+    for actor in bypass_actors:
+        if not isinstance(actor, dict):
+            return False
+        if str(actor.get("actor_type") or "") != "Integration":
+            return False
+        if type(actor.get("actor_id")) is not int or actor.get("actor_id") != app_id:
+            return False
+        if str(actor.get("bypass_mode") or "").lower() != "always":
+            return False
+    return True
+
+
+def _check_employee_branch_ruleset(
+    client: HttpGitHubIntakeClient,
+    repo: str,
+    *,
+    employee: str,
+    app_id: int,
+) -> int | None:
+    try:
+        rulesets = client.list_repo_rulesets(repo, includes_parents=True)
+    except GitHubHttpError as exc:
+        if exc.status in (403, 404):
+            return None
+        raise GitHubProvisioningError(f"Failed listing rulesets for {repo}: HTTP {exc.status}") from exc
+
+    for rs in rulesets:
+        if not isinstance(rs, dict):
+            continue
+        if str(rs.get("target") or "").lower() != "branch":
+            continue
+        if str(rs.get("enforcement") or "").lower() != "active":
+            continue
+        detail: Any = rs
+        if any(k not in rs for k in ("conditions", "rules", "bypass_actors")):
+            rs_id = rs.get("id")
+            if type(rs_id) is not int or rs_id <= 0:
+                continue
+            try:
+                detail = client.get_json(f"/repos/{repo}/rulesets/{rs_id}", repo_hint=repo)
+            except GitHubHttpError as exc:
+                if exc.status in (403, 404):
+                    continue
+                raise GitHubProvisioningError(
+                    f"Failed checking ruleset {rs_id} on {repo}: HTTP {exc.status}"
+                ) from exc
+        if _is_employee_branch_ruleset_strong(detail, employee=employee, app_id=app_id):
+            resolved_id = detail.get("id") if isinstance(detail, dict) else rs.get("id")
+            return int(resolved_id) if type(resolved_id) is int and resolved_id > 0 else 1
+    return None
+
+
 def verify_github_provisioning(
     *,
     hire_spec: HireSpec,
     client: HttpGitHubIntakeClient,
 ) -> dict[str, Any]:
-    """Verify narrow GitHub App permissions, exact installed repos, and protected default/`main` branches."""
+    """Verify narrow GitHub App permissions, exact installed repos, default/`main` protection, and App-only employee branch ruleset."""
     app_info = client.get_json("/app", auth_kind="app")
     if not isinstance(app_info, dict) or not isinstance(app_info.get("permissions"), dict):
         raise GitHubProvisioningError("Unable to verify GitHub App permissions metadata (/app)")
+    app_id = app_info.get("id")
+    if type(app_id) is not int or app_id <= 0:
+        raise GitHubProvisioningError("Unable to verify GitHub App numeric id (/app)")
 
     for perm_name, perm_level in app_info["permissions"].items():
         if str(perm_name).lower() in FORBIDDEN_APP_PERMISSIONS and str(perm_level).lower() not in (
@@ -128,6 +211,7 @@ def verify_github_provisioning(
         )
 
     verified_branches: dict[str, list[str]] = {}
+    verified_emp_rulesets: dict[str, int] = {}
     for repo in hire_spec.targets:
         repo_meta = client.get_json(f"/repos/{repo}", repo_hint=repo)
         if not isinstance(repo_meta, dict):
@@ -148,11 +232,20 @@ def verify_github_provisioning(
                 raise GitHubProvisioningError(
                     f"Repository {repo} branch {branch!r} is missing required PR review and force-push protection"
                 )
+        emp_ruleset_id = _check_employee_branch_ruleset(
+            client, repo, employee=hire_spec.employee, app_id=app_id
+        )
+        if emp_ruleset_id is None:
+            raise GitHubProvisioningError(
+                f"Repository {repo} is missing an active App-only push ruleset protecting refs/heads/atlas/{hire_spec.employee}/**"
+            )
         verified_branches[repo] = branches_to_check
+        verified_emp_rulesets[repo] = emp_ruleset_id
 
     return {
         "ok": True,
         "employee": hire_spec.employee,
         "verified_repos": list(hire_spec.targets),
         "verified_branches": verified_branches,
+        "verified_employee_branch_rulesets": verified_emp_rulesets,
     }

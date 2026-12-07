@@ -612,6 +612,21 @@ def test_provisioning_enumerates_all_installation_repository_pages() -> None:
             return 200, {"total_count": 2, "repositories": [{"full_name": page2_repo[0]}]}, {}
         if method == "GET" and path in ("/repos/acme/app", "/repos/acme/lib"):
             return 200, {"full_name": path.split("/repos/", 1)[1], "default_branch": "main"}, {}
+        if method == "GET" and path in ("/repos/acme/app/rulesets", "/repos/acme/lib/rulesets"):
+            return (
+                200,
+                [
+                    {
+                        "id": 701,
+                        "target": "branch",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                        "bypass_actors": [{"actor_type": "Integration", "actor_id": 1, "bypass_mode": "always"}],
+                    }
+                ],
+                {},
+            )
         if method == "GET" and path.endswith("/branches/main/protection"):
             return (
                 200,

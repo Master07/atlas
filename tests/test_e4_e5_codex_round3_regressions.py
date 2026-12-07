@@ -158,6 +158,8 @@ def test_gh_push_branch_verifies_existing_remote_branch_provenance_automatically
             if tok in revoked_tokens:
                 return 401, {"message": "Bad credentials"}, {}
             return 200, {"repositories": [{"full_name": "acme/app"}]}, {}
+        if method == "GET" and path == "/repos/acme/app":
+            return 200, {"full_name": "acme/app", "default_branch": "main"}, {}
         if method == "GET" and path == "/repos/acme/app/branches/atlas%2Fjuno%2F12-fix":
             if remote_mode[0] == "missing":
                 return 404, {"message": "Branch not found"}, {}
@@ -537,6 +539,21 @@ def test_provisioning_requires_positive_approving_review_count() -> None:
             return 200, {"repositories": [{"full_name": "acme/app"}]}, {}
         if method == "GET" and path == "/repos/acme/app":
             return 200, {"full_name": "acme/app", "default_branch": "main"}, {}
+        if method == "GET" and path == "/repos/acme/app/rulesets":
+            return (
+                200,
+                [
+                    {
+                        "id": 701,
+                        "target": "branch",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                        "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                        "bypass_actors": [{"actor_type": "Integration", "actor_id": 1, "bypass_mode": "always"}],
+                    }
+                ],
+                {},
+            )
         if method == "GET" and path == "/repos/acme/app/branches/main/protection":
             return prot_resp[0][0], prot_resp[0][1], {}
         if method == "GET" and path == "/repos/acme/app/rules/branches/main":

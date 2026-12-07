@@ -464,6 +464,13 @@ class HttpGitHubIntakeClient:
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
         return self._paginate_list(f"/repos/{repo}/issues/{int(issue_number)}/comments", repo_hint=repo)
 
+    def list_repo_rulesets(self, repo: str, *, includes_parents: bool = True) -> list[dict[str, Any]]:
+        return self._paginate_list(
+            f"/repos/{repo}/rulesets",
+            repo_hint=repo,
+            query={"includes_parents": "true" if includes_parents else "false"},
+        )
+
     def fetch_user_content_edits(
         self,
         repo: str,

@@ -1647,7 +1647,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         token: str,
         repo: str,
         branch: str,
-        base_ref: str,
+        base_ref: str | None,
         close_holder: list[Callable[[], None]] | None = None,
         cancel_ev: threading.Event | None = None,
     ) -> dict[str, Any]:
@@ -1678,9 +1678,36 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         commit_obj = b_data.get("commit") if isinstance(b_data, dict) else None
         head_sha = str(commit_obj.get("sha") or "") if isinstance(commit_obj, dict) else ""
 
+        resolved_base = str(base_ref or "").strip()
+        if not resolved_base:
+            r_status, r_data, _ = _cancellable_http_json_with_headers(
+                "GET",
+                f"{base_url}/repos/{repo}",
+                headers=hdrs,
+                close_holder=close_holder,
+                cancel_ev=cancel_ev,
+            )
+            if r_status != 200 or not isinstance(r_data, dict):
+                return {
+                    "exists": True,
+                    "head_sha": head_sha,
+                    "commits": [],
+                    "truncated": True,
+                    "employee_actor_id": ctx.github_actor_id,
+                }
+            resolved_base = str(r_data.get("default_branch") or "").strip()
+            if not resolved_base or not _is_safe_branch_name(resolved_base):
+                return {
+                    "exists": True,
+                    "head_sha": head_sha,
+                    "commits": [],
+                    "truncated": True,
+                    "employee_actor_id": ctx.github_actor_id,
+                }
+
         cmp_path = (
             f"/repos/{repo}/compare/"
-            f"{urllib.parse.quote(base_ref, safe='')}...{urllib.parse.quote(branch, safe='')}"
+            f"{urllib.parse.quote(resolved_base, safe='')}...{urllib.parse.quote(branch, safe='')}"
         )
         c_status, c_data, _ = _cancellable_http_json_with_headers(
             "GET",
@@ -1999,7 +2026,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 api_path = f"/repos/{repo}/issues"
                 api_payload: dict[str, Any] | None = None
                 prov_branch = ""
-                prov_base_ref = "main"
+                prov_base_ref: str | None = None
                 enforce_pr_comment_gql_owner = False
                 enforce_pr_comment_rest_owner = False
                 pr_comment_pr_num: int | None = None
@@ -2008,9 +2035,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     prov_branch = str(prov_branch_raw or "").strip()
                     if not prov_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(prov_branch):
                         raise BrokerError("scope_denied", "branch_provenance must target an employee branch")
-                    prov_base_ref = str(payload.get("base_ref") or "main").strip()
-                    if not _is_safe_branch_name(prov_base_ref):
-                        raise BrokerError("bad_request", "Invalid base_ref for branch provenance check")
+                    raw_base_ref = str(payload.get("base_ref") or "").strip()
+                    if raw_base_ref:
+                        if not _is_safe_branch_name(raw_base_ref):
+                            raise BrokerError("bad_request", "Invalid base_ref for branch provenance check")
+                        prov_base_ref = raw_base_ref
                 elif pr_num is not None and wants_pr_comment_edits:
                     pr_num_i = _parse_positive_int(pr_num, "pr_number")
                     if ctx.github_actor_id is None:

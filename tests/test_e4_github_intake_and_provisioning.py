@@ -456,6 +456,20 @@ def test_github_provisioning_requires_main_protection_and_narrow_app_permissions
             {"repositories": [{"full_name": "acme/app"}]},
         )
         state.set_json("GET", "/repos/acme/app", {"full_name": "acme/app", "default_branch": "main"})
+        state.set_json(
+            "GET",
+            "/repos/acme/app/rulesets",
+            [
+                {
+                    "id": 701,
+                    "target": "branch",
+                    "enforcement": "active",
+                    "conditions": {"ref_name": {"include": ["refs/heads/atlas/juno/**"], "exclude": []}},
+                    "rules": [{"type": "creation"}, {"type": "update"}, {"type": "non_fast_forward"}],
+                    "bypass_actors": [{"actor_type": "Integration", "actor_id": 12345, "bypass_mode": "always"}],
+                }
+            ],
+        )
 
         # 1) Unprotected main (404 protection & empty rulesets) -> fail closed naming repo
         state.set_json("GET", "/repos/acme/app/rules/branches/main", [])
