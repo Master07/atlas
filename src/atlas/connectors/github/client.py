@@ -721,6 +721,50 @@ class GitHubConnector:
                 tracked_tip_sha=tracked_tip_sha,
                 remote_head_sha=remote_head_sha,
             )
+
+        tip_key = f"branch_tip:{repo.lower()}:{branch}"
+        tip_rec = self.op_ledger.get(tip_key)
+        recorded_tip = tracked_tip_sha or (tip_rec.remote_id if tip_rec is not None and tip_rec.remote_id else None)
+        prov_reply = self.broker.connector_call(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            connector="github",
+            action="github_read",
+            repo=repo,
+            payload={
+                "branch_provenance": branch,
+                "base_ref": base_sha or default_branch or "main",
+            },
+        )
+        prov = prov_reply.payload
+        if not isinstance(prov, Mapping):
+            raise BranchProvenanceError("Malformed branch provenance response from broker")
+        if prov.get("exists") is True:
+            if prov.get("truncated") is True:
+                raise BranchProvenanceError(f"Remote branch {branch!r} commit history is truncated or unverifiable")
+            remote_head = str(prov.get("head_sha") or "")
+            owner_actor_id = prov.get("employee_actor_id")
+            if type(owner_actor_id) is not int or owner_actor_id <= 0:
+                raise BranchProvenanceError(
+                    "Owner broker github_actor_id is required to verify existing remote branch provenance"
+                )
+            if recorded_tip and remote_head != recorded_tip:
+                raise BranchProvenanceError(
+                    f"Remote branch tip {remote_head} diverged from owner-recorded tip {recorded_tip}"
+                )
+            prov_commits = [
+                _unfreeze_json(c) for c in (prov.get("commits") or ()) if isinstance(c, Mapping)
+            ]
+            if not remote_head or (not prov_commits and not recorded_tip):
+                raise BranchProvenanceError(f"Existing remote branch {branch!r} has unverifiable provenance")
+            self.verify_branch_provenance(
+                commits=prov_commits,
+                expected_employee_author_ids=(owner_actor_id,),
+                tracked_tip_sha=recorded_tip,
+                remote_head_sha=remote_head,
+            )
+
         payload: dict[str, Any] = {
             "branch": branch,
             "bundle_path": str(bundle_path),
@@ -737,6 +781,21 @@ class GitHubConnector:
             repo=repo,
             payload=payload,
         )
+        tip_sha = str(reply.payload.get("tip_sha") or "")
+        if tip_sha:
+            self.op_ledger.put(
+                OperationIdempotencyRecord(
+                    operation_id=tip_key,
+                    connector="github",
+                    action="git_push",
+                    repo=repo,
+                    task_id=task_id,
+                    status="completed",
+                    remote_id=tip_sha,
+                    remote_url=str(reply.url or ""),
+                    recorded_at=int(self.clock()),
+                )
+            )
         return ConnectorActionResult(
             ok=reply.ok,
             connector="github",

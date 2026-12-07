@@ -561,7 +561,14 @@ def test_provisioning_url_encodes_slashed_branch_names() -> None:
             )
         if method == "GET" and path == "/repos/acme/app/rules/branches/release%2Fstable":
             if use_ruleset[0]:
-                return 200, [{"type": "pull_request"}, {"type": "non_fast_forward"}], {}
+                return (
+                    200,
+                    [
+                        {"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
+                        {"type": "non_fast_forward"},
+                    ],
+                    {},
+                )
             return 200, [], {}
         if method == "GET" and path == "/repos/acme/app/branches/main":
             return 404, {"message": "Branch not found"}, {}

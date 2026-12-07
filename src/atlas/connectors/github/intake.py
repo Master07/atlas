@@ -677,6 +677,28 @@ class GitHubVerifiedIntake:
                     )
                     continue
 
+                renamer_actor_ids: list[int] = []
+                unlisted_renamer: Any = None
+                has_unlisted_renamer = False
+                for ev in issue_events:
+                    if isinstance(ev, dict) and ev.get("event") == "renamed":
+                        actor_obj = ev.get("actor")
+                        r_id = actor_obj.get("id") if isinstance(actor_obj, dict) else None
+                        if type(r_id) is not int or r_id <= 0 or r_id not in listed_set:
+                            has_unlisted_renamer = True
+                            unlisted_renamer = r_id
+                            break
+                        if r_id not in renamer_actor_ids:
+                            renamer_actor_ids.append(r_id)
+                if has_unlisted_renamer:
+                    self._audit(
+                        "unlisted_issue_renamer_denied",
+                        repo=repo,
+                        issue_number=issue_num,
+                        actor_id=unlisted_renamer,
+                    )
+                    continue
+
                 dedup_key = f"{repo.lower()}#{issue_num}:{trigger_event_id}"
                 if dedup_key in seen_keys or self.cursor_store.is_processed(repo, dedup_key):
                     continue
@@ -757,7 +779,7 @@ class GitHubVerifiedIntake:
                                 hire_spec=self.hire_spec,
                                 action="intake",
                                 target_repo=repo,
-                                actor_ids=(author_id, labeller_id, *issue_editor_ids),
+                                actor_ids=(author_id, labeller_id, *renamer_actor_ids, *issue_editor_ids),
                                 push_only_forks=self.push_only_forks,
                             )
                         except ScopeDeniedError:
@@ -849,7 +871,7 @@ class GitHubVerifiedIntake:
                         )
                     )
 
-                verified_actors = tuple(dict.fromkeys((author_id, labeller_id, *issue_editor_ids)))
+                verified_actors = tuple(dict.fromkeys((author_id, labeller_id, *renamer_actor_ids, *issue_editor_ids)))
                 updated_at = str(issue_node.get("updatedAt") or issue.get("updated_at") or "")
                 ev_obj = VerifiedExternalEvent(
                     connector="github",

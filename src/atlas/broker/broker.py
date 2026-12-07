@@ -1597,6 +1597,94 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("internal_error", f"GitHub API HTTP {status}")
         return data, resp_headers
 
+    def _github_branch_provenance(
+        self,
+        ctx: EmployeeBrokerContext,
+        *,
+        token: str,
+        repo: str,
+        branch: str,
+        base_ref: str,
+        close_holder: list[Callable[[], None]] | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        base_url = ctx.github_api_base.rstrip("/")
+        hdrs = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "atlas-broker",
+        }
+        b_status, b_data, _ = _cancellable_http_json_with_headers(
+            "GET",
+            f"{base_url}/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}",
+            headers=hdrs,
+            close_holder=close_holder,
+            cancel_ev=cancel_ev,
+        )
+        if b_status == 404:
+            return {
+                "exists": False,
+                "head_sha": "",
+                "commits": [],
+                "truncated": False,
+                "employee_actor_id": ctx.github_actor_id,
+            }
+        if b_status >= 400:
+            raise BrokerError("internal_error", f"GitHub API HTTP {b_status}")
+        commit_obj = b_data.get("commit") if isinstance(b_data, dict) else None
+        head_sha = str(commit_obj.get("sha") or "") if isinstance(commit_obj, dict) else ""
+
+        cmp_path = (
+            f"/repos/{repo}/compare/"
+            f"{urllib.parse.quote(base_ref, safe='')}...{urllib.parse.quote(branch, safe='')}"
+        )
+        c_status, c_data, _ = _cancellable_http_json_with_headers(
+            "GET",
+            f"{base_url}{cmp_path}",
+            headers=hdrs,
+            close_holder=close_holder,
+            cancel_ev=cancel_ev,
+        )
+        if c_status != 200 or not isinstance(c_data, dict):
+            return {
+                "exists": True,
+                "head_sha": head_sha,
+                "commits": [],
+                "truncated": True,
+                "employee_actor_id": ctx.github_actor_id,
+            }
+        raw_commits = c_data.get("commits")
+        total_commits = c_data.get("total_commits")
+        ahead_by = c_data.get("ahead_by")
+        truncated = (
+            (not isinstance(raw_commits, list))
+            or (type(total_commits) is int and total_commits > len(raw_commits))
+            or (type(ahead_by) is int and ahead_by > len(raw_commits))
+        )
+        norm_commits: list[dict[str, Any]] = []
+        if isinstance(raw_commits, list):
+            for c in raw_commits:
+                if not isinstance(c, dict):
+                    truncated = True
+                    continue
+                c_author = c.get("author")
+                c_committer = c.get("committer")
+                norm_commits.append(
+                    {
+                        "sha": str(c.get("sha") or ""),
+                        "author_id": c_author.get("id") if isinstance(c_author, dict) else None,
+                        "committer_id": c_committer.get("id") if isinstance(c_committer, dict) else None,
+                    }
+                )
+        return {
+            "exists": True,
+            "head_sha": head_sha,
+            "commits": norm_commits,
+            "truncated": truncated,
+            "employee_actor_id": ctx.github_actor_id,
+        }
+
     def _github_api_call(
         self,
         ctx: EmployeeBrokerContext,
@@ -1860,11 +1948,23 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 pr_num = payload.get("pr_number")
                 issue_num = payload.get("issue_number")
                 pulls_head = payload.get("pulls_head")
+                prov_branch_raw = payload.get("branch_provenance")
                 wants_comments = bool(payload.get("comments"))
                 wants_pr_comment_edits = bool(payload.get("pr_comment_edits"))
+                wants_branch_provenance = prov_branch_raw is not None
                 http_method = "GET"
+                api_path = f"/repos/{repo}/issues"
                 api_payload: dict[str, Any] | None = None
-                if pr_num is not None and wants_pr_comment_edits:
+                prov_branch = ""
+                prov_base_ref = "main"
+                if wants_branch_provenance:
+                    prov_branch = str(prov_branch_raw or "").strip()
+                    if not prov_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(prov_branch):
+                        raise BrokerError("scope_denied", "branch_provenance must target an employee branch")
+                    prov_base_ref = str(payload.get("base_ref") or "main").strip()
+                    if not _is_safe_branch_name(prov_base_ref):
+                        raise BrokerError("bad_request", "Invalid base_ref for branch provenance check")
+                elif pr_num is not None and wants_pr_comment_edits:
                     pr_num_i = _parse_positive_int(pr_num, "pr_number")
                     raw_after = payload.get("after")
                     after_cur: str | None = None
@@ -2015,15 +2115,26 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     if pre_inv:
                         raise BrokerError("suspended", "Connector call invalidated by suspension or offboarding")
 
-                    resp_data = self._github_api_call(
-                        ctx,
-                        token=token,
-                        method=http_method,
-                        path=api_path,
-                        payload=api_payload,
-                        close_holder=client_close_holder,
-                        cancel_ev=cancel_ev,
-                    )
+                    if wants_branch_provenance:
+                        resp_data = self._github_branch_provenance(
+                            ctx,
+                            token=token,
+                            repo=repo,
+                            branch=prov_branch,
+                            base_ref=prov_base_ref,
+                            close_holder=client_close_holder,
+                            cancel_ev=cancel_ev,
+                        )
+                    else:
+                        resp_data = self._github_api_call(
+                            ctx,
+                            token=token,
+                            method=http_method,
+                            path=api_path,
+                            payload=api_payload,
+                            close_holder=client_close_holder,
+                            cancel_ev=cancel_ev,
+                        )
                     with st.state_lock:
                         post_inv = (
                             cancel_ev.is_set()

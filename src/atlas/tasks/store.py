@@ -191,6 +191,10 @@ class TaskStore:
                 "CREATE TABLE IF NOT EXISTS notified "
                 "(key TEXT PRIMARY KEY, notified_at REAL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS task_dedup_keys "
+                "(dedup_key TEXT PRIMARY KEY, task_id TEXT NOT NULL, created_at REAL NOT NULL)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -253,6 +257,65 @@ class TaskStore:
             outside_source=outside_source, origin_session=origin_session, extra=dict(extra or {}),
         )
         return self._save(task)
+
+    def propose_idempotent(
+        self,
+        dedup_key: str,
+        title: str,
+        goal: str,
+        *,
+        folders: list[str] | None = None,
+        limits: dict | None = None,
+        outside: bool = False,
+        outside_source: str | None = None,
+        origin_session: str | None = None,
+        extra: dict | None = None,
+    ) -> Task:
+        """Create or return the existing task bound atomically to `dedup_key`."""
+        cleaned_title = clean_text(title, TITLE_MAX, "title")
+        cleaned_goal = clean_text(goal, GOAL_MAX, "goal")
+        checked_folders = check_folders(self.settings, folders)
+        checked_limits = check_limits(self.settings, limits)
+        with self._lock, self._connect() as conn:
+            existing_row = conn.execute(
+                "SELECT t.data FROM task_dedup_keys d JOIN tasks t ON t.id = d.task_id WHERE d.dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            if existing_row is not None:
+                data = json.loads(existing_row[0])
+                return Task(**{k: data[k] for k in _COLUMNS if k in data})
+            now_ts = time.time()
+            task = Task(
+                id=uuid.uuid4().hex[:12],
+                title=cleaned_title,
+                goal=cleaned_goal,
+                folders=checked_folders,
+                limits=checked_limits,
+                created=now_ts,
+                outside=bool(outside),
+                outside_source=outside_source,
+                origin_session=origin_session,
+                extra=dict(extra or {}),
+            )
+            try:
+                conn.execute(
+                    "INSERT INTO task_dedup_keys (dedup_key, task_id, created_at) VALUES (?, ?, ?)",
+                    (dedup_key, task.id, now_ts),
+                )
+            except sqlite3.IntegrityError:
+                winner_row = conn.execute(
+                    "SELECT t.data FROM task_dedup_keys d JOIN tasks t ON t.id = d.task_id WHERE d.dedup_key = ?",
+                    (dedup_key,),
+                ).fetchone()
+                if winner_row is None:
+                    raise
+                data = json.loads(winner_row[0])
+                return Task(**{k: data[k] for k in _COLUMNS if k in data})
+            conn.execute(
+                "INSERT OR REPLACE INTO tasks (id, created, data) VALUES (?, ?, ?)",
+                (task.id, task.created, json.dumps(task.public())),
+            )
+            return task
 
     # --- cross-process signals (their own tables; see __init__) --------------------------------------------
 

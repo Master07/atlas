@@ -190,7 +190,9 @@ def create_connector_task(
             sections.append(f"- {note}")
 
     safe_goal = _clip_text("\n".join(sections).strip(), GOAL_MAX)
-    return store.propose(
+    dedup_key = f"{event.connector}:{event.repo.lower()}#{int(event.item_number)}:{event.trigger_event_id}"
+    return store.propose_idempotent(
+        dedup_key,
         safe_title,
         safe_goal,
         folders=folders,
@@ -203,6 +205,7 @@ def create_connector_task(
             "item_kind": event.item_kind,
             "item_number": int(event.item_number),
             "trigger_event_id": event.trigger_event_id,
+            "dedup_key": dedup_key,
             "verified_actor_ids": list(event.verified_actor_ids),
             "omitted_comments_count": len(event.omitted_comments),
             "default_branch": event.default_branch,

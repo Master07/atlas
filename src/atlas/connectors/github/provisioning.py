@@ -27,7 +27,11 @@ class GitHubProvisioningError(RuntimeError):
 def _is_classic_protection_strong(prot: Any) -> bool:
     if not isinstance(prot, dict):
         return False
-    if not isinstance(prot.get("required_pull_request_reviews"), dict):
+    reviews = prot.get("required_pull_request_reviews")
+    if not isinstance(reviews, dict):
+        return False
+    req_count = reviews.get("required_approving_review_count")
+    if type(req_count) is not int or req_count < 1:
         return False
     force_pushes = prot.get("allow_force_pushes")
     if isinstance(force_pushes, dict) and force_pushes.get("enabled") is True:
@@ -38,8 +42,20 @@ def _is_classic_protection_strong(prot: Any) -> bool:
 def _is_ruleset_strong(rules: Any) -> bool:
     if not isinstance(rules, list) or not rules:
         return False
-    rule_types = {str(item.get("type") or "").lower() for item in rules if isinstance(item, dict)}
-    return "pull_request" in rule_types and "non_fast_forward" in rule_types
+    has_non_ff = False
+    has_strong_pr = False
+    for item in rules:
+        if not isinstance(item, dict):
+            continue
+        r_type = str(item.get("type") or "").lower()
+        if r_type == "non_fast_forward":
+            has_non_ff = True
+        elif r_type == "pull_request":
+            params = item.get("parameters")
+            req_count = params.get("required_approving_review_count") if isinstance(params, dict) else None
+            if type(req_count) is int and req_count >= 1:
+                has_strong_pr = True
+    return has_non_ff and has_strong_pr
 
 
 def _check_branch_protected(client: HttpGitHubIntakeClient, repo: str, branch: str) -> bool:
