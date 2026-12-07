@@ -520,6 +520,32 @@ def _extract_editor_ids(edit_conn: Any) -> tuple[bool, tuple[int, ...]]:
     return True, tuple(ids)
 
 
+def _extract_rename_history(
+    events: Iterable[Any],
+    *,
+    listed_set: frozenset[int],
+) -> tuple[bool, Any, tuple[int, ...], tuple[tuple[Any, int, str | None], ...]]:
+    """Verify all `"renamed"` issue events were performed by listed actors and capture snapshot signature."""
+    renamer_ids: list[int] = []
+    sig: list[tuple[Any, int, str | None]] = []
+    for ev in events:
+        if isinstance(ev, Mapping) and ev.get("event") == "renamed":
+            actor_obj = ev.get("actor")
+            r_id = actor_obj.get("id") if isinstance(actor_obj, Mapping) else None
+            if type(r_id) is not int or r_id <= 0 or r_id not in listed_set:
+                return False, r_id, (), ()
+            if r_id not in renamer_ids:
+                renamer_ids.append(r_id)
+            rename_obj = ev.get("rename")
+            rename_to = (
+                str(rename_obj.get("to"))
+                if isinstance(rename_obj, Mapping) and isinstance(rename_obj.get("to"), str)
+                else None
+            )
+            sig.append((ev.get("id"), r_id, rename_to))
+    return True, None, tuple(renamer_ids), tuple(sig)
+
+
 def _event_to_dict(ev: VerifiedExternalEvent) -> dict[str, Any]:
     return {
         "connector": ev.connector,
@@ -715,20 +741,10 @@ class GitHubVerifiedIntake:
                     )
                     continue
 
-                renamer_actor_ids: list[int] = []
-                unlisted_renamer: Any = None
-                has_unlisted_renamer = False
-                for ev in issue_events:
-                    if isinstance(ev, dict) and ev.get("event") == "renamed":
-                        actor_obj = ev.get("actor")
-                        r_id = actor_obj.get("id") if isinstance(actor_obj, dict) else None
-                        if type(r_id) is not int or r_id <= 0 or r_id not in listed_set:
-                            has_unlisted_renamer = True
-                            unlisted_renamer = r_id
-                            break
-                        if r_id not in renamer_actor_ids:
-                            renamer_actor_ids.append(r_id)
-                if has_unlisted_renamer:
+                rename_ok, unlisted_renamer, renamer_actor_ids, pre_rename_sig = _extract_rename_history(
+                    issue_events, listed_set=listed_set
+                )
+                if not rename_ok:
                     self._audit(
                         "unlisted_issue_renamer_denied",
                         repo=repo,
@@ -875,6 +891,41 @@ class GitHubVerifiedIntake:
                     if gql_failed_retryable:
                         cursor_blocked = True
                     continue
+
+                # Revalidate rename events after GraphQL so a concurrent title rename cannot sneak past `userContentEdits`.
+                try:
+                    post_events = self.client.list_issue_events(repo, issue_num)
+                except GitHubHttpError as exc:
+                    if isinstance(exc, GitHubRateLimitError):
+                        raise
+                    cursor_blocked = True
+                    self._audit("unverifiable_event_history", repo=repo, issue_number=issue_num, status=exc.status)
+                    continue
+                post_rename_ok, post_bad_renamer, post_renamer_ids, post_rename_sig = _extract_rename_history(
+                    post_events, listed_set=listed_set
+                )
+                if not post_rename_ok:
+                    self._audit(
+                        "unlisted_issue_renamer_denied",
+                        repo=repo,
+                        issue_number=issue_num,
+                        actor_id=post_bad_renamer,
+                    )
+                    continue
+                gql_title = str(issue_node.get("title") or "")
+                title_mismatch = bool(
+                    post_rename_sig and post_rename_sig[-1][2] is not None and post_rename_sig[-1][2] != gql_title
+                )
+                if post_rename_sig != pre_rename_sig or title_mismatch:
+                    cursor_blocked = True
+                    self._audit(
+                        "unverifiable_edit_history",
+                        repo=repo,
+                        issue_number=issue_num,
+                        reason="concurrent_issue_rename",
+                    )
+                    continue
+                renamer_actor_ids = post_renamer_ids
 
                 verified_comments: list[VerifiedComment] = []
                 omitted_comments: list[str] = []

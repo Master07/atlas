@@ -110,6 +110,13 @@ def _fake_github_api(*, fail_first_comment_post: bool = False) -> Iterator[tuple
                 # /repos/acme/app/pulls/<n>/requested_reviewers
                 if method == "POST" and "/pulls/" in parsed.path and parsed.path.endswith("/requested_reviewers"):
                     pr_num = int(parsed.path.split("/pulls/", 1)[1].split("/", 1)[0])
+                    pr = harness.prs.get(pr_num)
+                    if pr is None:
+                        self._send_json(404, {"message": "Not Found"})
+                        return
+                    if pr.get("draft") is True:
+                        self._send_json(422, {"message": "Review cannot be requested on a draft pull request"})
+                        return
                     reviewers = list((body or {}).get("reviewers") or [])
                     harness.review_requests.append((pr_num, reviewers))
                     self._send_json(201, {"requested_reviewers": [{"login": r} for r in reviewers]})
@@ -459,34 +466,7 @@ def test_gh_draft_pr_review_request_own_reply_and_idempotent_retry_reconciliatio
         pr_num = int(pr_res.data["number"])
         assert pr_res.data["draft"] is True
 
-        # 2) request_review blocks unlisted numeric ID locally (0 calls) and accepts listed ID 1001
-        ledger_before = len(harness.ledger)
-        with pytest.raises(ScopeDeniedError) as rev_err:
-            connector.request_review(
-                task_id="task_42",
-                session_id="sess_42",
-                lifecycle_gen=fx["lifecycle_gen"],
-                repo="acme/app",
-                pr_number=pr_num,
-                reviewer_ids=(9999,),
-                reviewer_logins=("outsider",),
-            )
-        assert rev_err.value.code == "unlisted_reviewer_denied"
-        assert len(harness.ledger) == ledger_before
-
-        rev_ok = connector.request_review(
-            task_id="task_42",
-            session_id="sess_42",
-            lifecycle_gen=fx["lifecycle_gen"],
-            repo="acme/app",
-            pr_number=pr_num,
-            reviewer_ids=(1001,),
-            reviewer_logins=("alice-lead",),
-        )
-        assert rev_ok.ok is True
-        assert (pr_num, ["alice-lead"]) in harness.review_requests
-
-        # 3) reply_pr_comment refuses foreign or non-draft PRs, accepts own open draft PR
+        # 2) reply_pr_comment refuses foreign or non-draft PRs, accepts own open draft PR
         harness.prs[91] = {"number": 91, "state": "open", "draft": True, "user": {"id": 9999}, "head": {"ref": "atlas/juno/91-foreign"}}
         harness.prs[92] = {"number": 92, "state": "open", "draft": False, "user": {"id": 777001}, "head": {"ref": "atlas/juno/92-ready"}}
 
@@ -519,6 +499,47 @@ def test_gh_draft_pr_review_request_own_reply_and_idempotent_retry_reconciliatio
             pr_is_draft=True,
         )
         assert ok_reply.ok is True
+
+        # 3) request_review blocks while PR is still draft, blocks unlisted reviewer ID, and succeeds once owner marks PR ready
+        with pytest.raises(BrokerError) as draft_rev_err:
+            connector.request_review(
+                task_id="task_42",
+                session_id="sess_42",
+                lifecycle_gen=fx["lifecycle_gen"],
+                repo="acme/app",
+                pr_number=pr_num,
+                reviewer_ids=(1001,),
+                reviewer_logins=("alice-lead",),
+            )
+        assert draft_rev_err.value.code == "pr_draft_not_ready"
+
+        # Simulate owner marking the draft PR ready for review before requesting reviewers
+        harness.prs[pr_num]["draft"] = False
+        ledger_before = len(harness.ledger)
+        with pytest.raises(ScopeDeniedError) as rev_err:
+            connector.request_review(
+                task_id="task_42",
+                session_id="sess_42",
+                lifecycle_gen=fx["lifecycle_gen"],
+                repo="acme/app",
+                pr_number=pr_num,
+                reviewer_ids=(9999,),
+                reviewer_logins=("outsider",),
+            )
+        assert rev_err.value.code == "unlisted_reviewer_denied"
+        assert len(harness.ledger) == ledger_before
+
+        rev_ok = connector.request_review(
+            task_id="task_42",
+            session_id="sess_42",
+            lifecycle_gen=fx["lifecycle_gen"],
+            repo="acme/app",
+            pr_number=pr_num,
+            reviewer_ids=(1001,),
+            reviewer_logins=("alice-lead",),
+        )
+        assert rev_ok.ok is True
+        assert (pr_num, ["alice-lead"]) in harness.review_requests
 
         # 4) comment_issue with deterministic operation_id reconciles committed timeout without double-posting
         harness._comment_post_attempts = 0

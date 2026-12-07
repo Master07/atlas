@@ -226,7 +226,7 @@ def create_github_tool_specs(
         ),
         Tool(
             name="gh_request_review",
-            description="Request PR review from listed numeric IDs on an open draft pull request.",
+            description="Request PR review from listed numeric IDs after the owner marks the employee's open PR ready for review.",
             parameters={
                 "type": "object",
                 "properties": {

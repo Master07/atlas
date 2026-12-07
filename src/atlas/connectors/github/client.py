@@ -27,7 +27,7 @@ from ..base import (
     OutboundPayloadBlocked,
     scan_outbound_payload,
 )
-from .intake import _extract_editor_ids
+from .intake import _extract_editor_ids, _extract_rename_history
 
 
 class BranchProvenanceError(ConnectorError):
@@ -357,7 +357,7 @@ class GitHubConnector:
                     f"Commit {sha} committed by unexpected non-employee numeric ID {committer_id!r}"
                 )
 
-    def read_issue(
+    def _list_issue_events_paginated(
         self,
         *,
         task_id: str,
@@ -365,18 +365,9 @@ class GitHubConnector:
         lifecycle_gen: int,
         repo: str,
         issue_number: int,
-    ) -> ConnectorActionResult:
-        enforce_connector_scope(
-            hire_spec=self.hire_spec,
-            action="github_read",
-            target_repo=repo,
-            push_only_forks=self.push_only_forks,
-        )
-        listed_set = frozenset(self.hire_spec.listed_people)
-        max_pages = 50
-        renamer_ids: list[int] = []
-
-        # 1) Paginate issue events and reject if any "renamed" actor is unlisted or history is truncated.
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        events_out: list[dict[str, Any]] = []
         for page_idx in range(1, max_pages + 1):
             try:
                 ev_reply = self.broker.connector_call(
@@ -400,24 +391,51 @@ class GitHubConnector:
             ev_items = ev_reply.payload.get("items") if isinstance(ev_reply.payload, Mapping) else None
             if not isinstance(ev_items, (list, tuple)):
                 raise ConnectorError("unverifiable_issue_history", "Malformed issue events payload from broker")
-            for ev in ev_items:
-                if isinstance(ev, Mapping) and ev.get("event") == "renamed":
-                    actor_obj = ev.get("actor")
-                    r_id = actor_obj.get("id") if isinstance(actor_obj, Mapping) else None
-                    if type(r_id) is not int or r_id <= 0 or r_id not in listed_set:
-                        raise ScopeDeniedError(
-                            "unlisted_issue_renamer_denied",
-                            f"Issue {issue_number} renamed by unlisted actor {r_id}",
-                            target=repo,
-                        )
-                    if r_id not in renamer_ids:
-                        renamer_ids.append(r_id)
+            events_out.extend(dict(ev) for ev in ev_items if isinstance(ev, Mapping))
             has_next = ev_reply.payload.get("has_next_page") if isinstance(ev_reply.payload, Mapping) else None
             if has_next is True or (has_next is None and len(ev_items) >= 100):
                 if not ev_items or page_idx == max_pages:
                     raise ConnectorError("unverifiable_issue_history", "Issue events pagination exceeded safe page bound")
                 continue
             break
+        return events_out
+
+    def read_issue(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        issue_number: int,
+    ) -> ConnectorActionResult:
+        enforce_connector_scope(
+            hire_spec=self.hire_spec,
+            action="github_read",
+            target_repo=repo,
+            push_only_forks=self.push_only_forks,
+        )
+        listed_set = frozenset(self.hire_spec.listed_people)
+        max_pages = 50
+
+        # 1) Paginate issue events pre-GraphQL and reject any unlisted "renamed" actor.
+        pre_events = self._list_issue_events_paginated(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            repo=repo,
+            issue_number=issue_number,
+            max_pages=max_pages,
+        )
+        pre_ok, pre_bad_renamer, pre_renamer_ids, pre_rename_sig = _extract_rename_history(
+            pre_events, listed_set=listed_set
+        )
+        if not pre_ok:
+            raise ScopeDeniedError(
+                "unlisted_issue_renamer_denied",
+                f"Issue {issue_number} renamed by unlisted actor {pre_bad_renamer}",
+                target=repo,
+            )
 
         # 2) Read GraphQL issue + comments with atomic body/title/author/editor verification.
         after_cursor: str | None = None
@@ -483,7 +501,7 @@ class GitHubConnector:
                     hire_spec=self.hire_spec,
                     action="intake",
                     target_repo=repo,
-                    actor_ids=(author_id, *renamer_ids, *issue_editor_ids),
+                    actor_ids=(author_id, *pre_renamer_ids, *issue_editor_ids),
                     push_only_forks=self.push_only_forks,
                 )
                 verified_title = raw_title
@@ -510,6 +528,32 @@ class GitHubConnector:
                 continue
             break
 
+        # 3) Revalidate rename history post-GraphQL so concurrent title changes cannot bypass actor checks.
+        post_events = self._list_issue_events_paginated(
+            task_id=task_id,
+            session_id=session_id,
+            lifecycle_gen=lifecycle_gen,
+            repo=repo,
+            issue_number=issue_number,
+            max_pages=max_pages,
+        )
+        post_ok, post_bad_renamer, renamer_ids, post_rename_sig = _extract_rename_history(
+            post_events, listed_set=listed_set
+        )
+        if not post_ok:
+            raise ScopeDeniedError(
+                "unlisted_issue_renamer_denied",
+                f"Issue {issue_number} renamed by unlisted actor {post_bad_renamer}",
+                target=repo,
+            )
+        title_mismatch = bool(
+            post_rename_sig and post_rename_sig[-1][2] is not None and post_rename_sig[-1][2] != verified_title
+        )
+        if post_rename_sig != pre_rename_sig or title_mismatch:
+            raise ConnectorError(
+                "unverifiable_issue_history",
+                f"Issue {issue_number} rename history changed concurrently during verification",
+            )
         verified_actors = list(dict.fromkeys((author_id, *renamer_ids, *issue_editor_ids)))
         return ConnectorActionResult(
             ok=True,

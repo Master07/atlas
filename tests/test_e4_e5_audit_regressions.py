@@ -243,7 +243,7 @@ def test_broker_request_review_blocks_spoofed_login_mismatched_with_listed_id(tm
                 return 401, {"message": "Bad credentials"}, {}
             return 200, {"repositories": [{"full_name": "acme/app"}]}, {}
         if method == "GET" and path == "/repos/acme/app/pulls/50":
-            return 200, {"number": 50, "state": "open", "draft": True, "user": {"id": 777001}, "head": {"ref": "atlas/juno/12-fix"}}, {}
+            return 200, {"number": 50, "state": "open", "draft": False, "user": {"id": 777001}, "head": {"ref": "atlas/juno/12-fix"}}, {}
         if method == "GET" and path == "/user/1001":
             return 200, {"id": 1001, "login": "alice-lead"}, {}
         if method == "GET" and path == "/users/bob-attacker":
@@ -254,7 +254,7 @@ def test_broker_request_review_blocks_spoofed_login_mismatched_with_listed_id(tm
         return 404, {"message": "Not Found"}, {}
 
     with _fake_http_server(_route) as api_base:
-        fx = _setup_broker(tmp_path, api_base=api_base)
+        fx = _setup_broker(tmp_path, api_base=api_base, github_actor_id=777001)
         broker: OwnerKeyBroker = fx["broker"]
         with pytest.raises(BrokerError) as exc_info:
             broker.connector_call(

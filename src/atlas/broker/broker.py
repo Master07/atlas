@@ -2443,6 +2443,12 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     raise BrokerError("bad_request", "PR reply body must be non-empty")
             elif action == "github_request_review":
                 write_pr_num = _parse_positive_int(payload.get("pr_number"), "pr_number")
+                if ctx.github_actor_id is None:
+                    raise BrokerError(
+                        "scope_denied",
+                        "Owner broker requires configured EmployeeBrokerContext.github_actor_id for github_request_review",
+                    )
+                write_employee_actor_id = _parse_positive_int(ctx.github_actor_id, "github_actor_id")
                 raw_rev_ids = payload.get("reviewer_ids")
                 raw_rev_logins = payload.get("reviewers")
                 if not isinstance(raw_rev_ids, (list, tuple)) or not raw_rev_ids:
@@ -2590,6 +2596,38 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                                 "scope_denied",
                                 f"Reviewer login {rev_login!r} does not match a listed numeric reviewer_id",
                             )
+                    pr_meta = self._github_api_call(
+                        ctx,
+                        token=token,
+                        method="GET",
+                        path=f"/repos/{repo}/pulls/{write_pr_num}",
+                        close_holder=client_close_holder,
+                        cancel_ev=cancel_ev,
+                    )
+                    pr_user_id = (pr_meta.get("user") or {}).get("id") if isinstance(pr_meta, dict) else None
+                    pr_head_obj = pr_meta.get("head") if isinstance(pr_meta, dict) else None
+                    pr_head_ref = (
+                        pr_head_obj.get("ref")
+                        if isinstance(pr_head_obj, dict)
+                        else (pr_head_obj if isinstance(pr_head_obj, str) else "")
+                    )
+                    if (
+                        not isinstance(pr_meta, dict)
+                        or str(pr_meta.get("state") or "").upper() != "OPEN"
+                        or pr_user_id != write_employee_actor_id
+                        or not isinstance(pr_head_ref, str)
+                        or not pr_head_ref.startswith(f"atlas/{ctx.employee}/")
+                        or not _is_safe_branch_name(pr_head_ref)
+                    ):
+                        raise BrokerError(
+                            "scope_denied",
+                            "Review requests restricted to own open PR on employee branch",
+                        )
+                    if pr_meta.get("draft") is not False:
+                        raise BrokerError(
+                            "pr_draft_not_ready",
+                            "Cannot request review while PR is still a draft; owner must mark PR ready for review first",
+                        )
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,
