@@ -227,9 +227,18 @@ def _compute_period_spend(
     if state is None:
         return Decimal("0")
 
-    ym_start = time.strftime("%Y-%m", time.localtime(window_start))
-    ym_end = time.strftime("%Y-%m", time.localtime(window_end))
-    months = list(dict.fromkeys((ym_start, ym_end)))
+    t_start = time.localtime(window_start)
+    t_end = time.localtime(window_end)
+    cur_y, cur_m = t_start.tm_year, t_start.tm_mon
+    end_y, end_m = t_end.tm_year, t_end.tm_mon
+    months: list[str] = []
+    while (cur_y, cur_m) <= (end_y, end_m):
+        months.append(f"{cur_y:04d}-{cur_m:02d}")
+        if cur_m == 12:
+            cur_y += 1
+            cur_m = 1
+        else:
+            cur_m += 1
     total = Decimal("0")
     recorded_months = state.get("months") or {}
     for ym in months:

@@ -23,6 +23,7 @@ from ..base import (
     OutboundPayloadBlocked,
     scan_outbound_payload,
 )
+from .intake import _extract_editor_ids
 
 
 class BranchProvenanceError(ConnectorError):
@@ -30,6 +31,14 @@ class BranchProvenanceError(ConnectorError):
 
     def __init__(self, detail: str) -> None:
         super().__init__("branch_provenance_denied", detail)
+
+
+def _unfreeze_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _unfreeze_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unfreeze_json(v) for v in value]
+    return value
 
 
 def compute_operation_id(
@@ -305,6 +314,50 @@ class GitHubConnector:
             data=dict(reply.payload),
         )
 
+    def _list_comments_paginated(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        lifecycle_gen: int,
+        repo: str,
+        target_key: str,
+        number: int,
+        per_page: int = 100,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        for page_idx in range(1, max_pages + 1):
+            reply = self.broker.connector_call(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                connector="github",
+                action="github_read",
+                repo=repo,
+                payload={
+                    target_key: int(number),
+                    "comments": True,
+                    "page": page_idx,
+                    "per_page": per_page,
+                },
+            )
+            items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
+            if not isinstance(items, (list, tuple)):
+                raise ConnectorError("invalid_response", "Malformed comment list payload from broker")
+            collected.extend(dict(item) for item in items if isinstance(item, Mapping))
+            has_next = reply.payload.get("has_next_page") if isinstance(reply.payload, Mapping) else None
+            if has_next is True:
+                if not items or page_idx == max_pages:
+                    raise ConnectorError("pagination_truncated", "Comment pagination exceeded safe page bound")
+                continue
+            if has_next is None and len(items) >= per_page:
+                if page_idx == max_pages:
+                    raise ConnectorError("pagination_truncated", "Comment pagination exceeded safe page bound")
+                continue
+            break
+        return collected
+
     def read_pr_comments(
         self,
         *,
@@ -320,22 +373,127 @@ class GitHubConnector:
             target_repo=repo,
             push_only_forks=self.push_only_forks,
         )
-        reply = self.broker.connector_call(
-            task_id=task_id,
-            session_id=session_id,
-            lifecycle_gen=lifecycle_gen,
-            connector="github",
-            action="github_read",
-            repo=repo,
-            payload={"pr_number": int(pr_number), "comments": True},
-        )
+
+        def _fail_closed(reason: str) -> ConnectorActionResult:
+            return ConnectorActionResult(
+                ok=True,
+                connector="github",
+                action="github_read",
+                repo=repo,
+                operation_id="",
+                data={
+                    "items": [],
+                    "omitted_comments": [f"pr comments omitted: {reason}"],
+                    "verification_ok": False,
+                },
+            )
+
+        gql_comments: dict[int, tuple[int | None, Any]] = {}
+        after_cursor: str | None = None
+        max_pages = 50
+        for page_idx in range(1, max_pages + 1):
+            gql_payload: dict[str, Any] = {
+                "pr_number": int(pr_number),
+                "pr_comment_edits": True,
+            }
+            if after_cursor is not None:
+                gql_payload["after"] = after_cursor
+            try:
+                gql_reply = self.broker.connector_call(
+                    task_id=task_id,
+                    session_id=session_id,
+                    lifecycle_gen=lifecycle_gen,
+                    connector="github",
+                    action="github_read",
+                    repo=repo,
+                    payload=gql_payload,
+                )
+            except Exception:  # noqa: BLE001
+                return _fail_closed("unverifiable edit history")
+
+            gql = gql_reply.payload
+            if not isinstance(gql, Mapping) or gql.get("errors"):
+                return _fail_closed("unverifiable edit history")
+            data_node = gql.get("data")
+            repo_node = data_node.get("repository") if isinstance(data_node, Mapping) else None
+            pr_node = repo_node.get("pullRequest") if isinstance(repo_node, Mapping) else None
+            comments_conn = pr_node.get("comments") if isinstance(pr_node, Mapping) else None
+            if not isinstance(comments_conn, Mapping):
+                return _fail_closed("missing pullRequest comments verification node")
+            nodes = comments_conn.get("nodes")
+            if not isinstance(nodes, (list, tuple)):
+                return _fail_closed("malformed pullRequest comments nodes")
+            for node in nodes:
+                if not isinstance(node, Mapping) or type(node.get("databaseId")) is not int:
+                    return _fail_closed("malformed pullRequest comment verification node")
+                cid = int(node["databaseId"])
+                author_obj = node.get("author")
+                gql_author_id: int | None = None
+                if isinstance(author_obj, Mapping) and author_obj.get("databaseId") is not None:
+                    if type(author_obj.get("databaseId")) is not int:
+                        return _fail_closed("invalid comment author databaseId")
+                    gql_author_id = int(author_obj["databaseId"])
+                gql_comments[cid] = (gql_author_id, node.get("userContentEdits"))
+
+            page_info = comments_conn.get("pageInfo")
+            has_next = isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True
+            if has_next:
+                end_cur = page_info.get("endCursor") if isinstance(page_info, Mapping) else None
+                if page_idx == max_pages or not isinstance(end_cur, str) or not end_cur.strip():
+                    return _fail_closed("truncated pullRequest comments edit history")
+                after_cursor = end_cur.strip()
+                continue
+            break
+
+        try:
+            rest_comments = self._list_comments_paginated(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                repo=repo,
+                target_key="pr_number",
+                number=int(pr_number),
+            )
+        except ConnectorError:
+            return _fail_closed("truncated comment pagination")
+
+        listed_set = frozenset(self.hire_spec.listed_people)
+        verified_items: list[dict[str, Any]] = []
+        omitted_comments: list[str] = []
+        for comment in rest_comments:
+            cid = comment.get("id")
+            user_obj = comment.get("user")
+            c_author = user_obj.get("id") if isinstance(user_obj, Mapping) else None
+            if type(c_author) is not int or c_author <= 0 or c_author not in listed_set:
+                omitted_comments.append(f"comment {cid} omitted: unlisted author {c_author}")
+                continue
+            if type(cid) is not int or cid not in gql_comments:
+                omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
+                continue
+            gql_author_id, edit_conn = gql_comments[cid]
+            if gql_author_id is not None and (gql_author_id != c_author or gql_author_id not in listed_set):
+                omitted_comments.append(f"comment {cid} omitted: unlisted or mismatched author")
+                continue
+            c_edits_ok, c_editor_ids = _extract_editor_ids(edit_conn)
+            if not c_edits_ok:
+                omitted_comments.append(f"comment {cid} omitted: unverifiable edit history")
+                continue
+            if any(eid not in listed_set for eid in c_editor_ids):
+                omitted_comments.append(f"comment {cid} omitted: unlisted editor")
+                continue
+            verified_items.append(_unfreeze_json(comment))
+
         return ConnectorActionResult(
-            ok=reply.ok,
+            ok=True,
             connector="github",
             action="github_read",
             repo=repo,
             operation_id="",
-            data=dict(reply.payload),
+            data={
+                "items": verified_items,
+                "omitted_comments": omitted_comments,
+                "verification_ok": True,
+            },
         )
 
     def _find_comment_by_marker(
@@ -348,22 +506,46 @@ class GitHubConnector:
         target_key: str,
         number: int,
         marker: str,
+        per_page: int = 100,
+        max_pages: int = 50,
     ) -> dict[str, Any] | None:
-        reply = self.broker.connector_call(
-            task_id=task_id,
-            session_id=session_id,
-            lifecycle_gen=lifecycle_gen,
-            connector="github",
-            action="github_read",
-            repo=repo,
-            payload={target_key: int(number), "comments": True},
-        )
-        items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
-        if not isinstance(items, (list, tuple)):
-            return None
-        for item in items:
-            if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
-                return dict(item)
+        for page_idx in range(1, max_pages + 1):
+            reply = self.broker.connector_call(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                connector="github",
+                action="github_read",
+                repo=repo,
+                payload={
+                    target_key: int(number),
+                    "comments": True,
+                    "page": page_idx,
+                    "per_page": per_page,
+                },
+            )
+            items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
+            if not isinstance(items, (list, tuple)):
+                return None
+            for item in items:
+                if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
+                    return dict(item)
+            has_next = reply.payload.get("has_next_page") if isinstance(reply.payload, Mapping) else None
+            if has_next is True:
+                if not items or page_idx == max_pages:
+                    raise ConnectorError(
+                        "reconciliation_truncated",
+                        "Comment pagination exceeded limit during write reconciliation",
+                    )
+                continue
+            if has_next is None and len(items) >= per_page:
+                if page_idx == max_pages:
+                    raise ConnectorError(
+                        "reconciliation_truncated",
+                        "Comment pagination exceeded limit during write reconciliation",
+                    )
+                continue
+            break
         return None
 
     def _find_pr_by_head_and_marker(
@@ -375,22 +557,41 @@ class GitHubConnector:
         repo: str,
         head: str,
         marker: str,
+        per_page: int = 100,
+        max_pages: int = 50,
     ) -> dict[str, Any] | None:
-        reply = self.broker.connector_call(
-            task_id=task_id,
-            session_id=session_id,
-            lifecycle_gen=lifecycle_gen,
-            connector="github",
-            action="github_read",
-            repo=repo,
-            payload={"pulls_head": head},
-        )
-        items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
-        if not isinstance(items, (list, tuple)):
-            return None
-        for item in items:
-            if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
-                return dict(item)
+        for page_idx in range(1, max_pages + 1):
+            reply = self.broker.connector_call(
+                task_id=task_id,
+                session_id=session_id,
+                lifecycle_gen=lifecycle_gen,
+                connector="github",
+                action="github_read",
+                repo=repo,
+                payload={"pulls_head": head, "page": page_idx, "per_page": per_page},
+            )
+            items = reply.payload.get("items") if isinstance(reply.payload, Mapping) else None
+            if not isinstance(items, (list, tuple)):
+                return None
+            for item in items:
+                if isinstance(item, Mapping) and marker in str(item.get("body") or ""):
+                    return dict(item)
+            has_next = reply.payload.get("has_next_page") if isinstance(reply.payload, Mapping) else None
+            if has_next is True:
+                if not items or page_idx == max_pages:
+                    raise ConnectorError(
+                        "reconciliation_truncated",
+                        "PR pagination exceeded limit during write reconciliation",
+                    )
+                continue
+            if has_next is None and len(items) >= per_page:
+                if page_idx == max_pages:
+                    raise ConnectorError(
+                        "reconciliation_truncated",
+                        "PR pagination exceeded limit during write reconciliation",
+                    )
+                continue
+            break
         return None
 
     def comment_issue(

@@ -85,10 +85,10 @@ def verify_github_provisioning(
                 f"GitHub App holds forbidden permission {perm_name!r}={perm_level!r}"
             )
 
-    inst_data = client.get_json("/installation/repositories")
-    raw_repos = inst_data.get("repositories") if isinstance(inst_data, dict) else None
-    if not isinstance(raw_repos, list):
-        raise GitHubProvisioningError("Unable to list GitHub App installation repositories")
+    try:
+        raw_repos = client.list_installation_repositories()
+    except GitHubHttpError as exc:
+        raise GitHubProvisioningError(str(exc)) from exc
 
     installed_repos: list[str] = []
     for entry in raw_repos:

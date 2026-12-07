@@ -264,7 +264,53 @@ def _abort_http_conn(conn: http.client.HTTPConnection) -> None:
         pass
 
 
-def _cancellable_http_json(
+_PR_COMMENT_EDITS_GRAPHQL = """
+query PRCommentEdits($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          databaseId
+          author { ... on User { databaseId } ... on Bot { databaseId } }
+          userContentEdits(first: 100) {
+            pageInfo { hasNextPage }
+            nodes { editor { ... on User { databaseId } ... on Bot { databaseId } } }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+
+
+def _has_next_link(link_header: str | None, api_base: str) -> bool:
+    """Return True if RFC 8288 `Link` header contains `rel="next"`, failing closed on cross-origin URLs."""
+    if not link_header or not isinstance(link_header, str):
+        return False
+    base_parts = urllib.parse.urlsplit(api_base)
+    base_scheme = base_parts.scheme.lower()
+    base_host = (base_parts.hostname or "").lower()
+    base_port = base_parts.port or (443 if base_scheme == "https" else 80)
+    for part in link_header.split(","):
+        m = re.match(r"^\s*<([^>]+)>\s*;(.*)$", part.strip())
+        if m is None:
+            continue
+        raw_url, params = m.group(1).strip(), m.group(2)
+        if not re.search(r'(?:^|;)\s*rel\s*=\s*"?next"?(?:\s|$|;)', params, re.IGNORECASE):
+            continue
+        target = urllib.parse.urlsplit(raw_url)
+        t_scheme = target.scheme.lower()
+        t_host = (target.hostname or "").lower()
+        t_port = target.port or (443 if t_scheme == "https" else 80)
+        if t_scheme != base_scheme or t_host != base_host or t_port != base_port:
+            raise BrokerError("internal_error", "Refusing cross-origin pagination Link header")
+        return True
+    return False
+
+
+def _cancellable_http_json_with_headers(
     method: str,
     url: str,
     *,
@@ -273,7 +319,7 @@ def _cancellable_http_json(
     timeout: float = 10.0,
     close_holder: list[Callable[[], None]] | None = None,
     cancel_ev: threading.Event | None = None,
-) -> tuple[int, Any]:
+) -> tuple[int, Any, dict[str, str]]:
     """Execute one HTTP/HTTPS JSON request with immediate cross-thread socket cancellation."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -301,8 +347,9 @@ def _cancellable_http_json(
         conn.request(method, req_target, body=body_bytes, headers=headers)
         resp = conn.getresponse()
         raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         data = json.loads(raw.decode("utf-8")) if raw else {}
-        return int(resp.status), data
+        return int(resp.status), data, resp_headers
     except BrokerError:
         raise
     except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -319,6 +366,29 @@ def _cancellable_http_json(
             conn.close()
         except OSError:
             pass
+
+
+def _cancellable_http_json(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+    close_holder: list[Callable[[], None]] | None = None,
+    cancel_ev: threading.Event | None = None,
+) -> tuple[int, Any]:
+    """Execute one HTTP/HTTPS JSON request with immediate cross-thread socket cancellation."""
+    status, data, _hdrs = _cancellable_http_json_with_headers(
+        method,
+        url,
+        headers=headers,
+        payload=payload,
+        timeout=timeout,
+        close_holder=close_holder,
+        cancel_ev=cancel_ev,
+    )
+    return status, data
 
 
 @dataclass(frozen=True)
@@ -1495,7 +1565,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 expires_at = default_exp
         return token, expires_at
 
-    def _github_api_call(
+    def _github_api_call_with_headers(
         self,
         ctx: EmployeeBrokerContext,
         *,
@@ -1505,9 +1575,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         payload: dict[str, Any] | None = None,
         close_holder: list[Callable[[], None]] | None = None,
         cancel_ev: threading.Event | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[Any, dict[str, str]]:
         url = f"{ctx.github_api_base.rstrip('/')}{path}"
-        status, data = _cancellable_http_json(
+        status, data, resp_headers = _cancellable_http_json_with_headers(
             method,
             url,
             headers={
@@ -1522,7 +1592,32 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         )
         if status >= 400:
             raise BrokerError("internal_error", f"GitHub API HTTP {status}")
-        return data if isinstance(data, dict) else {"items": data}
+        return data, resp_headers
+
+    def _github_api_call(
+        self,
+        ctx: EmployeeBrokerContext,
+        *,
+        token: str,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        close_holder: list[Callable[[], None]] | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        data, resp_headers = self._github_api_call_with_headers(
+            ctx,
+            token=token,
+            method=method,
+            path=path,
+            payload=payload,
+            close_holder=close_holder,
+            cancel_ev=cancel_ev,
+        )
+        has_next = _has_next_link(resp_headers.get("link"), ctx.github_api_base)
+        if isinstance(data, dict):
+            return data
+        return {"items": data, "has_next_page": has_next}
 
     def _check_connector_budget_and_pending_unlocked(
         self,
@@ -1763,28 +1858,70 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 issue_num = payload.get("issue_number")
                 pulls_head = payload.get("pulls_head")
                 wants_comments = bool(payload.get("comments"))
-                if pr_num is not None:
+                wants_pr_comment_edits = bool(payload.get("pr_comment_edits"))
+                http_method = "GET"
+                api_payload: dict[str, Any] | None = None
+                if pr_num is not None and wants_pr_comment_edits:
                     pr_num_i = _parse_positive_int(pr_num, "pr_number")
-                    api_path = (
-                        f"/repos/{repo}/issues/{pr_num_i}/comments" if wants_comments else f"/repos/{repo}/pulls/{pr_num_i}"
-                    )
-                elif pulls_head is not None:
-                    head_ref = str(pulls_head or "").strip()
-                    if not _is_safe_branch_name(head_ref):
-                        raise BrokerError("bad_request", "Invalid pulls_head branch name")
-                    owner_prefix = repo.split("/", 1)[0]
-                    head_param = head_ref if ":" in head_ref else f"{owner_prefix}:{head_ref}"
-                    encoded_head = urllib.parse.quote(head_param, safe=":")
-                    api_path = f"/repos/{repo}/pulls?state=open&head={encoded_head}"
-                elif issue_num is not None:
-                    issue_num_i = _parse_positive_int(issue_num, "issue_number")
-                    api_path = (
-                        f"/repos/{repo}/issues/{issue_num_i}/comments"
-                        if wants_comments
-                        else f"/repos/{repo}/issues/{issue_num_i}"
-                    )
+                    raw_after = payload.get("after")
+                    after_cur: str | None = None
+                    if raw_after is not None:
+                        if (
+                            not isinstance(raw_after, str)
+                            or not raw_after.strip()
+                            or len(raw_after) > 256
+                            or any(ord(c) < 32 for c in raw_after)
+                        ):
+                            raise BrokerError("bad_request", "Invalid GraphQL pagination cursor")
+                        after_cur = raw_after.strip()
+                    owner_part, repo_part = repo.split("/", 1)
+                    http_method = "POST"
+                    api_path = "/graphql"
+                    api_payload = {
+                        "query": _PR_COMMENT_EDITS_GRAPHQL,
+                        "variables": {
+                            "owner": owner_part,
+                            "name": repo_part,
+                            "number": pr_num_i,
+                            "after": after_cur,
+                        },
+                    }
                 else:
-                    api_path = f"/repos/{repo}/issues"
+                    if pr_num is not None:
+                        pr_num_i = _parse_positive_int(pr_num, "pr_number")
+                        api_path = (
+                            f"/repos/{repo}/issues/{pr_num_i}/comments" if wants_comments else f"/repos/{repo}/pulls/{pr_num_i}"
+                        )
+                    elif pulls_head is not None:
+                        head_ref = str(pulls_head or "").strip()
+                        if not _is_safe_branch_name(head_ref):
+                            raise BrokerError("bad_request", "Invalid pulls_head branch name")
+                        owner_prefix = repo.split("/", 1)[0]
+                        head_param = head_ref if ":" in head_ref else f"{owner_prefix}:{head_ref}"
+                        encoded_head = urllib.parse.quote(head_param, safe=":")
+                        api_path = f"/repos/{repo}/pulls?state=open&head={encoded_head}"
+                    elif issue_num is not None:
+                        issue_num_i = _parse_positive_int(issue_num, "issue_number")
+                        api_path = (
+                            f"/repos/{repo}/issues/{issue_num_i}/comments"
+                            if wants_comments
+                            else f"/repos/{repo}/issues/{issue_num_i}"
+                        )
+                    else:
+                        api_path = f"/repos/{repo}/issues"
+
+                    page_params: list[str] = []
+                    if payload.get("page") is not None:
+                        page_i = _parse_positive_int(payload.get("page"), "page")
+                        page_params.append(f"page={page_i}")
+                    if payload.get("per_page") is not None:
+                        per_page_i = _parse_positive_int(payload.get("per_page"), "per_page")
+                        if per_page_i > 100:
+                            raise BrokerError("bad_request", "per_page must be <= 100")
+                        page_params.append(f"per_page={per_page_i}")
+                    if page_params:
+                        sep = "&" if "?" in api_path else "?"
+                        api_path = f"{api_path}{sep}{'&'.join(page_params)}"
 
                 self._sweep_cached_read_leases(
                     ctx, rev_client=rev_client, task_id=task_id, expired_only=True
@@ -1878,8 +2015,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,
-                        method="GET",
+                        method=http_method,
                         path=api_path,
+                        payload=api_payload,
                         close_holder=client_close_holder,
                         cancel_ev=cancel_ev,
                     )

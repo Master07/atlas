@@ -380,7 +380,16 @@ def test_github_intake_cursor_dedup_across_restart_and_rate_limit_backoff(tmp_pa
         assert len(first) == 1
         assert (os.stat(cursor_path).st_mode & 0o777) == 0o600
 
-        # Restart simulation: fresh IntakeCursorStore + GitHubVerifiedIntake
+        # Restart simulation before acknowledgment replays pending event; after ack, dedup suppresses it
+        intake_unacked = GitHubVerifiedIntake(
+            hire_spec=hire,
+            client=client,
+            cursor_store=IntakeCursorStore(cursor_path),
+        )
+        replayed = intake_unacked.poll_repo("acme/app", now=1005)
+        assert len(replayed) == 1
+        intake1.acknowledge_event(first[0])
+
         intake2 = GitHubVerifiedIntake(
             hire_spec=hire,
             client=client,

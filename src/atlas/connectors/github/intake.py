@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlencode, urlsplit
@@ -82,10 +83,12 @@ class IntakeCursorStore:
         repos = data.setdefault("repos", {})
         entry = repos.get(repo.lower())
         if not isinstance(entry, dict):
-            entry = {"since": None, "backoff_until": 0, "processed_event_keys": []}
+            entry = {"since": None, "backoff_until": 0, "processed_event_keys": [], "pending_events": {}}
             repos[repo.lower()] = entry
         if not isinstance(entry.get("processed_event_keys"), list):
             entry["processed_event_keys"] = []
+        if not isinstance(entry.get("pending_events"), dict):
+            entry["pending_events"] = {}
         return entry
 
     def get_since(self, repo: str) -> str | None:
@@ -108,9 +111,38 @@ class IntakeCursorStore:
         entry = self._repo_entry(self._load(), repo)
         return dedup_key in entry["processed_event_keys"]
 
-    def mark_processed(self, repo: str, dedup_key: str, *, since: str | None = None) -> None:
+    def record_pending(
+        self,
+        repo: str,
+        dedup_key: str,
+        event_dict: dict[str, Any],
+        *,
+        since: str | None = None,
+    ) -> None:
         data = self._load()
         entry = self._repo_entry(data, repo)
+        if dedup_key in entry["processed_event_keys"]:
+            return
+        entry["pending_events"][dedup_key] = {"event": event_dict, "since": since}
+        self._save(data)
+
+    def list_pending(self, repo: str) -> list[tuple[str, dict[str, Any], str | None]]:
+        entry = self._repo_entry(self._load(), repo)
+        processed = set(entry["processed_event_keys"])
+        out: list[tuple[str, dict[str, Any], str | None]] = []
+        for dedup_key, item in entry["pending_events"].items():
+            if dedup_key in processed or not isinstance(item, dict):
+                continue
+            ev_data = item.get("event")
+            if isinstance(ev_data, dict):
+                raw_since = item.get("since")
+                out.append((dedup_key, ev_data, str(raw_since) if isinstance(raw_since, str) and raw_since else None))
+        return out
+
+    def acknowledge_event(self, repo: str, dedup_key: str, *, since: str | None = None) -> None:
+        data = self._load()
+        entry = self._repo_entry(data, repo)
+        entry["pending_events"].pop(dedup_key, None)
         keys: list[str] = list(entry["processed_event_keys"])
         if dedup_key not in keys:
             keys.append(dedup_key)
@@ -123,6 +155,44 @@ class IntakeCursorStore:
                 entry["since"] = since
         entry["backoff_until"] = 0
         self._save(data)
+
+    def mark_processed(self, repo: str, dedup_key: str, *, since: str | None = None) -> None:
+        self.acknowledge_event(repo, dedup_key, since=since)
+
+
+def _parse_next_link(link_header: str | None, api_base: str) -> str | None:
+    """Parse RFC 8288 `Link` `rel="next"` and refuse cross-origin or out-of-prefix redirects."""
+    if not link_header or not isinstance(link_header, str):
+        return None
+    base_parts = urlsplit(api_base)
+    base_scheme = base_parts.scheme.lower()
+    base_host = (base_parts.hostname or "").lower()
+    base_port = base_parts.port or (443 if base_scheme == "https" else 80)
+    base_prefix = base_parts.path.rstrip("/")
+
+    for part in link_header.split(","):
+        m = re.match(r"^\s*<([^>]+)>\s*;(.*)$", part.strip())
+        if m is None:
+            continue
+        raw_url, params = m.group(1).strip(), m.group(2)
+        if not re.search(r'(?:^|;)\s*rel\s*=\s*"?next"?(?:\s|$|;)', params, re.IGNORECASE):
+            continue
+        target = urlsplit(raw_url)
+        t_scheme = target.scheme.lower()
+        t_host = (target.hostname or "").lower()
+        t_port = target.port or (443 if t_scheme == "https" else 80)
+        if t_scheme != base_scheme or t_host != base_host or t_port != base_port:
+            raise GitHubHttpError(400, "Refusing cross-origin pagination Link header")
+        sub_path = target.path
+        if base_prefix:
+            if sub_path == base_prefix:
+                sub_path = "/"
+            elif sub_path.startswith(f"{base_prefix}/"):
+                sub_path = sub_path[len(base_prefix) :]
+            else:
+                raise GitHubHttpError(400, "Refusing out-of-scope pagination Link path")
+        return f"{sub_path}?{target.query}" if target.query else sub_path
+    return None
 
 
 class HttpGitHubIntakeClient:
@@ -139,7 +209,7 @@ class HttpGitHubIntakeClient:
         self.token_provider = token_provider
         self.timeout = float(timeout)
 
-    def _request_json(
+    def _request_json_with_headers(
         self,
         method: str,
         path: str,
@@ -147,7 +217,7 @@ class HttpGitHubIntakeClient:
         repo_hint: str = "",
         query: dict[str, str] | None = None,
         body: dict[str, Any] | None = None,
-    ) -> Any:
+    ) -> tuple[Any, dict[str, str]]:
         parsed = urlsplit(self.api_base)
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https") or not parsed.hostname:
@@ -158,7 +228,8 @@ class HttpGitHubIntakeClient:
         if query:
             filtered = {k: v for k, v in query.items() if v is not None}
             if filtered:
-                full_path = f"{full_path}?{urlencode(filtered)}"
+                sep = "&" if "?" in full_path else "?"
+                full_path = f"{full_path}{sep}{urlencode(filtered)}"
 
         headers = {
             "Accept": "application/vnd.github+json",
@@ -216,11 +287,110 @@ class HttpGitHubIntakeClient:
             raise GitHubHttpError(status, f"{method} {path} returned HTTP {status}")
 
         if not decoded.strip():
-            return None
-        return json.loads(decoded)
+            return None, resp_headers
+        return json.loads(decoded), resp_headers
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        repo_hint: str = "",
+        query: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> Any:
+        data, _hdrs = self._request_json_with_headers(
+            method, path, repo_hint=repo_hint, query=query, body=body
+        )
+        return data
+
+    def _paginate_list(
+        self,
+        path: str,
+        *,
+        repo_hint: str = "",
+        query: dict[str, str] | None = None,
+        per_page: int = 100,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        current_path = path
+        first_q = dict(query or {})
+        first_q["per_page"] = str(per_page)
+        first_q["page"] = "1"
+        current_query: dict[str, str] | None = first_q
+
+        for page_idx in range(1, max_pages + 1):
+            data, hdrs = self._request_json_with_headers(
+                "GET", current_path, repo_hint=repo_hint, query=current_query
+            )
+            if not isinstance(data, list):
+                raise GitHubHttpError(502, f"Expected list response from {path}")
+            out.extend(item for item in data if isinstance(item, dict))
+            next_link = _parse_next_link(hdrs.get("link"), self.api_base)
+            if next_link is not None:
+                if page_idx == max_pages:
+                    raise GitHubHttpError(502, f"Pagination limit ({max_pages} pages) exceeded on {path}")
+                current_path = next_link
+                current_query = None
+                continue
+            if len(data) >= per_page:
+                if page_idx == max_pages:
+                    raise GitHubHttpError(502, f"Pagination limit ({max_pages} pages) exceeded on {path}")
+                next_q = dict(query or {})
+                next_q["per_page"] = str(per_page)
+                next_q["page"] = str(page_idx + 1)
+                current_path = path
+                current_query = next_q
+                continue
+            break
+        return out
 
     def get_json(self, path: str, *, repo_hint: str = "") -> Any:
         return self._request_json("GET", path, repo_hint=repo_hint)
+
+    def list_installation_repositories(
+        self,
+        *,
+        per_page: int = 100,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        repos_out: list[dict[str, Any]] = []
+        current_path = "/installation/repositories"
+        current_query: dict[str, str] | None = {"per_page": str(per_page), "page": "1"}
+        expected_total: int | None = None
+
+        for page_idx in range(1, max_pages + 1):
+            data, hdrs = self._request_json_with_headers("GET", current_path, query=current_query)
+            raw_repos = data.get("repositories") if isinstance(data, dict) else None
+            if not isinstance(raw_repos, list):
+                raise GitHubHttpError(502, "Unable to list GitHub App installation repositories")
+            if isinstance(data, dict) and type(data.get("total_count")) is int and int(data["total_count"]) >= 0:
+                expected_total = int(data["total_count"])
+            repos_out.extend(raw_repos)
+            next_link = _parse_next_link(hdrs.get("link"), self.api_base)
+            if next_link is not None:
+                if page_idx == max_pages:
+                    raise GitHubHttpError(502, "Installation repositories pagination limit exceeded")
+                current_path = next_link
+                current_query = None
+                continue
+            more_by_count = len(raw_repos) >= per_page or (
+                expected_total is not None and len(repos_out) < expected_total and len(raw_repos) > 0
+            )
+            if more_by_count:
+                if page_idx == max_pages:
+                    raise GitHubHttpError(502, "Installation repositories pagination limit exceeded")
+                current_path = "/installation/repositories"
+                current_query = {"per_page": str(per_page), "page": str(page_idx + 1)}
+                continue
+            break
+
+        if expected_total is not None and len(repos_out) < expected_total:
+            raise GitHubHttpError(
+                502, f"Truncated /installation/repositories list ({len(repos_out)}/{expected_total})"
+            )
+        return repos_out
 
     def list_labeled_issues(
         self,
@@ -237,20 +407,13 @@ class HttpGitHubIntakeClient:
         }
         if since:
             query["since"] = since
-        data = self._request_json("GET", f"/repos/{repo}/issues", repo_hint=repo, query=query)
-        return list(data) if isinstance(data, list) else []
+        return self._paginate_list(f"/repos/{repo}/issues", repo_hint=repo, query=query)
 
     def list_issue_events(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
-        data = self._request_json(
-            "GET", f"/repos/{repo}/issues/{int(issue_number)}/events", repo_hint=repo
-        )
-        return list(data) if isinstance(data, list) else []
+        return self._paginate_list(f"/repos/{repo}/issues/{int(issue_number)}/events", repo_hint=repo)
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
-        data = self._request_json(
-            "GET", f"/repos/{repo}/issues/{int(issue_number)}/comments", repo_hint=repo
-        )
-        return list(data) if isinstance(data, list) else []
+        return self._paginate_list(f"/repos/{repo}/issues/{int(issue_number)}/comments", repo_hint=repo)
 
     def fetch_user_content_edits(self, repo: str, issue_number: int) -> dict[str, Any]:
         owner, name = repo.split("/", 1)
@@ -267,22 +430,20 @@ class HttpGitHubIntakeClient:
 
 def _extract_editor_ids(edit_conn: Any) -> tuple[bool, tuple[int, ...]]:
     """Return `(verifiable, editor_database_ids)` failing closed on truncated/missing actors."""
-    if not isinstance(edit_conn, dict):
+    if not isinstance(edit_conn, Mapping):
         return False, ()
     page_info = edit_conn.get("pageInfo")
-    if isinstance(page_info, dict) and page_info.get("hasNextPage") is True:
+    if isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True:
         return False, ()
     nodes = edit_conn.get("nodes")
-    if not isinstance(nodes, list):
-        return False, ()
-    if not isinstance(nodes, list):
+    if not isinstance(nodes, (list, tuple)):
         return False, ()
     ids: list[int] = []
     for node in nodes:
-        if not isinstance(node, dict):
+        if not isinstance(node, Mapping):
             return False, ()
         editor = node.get("editor")
-        if not isinstance(editor, dict):
+        if not isinstance(editor, Mapping):
             return False, ()
         db_id = editor.get("databaseId")
         if type(db_id) is not int or db_id <= 0:
@@ -290,6 +451,60 @@ def _extract_editor_ids(edit_conn: Any) -> tuple[bool, tuple[int, ...]]:
         if db_id not in ids:
             ids.append(db_id)
     return True, tuple(ids)
+
+
+def _event_to_dict(ev: VerifiedExternalEvent) -> dict[str, Any]:
+    return {
+        "connector": ev.connector,
+        "repo": ev.repo,
+        "item_kind": ev.item_kind,
+        "item_number": int(ev.item_number),
+        "trigger_event_id": ev.trigger_event_id,
+        "title": ev.title,
+        "body": ev.body,
+        "outside_source": ev.outside_source,
+        "verified_actor_ids": list(ev.verified_actor_ids),
+        "verified_comments": [
+            {
+                "comment_id": c.comment_id,
+                "author_id": int(c.author_id),
+                "body": c.body,
+                "created_at": c.created_at,
+                "editor_ids": list(c.editor_ids),
+            }
+            for c in ev.verified_comments
+        ],
+        "omitted_comments": list(ev.omitted_comments),
+        "updated_at": ev.updated_at,
+    }
+
+
+def _event_from_dict(raw: dict[str, Any]) -> VerifiedExternalEvent:
+    comments = tuple(
+        VerifiedComment(
+            comment_id=str(c["comment_id"]),
+            author_id=int(c["author_id"]),
+            body=str(c.get("body") or ""),
+            created_at=str(c.get("created_at") or ""),
+            editor_ids=tuple(int(e) for e in (c.get("editor_ids") or [])),
+        )
+        for c in (raw.get("verified_comments") or [])
+        if isinstance(c, dict)
+    )
+    return VerifiedExternalEvent(
+        connector=str(raw["connector"]),
+        repo=str(raw["repo"]),
+        item_kind=str(raw["item_kind"]),
+        item_number=int(raw["item_number"]),
+        trigger_event_id=str(raw["trigger_event_id"]),
+        title=str(raw.get("title") or ""),
+        body=str(raw.get("body") or ""),
+        outside_source=str(raw.get("outside_source") or "github_issue"),
+        verified_actor_ids=tuple(int(a) for a in (raw.get("verified_actor_ids") or [])),
+        verified_comments=comments,
+        omitted_comments=tuple(str(x) for x in (raw.get("omitted_comments") or [])),
+        updated_at=str(raw.get("updated_at") or ""),
+    )
 
 
 class GitHubVerifiedIntake:
@@ -318,8 +533,25 @@ class GitHubVerifiedIntake:
         if self.audit_callback is not None:
             self.audit_callback({"event": event, "employee": self.hire_spec.employee, **fields})
 
-    def poll_repo(self, repo: str, *, now: int | None = None) -> list[VerifiedExternalEvent]:
-        """Poll `repo` incrementally, refusing forks/unlisted actors/unverifiable edit history."""
+    def dedup_key_for_event(self, event: VerifiedExternalEvent) -> str:
+        return f"{event.repo.lower()}#{int(event.item_number)}:{event.trigger_event_id}"
+
+    def acknowledge_event(self, event: VerifiedExternalEvent) -> None:
+        """Persist completion of durable task creation so this intake event is not replayed."""
+        self.cursor_store.acknowledge_event(
+            event.repo,
+            self.dedup_key_for_event(event),
+            since=event.updated_at or None,
+        )
+
+    def poll_repo(
+        self,
+        repo: str,
+        *,
+        now: int | None = None,
+        on_event: Callable[[VerifiedExternalEvent], Any] | None = None,
+    ) -> list[VerifiedExternalEvent]:
+        """Poll `repo` incrementally, persisting pending events until acknowledged or handed to `on_event`."""
         now_ts = int(now if now is not None else self.clock())
         try:
             enforce_connector_scope(
@@ -340,6 +572,20 @@ class GitHubVerifiedIntake:
         since = self.cursor_store.get_since(repo)
         listed_set = frozenset(self.hire_spec.listed_people)
         events_out: list[VerifiedExternalEvent] = []
+        seen_keys: set[str] = set()
+
+        for pending_key, raw_pending, pending_since in self.cursor_store.list_pending(repo):
+            if pending_key in seen_keys:
+                continue
+            try:
+                replayed = _event_from_dict(raw_pending)
+            except (KeyError, TypeError, ValueError):
+                continue
+            seen_keys.add(pending_key)
+            if on_event is not None:
+                on_event(replayed)
+                self.cursor_store.acknowledge_event(repo, pending_key, since=pending_since)
+            events_out.append(replayed)
 
         try:
             issues = self.client.list_labeled_issues(repo, label=self.trigger_label, since=since)
@@ -363,7 +609,13 @@ class GitHubVerifiedIntake:
                     self._audit("trigger_label_not_active", repo=repo, issue_number=issue_num, actor_id=None)
                     continue
 
-                issue_events = self.client.list_issue_events(repo, issue_num)
+                try:
+                    issue_events = self.client.list_issue_events(repo, issue_num)
+                except GitHubHttpError as exc:
+                    if isinstance(exc, GitHubRateLimitError):
+                        raise
+                    self._audit("unverifiable_event_history", repo=repo, issue_number=issue_num, status=exc.status)
+                    continue
                 label_events = [
                     ev
                     for ev in issue_events
@@ -393,7 +645,7 @@ class GitHubVerifiedIntake:
                     continue
 
                 dedup_key = f"{repo.lower()}#{issue_num}:{trigger_event_id}"
-                if self.cursor_store.is_processed(repo, dedup_key):
+                if dedup_key in seen_keys or self.cursor_store.is_processed(repo, dedup_key):
                     continue
 
                 try:
@@ -458,7 +710,13 @@ class GitHubVerifiedIntake:
                     if isinstance(node, dict) and type(node.get("databaseId")) is int:
                         gql_comments[int(node["databaseId"])] = node.get("userContentEdits")
 
-                rest_comments = self.client.list_issue_comments(repo, issue_num)
+                try:
+                    rest_comments = self.client.list_issue_comments(repo, issue_num)
+                except GitHubHttpError as exc:
+                    if isinstance(exc, GitHubRateLimitError):
+                        raise
+                    self._audit("unverifiable_edit_history", repo=repo, issue_number=issue_num, status=exc.status)
+                    continue
                 verified_comments: list[VerifiedComment] = []
                 omitted_comments: list[str] = []
                 for comment in rest_comments:
@@ -509,7 +767,11 @@ class GitHubVerifiedIntake:
                     omitted_comments=tuple(omitted_comments),
                     updated_at=updated_at,
                 )
-                self.cursor_store.mark_processed(repo, dedup_key, since=updated_at or None)
+                seen_keys.add(dedup_key)
+                self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=updated_at or None)
+                if on_event is not None:
+                    on_event(ev_obj)
+                    self.cursor_store.acknowledge_event(repo, dedup_key, since=updated_at or None)
                 self._audit(
                     "verified_intake_accepted",
                     repo=repo,
