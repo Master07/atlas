@@ -294,6 +294,10 @@ def test_pr_and_issue_comments_bind_verified_edit_history_to_atomic_revision(tmp
                         "data": {
                             "repository": {
                                 "pullRequest": {
+                                    "state": "OPEN",
+                                    "isDraft": True,
+                                    "headRefName": "atlas/juno/50-fix",
+                                    "author": {"databaseId": 777001},
                                     "comments": {
                                         "pageInfo": {"hasNextPage": False, "endCursor": None},
                                         "nodes": [c_node],

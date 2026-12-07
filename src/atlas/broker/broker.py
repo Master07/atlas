@@ -268,6 +268,10 @@ _PR_COMMENT_EDITS_GRAPHQL = """
 query PRCommentEdits($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      state
+      isDraft
+      headRefName
+      author { ... on User { databaseId } ... on Bot { databaseId } }
       comments(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -286,6 +290,45 @@ query PRCommentEdits($owner: String!, $name: String!, $number: Int!, $after: Str
   }
 }
 """.strip()
+
+
+def _assert_own_open_draft_pr(
+    pr_obj: Any,
+    *,
+    expected_actor_id: int,
+    employee_slug: str,
+    graphql: bool = False,
+    message: str = "PR comment reads restricted to own open draft PR on employee branch",
+) -> None:
+    """Ensure a GitHub PR object (REST or GraphQL) is an open draft PR authored by the employee on an employee branch."""
+    if not isinstance(pr_obj, dict):
+        raise BrokerError("scope_denied", message)
+    if graphql:
+        state_val = str(pr_obj.get("state") or "").upper()
+        is_draft = pr_obj.get("isDraft") is True
+        author_obj = pr_obj.get("author")
+        author_id = author_obj.get("databaseId") if isinstance(author_obj, dict) else None
+        head_ref = pr_obj.get("headRefName")
+    else:
+        state_val = str(pr_obj.get("state") or "").upper()
+        is_draft = pr_obj.get("draft") is True
+        user_obj = pr_obj.get("user")
+        author_id = user_obj.get("id") if isinstance(user_obj, dict) else None
+        head_obj = pr_obj.get("head")
+        head_ref = (
+            head_obj.get("ref")
+            if isinstance(head_obj, dict)
+            else (head_obj if isinstance(head_obj, str) else "")
+        )
+    if (
+        state_val != "OPEN"
+        or not is_draft
+        or author_id != expected_actor_id
+        or not isinstance(head_ref, str)
+        or not head_ref.startswith(f"atlas/{employee_slug}/")
+        or not _is_safe_branch_name(head_ref)
+    ):
+        raise BrokerError("scope_denied", message)
 
 
 def _has_next_link(link_header: str | None, api_base: str) -> bool:
@@ -1957,6 +2000,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 api_payload: dict[str, Any] | None = None
                 prov_branch = ""
                 prov_base_ref = "main"
+                enforce_pr_comment_gql_owner = False
+                enforce_pr_comment_rest_owner = False
+                pr_comment_pr_num: int | None = None
+                pr_owner_actor_id: int | None = None
                 if wants_branch_provenance:
                     prov_branch = str(prov_branch_raw or "").strip()
                     if not prov_branch.startswith(f"atlas/{ctx.employee}/") or not _is_safe_branch_name(prov_branch):
@@ -1966,6 +2013,10 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         raise BrokerError("bad_request", "Invalid base_ref for branch provenance check")
                 elif pr_num is not None and wants_pr_comment_edits:
                     pr_num_i = _parse_positive_int(pr_num, "pr_number")
+                    if ctx.github_actor_id is None:
+                        raise BrokerError("scope_denied", "PR comment reads require owner-configured github_actor_id")
+                    pr_owner_actor_id = _parse_positive_int(ctx.github_actor_id, "github_actor_id")
+                    enforce_pr_comment_gql_owner = True
                     raw_after = payload.get("after")
                     after_cur: str | None = None
                     if raw_after is not None:
@@ -1992,6 +2043,14 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 else:
                     if pr_num is not None:
                         pr_num_i = _parse_positive_int(pr_num, "pr_number")
+                        if wants_comments:
+                            if ctx.github_actor_id is None:
+                                raise BrokerError(
+                                    "scope_denied", "PR comment reads require owner-configured github_actor_id"
+                                )
+                            pr_owner_actor_id = _parse_positive_int(ctx.github_actor_id, "github_actor_id")
+                            enforce_pr_comment_rest_owner = True
+                            pr_comment_pr_num = pr_num_i
                         api_path = (
                             f"/repos/{repo}/issues/{pr_num_i}/comments" if wants_comments else f"/repos/{repo}/pulls/{pr_num_i}"
                         )
@@ -2126,6 +2185,22 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             cancel_ev=cancel_ev,
                         )
                     else:
+                        if enforce_pr_comment_rest_owner and pr_comment_pr_num is not None and pr_owner_actor_id is not None:
+                            pr_meta = self._github_api_call(
+                                ctx,
+                                token=token,
+                                method="GET",
+                                path=f"/repos/{repo}/pulls/{pr_comment_pr_num}",
+                                close_holder=client_close_holder,
+                                cancel_ev=cancel_ev,
+                            )
+                            _assert_own_open_draft_pr(
+                                pr_meta,
+                                expected_actor_id=pr_owner_actor_id,
+                                employee_slug=ctx.employee,
+                                graphql=False,
+                                message="PR comment reads restricted to own open draft PR on employee branch",
+                            )
                         resp_data = self._github_api_call(
                             ctx,
                             token=token,
@@ -2135,6 +2210,20 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                             close_holder=client_close_holder,
                             cancel_ev=cancel_ev,
                         )
+                        if (
+                            enforce_pr_comment_gql_owner
+                            and pr_owner_actor_id is not None
+                            and isinstance(resp_data, dict)
+                            and not resp_data.get("errors")
+                        ):
+                            gql_pr_node = ((resp_data.get("data") or {}).get("repository") or {}).get("pullRequest")
+                            _assert_own_open_draft_pr(
+                                gql_pr_node,
+                                expected_actor_id=pr_owner_actor_id,
+                                employee_slug=ctx.employee,
+                                graphql=True,
+                                message="PR comment reads restricted to own open draft PR on employee branch",
+                            )
                     with st.state_lock:
                         post_inv = (
                             cancel_ev.is_set()
@@ -2326,23 +2415,13 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         close_holder=client_close_holder,
                         cancel_ev=cancel_ev,
                     )
-                    pr_user_id = (pr_meta.get("user") or {}).get("id") if isinstance(pr_meta, dict) else None
-                    pr_head_obj = pr_meta.get("head") if isinstance(pr_meta, dict) else None
-                    pr_head_ref = (
-                        pr_head_obj.get("ref")
-                        if isinstance(pr_head_obj, dict)
-                        else (pr_head_obj if isinstance(pr_head_obj, str) else "")
+                    _assert_own_open_draft_pr(
+                        pr_meta,
+                        expected_actor_id=write_employee_actor_id,
+                        employee_slug=ctx.employee,
+                        graphql=False,
+                        message="PR reply restricted to own open draft PR on employee branch",
                     )
-                    if (
-                        not isinstance(pr_meta, dict)
-                        or pr_meta.get("state") != "open"
-                        or pr_meta.get("draft") is not True
-                        or pr_user_id != write_employee_actor_id
-                        or not isinstance(pr_head_ref, str)
-                        or not pr_head_ref.startswith(f"atlas/{ctx.employee}/")
-                        or not _is_safe_branch_name(pr_head_ref)
-                    ):
-                        raise BrokerError("scope_denied", "PR reply restricted to own open draft PR on employee branch")
                     resp_data = self._github_api_call(
                         ctx,
                         token=token,

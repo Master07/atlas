@@ -241,8 +241,13 @@ def _compute_period_spend(
             cur_m += 1
     total = Decimal("0")
     recorded_months = state.get("months") or {}
+    reconciled_months = {
+        str(r.get("ym"))
+        for r in (state.get("reconciled_calls") or [])
+        if isinstance(r, dict) and r.get("ym")
+    }
     for ym in months:
-        if ym not in recorded_months and not (folder / f"{ym}.jsonl").exists():
+        if ym not in recorded_months and ym not in reconciled_months and not (folder / f"{ym}.jsonl").exists():
             continue
         rows, reconciled = _load_employee_rows_and_reconciled(emp_settings, ym)
         for row in rows:

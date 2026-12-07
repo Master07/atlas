@@ -168,6 +168,35 @@ class IntakeCursorStore:
     def mark_processed(self, repo: str, dedup_key: str, *, since: str | None = None) -> None:
         self.acknowledge_event(repo, dedup_key, since=since)
 
+    def advance_since(self, repo: str, since: str | None) -> None:
+        """Advance stored incremental poll cursor only monotonically."""
+        if not isinstance(since, str) or not since:
+            return
+        data = self._load()
+        entry = self._repo_entry(data, repo)
+        prev_since = entry.get("since")
+        if not isinstance(prev_since, str) or since > prev_since:
+            entry["since"] = since
+            entry["backoff_until"] = 0
+            self._save(data)
+
+    def clear_pending_since(self, repo: str, dedup_keys: Iterable[str]) -> None:
+        """Clear cursor advancement hints on pending events when a later item in the poll batch failed."""
+        target_keys = [k for k in dedup_keys if isinstance(k, str) and k]
+        if not target_keys:
+            return
+        data = self._load()
+        entry = self._repo_entry(data, repo)
+        pending = entry["pending_events"]
+        changed = False
+        for key in target_keys:
+            rec = pending.get(key)
+            if isinstance(rec, dict) and rec.get("since") is not None:
+                rec["since"] = None
+                changed = True
+        if changed:
+            self._save(data)
+
 
 def _parse_next_link(link_header: str | None, api_base: str) -> str | None:
     """Parse RFC 8288 `Link` `rel="next"` and refuse cross-origin or out-of-prefix redirects."""
@@ -619,6 +648,8 @@ class GitHubVerifiedIntake:
             events_out.append(replayed)
 
         cursor_blocked = False
+        acked_rest_timestamps: list[str] = []
+        pending_in_pass: list[str] = []
         try:
             issues = self.client.list_labeled_issues(repo, label=self.trigger_label, since=since)
             for issue in issues:
@@ -872,7 +903,8 @@ class GitHubVerifiedIntake:
                     )
 
                 verified_actors = tuple(dict.fromkeys((author_id, labeller_id, *renamer_actor_ids, *issue_editor_ids)))
-                updated_at = str(issue_node.get("updatedAt") or issue.get("updated_at") or "")
+                rest_updated_at = str(issue.get("updated_at") or "")
+                updated_at = str(issue_node.get("updatedAt") or rest_updated_at or "")
                 ev_obj = VerifiedExternalEvent(
                     connector="github",
                     repo=repo,
@@ -887,12 +919,17 @@ class GitHubVerifiedIntake:
                     omitted_comments=tuple(omitted_comments),
                     updated_at=updated_at,
                 )
-                effective_since = None if cursor_blocked else (updated_at or None)
+                cursor_since = None if cursor_blocked else (rest_updated_at or None)
                 seen_keys.add(dedup_key)
-                self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=effective_since)
                 if on_event is not None:
+                    self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=None)
                     on_event(ev_obj)
-                    self.cursor_store.acknowledge_event(repo, dedup_key, since=effective_since)
+                    self.cursor_store.acknowledge_event(repo, dedup_key, since=None)
+                    if cursor_since:
+                        acked_rest_timestamps.append(cursor_since)
+                else:
+                    self.cursor_store.record_pending(repo, dedup_key, _event_to_dict(ev_obj), since=cursor_since)
+                    pending_in_pass.append(dedup_key)
                 self._audit(
                     "verified_intake_accepted",
                     repo=repo,
@@ -903,8 +940,16 @@ class GitHubVerifiedIntake:
                 )
                 events_out.append(ev_obj)
         except GitHubRateLimitError as exc:
+            if pending_in_pass:
+                self.cursor_store.clear_pending_since(repo, pending_in_pass)
             self.cursor_store.set_backoff_until(repo, now_ts + exc.retry_after)
             self._audit("rate_limit_backoff", repo=repo, retry_after=exc.retry_after)
             return events_out
+
+        if cursor_blocked:
+            if pending_in_pass:
+                self.cursor_store.clear_pending_since(repo, pending_in_pass)
+        elif acked_rest_timestamps:
+            self.cursor_store.advance_since(repo, max(acked_rest_timestamps))
 
         return events_out

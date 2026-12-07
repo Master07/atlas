@@ -373,6 +373,10 @@ def test_read_pr_comments_filters_unlisted_authors_editors_and_fails_closed_on_u
                         "data": {
                             "repository": {
                                 "pullRequest": {
+                                    "state": "OPEN",
+                                    "isDraft": True,
+                                    "headRefName": "atlas/juno/50-fix",
+                                    "author": {"databaseId": 777001},
                                     "comments": {
                                         "pageInfo": {"hasNextPage": False, "endCursor": None},
                                         "nodes": [
@@ -401,6 +405,10 @@ def test_read_pr_comments_filters_unlisted_authors_editors_and_fails_closed_on_u
                     "data": {
                         "repository": {
                             "pullRequest": {
+                                "state": "OPEN",
+                                "isDraft": True,
+                                "headRefName": "atlas/juno/50-fix",
+                                "author": {"databaseId": 777001},
                                 "comments": {
                                     "pageInfo": {"hasNextPage": True, "endCursor": "cur_p2"},
                                     "nodes": [

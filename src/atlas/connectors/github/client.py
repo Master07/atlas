@@ -410,7 +410,9 @@ class GitHubConnector:
                     repo=repo,
                     payload=gql_payload,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", "") == "scope_denied":
+                    raise
                 return _fail_closed("unverifiable edit history")
 
             gql = gql_reply.payload
@@ -419,6 +421,16 @@ class GitHubConnector:
             data_node = gql.get("data")
             repo_node = data_node.get("repository") if isinstance(data_node, Mapping) else None
             pr_node = repo_node.get("pullRequest") if isinstance(repo_node, Mapping) else None
+            if not isinstance(pr_node, Mapping):
+                return _fail_closed("missing pullRequest verification node")
+            pr_head_ref = pr_node.get("headRefName")
+            if (
+                str(pr_node.get("state") or "").upper() != "OPEN"
+                or pr_node.get("isDraft") is not True
+                or not isinstance(pr_head_ref, str)
+                or not pr_head_ref.startswith(f"atlas/{self.hire_spec.employee}/")
+            ):
+                return _fail_closed("PR is not an own open draft PR")
             comments_conn = pr_node.get("comments") if isinstance(pr_node, Mapping) else None
             if not isinstance(comments_conn, Mapping):
                 return _fail_closed("missing pullRequest comments verification node")
