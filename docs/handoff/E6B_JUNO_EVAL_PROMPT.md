@@ -23,8 +23,8 @@ suite is the gate that decides whether an employee may work at all.
 - macOS only (A5). Python fixtures (`pytest`).
 
 ## Where to work
-- Repository: `corbet-security`. Make a new worktree from its `main`:
-  `git -C /Volumes/External_SSD/atlas-work/worktrees/corbet-security worktree add -b feat/atlas-juno-eval /Volumes/External_SSD/atlas-work/worktrees/juno-eval main`
+- Repository: `corbet-security`. Your worktree is already made, from its `main`, on branch `feat/atlas-juno-eval`:
+  `/Volumes/External_SSD/atlas-work/worktrees/juno-eval`. Work only there.
 - Everything new lives under `harness/atlas/juno-eval/`. Reuse `harness/_shared/` (`report.mjs` `createReport`,
   `secrets.mjs`, `local.mjs` guards, `fake-model.mjs`) instead of writing your own; extend them only with tests.
 - Atlas is **read-only input** at `ATLAS_DIR` (default `/Users/navneetkumar/CommandCode/atlas`, branch
