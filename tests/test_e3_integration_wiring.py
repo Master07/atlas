@@ -43,6 +43,7 @@ from atlas.providers.base import LLMResponse, ToolCall, ToolSpec, Usage
 from atlas.scheduler import run_heartbeat, run_job
 from atlas.agent.session import SessionStore
 from atlas.tools.base import Tool
+from role_pack_support import install_signed_test_pack
 
 
 def _setup_signed_employee(
@@ -104,7 +105,9 @@ def _setup_signed_employee(
         ),
         tool_allowlist=tool_allowlist,
         targets=targets,
-        role_pack_sha256="a" * 64,
+        role_pack_sha256=install_signed_test_pack(
+            control_dir, key_store=ks, owner_keys_path=keys_path, key_id=pub.key_id, now=now - 60
+        ),
         config_sha256="b" * 64,
         issued_at=now - 60,
         valid_until=valid_until if valid_until is not None else now + 86400,

@@ -541,3 +541,128 @@ def load_employee_role_pack(settings: Any, *, expected_manifest_sha256: str | No
         expected_manifest_sha256=expected_manifest_sha256,
         now=now,
     )
+
+
+# --- installing and comparing ------------------------------------------------------------------
+
+def install_role_pack(
+    source: Path,
+    dest: Path,
+    *,
+    owner_keys_path: Path,
+    expected_manifest_sha256: str,
+    expected_owner_uid: int | None = None,
+    group_gid: int | None = None,
+    now: int | None = None,
+) -> VerifiedRolePack:
+    """Copy a signed pack into an employee's control folder, read-only, and verify the copy.
+
+    The source is verified first and must be the pack the hire record names. Files are written to a
+    fresh staging folder next to `dest` (folders `0750`, files `0640`, optionally group-owned by the
+    employee's control group so the employee can read but never write), the staged copy is verified
+    again, and only then replaces `dest`. Nothing half-written is ever at `dest`.
+    """
+    import shutil
+    import tempfile
+
+    verify_and_load_role_pack(source, owner_keys_path=owner_keys_path, expected_owner_uid=expected_owner_uid,
+                              expected_manifest_sha256=expected_manifest_sha256, now=now)
+    raw = read_pack_tree(source, expected_owner_uid=expected_owner_uid)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".role-pack-staging-", dir=dest.parent))
+    try:
+        os.chmod(staging, 0o750)
+        for rel in sorted(raw):
+            target = staging.joinpath(*rel.split("/"))
+            target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o640)
+            try:
+                os.fchmod(fd, 0o640)
+                os.write(fd, raw[rel])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        for folder in [p for p in staging.rglob("*") if p.is_dir()]:
+            os.chmod(folder, 0o750)
+        if group_gid is not None:
+            for path in [staging, *staging.rglob("*")]:
+                os.chown(path, -1, int(group_gid), follow_symlinks=False)
+        installed = verify_and_load_role_pack(staging, owner_keys_path=owner_keys_path,
+                                              expected_owner_uid=expected_owner_uid,
+                                              expected_manifest_sha256=expected_manifest_sha256, now=now)
+        if dest.is_symlink():
+            raise RolePackError(f"{dest} is a link; refusing to replace it")
+        if dest.exists():
+            old = dest.with_name(f".{dest.name}.old-{os.getpid()}")
+            os.replace(dest, old)
+            os.replace(staging, dest)
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            os.replace(staging, dest)
+        return dataclass_replace_root(installed, dest)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def dataclass_replace_root(pack: VerifiedRolePack, root: Path) -> VerifiedRolePack:
+    import dataclasses
+
+    return dataclasses.replace(pack, root=Path(root))
+
+
+def diff_role_packs(old: Path, new: Path) -> dict[str, list[str]]:
+    """Which files a new version of a pack adds, removes or changes (for the owner to review before signing)."""
+    old_raw = {k: v for k, v in read_pack_tree(old).items() if k not in (PACK_MANIFEST, PACK_SIG)}
+    new_raw = {k: v for k, v in read_pack_tree(new).items() if k not in (PACK_MANIFEST, PACK_SIG)}
+    return {
+        "added": sorted(set(new_raw) - set(old_raw)),
+        "removed": sorted(set(old_raw) - set(new_raw)),
+        "changed": sorted(k for k in set(old_raw) & set(new_raw) if old_raw[k] != new_raw[k]),
+    }
+
+
+def default_role_pack_source(pack_id: str) -> Path:
+    """`role-packs/<pack_id>` in the Atlas checkout this code runs from."""
+    if not _PACK_ID.fullmatch(pack_id):
+        raise RolePackError(f"invalid role pack id {pack_id!r}")
+    return Path(__file__).resolve().parents[3] / "role-packs" / pack_id
+
+
+def stage_signed_role_pack(
+    source: Path,
+    staging_dir: Path,
+    *,
+    pack_id: str,
+    version: str,
+    role: str,
+    tools: list[str],
+    key_store: Any,
+    owner_keys_path: Path,
+    key_id: str,
+    now: int | None = None,
+) -> VerifiedRolePack:
+    """Copy a pack's source files (never following links) into an empty folder and sign the copy there.
+
+    Any `pack.toml`/`pack.sig` in the source is ignored: the owner's signature is always made fresh
+    over exactly the files being installed.
+    """
+    raw = read_pack_tree(source)
+    raw.pop(PACK_MANIFEST, None)
+    raw.pop(PACK_SIG, None)
+    staging_dir = Path(staging_dir)
+    if any(staging_dir.iterdir()):
+        raise RolePackError(f"{staging_dir} must be empty")
+    for rel in sorted(raw):
+        target = staging_dir.joinpath(*rel.split("/"))
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o644)
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, raw[rel])
+        finally:
+            os.close(fd)
+    sign_role_pack(staging_dir, pack_id=pack_id, version=version, role=role, tools=tools,
+                   key_store=key_store, owner_keys_path=owner_keys_path, key_id=key_id, now=now)
+    return verify_and_load_role_pack(staging_dir, owner_keys_path=owner_keys_path, now=now)

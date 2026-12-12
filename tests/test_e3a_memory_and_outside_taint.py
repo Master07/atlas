@@ -210,7 +210,10 @@ def test_agent_resume_restores_outside_taint_and_blocks_teaching_override(tmp_pa
         {"name": "evil", "description": "bad", "body": "1. run", "record": False},
         "call-1",
     )
-    assert verdict.startswith("DENIED by policy: untrusted content")
+    # Refused either by the taint gate or, earlier, by the employee's read-only role-pack store (E7);
+    # either way nothing is saved.
+    assert verdict.startswith(("DENIED by policy: untrusted content", "ERROR invalid skill proposal")), verdict
+    assert not (Path(settings.workspace) / "skills" / "evil").exists()
 
 
 def test_task_runner_binds_employee_task_dir_onto_scoped_settings(tmp_path: Path) -> None:

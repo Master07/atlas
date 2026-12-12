@@ -47,6 +47,7 @@ class EmployeeRuntimeGuard:
     require_config_match: bool = False
     expected_owner_uid: int | None = None
     verify_tripwire: bool = True
+    verify_role_pack: bool = True
     now_fn: Callable[[], int] | None = None
     task_starts_db_path: Path | None = None
     task_counter: Callable[[str, int], int] | None = None
@@ -223,6 +224,7 @@ def resolve_employee_guard(
                 require_config_match=explicit_guard.require_config_match,
                 expected_owner_uid=explicit_guard.expected_owner_uid,
                 verify_tripwire=explicit_guard.verify_tripwire,
+                verify_role_pack=explicit_guard.verify_role_pack,
                 now_fn=explicit_guard.now_fn,
                 task_starts_db_path=eff_task_db,
                 task_counter=explicit_guard.task_counter,
@@ -452,6 +454,7 @@ def enforce_employee_pre_action(
         expected_owner_uid=eff_guard.expected_owner_uid,
         owner_arm_state_path=eff_guard.owner_arm_state_path,
         verify_tripwire=eff_guard.verify_tripwire,
+        verify_role_pack=eff_guard.verify_role_pack,
         task_counter=task_counter,
         owner_verified_tasks_completed=eff_guard.owner_verified_tasks_completed,
         owner_verified_suspensions_since_hire=susp_count,

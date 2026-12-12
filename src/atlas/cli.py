@@ -208,6 +208,59 @@ records_app = typer.Typer(help="Manage retained offboarding records and purge ex
 app.add_typer(records_app, name="records")
 emp_app = typer.Typer(help="Manage isolated Atlas employees (owner only).")
 app.add_typer(emp_app, name="emp")
+pack_app = typer.Typer(help="Sign, verify and compare employee role packs (owner only).")
+emp_app.add_typer(pack_app, name="pack")
+
+
+@pack_app.command("sign")
+def emp_pack_sign_cmd(
+    pack_dir: Path = typer.Argument(..., help="Role pack folder, e.g. role-packs/juno."),
+    version: str = typer.Option(..., "--version", help="Pack version to record in pack.toml."),
+    key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+) -> None:
+    """List every file's SHA-256 in pack.toml and sign it with the owner key (pack.sig)."""
+    from atlas.employees.cli_ops import emp_pack_sign
+
+    try:
+        out = emp_pack_sign(pack_dir=pack_dir, version=version, key_id=key_id, base_dir=base_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    typer.echo(json.dumps(out, indent=2))
+
+
+@pack_app.command("verify")
+def emp_pack_verify_cmd(
+    pack_dir: Path = typer.Argument(..., help="Signed role pack folder."),
+    expect: str | None = typer.Option(None, "--expect", help="Manifest SHA-256 the pack must have."),
+    base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+) -> None:
+    """Check a signed pack exactly as an employee's runtime would."""
+    from atlas.employees.cli_ops import emp_pack_verify
+
+    try:
+        out = emp_pack_verify(pack_dir=pack_dir, base_dir=base_dir, expected_manifest_sha256=expect)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    typer.echo(json.dumps(out, indent=2))
+
+
+@pack_app.command("diff")
+def emp_pack_diff_cmd(
+    old_dir: Path = typer.Argument(..., help="Current pack folder."),
+    new_dir: Path = typer.Argument(..., help="Proposed pack folder."),
+) -> None:
+    """Show which files a new pack version adds, removes or changes, before you sign it."""
+    from atlas.employees.cli_ops import emp_pack_diff
+
+    try:
+        out = emp_pack_diff(old_dir=old_dir, new_dir=new_dir)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+        raise typer.Exit(1)
+    typer.echo(json.dumps(out, indent=2))
 from atlas.fieldtest.cli import app as fieldtest_app
 
 app.add_typer(fieldtest_app, name="fieldtest")
@@ -278,8 +331,9 @@ def emp_hire_cmd(
     key_id: str | None = typer.Option(None, "--key-id", help="Owner signing key ID."),
     base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
     report: bool = typer.Option(False, "--report", help="Also build and write provisioning report."),
+    role_pack: Path | None = typer.Option(None, "--role-pack", help="Role pack folder to sign and install (default: role-packs/juno)."),
 ) -> None:
-    """Compile employee role settings and sign the initial hire record."""
+    """Compile employee role settings, sign the role pack, and sign the initial hire record."""
     from atlas.employees.cli_ops import emp_hire
 
     try:
@@ -293,6 +347,7 @@ def emp_hire_cmd(
             key_id=key_id,
             base_dir=base_dir,
             apply_provisioning_report=report,
+            role_pack_source=role_pack,
         )
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")

@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import stat
+import tempfile
 import threading
 import time
 from decimal import Decimal
@@ -377,9 +378,15 @@ def emp_hire(
     key_store: KeyStore | None = None,
     base_dir: Path = Path("/Library/Atlas"),
     apply_provisioning_report: bool = False,
+    role_pack_source: Path | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Compile role settings and sign the initial hire decision in `<owner>`."""
+    """Compile role settings, sign the role pack and the initial hire decision in `<owner>`.
+
+    The role pack (`role_pack_source`, default the checkout's `role-packs/juno`) is signed with the
+    same owner key as the hire, installed read-only at `control/role-pack/`, and its manifest hash
+    becomes the hire record's `role_pack_sha256` (E7).
+    """
     owner_name = assert_owner_cli_account()
     paths = _employee_paths(base_dir, employee)
     if (
@@ -418,6 +425,27 @@ def emp_hire(
         base_dir=paths["base"],
         output_path=None,
     )
+    from .role_pack import default_role_pack_source, install_role_pack, stage_signed_role_pack
+
+    staging_root = Path(tempfile.mkdtemp(prefix="atlas-role-pack-"))
+    staged_pack_dir = staging_root / "pack"
+    staged_pack_dir.mkdir(mode=0o755)
+    try:
+        staged_pack = stage_signed_role_pack(
+            Path(role_pack_source) if role_pack_source is not None else default_role_pack_source("juno"),
+            staged_pack_dir,
+            pack_id="juno",
+            version=effective_tpl.template_version,
+            role=effective_tpl.role,
+            tools=list(effective_tpl.tool_allowlist),
+            key_store=eff_key_store,
+            owner_keys_path=paths["trust_keys"],
+            key_id=eff_key_id,
+            now=ts,
+        )
+    except BaseException:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        raise
     spec = HireSpec(
         employee=employee,
         employee_id=emp_id,
@@ -431,7 +459,7 @@ def emp_hire(
         monthly_budget_usd=budget,
         tool_allowlist=effective_tpl.tool_allowlist,
         config_sha256=preview.config_sha256,
-        role_pack_sha256=preview.config_sha256,
+        role_pack_sha256=staged_pack.manifest_sha256,
         issued_at=ts,
         valid_until=ts + int(duration_days) * 86400,
     )
@@ -457,6 +485,13 @@ def emp_hire(
             key_id=eff_key_id,
             spec=spec,
             compiled_config_path=paths["config_toml"],
+        )
+        install_role_pack(
+            staged_pack_dir,
+            paths["control_dir"] / "role-pack",
+            owner_keys_path=paths["trust_keys"],
+            expected_manifest_sha256=staged_pack.manifest_sha256,
+            now=ts,
         )
         paths["armed_dir"].mkdir(parents=True, exist_ok=True)
         paths["work_dir"].mkdir(parents=True, exist_ok=True)
@@ -536,6 +571,7 @@ def emp_hire(
                         ctrl_artifact.unlink()
                     except OSError:
                         pass
+                shutil.rmtree(paths["control_dir"] / "role-pack", ignore_errors=True)
             if not armed_dir_existed:
                 shutil.rmtree(paths["armed_dir"], ignore_errors=True)
             else:
@@ -554,12 +590,15 @@ def emp_hire(
             except OSError:
                 pass
         raise
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
     return {
         "employee": employee,
         "employee_id": emp_id,
         "seq": int(hire_res.envelope["seq"]),
         "config_path": str(paths["config_toml"]),
         "hire_json_path": str(paths["hire_json"]),
+        "role_pack_sha256": staged_pack.manifest_sha256,
         "report_path": str(report_path) if report_path else None,
     }
 
@@ -1213,3 +1252,52 @@ def run_emp_worker(
         offboarded_ids_path=None,
     )
     return worker.run_loop(max_iterations=max_iterations)
+
+
+# --- role packs (E7) ---------------------------------------------------------------------------
+
+def emp_pack_sign(
+    *,
+    pack_dir: Path,
+    version: str,
+    pack_id: str = "juno",
+    key_id: str | None = None,
+    key_store: KeyStore | None = None,
+    base_dir: Path = Path("/Library/Atlas"),
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Owner only: write `pack.toml` for a pack folder and sign it with the owner key (`pack.sig`)."""
+    from .role_pack import sign_role_pack
+
+    assert_owner_cli_account()
+    trust_keys = Path(base_dir) / "trust" / "owner-keys.json"
+    env = sign_role_pack(
+        Path(pack_dir), pack_id=pack_id, version=version, role=JUNO_PILOT_TEMPLATE.role,
+        tools=list(JUNO_PILOT_TEMPLATE.tool_allowlist),
+        key_store=key_store if key_store is not None else KeychainKeyStore(),
+        owner_keys_path=trust_keys, key_id=_default_signing_key_id(trust_keys, key_id), now=now,
+    )
+    return {"pack_dir": str(pack_dir), "pack_id": pack_id, "version": version,
+            "manifest_sha256": env["payload"]["manifest_sha256"], "files": len(env["payload"]["files"]),
+            "key_id": env["key_id"]}
+
+
+def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
+                    expected_manifest_sha256: str | None = None, now: int | None = None) -> dict[str, Any]:
+    """Verify a signed pack exactly as an employee's runtime would; raises on any problem."""
+    from .role_pack import verify_and_load_role_pack
+
+    pack = verify_and_load_role_pack(
+        Path(pack_dir), owner_keys_path=Path(base_dir) / "trust" / "owner-keys.json",
+        expected_manifest_sha256=expected_manifest_sha256, now=now,
+    )
+    return {"pack_dir": str(pack_dir), "pack_id": pack.pack_id, "version": pack.version,
+            "manifest_sha256": pack.manifest_sha256, "playbooks": sorted(pack.playbooks),
+            "evaluation": dict(pack.pointer), "key_id": pack.key_id}
+
+
+def emp_pack_diff(*, old_dir: Path, new_dir: Path) -> dict[str, list[str]]:
+    """Which files a new pack version adds, removes or changes, for review before signing."""
+    from .role_pack import diff_role_packs
+
+    return diff_role_packs(Path(old_dir), Path(new_dir))

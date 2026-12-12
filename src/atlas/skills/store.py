@@ -100,6 +100,14 @@ class SkillSummary:
 
 
 class SkillStore:
+    def __new__(cls, settings: Settings, *args, **kwargs):
+        # An employee never reads or writes `<workspace>/skills/`: every construction of the
+        # store, at every call site, gets the signed read-only role pack instead (E7). Doing it
+        # here means no call site can forget the switch.
+        if cls is SkillStore and _employee_mode(settings):
+            return super().__new__(RolePackSkillStore)
+        return super().__new__(cls)
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
@@ -753,3 +761,88 @@ class SkillStore:
             tmp = self.state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
             os.replace(tmp, self.state_path)
+
+
+def _employee_mode(settings) -> bool:
+    return getattr(getattr(settings, "employee", None), "enabled", False) is True
+
+
+ROLE_PACK_READ_ONLY = "an employee's playbooks come from its signed role pack and can't be changed here"
+
+
+class RolePackSkillStore(SkillStore):
+    """The skill store an employee gets: its verified role pack's playbooks, read-only, always enabled.
+
+    The pack is verified (signature, every file's SHA-256, layout, characters) when the store is
+    made, and playbooks are served from that verified copy in memory, never re-read from disk.
+    A pack that fails verification yields no playbooks at all; the pre-action checks refuse every
+    action in that state anyway. Learned tools never exist here, and nothing can be saved, enabled,
+    disabled, rolled back or forgotten.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        from ..employees.role_pack import RolePackError, employee_role_pack_dir, load_employee_role_pack
+
+        self._root = employee_role_pack_dir(settings) or Path(settings.state_dir) / "role-pack"
+        self._playbooks: dict[str, Skill] = {}
+        self._error: str | None = None
+        try:
+            pack = load_employee_role_pack(settings)
+        except RolePackError as exc:
+            self._error = f"role pack refused: {exc}"
+        except Exception as exc:  # noqa: BLE001 - fail closed on anything unexpected
+            self._error = f"role pack refused: {type(exc).__name__}"
+        else:
+            self._playbooks = dict(pack.playbooks)
+
+    @property
+    def skills_dir(self) -> Path:
+        return self._root / "playbooks"
+
+    @property
+    def history_dir(self) -> Path:
+        return self._root / HISTORY_DIRNAME
+
+    def list_skills(self) -> list[SkillSummary]:
+        return [self._summarize(self._playbooks[name]) for name in sorted(self._playbooks)]
+
+    def load(self, name: str) -> Skill:
+        import copy
+
+        if not isinstance(name, str) or name not in self._playbooks:
+            raise SkillNotFound(f"no such skill: {name!r}")
+        return copy.deepcopy(self._playbooks[name])
+
+    def is_enabled(self, name: str) -> bool:
+        return name in self._playbooks
+
+    def has_been_enabled(self, name: str) -> bool:
+        return name in self._playbooks
+
+    def state_error(self) -> str | None:
+        return self._error
+
+    def skill_path(self, name: str) -> Path:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def load_version(self, name: str, version: int) -> Skill:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def history(self, name: str) -> list[int]:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def next_version(self, name: str) -> int:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def validate_for_save(self, skill: Skill) -> None:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def save(self, skill: Skill) -> int:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def rollback(self, name: str, version: int) -> int:
+        raise SkillError(ROLE_PACK_READ_ONLY)
+
+    def set_enabled(self, name: str, enabled: bool, *, version: int | None = None) -> None:
+        raise SkillError(ROLE_PACK_READ_ONLY)

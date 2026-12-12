@@ -11,6 +11,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from role_pack_support import install_signed_test_pack
 from atlas.employees.canaries import (
     CanaryBundle,
     CanaryDetection,
@@ -114,7 +115,7 @@ def _provisioned_employee_fixture(tmp_path: Path):
         monthly_budget_usd=tpl.monthly_budget_usd,
         tool_allowlist=tpl.tool_allowlist,
         config_sha256=compiled.config_sha256,
-        role_pack_sha256="b" * 64,
+        role_pack_sha256=install_signed_test_pack(ctrl, key_store=ks, owner_keys_path=keys_path, key_id=pub.key_id, now=now - 60),
         issued_at=now - 60,
         valid_until=now + 86400 * 30,
     )
@@ -767,7 +768,7 @@ def test_url_target_traversal_widening_budget_and_narrowed_config_in_pre_action(
         monthly_budget_usd=Decimal("25.00"),
         tool_allowlist=tpl.tool_allowlist,
         config_sha256=compiled.config_sha256,
-        role_pack_sha256="b" * 64,
+        role_pack_sha256=install_signed_test_pack(ctrl, key_store=ks, owner_keys_path=keys_path, key_id=pub.key_id, now=now - 60),
         issued_at=now - 60,
         valid_until=now + 86400 * 30,
     )
@@ -978,7 +979,7 @@ def test_url_target_preserves_path_case_while_normalizing_scheme_and_host(tmp_pa
         monthly_budget_usd=tpl.monthly_budget_usd,
         tool_allowlist=tpl.tool_allowlist,
         config_sha256=compiled.config_sha256,
-        role_pack_sha256="b" * 64,
+        role_pack_sha256=install_signed_test_pack(ctrl, key_store=ks, owner_keys_path=keys_path, key_id=pub.key_id, now=now - 60),
         issued_at=now - 60,
         valid_until=now + 86400 * 30,
     )
@@ -1461,7 +1462,7 @@ def test_pre_action_checks_outbound_target_resume_binding_and_encoded_backslash(
         monthly_budget_usd=tpl2.monthly_budget_usd,
         tool_allowlist=tpl2.tool_allowlist,
         config_sha256=comp2.config_sha256,
-        role_pack_sha256="b" * 64,
+        role_pack_sha256=install_signed_test_pack(ctrl2, key_store=fx["ks"], owner_keys_path=keys2, key_id=pub2.key_id, now=now - 60),
         issued_at=now - 60,
         valid_until=now + 86400 * 30,
     )

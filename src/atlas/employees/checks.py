@@ -163,6 +163,7 @@ def check_employee_action(
     expected_owner_uid: int | None = None,
     owner_arm_state_path: Path | None = None,
     verify_tripwire: bool = True,
+    verify_role_pack: bool = True,
     task_counter: Callable[[str, int], int] | None = None,
     owner_verified_tasks_completed: int | None = None,
     owner_verified_suspensions_since_hire: int | None = None,
@@ -291,6 +292,27 @@ def check_employee_action(
             surface=surface,
             autonomy_level=eff.autonomy_level,
         )
+
+    if verify_role_pack:
+        # E7: the mounted role pack must be the exact owner-signed pack the hire record names.
+        from .role_pack import RolePackError, verify_and_load_role_pack
+
+        try:
+            verify_and_load_role_pack(
+                control_dir / "role-pack",
+                owner_keys_path=owner_keys_path,
+                expected_owner_uid=expected_owner_uid,
+                expected_manifest_sha256=spec.role_pack_sha256,
+                now=ts,
+            )
+        except RolePackError as exc:
+            return PreActionCheckResult(
+                allowed=False,
+                code=exc.code or "role_pack_invalid",
+                detail=str(exc),
+                surface=surface,
+                autonomy_level=eff.autonomy_level,
+            )
 
     emp_susp_path = control_dir / "suspension.json"
     if suspension_store is not None:

@@ -141,6 +141,7 @@ class EmployeeWorker:
         owner_arm_state_path: Path | None = None,
         offboarded_ids_path: Path | None = None,
         records_dir: Path | None = None,
+        verify_role_pack: bool = True,
     ) -> None:
         self.employee = employee
         self.employee_id = employee_id
@@ -155,6 +156,7 @@ class EmployeeWorker:
         self.owner_arm_state_path = Path(owner_arm_state_path) if owner_arm_state_path is not None else None
         self.offboarded_ids_path = Path(offboarded_ids_path) if offboarded_ids_path is not None else None
         self.records_dir = Path(records_dir) if records_dir is not None else None
+        self.verify_role_pack = bool(verify_role_pack)
         self.verifier = DecisionVerifier(self.owner_keys_path, expected_owner_uid=self.owner_uid)
         self.on_start_work = on_start_work
         self.on_cancel_work = on_cancel_work
@@ -315,6 +317,20 @@ class EmployeeWorker:
             return self._park_suspended(f"Employee not active ({eff.code}): {eff.detail}")
 
         hire_json = self._hire_json_path()
+        if self.verify_role_pack:
+            # E7: never start on a role pack other than the exact owner-signed one the hire names.
+            from .role_pack import RolePackError, verify_and_load_role_pack
+
+            try:
+                verify_and_load_role_pack(
+                    self.control_dir / "role-pack",
+                    owner_keys_path=self.owner_keys_path,
+                    expected_owner_uid=self.owner_uid,
+                    expected_manifest_sha256=str((eff.latest_hire.get("payload") or {}).get("role_pack_sha256", "")),
+                    now=now_ts,
+                )
+            except RolePackError as exc:
+                return self._park_suspended(f"Role pack refused ({exc.code}): {exc}")
         if hire_json.exists() or hire_json.is_symlink():
             try:
                 hj = _read_json_nofollow_owned(hire_json, expected_owner_uid=self.owner_uid, max_mode=0o640)

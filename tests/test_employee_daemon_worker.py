@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from role_pack_support import install_signed_test_pack
 from atlas.employees.contracts import ServiceHook
 from atlas.employees.daemon import EmployeeDaemonSpec, EmployeeServiceHook, render_launchd_plist
 from atlas.employees.protocol import PROTOCOL_VERSION, ControlSocketServer
@@ -22,7 +23,7 @@ from atlas.employees.tripwire import EVENTS_FILENAME, arm_tripwire_token, ensure
 from atlas.employees.worker import EmployeeWorker, read_task_file
 
 
-def _hire_payload() -> dict:
+def _hire_payload(role_pack_sha256: str = "b" * 64) -> dict:
     return {
         "role": "software_engineer",
         "client": "internal",
@@ -34,7 +35,7 @@ def _hire_payload() -> dict:
         "monthly_budget_usd": "20.00",
         "tool_allowlist": ["fs_read", "fs_write"],
         "config_sha256": "a" * 64,
-        "role_pack_sha256": "b" * 64,
+        "role_pack_sha256": role_pack_sha256,
         "probation_stage": "probation",
     }
 
@@ -118,7 +119,9 @@ def test_worker_4_step_gate_suspend_resume_without_kickstart_and_task_file_read(
         employee="juno",
         employee_id="emp_1",
         valid_until=now_box[0] + 86400 * 30,
-        payload=_hire_payload(),
+        payload=_hire_payload(
+            install_signed_test_pack(control_dir, key_store=ks, owner_keys_path=keys_path, key_id=rec.key_id, now=now_box[0])
+        ),
         key_id=rec.key_id,
         now=now_box[0],
     )
@@ -349,7 +352,9 @@ def test_daemon_slug_plist_confinement_and_worker_fifo_pgid_ack_run_loop(tmp_pat
         employee="juno",
         employee_id="emp_1",
         valid_until=now_box[0] + 86400 * 30,
-        payload=_hire_payload(),
+        payload=_hire_payload(
+            install_signed_test_pack(control_dir, key_store=ks, owner_keys_path=keys_path, key_id=rec.key_id, now=now_box[0])
+        ),
         key_id=rec.key_id,
         now=now_box[0],
     )

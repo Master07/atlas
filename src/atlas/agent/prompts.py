@@ -148,8 +148,26 @@ def _skills_section(settings: Settings) -> str:
     return f"## Skills\n{body}"
 
 
+def _role_pack_section(settings: Settings) -> str:
+    """An employee's signed role pack, verified now; "" for a personal Atlas.
+
+    A pack that fails verification never reaches the prompt: the employee is told it can't work,
+    and the pre-action checks refuse every action anyway (E7).
+    """
+    if not getattr(getattr(settings, "employee", None), "enabled", False):
+        return ""
+    from ..employees.role_pack import load_employee_role_pack, role_pack_prompt_section
+
+    try:
+        return role_pack_prompt_section(load_employee_role_pack(settings))
+    except Exception:  # noqa: BLE001 - the prompt must always build, and must fail closed
+        return ("## Your role pack\nYour signed role pack could not be verified, so you can't do any work. "
+                "Stop and tell the owner.")
+
+
 def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) -> dict[str, str]:
     """Named parts of the fixed prompt, for `atlas doctor` and the size test (T1 S1)."""
+    role_pack = _role_pack_section(settings)
     persona = load_persona(settings.workspace, max_chars=settings.persona.max_chars)
     note_days = 0 if getattr(getattr(settings, "employee", None), "enabled", False) else settings.memory.note_days
     memory = load_memory(
@@ -193,6 +211,7 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
         )
     parts = {
         "instructions": instructions,
+        "role_pack": role_pack,
         "environment": f"## Environment\n{env}",
         # Rule 1: names only, no descriptions (they go out once, as tool definitions).
         "tools": f"## Tools that need your OK\n{needs_ok}" if needs_ok else "",
@@ -214,5 +233,5 @@ def prompt_parts(settings: Settings, tools: list[Tool], *, skills: bool = True) 
 
 def build_system_prompt(settings: Settings, tools: list[Tool], *, skills: bool = True) -> str:
     parts = prompt_parts(settings, tools, skills=skills)
-    order = ["instructions", "environment", "tools", "skills", "macos", "persona", "memory"]
+    order = ["instructions", "role_pack", "environment", "tools", "skills", "macos", "persona", "memory"]
     return "\n\n".join(parts[k] for k in order if parts.get(k))

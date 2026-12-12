@@ -190,6 +190,7 @@ class EmployeeBrokerContext:
     owner_arm_state_path: Path | None = None
     github_actor_id: int | None = None
     enforce_hire_checks: bool = False
+    verify_role_pack: bool = True
 
 
 @dataclass
@@ -1072,6 +1073,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             expected_owner_uid=ctx.owner_uid,
             owner_arm_state_path=self._arm_state_path(ctx),
             verify_tripwire=False,
+            verify_role_pack=ctx.verify_role_pack,
             task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
                 eid, since_ts=float(since_ts)
             ),
