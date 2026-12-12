@@ -1,0 +1,11 @@
+# Commands for the repository Juno works on. The owner edits and re-signs this for each repository.
+# These are the practice repository's (practice/ledger-mini) commands.
+
+base_branch = "main"
+targeted_test = "python -m pytest -q {test_path}"
+full_test = "python -m pytest -q"
+lint = ["ruff check ."]
+format_check = ["ruff format --check ."]
+
+[env]
+TEST_DB = "sqlite"
