@@ -2837,6 +2837,7 @@ def test_emp_hire_and_resume_succeed_with_uappnd_events_file(
     try:
         for d in (paths["control_dir"], paths["work_dir"], paths["tripwire_dir"], paths["armed_dir"]):
             d.mkdir(parents=True, exist_ok=True)
+        os.chmod(paths["control_dir"], 0o750)  # as provisioning makes it
         os.chmod(paths["armed_dir"], 0o770)
         ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=True)
 

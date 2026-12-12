@@ -23,7 +23,7 @@ from .role_pack import (
     sign_role_pack,
     verify_and_load_role_pack,
 )
-from .role_pack_tree import MOUNTED_DIR_MODE, MOUNTED_FILE_MODE, RolePackError, read_pack_tree
+from .role_pack_tree import MOUNTED_DIR_MODE, MOUNTED_FILE_MODE, RolePackError, check_dirs, read_pack_tree
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -35,6 +35,17 @@ def _write_new(target: Path, data: bytes, mode: int, *, fsync: bool) -> None:
         os.write(fd, data)
         if fsync:
             os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Flush a folder's entries to disk, so a rename into it survives a power cut."""
+    if os.name == "nt":  # Windows can't open a folder this way; its renames are journalled
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -61,7 +72,9 @@ def install_role_pack(
                               expected_manifest_sha256=expected_manifest_sha256, now=now)
     raw = read_pack_tree(source, expected_owner_uid=expected_owner_uid)
     dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.parent.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest.parent, 0o750)  # as provisioning makes it: owner, control group, nobody else
     gid = int(group_gid) if group_gid is not None else os.stat(dest.parent, follow_symlinks=False).st_gid
     staging = Path(tempfile.mkdtemp(prefix=".role-pack-staging-", dir=dest.parent))
     try:
@@ -77,16 +90,20 @@ def install_role_pack(
         installed = verify_and_load_role_pack(staging, owner_keys_path=owner_keys_path,
                                               expected_owner_uid=expected_owner_uid,
                                               expected_manifest_sha256=expected_manifest_sha256,
-                                              now=now, mounted=True)
+                                              now=now, mounted=True, expected_gid=gid)
         if dest.is_symlink():
             raise RolePackError(f"{dest} is a link; refusing to replace it")
+        for folder in sorted((p for p in [staging, *staging.rglob("*")] if p.is_dir()), reverse=True):
+            _fsync_dir(folder)
         if dest.exists():
             old = dest.with_name(f".{dest.name}.old-{os.getpid()}")
             os.replace(dest, old)
             os.replace(staging, dest)
+            _fsync_dir(dest.parent)
             shutil.rmtree(old, ignore_errors=True)
         else:
             os.replace(staging, dest)
+        _fsync_dir(dest.parent)
         import dataclasses
 
         return dataclasses.replace(installed, root=dest)
@@ -113,7 +130,9 @@ def stage_signed_role_pack(
     Any `pack.toml`/`pack.sig` in the source is ignored: the owner's signature is always made fresh
     over exactly the files being installed.
     """
-    raw = read_pack_tree(source)
+    dirs: set[str] = set()
+    raw = read_pack_tree(source, dirs=dirs)
+    check_dirs(dirs, set(raw))  # an empty or unexpected source folder is refused, as signing in place does
     raw.pop(PACK_MANIFEST, None)
     raw.pop(PACK_SIG, None)
     staging_dir = Path(staging_dir)

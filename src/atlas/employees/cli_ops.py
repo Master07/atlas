@@ -389,6 +389,45 @@ def emp_hire(
     """
     owner_name = assert_owner_cli_account()
     paths = _employee_paths(base_dir, employee)
+    from .hire_attempt import hire_lock
+
+    with hire_lock(paths["owner_control"], employee):
+        return _emp_hire_locked(
+            paths=paths, owner_name=owner_name, employee=employee, client=client, role=role,
+            listed_people=listed_people, targets=targets, monthly_budget_usd=monthly_budget_usd,
+            duration_days=duration_days, key_id=key_id, key_store=key_store,
+            apply_provisioning_report=apply_provisioning_report, role_pack_source=role_pack_source, now=now,
+        )
+
+
+def _emp_hire_locked(
+    *,
+    paths: dict[str, Path],
+    owner_name: str,
+    employee: str,
+    client: str,
+    role: str,
+    listed_people: tuple[int, ...],
+    targets: tuple[str, ...],
+    monthly_budget_usd: Decimal | None,
+    duration_days: int,
+    key_id: str | None,
+    key_store: KeyStore | None,
+    apply_provisioning_report: bool,
+    role_pack_source: Path | None,
+    now: int | None,
+) -> dict[str, Any]:
+    """`emp_hire` while holding the per-employee hire lock: nothing else can hire this employee now."""
+    from .hire_attempt import recover_interrupted_hire
+
+    recovered = recover_interrupted_hire(
+        paths,
+        employee=employee,
+        owner_state_for=lambda old_id: (
+            _arm_state_path(paths["base"], old_id),
+            paths["owner_suspensions"] / f"{old_id}.json",
+        ),
+    )
     if (
         paths["hire_json"].exists()
         or paths["decisions"].exists()
@@ -432,7 +471,7 @@ def emp_hire(
         raise FileExistsError(f"{pack_dir} is a link; refusing to hire over it")
     staging_root = Path(tempfile.mkdtemp(prefix="atlas-role-pack-"))
     try:
-        return _hire_with_staged_pack(
+        result = _hire_with_staged_pack(
             staging_root, paths=paths, employee=employee, emp_id=emp_id, owner_name=owner_name, client=client,
             listed_people=listed_people, targets=targets, budget=budget, effective_tpl=effective_tpl,
             preview=preview, role_pack_source=role_pack_source, eff_key_store=eff_key_store,
@@ -442,6 +481,9 @@ def emp_hire(
         )
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
+    if recovered is not None:
+        result["recovered_interrupted_hire"] = recovered
+    return result
 
 
 def _hire_with_staged_pack(
@@ -470,10 +512,13 @@ def _hire_with_staged_pack(
 ) -> dict[str, Any]:
     """The disk-writing half of `emp_hire`. `staging_root` is removed by the caller whatever happens.
 
-    The role pack is installed before the hire is signed, so an interruption can leave a pack with no
-    hire (which the next attempt moves aside) but never a hire with no pack. On failure this undoes
-    only what this attempt wrote, and puts back a pack it moved aside, byte for byte (E7).
+    The role pack is installed before the hire is signed, so an interruption never leaves a hire with
+    no pack. A durable in-progress marker (`hire_attempt`) is written before anything else and removed
+    last, so the next attempt can put an interrupted one aside. On failure this undoes only what this
+    attempt wrote, and puts back a pack it moved aside, byte for byte (E7).
     """
+    from .hire_attempt import begin_attempt, finish_attempt, remove_tree_or_move_aside
+
     staged_pack_dir = staging_root / "pack"
     staged_pack_dir.mkdir(mode=0o755)
     staged_pack = stage(
@@ -514,9 +559,14 @@ def _hire_with_staged_pack(
     owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
     pack_dir = paths["control_dir"] / "role-pack"
     leftover_pack = paths["control_dir"] / f".role-pack.leftover-{ts}"
+    reports = (paths["report"], paths["control_dir"] / "provisioning-report.txt")
+    reports_existed = {r: r.exists() or r.is_symlink() for r in reports}
     pack_moved_aside = False
     pack_installed = False
+    began = False
     try:
+        begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts)
+        began = True
         if pack_dir.exists() or pack_dir.is_symlink():
             # No hire exists (checked above), so this is what an interrupted hire left behind.
             os.replace(pack_dir, leftover_pack)
@@ -598,7 +648,8 @@ def _hire_with_staged_pack(
                 rep, json_path=paths["report"], text_path=paths["control_dir"] / "provisioning-report.txt"
             )
             report_path = paths["report"]
-    except BaseException:
+    except BaseException as exc:
+        rollback_complete = True
         if not events_existed:
             try:
                 clear_tripwire_append_flag(paths["events_jsonl"])
@@ -610,23 +661,30 @@ def _hire_with_staged_pack(
             if not control_dir_existed:
                 shutil.rmtree(paths["control_dir"], ignore_errors=True)
             else:
-                for ctrl_artifact in (
-                    paths["config_toml"],
-                    paths["hire_json"],
-                    paths["decisions"],
-                    paths["suspension"],
-                    paths["report"],
-                    paths["control_dir"] / "provisioning-report.txt",
-                ):
+                # Safe to remove: the hire lock is held and these were checked absent before this attempt.
+                created = [paths["config_toml"], paths["hire_json"], paths["decisions"], paths["suspension"]]
+                created += [r for r in reports if not reports_existed[r]]
+                for ctrl_artifact in created:
                     try:
                         ctrl_artifact.unlink()
-                    except OSError:
+                    except FileNotFoundError:
                         pass
-                if pack_installed:
-                    shutil.rmtree(pack_dir, ignore_errors=True)
-                if pack_moved_aside:
-                    try:
+                    except OSError:
+                        rollback_complete = False
+                try:
+                    if pack_installed:
+                        remove_tree_or_move_aside(pack_dir, paths["control_dir"] / f".role-pack.failed-{ts}")
+                    if pack_moved_aside:
                         os.replace(leftover_pack, pack_dir)
+                except OSError as restore_err:
+                    rollback_complete = False
+                    exc.add_note(
+                        f"The role pack that was installed before this hire could not be put back "
+                        f"({restore_err}); it is kept at {leftover_pack}."
+                    )
+                if began and rollback_complete:
+                    try:
+                        finish_attempt(paths["control_dir"])
                     except OSError:
                         pass
             if not armed_dir_existed:
@@ -649,6 +707,7 @@ def _hire_with_staged_pack(
         raise
     if pack_moved_aside:
         shutil.rmtree(leftover_pack, ignore_errors=True)
+    finish_attempt(paths["control_dir"])
     return {
         "employee": employee,
         "employee_id": emp_id,
@@ -1340,15 +1399,27 @@ def emp_pack_sign(
 
 
 def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
-                    expected_manifest_sha256: str | None = None, now: int | None = None) -> dict[str, Any]:
-    """Verify a signed pack exactly as an employee's runtime would; raises on any problem."""
-    from .role_pack import verify_and_load_role_pack
+                    expected_manifest_sha256: str | None = None, now: int | None = None,
+                    installed: bool | None = None) -> dict[str, Any]:
+    """Verify a signed pack; raises on any problem.
 
+    `installed` uses the runtime's rules for a pack in an employee's control folder (modes at most
+    0750/0640, the control group, opened from the control folder). None means: installed when the
+    folder is `<...>/control/role-pack`, else the rules for a source pack.
+    """
+    from .role_pack import verify_and_load_role_pack
+    from .role_pack_tree import control_group_gid
+
+    pack_dir = Path(pack_dir)
+    if installed is None:
+        installed = pack_dir.name == "role-pack" and pack_dir.parent.name == "control"
+    employee = pack_dir.parent.parent.name if installed else ""
     pack = verify_and_load_role_pack(
-        Path(pack_dir), owner_keys_path=Path(base_dir) / "trust" / "owner-keys.json",
-        expected_manifest_sha256=expected_manifest_sha256, now=now,
+        pack_dir, owner_keys_path=Path(base_dir) / "trust" / "owner-keys.json",
+        expected_manifest_sha256=expected_manifest_sha256, now=now, mounted=bool(installed),
+        expected_gid=control_group_gid(employee) if employee else None,
     )
-    return {"pack_dir": str(pack_dir), "pack_id": pack.pack_id, "version": pack.version,
+    return {"pack_dir": str(pack_dir), "installed": bool(installed), "pack_id": pack.pack_id, "version": pack.version,
             "manifest_sha256": pack.manifest_sha256, "playbooks": sorted(pack.playbooks),
             "evaluation": dict(pack.pointer), "key_id": pack.key_id}
 

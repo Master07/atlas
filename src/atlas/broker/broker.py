@@ -214,15 +214,24 @@ class _EmployeeSyncState:
         self.drain_cond = threading.Condition(self.state_lock)
 
 
-def _check_employee_system_prompt(messages: Any, pack: Any) -> None:
-    """E7: the request's system prompt must start with the signed static employee prompt."""
-    from ..employees.role_pack_runtime import check_employee_system_prompt
+def _employee_model_messages(messages: Any, pack: Any) -> list[dict[str, Any]]:
+    """E7: check the employee's request, then rebuild it so only the signed prompt is a system message.
+
+    Also refuses a pack whose signed prompt the outbound secret filter would change: what the broker
+    checked must be exactly what the provider receives.
+    """
+    from ..employees.role_pack import employee_static_prompt
+    from ..employees.role_pack_runtime import employee_model_messages
     from ..employees.role_pack_tree import RolePackError
 
     try:
-        check_employee_system_prompt(messages, pack)
+        out = employee_model_messages(messages, pack)
     except RolePackError as exc:
         raise BrokerError("bad_request", f"Model request refused: {exc}") from exc
+    static = employee_static_prompt(pack)
+    if redact_messages([{"role": "system", "content": static}])[0]["content"] != static:
+        raise BrokerError("invalid_signature", "The signed role pack holds text the secret filter would mask")
+    return out
 
 
 def _contains_canary(obj: Any, canaries: tuple[str, ...], canary_paths: tuple[Path, ...] = ()) -> str | None:
@@ -1062,7 +1071,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if not ctx.verify_role_pack:
             return None
         from ..employees.role_pack import verify_and_load_role_pack
-        from ..employees.role_pack_tree import RolePackError
+        from ..employees.role_pack_tree import RolePackError, control_group_gid
 
         sha = str(((eff.latest_hire or {}).get("payload") or {}).get("role_pack_sha256") or "")
         if not sha:
@@ -1075,6 +1084,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 expected_manifest_sha256=sha,
                 now=int(self.clock()),
                 mounted=True,
+                expected_gid=control_group_gid(ctx.employee),
             )
         except RolePackError as exc:
             raise BrokerError("invalid_signature", f"Role pack refused ({exc.code}): {exc}") from exc
@@ -1117,7 +1127,13 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             expected_owner_uid=ctx.owner_uid,
             owner_arm_state_path=self._arm_state_path(ctx),
             verify_tripwire=False,
-            verify_role_pack=False,  # verified above, against the same hire (hire.json must equal it)
+            decisions_path=ctx.decisions_path,
+            verify_role_pack=False,  # verified above; the gate must see the same hire's pack
+            expected_role_pack_sha256=(
+                str(((eff.latest_hire or {}).get("payload") or {}).get("role_pack_sha256") or "")
+                if pack is not None
+                else None
+            ),
             task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
                 eid, since_ts=float(since_ts)
             ),
@@ -1129,6 +1145,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             code = (
                 "scope_denied"
                 if gate.code in ("target_out_of_scope", "host_denied")
+                else "invalid_signature"
+                if gate.code.startswith("role_pack")
                 else ("budget_exceeded" if "budget" in gate.code else gate.code)
             )
             raise BrokerError(code, gate.detail)
@@ -1316,7 +1334,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
                 pack = self._enforce_broker_hire_checks(ctx, eff_settings, eff, surface="broker")
                 if pack is not None:
-                    _check_employee_system_prompt(messages, pack)
+                    messages = _employee_model_messages(messages, pack)
                 if eff.budget_widening_required:
                     raise BrokerError(
                         "budget_exceeded",

@@ -320,6 +320,7 @@ class EmployeeWorker:
         if self.verify_role_pack:
             # E7: never start on a role pack other than the exact owner-signed one the hire names.
             from .role_pack import RolePackError, verify_and_load_role_pack
+            from .role_pack_tree import control_group_gid
 
             try:
                 verify_and_load_role_pack(
@@ -329,6 +330,7 @@ class EmployeeWorker:
                     expected_manifest_sha256=str((eff.latest_hire.get("payload") or {}).get("role_pack_sha256", "")),
                     now=now_ts,
                     mounted=True,
+                    expected_gid=control_group_gid(self.employee),
                 )
             except RolePackError as exc:
                 return self._park_suspended(f"Role pack refused ({exc.code}): {exc}")

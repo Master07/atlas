@@ -756,6 +756,21 @@ Each entry: what happened, the lesson, and how to apply it next time.
   whether an unsigned file happens to be present. When removing a skip like this, expect older tests that leaned
   on it to fail; give them the explicit test-only switch and add tests that use the real thing.
 
+### 4.15 "Starts with the signed text" still lets the rest through
+- **What happened (E7 round 2):** the round-1 fix checked that an employee's system message began with the signed
+  prompt, then forwarded the whole message, so text appended after the signed part still reached the model as
+  system instructions.
+- **Apply:** when a value must be trusted, don't check the caller's copy and forward it: build the trusted part
+  yourself from verified state and pass anything else on with lower standing (here, as an ordinary message).
+
+### 4.16 A rollback that deletes "its" files needs to know they were its own
+- **What happened (E7 round 2):** a hire's rollback deleted the hire files unconditionally. Two hires at once could
+  each pass the "nothing exists yet" check, and the loser's rollback deleted the winner's files; a crash
+  part-way left files no retry would touch.
+- **Apply:** hold one lock from the existence check to the end; record what the attempt created, and only undo
+  that; write a durable "in progress" marker first and remove it last, so a retry can tell an interrupted attempt
+  from a finished one and set it aside rather than delete it.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

@@ -235,12 +235,19 @@ def emp_pack_verify_cmd(
     pack_dir: Path = typer.Argument(..., help="Signed role pack folder."),
     expect: str | None = typer.Option(None, "--expect", help="Manifest SHA-256 the pack must have."),
     base_dir: Path = typer.Option(Path("/Library/Atlas"), "--base-dir", help="Atlas root directory."),
+    installed: bool | None = typer.Option(
+        None,
+        "--installed/--source",
+        help="Use the stricter rules for a pack installed in an employee's control folder. "
+        "By default a folder named control/role-pack is checked as installed, anything else as a source pack.",
+    ),
 ) -> None:
-    """Check a signed pack exactly as an employee's runtime would."""
+    """Check a signed pack as an employee's runtime would (installed packs) or as signing would (source packs)."""
     from atlas.employees.cli_ops import emp_pack_verify
 
     try:
-        out = emp_pack_verify(pack_dir=pack_dir, base_dir=base_dir, expected_manifest_sha256=expect)
+        out = emp_pack_verify(pack_dir=pack_dir, base_dir=base_dir, expected_manifest_sha256=expect,
+                              installed=installed)
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]{redact_secrets(str(exc))}[/red]")
         raise typer.Exit(1)

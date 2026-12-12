@@ -164,6 +164,7 @@ def check_employee_action(
     owner_arm_state_path: Path | None = None,
     verify_tripwire: bool = True,
     verify_role_pack: bool = True,
+    expected_role_pack_sha256: str | None = None,
     task_counter: Callable[[str, int], int] | None = None,
     owner_verified_tasks_completed: int | None = None,
     owner_verified_suspensions_since_hire: int | None = None,
@@ -293,9 +294,20 @@ def check_employee_action(
             autonomy_level=eff.autonomy_level,
         )
 
+    if expected_role_pack_sha256 is not None and spec.role_pack_sha256 != expected_role_pack_sha256:
+        # E7: a caller that already verified a pack (the broker) must be checking the same hire.
+        return PreActionCheckResult(
+            allowed=False,
+            code="role_pack_mismatch",
+            detail="The hire record changed between two checks of the same request",
+            surface=surface,
+            autonomy_level=eff.autonomy_level,
+        )
+
     if verify_role_pack:
         # E7: the mounted role pack must be the exact owner-signed pack the hire record names.
         from .role_pack import RolePackError, verify_and_load_role_pack
+        from .role_pack_tree import control_group_gid
 
         try:
             verify_and_load_role_pack(
@@ -305,6 +317,7 @@ def check_employee_action(
                 expected_manifest_sha256=spec.role_pack_sha256,
                 now=ts,
                 mounted=True,
+                expected_gid=control_group_gid(spec.employee),
             )
         except RolePackError as exc:
             return PreActionCheckResult(

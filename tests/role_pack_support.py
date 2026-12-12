@@ -26,6 +26,7 @@ def install_signed_test_pack(
     `<control_dir>/role-pack`, and return its manifest SHA-256 for the hire record."""
     control_dir = Path(control_dir)
     control_dir.mkdir(parents=True, exist_ok=True)
+    control_dir.chmod(0o750)  # as provisioning makes it; an installed pack refuses anything looser
     staging_root = Path(tempfile.mkdtemp(prefix="test-role-pack-"))
     try:
         staged = staging_root / "pack"

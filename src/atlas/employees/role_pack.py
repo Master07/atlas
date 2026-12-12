@@ -220,16 +220,20 @@ def verify_and_load_role_pack(
     expected_manifest_sha256: str | None = None,
     now: int | None = None,
     mounted: bool = False,
+    expected_gid: int | None = None,
 ) -> VerifiedRolePack:
     """Read, check and verify a whole pack; any problem raises `RolePackError`.
 
     `now` defaults to the current time, and that one moment is used for both the signature and the
     expiry check. `mounted` is for a pack installed in an employee's control folder (stricter modes,
-    one group, opened from the control folder; see `role_pack_tree.read_pack_tree`).
+    one group, opened from the control folder; see `role_pack_tree.read_pack_tree`). `expected_gid`
+    is the employee's control group (`role_pack_tree.control_group_gid`), which the control folder
+    must belong to.
     """
     ts = int(time.time()) if now is None else int(now)
     dirs: set[str] = set()
-    raw = read_pack_tree(root, expected_owner_uid=expected_owner_uid, mounted=mounted, dirs=dirs)
+    raw = read_pack_tree(root, expected_owner_uid=expected_owner_uid, mounted=mounted,
+                         expected_gid=expected_gid, dirs=dirs)
     check_layout(set(raw))
     check_dirs(dirs, set(raw))
     texts = {rel: decode(data, rel) for rel, data in raw.items()}

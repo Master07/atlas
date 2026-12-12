@@ -187,7 +187,10 @@ def _walk(dir_fd: int, rel: str, out: dict[str, bytes], dirs: set[str], policy: 
         where = f"{rel}/{name}" if rel else name
         if name.startswith(".") or not (FILE_NAME.fullmatch(name) or name == "SKILL.md"):
             raise RolePackError(f"{where} is a hidden or badly named entry")
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise RolePackError(f"{where} changed while being read: {exc.strerror}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise RolePackError(f"{where} is a link (never followed)")
         if stat.S_ISDIR(st.st_mode):
@@ -211,20 +214,86 @@ def _walk(dir_fd: int, rel: str, out: dict[str, bytes], dirs: set[str], policy: 
             raise RolePackError(f"{where} is not a regular file or folder")
 
 
-def _open_mounted_root(root: Path, policy: _Policy) -> tuple[int, int]:
-    """Open an installed pack from its trusted parent (the employee's control folder).
+def _trusted_uids(policy: _Policy) -> frozenset[int]:
+    owner = policy.expected_owner_uid if policy.expected_owner_uid is not None else os.geteuid()
+    return frozenset({0, int(owner)})
 
-    The parent must be a real folder (not a link) owned by the owner and writable by nobody else,
-    and the pack is opened relative to it without following a link, so neither can be swapped for
-    a link. Returns `(pack fd, the parent's group id)`.
+
+def _system_link_target(link: Path, holder: Path) -> Path:
+    """A link on the way to the control folder is followed only if it is a system link: owned by
+    root, in a root-owned folder nobody else can write (macOS's /var, /tmp and /etc are such links)."""
+    st = os.lstat(link)
+    hst = os.stat(holder)
+    if st.st_uid != 0 or hst.st_uid != 0 or stat.S_IMODE(hst.st_mode) & 0o022:
+        raise RolePackError(f"{link} is a link that isn't a system link; the control folder's path must not hold one")
+    return Path(os.path.realpath(link))
+
+
+def _open_control_dir(path: Path, policy: _Policy) -> int:
+    """Open the control folder from `/`, one folder at a time, never following a link.
+
+    Every folder on the way must be owned by root or the owner, and writable by nobody else unless
+    it is a sticky folder (like /tmp), where the next folder must then be root's or the owner's.
+    Links in the given path are allowed only as system links (`_system_link_target`).
     """
-    parent_fd = _open_dir_at(None, root.parent, f"the folder holding {root}")
+    trusted = _trusted_uids(policy)
+    real = Path("/")
+    for part in Path(os.path.abspath(path)).parts[1:]:
+        nxt = real / part
+        try:
+            if stat.S_ISLNK(os.lstat(nxt).st_mode):
+                nxt = _system_link_target(nxt, real)
+        except OSError as exc:
+            raise RolePackError(f"cannot read {nxt}: {exc.strerror}") from exc
+        real = nxt
+    fd = _open_dir_at(None, "/", "/")
+    try:
+        for index, part in enumerate(real.parts[1:]):
+            st = os.fstat(fd)
+            here = Path(*real.parts[: index + 1])
+            if st.st_uid not in trusted:
+                raise RolePackError(f"{here} is not owned by root or the owner")
+            if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
+                raise RolePackError(f"{here} is writable by others, so a folder inside it could be swapped")
+            child = _open_dir_at(fd, part, str(Path(*real.parts[: index + 2])))
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if st.st_uid not in trusted:
+            raise RolePackError(f"{real} is not owned by root or the owner")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def control_group_gid(employee: str) -> int | None:
+    """The gid of the employee's control group (`_atlas_ctl_<name>`), or None where it isn't set up."""
+    try:
+        import grp
+
+        return grp.getgrnam(f"_atlas_ctl_{employee}").gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+def _open_mounted_root(root: Path, policy: _Policy, expected_gid: int | None) -> tuple[int, int]:
+    """Open an installed pack from the employee's control folder.
+
+    The control folder is reached without following any link but system ones (`_open_control_dir`);
+    it must be owned by the owner, have no rights for others and no group write (at most `0750`),
+    and, when the control group exists on this computer, belong to it. The pack is opened relative
+    to it without following a link. Returns `(pack fd, the control folder's group id)`.
+    """
+    parent_fd = _open_control_dir(root.parent, policy)
     try:
         pst = os.fstat(parent_fd)
         if policy.expected_owner_uid is not None and pst.st_uid != int(policy.expected_owner_uid):
             raise RolePackError(f"{root.parent} is not owned by the owner")
-        if stat.S_IMODE(pst.st_mode) & 0o022:
-            raise RolePackError(f"{root.parent} is writable by others than its owner")
+        if stat.S_IMODE(pst.st_mode) & 0o027:
+            raise RolePackError(f"{root.parent} has mode {oct(stat.S_IMODE(pst.st_mode))}; it must be at most 0o750")
+        if expected_gid is not None and pst.st_gid != int(expected_gid):
+            raise RolePackError(f"{root.parent} is not in the employee's control group")
         return _open_dir_at(parent_fd, root.name, f"role pack folder {root}"), pst.st_gid
     finally:
         os.close(parent_fd)
@@ -235,32 +304,37 @@ def read_pack_tree(
     *,
     expected_owner_uid: int | None = None,
     mounted: bool = False,
+    expected_gid: int | None = None,
     dirs: set[str] | None = None,
 ) -> dict[str, bytes]:
     """Every file in the pack, by relative POSIX path, read without following any link.
 
     `mounted` is for a pack installed in an employee's control folder: it is opened from that
-    folder (see `_open_mounted_root`), and every entry must be at most `0750` (folders) or `0640`
-    (files) and in the control folder's group. Folder paths are added to `dirs` when given, so
+    folder (see `_open_mounted_root`, which also checks the folder against `expected_gid`), and
+    every entry must be at most `0750` (folders) or `0640` (files) and in the control folder's group.
+    Any file-system error while reading becomes a `RolePackError`. Folder paths are added to `dirs` when given, so
     `check_dirs` can refuse an empty or unexpected folder.
     """
     root = Path(root)
     policy = _Policy(expected_owner_uid=expected_owner_uid, mounted=mounted)
-    if mounted:
-        root_fd, gid = _open_mounted_root(root, policy)
-        policy = _Policy(expected_owner_uid=expected_owner_uid, mounted=True, expected_gid=gid)
-    else:
-        root_fd = _open_dir_at(None, root, f"role pack folder {root}")
     try:
-        st = os.fstat(root_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise RolePackError(f"{root} is not a folder")
-        _check_owner_and_mode(st, "pack folder", policy, is_dir=True)
-        out: dict[str, bytes] = {}
-        _walk(root_fd, "", out, dirs if dirs is not None else set(), policy, depth=0)
-        return out
-    finally:
-        os.close(root_fd)
+        if mounted:
+            root_fd, gid = _open_mounted_root(root, policy, expected_gid)
+            policy = _Policy(expected_owner_uid=expected_owner_uid, mounted=True, expected_gid=gid)
+        else:
+            root_fd = _open_dir_at(None, root, f"role pack folder {root}")
+        try:
+            st = os.fstat(root_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise RolePackError(f"{root} is not a folder")
+            _check_owner_and_mode(st, "pack folder", policy, is_dir=True)
+            out: dict[str, bytes] = {}
+            _walk(root_fd, "", out, dirs if dirs is not None else set(), policy, depth=0)
+            return out
+        finally:
+            os.close(root_fd)
+    except OSError as exc:
+        raise RolePackError(f"the role pack changed or vanished while being read: {exc.strerror or exc}") from exc
 
 
 # --- layout --------------------------------------------------------------------------------------

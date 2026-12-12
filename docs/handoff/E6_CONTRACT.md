@@ -69,8 +69,8 @@ Floats, unknown fields, missing fields, and a pass that doesn't meet every pass 
   the static employee system prompt (`employee_static_prompt(pack)`: Atlas's employee instructions plus the injected
   `never.md`, playbook index, checklists and standards) together with the pack's `manifest_sha256`, so playbook
   bodies the model receives through `skill_use` are covered too. Nothing per-task, per-date or per-conversation is
-  in it. It is exactly the text every employee system prompt starts with, and the broker refuses a model call
-  whose system prompt doesn't start with it. The harness imports and
+  in it. It is exactly the text every employee system prompt starts with; the broker refuses a model call
+  whose system prompt doesn't start with it, and sends the provider exactly this text as the system message. The harness imports and
   calls it; it never recomputes the prompt itself. Until E7 lands, the harness codes against this signature with a
   stub.
 - **`model`:** the exact model string from the signed hire record.

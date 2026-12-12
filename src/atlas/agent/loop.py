@@ -58,6 +58,20 @@ AFTER_APPROVAL = "after-approval"
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
 
 
+def _require_one_control_dir(settings: Any, guard: Any) -> None:
+    """E7: an employee's prompt and playbooks come from the control folder its settings name; the
+    actions are checked against `guard`. Both must be the same folder, or the agent would follow one
+    hire's pack while being authorised by another's."""
+    from ..employees.runtime_guard import resolve_employee_guard
+
+    configured = resolve_employee_guard(settings)
+    want = Path(guard.control_dir).resolve(strict=False)
+    if configured is None or Path(configured.control_dir).resolve(strict=False) != want:
+        raise ValueError(
+            "The employee guard's control folder differs from the one in the employee's settings"
+        )
+
+
 def task_forbidden(settings) -> frozenset[str]:
     """The tools a background task can't use. An employee works only in tasks and its signed playbooks are
     read through skill_use (served read-only from its role pack, through the normal tool gate), so an
@@ -91,6 +105,8 @@ class Agent:
         stream_output: Callable[[str, str], None] | None = None,
         employee_guard: Any = None,
     ) -> None:
+        if employee_guard is not None and getattr(getattr(settings, "employee", None), "enabled", False):
+            _require_one_control_dir(settings, employee_guard)
         self.employee_guard = employee_guard
         self.on_event = on_event or (lambda kind, data: None)
         # Live command output for a terminal: (stream, line), already held back and masked.
