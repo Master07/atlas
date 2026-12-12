@@ -59,7 +59,7 @@ TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_
 
 
 def _settings_bound_to_guard(settings: Any, guard: Any) -> Any:
-    """E7: the agent's own copy of `settings`, naming the guard's control folder and owner keys.
+    """E7: the agent's own copy of `settings`, naming the guard's control folder, owner keys and owner.
 
     The prompt and playbooks are loaded from the control folder in the agent's settings, while actions
     are checked against `guard`; binding both to the guard's folder, in a copy the caller can't change
@@ -68,6 +68,8 @@ def _settings_bound_to_guard(settings: Any, guard: Any) -> Any:
     update: dict[str, Any] = {"control_dir": Path(guard.control_dir)}
     if getattr(guard, "owner_keys_path", None) is not None:
         update["owner_keys_path"] = Path(guard.owner_keys_path)  # the keys the actions are checked with
+    if getattr(guard, "expected_owner_uid", None) is not None:
+        update["expected_owner_uid"] = int(guard.expected_owner_uid)  # the owner the actions expect
     emp = settings.employee.model_copy(update=update, deep=True)
     return settings.model_copy(update={"employee": emp}, deep=True)
 

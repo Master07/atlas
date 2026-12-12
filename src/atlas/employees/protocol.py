@@ -61,6 +61,7 @@ ERROR_CODES = frozenset(
         "stale_resume",
         "frame_too_large",
         "bad_request",
+        "decision_state_changed",
         "rate_limited",
         "internal_error",
     }

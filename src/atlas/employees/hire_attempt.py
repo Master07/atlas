@@ -143,8 +143,24 @@ def read_attempt(control_dir: Path) -> dict[str, Any] | None:
     return data
 
 
-_CONTROL_FILES = ("config.toml", "hire.json", "decisions.jsonl", "suspension.json",
-                  "provisioning-report.json", "provisioning-report.txt")
+#: Each control file, and the step that writes it: recovery moves a file only if that step was recorded.
+_CONTROL_FILES = {"config.toml": "write_config", "hire.json": "sign_hire", "decisions.jsonl": "sign_hire",
+                  "suspension.json": "suspension", "provisioning-report.json": "report",
+                  "provisioning-report.txt": "report"}
+
+
+def discard(path: Path) -> bool:
+    """Remove `path` whatever it is (folder, file or link); False when it couldn't be (it is then kept)."""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _move_into(src: Path, archive: Path) -> bool:
@@ -191,7 +207,9 @@ def recover_interrupted_hire(
     if not isinstance(attempt.get("attempt_id"), str) or not isinstance(steps, list):
         raise FileExistsError(
             f"{marker} is from an older version of Atlas, so it can't be told which files that attempt wrote. "
-            "Check the employee's control folder, then delete the marker and hire again."
+            "If `atlas emp status` shows the employee hired and working, keep that hire and just delete the "
+            "marker. Otherwise offboard the employee (or move its control files aside), delete the marker, "
+            "and hire again."
         )
     from .signing import validate_safe_identifier
 
@@ -204,10 +222,9 @@ def recover_interrupted_hire(
     pack_dir = control_dir / "role-pack"
 
     if "published" in steps:
-        if backup.exists() or backup.is_symlink():
-            shutil.rmtree(backup)  # the older pack the finished hire replaced
+        kept = None if discard(backup) else str(backup)  # the older pack the finished hire replaced
         finish_attempt(control_dir)
-        return {"employee_id": emp_id, "finished_in_place": True}
+        return {"employee_id": emp_id, "finished_in_place": True, "older_pack_kept_at": kept}
     if "suspension" in steps:
         raise FileExistsError(
             f"A hire of {employee!r} stopped while its suspension state was being written, so it isn't "
@@ -217,23 +234,31 @@ def recover_interrupted_hire(
 
     preexisting = set(attempt.get("preexisting") or [])
     aside = control_dir / f".interrupted-hire-{emp_id}-{attempt_id}"
-    aside.mkdir(mode=0o700, exist_ok=True)  # this attempt's own folder: reopened if recovery stopped
-    moved = [name for name in _CONTROL_FILES
-             if name not in preexisting and _move_into(control_dir / name, aside)]
+    moved: list[str] = []
+    if not attempt.get("recovery_archived"):
+        # Phase 1, archive: only files whose writing step was recorded and that weren't there before.
+        aside.mkdir(mode=0o700, exist_ok=True)  # this attempt's own folder: reopened if recovery stopped
+        moved = [name for name, step in _CONTROL_FILES.items()
+                 if step in steps and name not in preexisting and _move_into(control_dir / name, aside)]
+        if "install_pack" in steps and _move_into(pack_dir, aside):
+            moved.append("role-pack")
+        _fsync_dir(aside)
+        _fsync_dir(control_dir)
+        # From here a restart goes straight to phase 2: a pack put back below is never taken for the attempt's.
+        attempt["recovery_archived"] = True
+        _write_marker(control_dir, attempt)
+    # Phase 2, restore and disarm.
     backup_present = backup.exists() or backup.is_symlink()
-    if "install_pack" in steps and _move_into(pack_dir, aside):
-        moved.append("role-pack")
     if "move_old_pack" in steps and backup_present:
         if pack_dir.exists() or pack_dir.is_symlink():
             raise FileExistsError(f"{pack_dir} is in the way of putting the older pack back from {backup}")
         os.replace(backup, pack_dir)  # the pack that was there before the attempt
-    if "arm" in steps:
+    if "arm" in steps and "token.json" not in preexisting:
         with contextlib.suppress(FileNotFoundError):
             (paths["armed_dir"] / "token.json").unlink()
         if arm_state_for is not None:
             with contextlib.suppress(FileNotFoundError):
                 arm_state_for(emp_id).unlink()
-    _fsync_dir(aside)
     _fsync_dir(control_dir)
     finish_attempt(control_dir)
     return {"employee_id": emp_id, "kept_in": str(aside), "moved": moved}

@@ -42,9 +42,8 @@ class AnthropicClient:
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.max_tokens = max_tokens
-        # Set by the broker for an employee (E7): every payload's system text must be exactly this,
-        # after the secret filter, or nothing is sent (checked on retries too).
-        self.required_system_prompt: str | None = None
+        # E7: `chat(..., required_system_prompt=...)` checks every payload's system text (retries too).
+        self.checks_system_prompt = True
         self._client = client or httpx.Client(timeout=timeout)
         self._headers = {
             "Content-Type": "application/json",
@@ -104,10 +103,11 @@ class AnthropicClient:
         include_temperature: bool,
         *,
         max_tokens: int | None = None,
+        required_system_prompt: str | None = None,
     ) -> dict:
         # Every caller (agent, skills, memory, triage): no registered secret goes out.
         system_parts, wire_messages = self._convert(redact_messages(messages))
-        require_system_prompt(self.required_system_prompt, list(system_parts))
+        require_system_prompt(required_system_prompt, list(system_parts))
         payload: dict = {
             "model": self.model,
             "max_tokens": int(max_tokens) if max_tokens is not None else self.max_tokens,
@@ -133,12 +133,19 @@ class AnthropicClient:
         return payload
 
     def chat(
-        self, messages: list[dict], tools: list[ToolSpec], *, max_tokens: int | None = None
+        self,
+        messages: list[dict],
+        tools: list[ToolSpec],
+        *,
+        max_tokens: int | None = None,
+        required_system_prompt: str | None = None,
     ) -> LLMResponse:
         # F2: once this provider+model has rejected temperature, never send
         # it again for the rest of the process.
         include_temperature = not temperature_unsupported(self.kind, self.base_url, self.model)
-        payload = self._payload(messages, tools, include_temperature, max_tokens=max_tokens)
+        payload = self._payload(
+            messages, tools, include_temperature, max_tokens=max_tokens, required_system_prompt=required_system_prompt
+        )
         try:
             return self._send(payload)
         except ModelError as exc:
@@ -152,7 +159,10 @@ class AnthropicClient:
                         file=sys.stderr,
                     )
                 try:
-                    retry = self._payload(messages, tools, include_temperature=False, max_tokens=max_tokens)
+                    retry = self._payload(
+                        messages, tools, include_temperature=False, max_tokens=max_tokens,
+                        required_system_prompt=required_system_prompt,
+                    )
                 except SystemPromptChanged as changed:
                     changed.sent_before = True  # the first request already went out
                     raise

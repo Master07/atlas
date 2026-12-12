@@ -196,6 +196,7 @@ def test_r3_pack_verify_installed_checks_the_owner(owner, tmp_path: Path, monkey
     _root, keys, _sign, store, kid = owner
     base = tmp_path / "base"
     (base / "trust").mkdir(parents=True)
+    (base / "control").mkdir()  # the Atlas owner's control folder names the owner
     os.replace(keys, base / "trust" / "owner-keys.json")
     keys = base / "trust" / "owner-keys.json"
     ctrl = tmp_path / "emp" / "control"

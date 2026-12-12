@@ -254,6 +254,7 @@ def test_r2_p3_2_pack_verify_uses_installed_rules_for_an_installed_pack(employee
 
     _settings, ctrl, *_ = employee
     pack_dir = ctrl / "role-pack"
+    (tmp_path / "control").mkdir(exist_ok=True)  # the Atlas owner's control folder names the owner
     assert emp_pack_verify(pack_dir=pack_dir, base_dir=tmp_path)["installed"] is True
     (pack_dir / "never.md").chmod(0o644)  # passes as a source pack, not as an installed one
     with pytest.raises(RolePackError, match="at most"):

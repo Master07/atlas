@@ -250,11 +250,22 @@ def _resolve_through_system_links(path: Path, trusted: frozenset[int] = frozense
         if part in ("", "."):
             continue
         if part == "..":
+            # The system passes through `real` before going up, so it must be a folder that passes too.
+            try:
+                here = os.stat(real)
+                if not stat.S_ISDIR(here.st_mode):
+                    raise RolePackError(f"{real} is not a folder")
+                _check_folder_on_the_way(here, real, trusted)
+                _refuse_acl_at(real)
+            except OSError as exc:
+                raise RolePackError(f"cannot read {real}: {exc.strerror}") from exc
             real = real.parent
             continue
         nxt = real / part
         try:
             holder = os.stat(real)
+            if not stat.S_ISDIR(holder.st_mode):
+                raise RolePackError(f"{real} is not a folder")
             _check_folder_on_the_way(holder, real, trusted)
             _refuse_acl_at(real)
             st = os.lstat(nxt)
@@ -283,16 +294,21 @@ _NO_ACL_SUPPORT = {getattr(__import__("errno"), n) for n in ("ENOTSUP", "EOPNOTS
 _ACL_MSG = "{} has an access-control list that grants rights; an installed pack allows only plain modes"
 
 
+_ACL_FIRST_ENTRY, _ACL_NEXT_ENTRY, _ACL_EXTENDED_DENY = 0, -1, 2  # <sys/acl.h>
+
+
 def _darwin_acl_grants(acl: int, lib: Any) -> bool:
-    """True when a macOS ACL has an `allow` entry (deny-only entries take rights away, never add them)."""
-    text_p = lib.acl_to_text(ctypes.c_void_p(acl), None)
-    if not text_p:
-        return True  # can't be read, so can't be shown to be harmless
-    try:
-        text = ctypes.string_at(text_p).decode("utf-8", "replace")
-    finally:
-        lib.acl_free(ctypes.c_void_p(text_p))
-    return any(":allow:" in line or line.rstrip().endswith(":allow") for line in text.splitlines()[1:])
+    """True when a macOS ACL has any entry that isn't a deny (deny-only entries take rights away, never add
+    them). Each entry's type is read with acl_get_tag_type, never guessed from the ACL's text form."""
+    entry = ctypes.c_void_p()
+    which = _ACL_FIRST_ENTRY
+    while True:
+        if lib.acl_get_entry(ctypes.c_void_p(acl), which, ctypes.byref(entry)) != 0:
+            return False  # no more entries
+        tag = ctypes.c_int(0)
+        if lib.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != _ACL_EXTENDED_DENY:
+            return True  # an allow entry, or one that can't be read (so can't be shown harmless)
+        which = _ACL_NEXT_ENTRY
 
 
 def _darwin_check(acl: int, where: str) -> None:
@@ -309,14 +325,17 @@ def _darwin_check(acl: int, where: str) -> None:
         lib.acl_free(ctypes.c_void_p(acl))
 
 
-def _linux_check(names_fn: Any, where: str) -> None:
+def _linux_check(names_fn: Any, where: str, *, ancestor: bool = False) -> None:
     try:
         names = names_fn()
     except OSError as exc:
         if exc.errno in _NO_ACL_SUPPORT or exc.errno == 2:  # no ACL support, or nothing there to have one
             return
         raise RolePackError(f"cannot tell whether {where} has an access-control list: {exc.strerror}") from exc
-    if any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names):
+    # A default ACL only shapes what is created later; on a folder the path merely passes through, only the
+    # access ACL (rights on the folder itself) matters. The control folder and the pack refuse both.
+    refused = ("system.posix_acl_access",) if ancestor else ("system.posix_acl_access", "system.posix_acl_default")
+    if any(n in refused for n in names):
         raise RolePackError(_ACL_MSG.format(where))
 
 
@@ -331,21 +350,26 @@ def _refuse_acl(fd: int, where: str) -> None:
         _linux_check(lambda: os.listxattr(fd), where)
 
 
-def _refuse_acl_at(path: Path) -> None:
-    """The same, for a folder on the way to the control folder (looked at by name, not followed)."""
+def _refuse_acl_at(path: Path, *, ancestor: bool = True) -> None:
+    """The same, by name (not followed): a folder on the way to the control folder, or (ancestor=False) the
+    control folder itself."""
     if sys.platform == "darwin":
         lib = _darwin_libc()
         if lib is not None:
             ctypes.set_errno(0)
             _darwin_check(lib.acl_get_link_np(os.fsencode(str(path)), 0x00000100), str(path))
     elif hasattr(os, "listxattr"):
-        _linux_check(lambda: os.listxattr(str(path), follow_symlinks=False), str(path))
+        _linux_check(lambda: os.listxattr(str(path), follow_symlinks=False), str(path), ancestor=ancestor)
 
 
 def acl_problem(path: Path) -> str | None:
-    """Plain-English reason `path` fails the installed-pack ACL rule, or None (for provisioning checks)."""
+    """Plain-English reason the control folder `path`, or a folder on the way to it, fails the installed-pack
+    ACL rules, or None. For provisioning, so it accepts exactly what the pack loader accepts."""
+    path = Path(path)
     try:
-        _refuse_acl_at(Path(path))
+        for folder in reversed(path.parents):
+            _refuse_acl_at(folder, ancestor=True)
+        _refuse_acl_at(path, ancestor=False)
     except RolePackError as exc:
         return str(exc)
     return None
@@ -363,8 +387,10 @@ def _darwin_libc() -> Any:
             lib.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
             lib.acl_get_link_np.restype = ctypes.c_void_p
             lib.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
-            lib.acl_to_text.restype = ctypes.c_void_p
-            lib.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.acl_get_entry.restype = ctypes.c_int
+            lib.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+            lib.acl_get_tag_type.restype = ctypes.c_int
+            lib.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
             lib.acl_free.argtypes = [ctypes.c_void_p]
             _LIBC = lib
         except (OSError, AttributeError):

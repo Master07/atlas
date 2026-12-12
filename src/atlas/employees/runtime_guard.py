@@ -303,7 +303,10 @@ def resolve_employee_guard(
     records_dir = Path(raw_rec) if raw_rec is not None else None
     canary_paths = tuple(Path(p) for p in (getattr(emp, "canary_paths", ()) or ()))
 
-    expected_owner_uid = _resolve_expected_owner_uid(control_dir, owner_keys_path)
+    pinned_uid = getattr(emp, "expected_owner_uid", None)
+    expected_owner_uid = int(pinned_uid) if pinned_uid is not None else _resolve_expected_owner_uid(
+        control_dir, owner_keys_path
+    )
 
     return EmployeeRuntimeGuard(
         control_dir=control_dir,

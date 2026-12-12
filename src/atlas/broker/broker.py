@@ -1149,7 +1149,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 "scope_denied"
                 if gate.code in ("target_out_of_scope", "host_denied")
                 else "invalid_signature"
-                if gate.code.startswith("role_pack") or gate.code == "decision_state_changed"
+                if gate.code.startswith("role_pack")
                 else ("budget_exceeded" if "budget" in gate.code else gate.code)
             )
             raise BrokerError(code, gate.detail)
@@ -1310,13 +1310,18 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         cancel_ev = threading.Event()
         client_close_holder: list[Callable[[], None]] = []
 
-        def _cancel_cb() -> None:
-            cancel_ev.set()
-            for fn in list(client_close_holder):
+        def _release_client() -> None:
+            # Each closer runs once, whoever gets to it first (cancellation, or a call that ends unsent).
+            while client_close_holder:
+                fn = client_close_holder.pop()
                 try:
                     fn()
                 except Exception:  # noqa: BLE001
                     pass
+
+        def _cancel_cb() -> None:
+            cancel_ev.set()
+            _release_client()
 
         rev_client = ctx.revocation_client or UrllibRevocationHttpClient(ctx.github_api_base)
         pre_suspend_info: tuple[str, str, str, list[Callable[[], None]]] | None = None
@@ -1455,8 +1460,11 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     client, closer = ctx.provider_client_factory(model_name, max_out, cancel_ev)
                     if closer is not None:
                         client_close_holder.append(closer)
-                    if employee_static is not None and hasattr(client, "required_system_prompt"):
-                        client.required_system_prompt = employee_static  # rechecked on every payload, retries too
+                    # Built-in adapters recheck the signed text on every payload they build, retries too; it
+                    # is passed with this call only, so a reused adapter never carries it into another call.
+                    chat_kwargs: dict[str, Any] = {"max_tokens": max_out}
+                    if employee_static is not None and getattr(client, "checks_system_prompt", False):
+                        chat_kwargs["required_system_prompt"] = employee_static
                     if employee_static is not None and (
                         redact_messages([{"role": "system", "content": employee_static}])[0]["content"]
                         != employee_static
@@ -1469,7 +1477,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     elif not cancel_ev.is_set():
                         dispatched = True
                         try:
-                            reply = client.chat(masked, specs, max_tokens=max_out)
+                            reply = client.chat(masked, specs, **chat_kwargs)
                         except SystemPromptChanged as changed:
                             # The adapter's own check, on the payload it was about to send (retries too).
                             wire_refusal = BrokerError(
@@ -1486,6 +1494,12 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         with st.state_lock:
                             st.in_flight.pop(call_id, None)
                             st.drain_cond.notify_all()
+                            if not dispatched and wire_refusal is not None:
+                                # Nothing was sent: give the step back before the next call can see the cap.
+                                try:
+                                    self.task_starts.refund_step(task_id)
+                                except Exception:  # noqa: BLE001
+                                    pass
 
                             if st.offboarding_sealed:
                                 # §6.3.4: never write or recreate usage/ after seal
@@ -1648,6 +1662,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             self._sweep_cached_read_leases(ctx, rev_client=rev_client, task_id=task_id)
             raise BrokerError("budget_exceeded", pre_task_cap_err)
 
+        if wire_refusal is not None or post_invalidated:
+            _release_client()  # the call ends without a reply: the provider client is no longer needed
+
         if post_suspend_info is not None:
             p_reason, p_trigger, handles = post_suspend_info
             self._finalize_suspension(ctx, st, handles=handles, reason=p_reason, trigger=p_trigger)
@@ -1669,14 +1686,6 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if post_invalidated:
             raise BrokerError("suspended", "Model call invalidated by suspension or offboarding")
         if wire_refusal is not None:
-            # Release the provider client; when nothing was sent, give back the step the call took.
-            for fn in list(client_close_holder):
-                try:
-                    fn()
-                except Exception:  # noqa: BLE001
-                    pass
-            if call_exc is None:
-                self.task_starts.refund_step(task_id)
             raise wire_refusal
         if call_exc is not None:
             raise BrokerError("internal_error", f"Model provider error: {mask_everything(str(call_exc))}") from call_exc

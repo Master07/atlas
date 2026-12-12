@@ -788,6 +788,16 @@ Each entry: what happened, the lesson, and how to apply it next time.
   and asks when the last step leaves it unknowable, can resume its own half-done work, and never acts on a record
   it doesn't understand (such as one from an older version).
 
+### 4.19 A journal needs a point of no return, and so does its recovery
+- **What happened (E7 round 5):** the hire journal recorded "published", but a failure after it (the optional
+  report) still ran the undo, so the journal said "runnable" about a hire that had been taken apart. Recovery
+  itself had two phases (archive, then put the old pack back) with nothing recording which it was in, so a
+  restart could archive the pack it had just restored. Separately, parsing an ACL's text form for `:allow:`
+  missed entries that carry flags (`allow,file_inherit`).
+- **Apply:** once the "done" record is written, later failures are reported, never undone. Give every
+  multi-phase recovery its own recorded phase. Read security-relevant structures through their API (here
+  `acl_get_entry` / `acl_get_tag_type`), never by matching their printed form.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

@@ -97,7 +97,9 @@ def _tool_call(call: Any, where: str) -> Any:
         raise RolePackError(f"{where} holds a tool call without an id, a name and arguments", code="prompt_mismatch")
     try:
         # What a provider will be sent: plain JSON values only (no NaN or infinity, no other objects).
-        args = json.loads(json.dumps(args, allow_nan=False))
+        text = json.dumps(args, allow_nan=False, ensure_ascii=False)
+        text.encode("utf-8")  # as the request will be sent: a lone surrogate can't be (UnicodeEncodeError)
+        args = json.loads(text)
     except (TypeError, ValueError) as exc:
         raise RolePackError(f"{where} holds tool arguments that aren't plain JSON values", code="prompt_mismatch") from exc
     return ToolCall(id=cid, name=name, arguments=args)
@@ -119,6 +121,10 @@ def _check_shapes(messages: list[Any]) -> list[dict[str, Any]]:
         content = m.get("content")
         if content is not None and not isinstance(content, str):
             raise RolePackError(f"{where} content must be text", code="prompt_mismatch")
+        try:
+            (content or "").encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise RolePackError(f"{where} holds text that can't be sent (a broken character)", code="prompt_mismatch") from exc
         role = m["role"]
         if role == "tool":
             cid = m.get("tool_call_id")

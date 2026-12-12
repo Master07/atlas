@@ -111,6 +111,9 @@ class EmployeeRuntimeConfig(BaseModel):
     offboarded_ids_path: Path | None = None
     records_dir: Path | None = None
     require_signed_hire: bool = False
+    # Set only on the agent's own copy, from its explicit guard (E7), so prompt and playbook loading
+    # expect the same owner as the action gate instead of working it out again.
+    expected_owner_uid: int | None = Field(default=None, ge=0)
 
 
 class PolicyConfig(BaseModel):

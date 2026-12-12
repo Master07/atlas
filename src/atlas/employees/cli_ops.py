@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import getpass
 import json
+import contextlib
 import os
 import shutil
 import socket
@@ -512,7 +513,7 @@ def _hire_with_staged_pack(
     last, so the next attempt can put an interrupted one aside. On failure this undoes only what this
     attempt wrote, and puts back a pack it moved aside, byte for byte (E7).
     """
-    from .hire_attempt import begin_attempt, finish_attempt, note_step, remove_tree_or_move_aside
+    from .hire_attempt import begin_attempt, discard, finish_attempt, note_step, read_attempt, remove_tree_or_move_aside
 
     staged_pack_dir = staging_root / "pack"
     staged_pack_dir.mkdir(mode=0o755)
@@ -555,12 +556,18 @@ def _hire_with_staged_pack(
     pack_dir = paths["control_dir"] / "role-pack"
     reports = (paths["report"], paths["control_dir"] / "provisioning-report.txt")
     reports_existed = {r: r.exists() or r.is_symlink() for r in reports}
+    # Anything already there, broken links included, is never this attempt's to remove or archive.
+    control_files = [paths["config_toml"], paths["hire_json"], paths["decisions"], paths["suspension"], *reports]
+    existed_before = {p.name for p in control_files if p.exists() or p.is_symlink()}
+    token_path = paths["armed_dir"] / "token.json"
+    token_existed = token_path.exists() or token_path.is_symlink()
     leftover_pack = pack_dir  # replaced by the attempt's own backup name once the attempt is recorded
     pack_moved_aside = False
     pack_installed = False
     began = False
+    published = False
     try:
-        preexisting = [r.name for r in reports if reports_existed[r]]
+        preexisting = sorted(existed_before | ({"token.json"} if token_existed else set()))
         if pack_dir.exists() or pack_dir.is_symlink():
             preexisting.append("role-pack")
         attempt = begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts,
@@ -635,7 +642,14 @@ def _hire_with_staged_pack(
             decision_seq=int(hire_res.envelope["seq"]),
             since=ts,
         )
-        note_step(paths["control_dir"], attempt, "published")  # the hire can run from here
+        try:
+            note_step(paths["control_dir"], attempt, "published")  # the hire can run from here
+        except BaseException:
+            # The record may have landed even if syncing its folder failed: then it is published.
+            with contextlib.suppress(Exception):
+                published = "published" in ((read_attempt(paths["control_dir"]) or {}).get("steps") or [])
+            raise
+        published = True
         report_path: Path | None = None
         if apply_provisioning_report:
             note_step(paths["control_dir"], attempt, "report")
@@ -659,6 +673,14 @@ def _hire_with_staged_pack(
             )
             report_path = paths["report"]
     except BaseException as exc:
+        if published:
+            # The hire can run: a later failure (the provisioning report, say) never undoes it. Its marker
+            # stays so the next hire attempt finishes it in place (and removes the older pack, if any).
+            exc.add_note(
+                f"The hire of {employee!r} is in place and can run; only a step after it failed. "
+                "Running the hire command again finishes it and then reports that the employee already exists."
+            )
+            raise
         rollback_complete = True
         if not events_existed:
             try:
@@ -672,8 +694,7 @@ def _hire_with_staged_pack(
                 shutil.rmtree(paths["control_dir"], ignore_errors=True)
             else:
                 # Safe to remove: the hire lock is held and these were checked absent before this attempt.
-                created = [paths["config_toml"], paths["hire_json"], paths["decisions"], paths["suspension"]]
-                created += [r for r in reports if not reports_existed[r]]
+                created = [p for p in control_files if p.name not in existed_before]
                 for ctrl_artifact in created:
                     try:
                         ctrl_artifact.unlink()
@@ -699,9 +720,9 @@ def _hire_with_staged_pack(
                         pass
             if not armed_dir_existed:
                 shutil.rmtree(paths["armed_dir"], ignore_errors=True)
-            else:
+            elif not token_existed:
                 try:
-                    (paths["armed_dir"] / "token.json").unlink()
+                    token_path.unlink()
                 except OSError:
                     pass
             if not events_existed:
@@ -715,10 +736,12 @@ def _hire_with_staged_pack(
             except OSError:
                 pass
         raise
-    if pack_moved_aside:
-        shutil.rmtree(leftover_pack, ignore_errors=True)
+    kept_backup = None
+    if pack_moved_aside and not discard(leftover_pack):
+        kept_backup = str(leftover_pack)  # couldn't be removed; reported, never blocks the finished hire
     finish_attempt(paths["control_dir"])
     return {
+        "older_pack_kept_at": kept_backup,
         "employee": employee,
         "employee_id": emp_id,
         "seq": int(hire_res.envelope["seq"]),
@@ -1410,11 +1433,21 @@ def emp_pack_sign(
 
 def _installed_pack_owner_uid(base_dir: Path) -> int | None:
     """Who must own an installed pack: the owner of the Atlas owner's control folder (as the worker
-    expects), so running the check from an administrator's shell doesn't expect that administrator."""
+    expects), so running the check from an administrator's shell doesn't expect that administrator.
+    Refuses, rather than guessing, when that folder is missing or isn't a folder."""
+    from .role_pack import RolePackError
+
+    anchor = Path(base_dir) / "control"
     try:
-        return os.stat(Path(base_dir) / "control", follow_symlinks=False).st_uid
-    except OSError:
-        return os.geteuid() if hasattr(os, "geteuid") else None
+        st = os.stat(anchor, follow_symlinks=False)
+    except OSError as exc:
+        raise RolePackError(
+            f"can't tell who owns this Atlas install: {anchor} can't be read ({exc.strerror}). "
+            "Check an installed pack from the owner's account, or pass the right --base."
+        ) from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise RolePackError(f"can't tell who owns this Atlas install: {anchor} is not a folder")
+    return st.st_uid
 
 
 def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),

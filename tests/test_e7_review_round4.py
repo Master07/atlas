@@ -94,7 +94,6 @@ def _anthropic(handler):
 
     client = AnthropicClient("m", "k", base_url="http://local.test/v1", temperature=0.5,
                              client=httpx.Client(transport=httpx.MockTransport(handler)))
-    client.required_system_prompt = "SIGNED TEXT"
     return client
 
 
@@ -106,7 +105,8 @@ def test_r4_adapter_refuses_before_the_first_request(monkeypatch) -> None:
     monkeypatch.setattr(anth, "redact_messages",
                         lambda msgs: [{**m, "content": "SIGNED ***"} if m["role"] == "system" else m for m in msgs])
     with pytest.raises(SystemPromptChanged) as exc:
-        client.chat([{"role": "system", "content": "SIGNED TEXT"}, {"role": "user", "content": "hi"}], [])
+        client.chat([{"role": "system", "content": "SIGNED TEXT"}, {"role": "user", "content": "hi"}], [],
+                    required_system_prompt="SIGNED TEXT")
     assert exc.value.sent_before is False and sent == []
 
 
@@ -134,7 +134,8 @@ def test_r4_adapter_refuses_a_retry_payload_that_changed(monkeypatch) -> None:
 
     monkeypatch.setattr(client, "_send", send)
     with pytest.raises(SystemPromptChanged) as exc:
-        client.chat([{"role": "system", "content": "SIGNED TEXT"}, {"role": "user", "content": "hi"}], [])
+        client.chat([{"role": "system", "content": "SIGNED TEXT"}, {"role": "user", "content": "hi"}], [],
+                    required_system_prompt="SIGNED TEXT")
     assert exc.value.sent_before is True and len(sends) == 1
 
 
