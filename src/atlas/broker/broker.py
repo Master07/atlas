@@ -1134,6 +1134,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 if pack is not None
                 else None
             ),
+            expected_latest_hire=dict(eff.latest_hire or {}) if pack is not None else None,
             task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
                 eid, since_ts=float(since_ts)
             ),
@@ -1327,6 +1328,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         canary_handles: list[Callable[[], None]] = []
         reply: LLMResponse | None = None
         call_exc: BaseException | None = None
+        wire_refusal: BrokerError | None = None
+        employee_static: str | None = None
 
         with st.call_serial_lock:
             eff_settings: Settings = ctx.settings
@@ -1335,6 +1338,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 pack = self._enforce_broker_hire_checks(ctx, eff_settings, eff, surface="broker")
                 if pack is not None:
                     messages = _employee_model_messages(messages, pack)
+                    employee_static = str(messages[0]["content"])
                 if eff.budget_widening_required:
                     raise BrokerError(
                         "budget_exceeded",
@@ -1449,7 +1453,16 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     client, closer = ctx.provider_client_factory(model_name, max_out, cancel_ev)
                     if closer is not None:
                         client_close_holder.append(closer)
-                    if not cancel_ev.is_set():
+                    if employee_static is not None and (
+                        redact_messages([{"role": "system", "content": employee_static}])[0]["content"]
+                        != employee_static
+                    ):
+                        # A secret registered since the check (e.g. by the provider client) would make the
+                        # adapter send different system text than the broker verified.
+                        wire_refusal = BrokerError(
+                            "invalid_signature", "The signed role pack holds text the secret filter would mask"
+                        )
+                    elif not cancel_ev.is_set():
                         dispatched = True
                         try:
                             reply = client.chat(masked, specs, max_tokens=max_out)
@@ -1602,7 +1615,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         or st.admission_state != "active"
                     ):
                         post_invalidated = True
-                    elif call_exc is None:
+                    elif call_exc is None and wire_refusal is None:
                         assert reply is not None and reply.usage is not None
                         out_canary_hit = _contains_canary(
                             [reply.text, [(tc.name, tc.id, tc.arguments) for tc in (reply.tool_calls or [])]],
@@ -1642,6 +1655,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             raise BrokerError("budget_exceeded", "Model response omitted usage counts; failing closed")
         if post_invalidated:
             raise BrokerError("suspended", "Model call invalidated by suspension or offboarding")
+        if wire_refusal is not None:
+            raise wire_refusal
         if call_exc is not None:
             raise BrokerError("internal_error", f"Model provider error: {mask_everything(str(call_exc))}") from call_exc
         assert reply is not None and reply.usage is not None

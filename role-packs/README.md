@@ -15,14 +15,17 @@ The layout, and everything the loader refuses, is in `src/atlas/employees/role_p
 - `role_pack_runtime.py`: loads the pack the employee's newest signed hire names, from the owner's control
   folder, for the prompt and the playbook store; checks a model request's messages and rebuilds it so the
   signed prompt is its only system message.
-- `employees/hire_attempt.py`: one hire of an employee at a time, and recovery from a hire that stopped part-way
-  (its files are kept in `control/.interrupted-hire-<id>/`).
+- `employees/hire_attempt.py`: one hire of an employee at a time, and recovery from a hire that stopped part-way:
+  a hire that got far enough to run is finished in place; otherwise its files are kept in
+  `control/.interrupted-hire-<id>-<attempt>/` and an older pack it moved aside is put back.
 
 Where it is enforced: the pre-action gate (`checks.py`), the worker at start (`worker.py`), and the broker on
 every model, connector and push call, whether or not `hire.json` is present (`broker/broker.py`). On a model
 call the broker sends exactly the signed prompt as the system message; anything the employee added after it
-goes as an ordinary message, labelled as context. An installed pack is read from the control folder (at most
-`0750`, in the employee's control group) reached without following any link but system ones. An employee's
+goes as an ordinary message, labelled as context; every tool call must be answered exactly once, and the
+signed text is checked against the secret filter again right before sending. An installed pack is read
+from the control folder (at most `0750`, no access-control list, in the employee's control group), reached
+without following any link but root's system links, each judged one at a time. An employee's
 system prompt never includes workspace files (`SOUL.md`, `MEMORY.md` and the rest), and a resumed session's
 system message is rebuilt. Tests: `tests/test_e7_*.py`; run `uv run pytest -q tests/test_e7_*.py`.
 

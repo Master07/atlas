@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import json
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -165,6 +166,7 @@ def check_employee_action(
     verify_tripwire: bool = True,
     verify_role_pack: bool = True,
     expected_role_pack_sha256: str | None = None,
+    expected_latest_hire: dict | None = None,
     task_counter: Callable[[str, int], int] | None = None,
     owner_verified_tasks_completed: int | None = None,
     owner_verified_suspensions_since_hire: int | None = None,
@@ -290,6 +292,19 @@ def check_employee_action(
             allowed=False,
             code="budget_widening_required",
             detail="Budget exhaustion requires a signed budget widening decision",
+            surface=surface,
+            autonomy_level=eff.autonomy_level,
+        )
+
+    if expected_latest_hire is not None and (
+        json.dumps(eff.latest_hire, sort_keys=True, default=str)
+        != json.dumps(expected_latest_hire, sort_keys=True, default=str)
+    ):
+        # E7: a caller that already verified the decision chain (the broker) must be judging the same hire.
+        return PreActionCheckResult(
+            allowed=False,
+            code="role_pack_mismatch",
+            detail="The hire record changed between two checks of the same request",
             surface=surface,
             autonomy_level=eff.autonomy_level,
         )

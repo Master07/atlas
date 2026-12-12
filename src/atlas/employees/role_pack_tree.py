@@ -11,9 +11,11 @@ parser decodes an escape.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,6 +156,8 @@ def _read_file_at(dir_fd: int, name: str, where: str, policy: _Policy) -> bytes:
         if st.st_size > MAX_FILE_BYTES:
             raise RolePackError(f"{where} is larger than {MAX_FILE_BYTES} bytes")
         _check_owner_and_mode(st, where, policy, is_dir=False)
+        if policy.mounted:
+            _refuse_acl(fd, where)
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -202,6 +206,8 @@ def _walk(dir_fd: int, rel: str, out: dict[str, bytes], dirs: set[str], policy: 
                 if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
                     raise RolePackError(f"{where} changed while being read")
                 _check_owner_and_mode(opened, where, policy, is_dir=True)
+                if policy.mounted:
+                    _refuse_acl(child, where)
                 dirs.add(where)
                 _walk(child, where, out, dirs, policy, depth=depth + 1)
             finally:
@@ -219,43 +225,109 @@ def _trusted_uids(policy: _Policy) -> frozenset[int]:
     return frozenset({0, int(owner)})
 
 
-def _system_link_target(link: Path, holder: Path) -> Path:
-    """A link on the way to the control folder is followed only if it is a system link: owned by
-    root, in a root-owned folder nobody else can write (macOS's /var, /tmp and /etc are such links)."""
-    st = os.lstat(link)
-    hst = os.stat(holder)
-    if st.st_uid != 0 or hst.st_uid != 0 or stat.S_IMODE(hst.st_mode) & 0o022:
-        raise RolePackError(f"{link} is a link that isn't a system link; the control folder's path must not hold one")
-    return Path(os.path.realpath(link))
+def _resolve_through_system_links(path: Path) -> Path:
+    """The real path of `path`, following links one at a time; each must be a system link: owned by
+    root, in a root-owned folder nobody else can write (macOS's /var, /tmp and /etc are such links).
+    A link's target is walked the same way, so a link inside it is judged too."""
+    pending = list(Path(os.path.abspath(path)).parts[1:])
+    real = Path("/")
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            real = real.parent
+            continue
+        nxt = real / part
+        try:
+            st = os.lstat(nxt)
+            if not stat.S_ISLNK(st.st_mode):
+                real = nxt
+                continue
+            holder = os.stat(real)
+        except OSError as exc:
+            raise RolePackError(f"cannot read {nxt}: {exc.strerror}") from exc
+        if st.st_uid != 0 or holder.st_uid != 0 or stat.S_IMODE(holder.st_mode) & 0o022:
+            raise RolePackError(f"{nxt} is a link that isn't a system link; the control folder's path must not hold one")
+        hops += 1
+        if hops > 40:
+            raise RolePackError(f"{path} goes through too many links")
+        target = Path(os.readlink(nxt))
+        if target.is_absolute():
+            real = Path("/")
+            pending = list(target.parts[1:]) + pending
+        else:
+            pending = list(target.parts) + pending
+    return real
+
+
+_O_SEARCH = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+
+
+def _refuse_acl(fd: int, where: str) -> None:
+    """Refuse an entry with an access-control list: rights the mode bits don't show."""
+    if sys.platform == "darwin":
+        lib = _darwin_libc()
+        if lib is not None:
+            acl = lib.acl_get_fd_np(fd, 0x00000100)  # ACL_TYPE_EXTENDED
+            if acl:
+                lib.acl_free(ctypes.c_void_p(acl))
+                raise RolePackError(f"{where} has an access-control list; an installed pack allows only plain modes")
+    elif hasattr(os, "listxattr"):
+        try:
+            names = os.listxattr(fd)
+        except OSError:
+            return
+        if any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names):
+            raise RolePackError(f"{where} has an access-control list; an installed pack allows only plain modes")
+
+
+_LIBC: Any = None
+
+
+def _darwin_libc() -> Any:
+    global _LIBC
+    if _LIBC is None:
+        try:
+            lib = ctypes.CDLL("libc.dylib", use_errno=True)
+            lib.acl_get_fd_np.restype = ctypes.c_void_p
+            lib.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+            lib.acl_free.argtypes = [ctypes.c_void_p]
+            _LIBC = lib
+        except (OSError, AttributeError):
+            _LIBC = False
+    return _LIBC or None
 
 
 def _open_control_dir(path: Path, policy: _Policy) -> int:
     """Open the control folder from `/`, one folder at a time, never following a link.
 
-    Every folder on the way must be owned by root or the owner, and writable by nobody else unless
-    it is a sticky folder (like /tmp), where the next folder must then be root's or the owner's.
-    Links in the given path are allowed only as system links (`_system_link_target`).
+    The path is first resolved through system links only (`_resolve_through_system_links`). Every
+    folder on the way must be owned by root or the owner, and writable by nobody else unless it is a
+    sticky folder (like /tmp), where the next folder must then be root's or the owner's. Folders on the
+    way are opened for lookup only where the system allows it, so a root folder at 0711 is fine.
     """
     trusted = _trusted_uids(policy)
-    real = Path("/")
-    for part in Path(os.path.abspath(path)).parts[1:]:
-        nxt = real / part
-        try:
-            if stat.S_ISLNK(os.lstat(nxt).st_mode):
-                nxt = _system_link_target(nxt, real)
-        except OSError as exc:
-            raise RolePackError(f"cannot read {nxt}: {exc.strerror}") from exc
-        real = nxt
-    fd = _open_dir_at(None, "/", "/")
+    real = _resolve_through_system_links(path)
+    parts = real.parts[1:]
+    fd = os.open("/", (_O_SEARCH or os.O_RDONLY) | _O_DIRECTORY)
     try:
-        for index, part in enumerate(real.parts[1:]):
+        for index, part in enumerate(parts):
             st = os.fstat(fd)
             here = Path(*real.parts[: index + 1])
             if st.st_uid not in trusted:
                 raise RolePackError(f"{here} is not owned by root or the owner")
             if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
                 raise RolePackError(f"{here} is writable by others, so a folder inside it could be swapped")
-            child = _open_dir_at(fd, part, str(Path(*real.parts[: index + 2])))
+            last = index == len(parts) - 1
+            flags = (os.O_RDONLY if last or not _O_SEARCH else _O_SEARCH) | _O_DIRECTORY | _O_NOFOLLOW
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise RolePackError(
+                    f"cannot open {Path(*real.parts[: index + 2])} without following links: {exc.strerror}"
+                ) from exc
             os.close(fd)
             fd = child
         st = os.fstat(fd)
@@ -290,8 +362,9 @@ def _open_mounted_root(root: Path, policy: _Policy, expected_gid: int | None) ->
         pst = os.fstat(parent_fd)
         if policy.expected_owner_uid is not None and pst.st_uid != int(policy.expected_owner_uid):
             raise RolePackError(f"{root.parent} is not owned by the owner")
-        if stat.S_IMODE(pst.st_mode) & 0o027:
+        if stat.S_IMODE(pst.st_mode) & ~0o750:
             raise RolePackError(f"{root.parent} has mode {oct(stat.S_IMODE(pst.st_mode))}; it must be at most 0o750")
+        _refuse_acl(parent_fd, str(root.parent))
         if expected_gid is not None and pst.st_gid != int(expected_gid):
             raise RolePackError(f"{root.parent} is not in the employee's control group")
         return _open_dir_at(parent_fd, root.name, f"role pack folder {root}"), pst.st_gid
@@ -328,6 +401,8 @@ def read_pack_tree(
             if not stat.S_ISDIR(st.st_mode):
                 raise RolePackError(f"{root} is not a folder")
             _check_owner_and_mode(st, "pack folder", policy, is_dir=True)
+            if mounted:
+                _refuse_acl(root_fd, "pack folder")
             out: dict[str, bytes] = {}
             _walk(root_fd, "", out, dirs if dirs is not None else set(), policy, depth=0)
             return out

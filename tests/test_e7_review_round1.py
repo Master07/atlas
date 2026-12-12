@@ -28,8 +28,12 @@ TOOLS = ["fs_read", "fs_write", "shell_run", "gh_read_issue", "skill_use"]
 POINTER = 'suite_name = "juno-eval"\nmin_version = "1.0.0"\ncompat_sha256 = "' + "a" * 64 + '"\n'
 NOW = 1_800_000_000
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX files")
-# Run as root (the Linux check in Docker), a test-made link is root's own and so counts as a system link.
-not_root = pytest.mark.skipif(os.name == "posix" and os.geteuid() == 0, reason="as root every link is a system link")
+
+
+def _not_a_system_link(link) -> None:
+    """Run as root (the Linux check in Docker), a test-made link is root's own, so hand it to nobody."""
+    if os.name == "posix" and os.geteuid() == 0:
+        os.lchown(link, 65534, 65534)
 
 
 def _write(root: Path, rel: str, text: str) -> None:
@@ -86,7 +90,6 @@ def test_p2_3_expired_signature_is_refused_without_an_explicit_clock(owner) -> N
 # --- P2-4: links in the path to an installed pack, and a folder swapped mid-walk ---------------------
 
 @posix
-@not_root
 def test_p2_4_installed_pack_through_a_linked_control_folder_is_refused(owner, tmp_path: Path) -> None:
     root, keys, sign, store, kid = owner
     real = tmp_path / "control-real"
@@ -95,6 +98,7 @@ def test_p2_4_installed_pack_through_a_linked_control_folder_is_refused(owner, t
     assert _load(real / "role-pack", keys, expected_manifest_sha256=sha, mounted=True).manifest_sha256 == sha
     linked = tmp_path / "control"
     linked.symlink_to(real)
+    _not_a_system_link(linked)
     with pytest.raises(RolePackError, match="without following links|isn.t a system link"):
         _load(linked / "role-pack", keys, expected_manifest_sha256=sha, mounted=True)
 

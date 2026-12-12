@@ -86,14 +86,27 @@ CONTEXT_HEADER = (
 )
 
 
-def _call_id(call: Any) -> Any:
-    return call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+def _tool_call(call: Any, where: str) -> Any:
+    """A tool call as the provider adapters need it (`ToolCall`), from a `ToolCall` or a plain dict."""
+    from ..providers.base import ToolCall
+
+    get = call.get if isinstance(call, dict) else (lambda key, default=None: getattr(call, key, default))
+    cid, name, args = get("id"), get("name"), get("arguments", {})
+    if not isinstance(cid, str) or not cid or not isinstance(name, str) or not name or not isinstance(args, dict):
+        raise RolePackError(f"{where} holds a tool call without an id, a name and arguments", code="prompt_mismatch")
+    return ToolCall(id=cid, name=name, arguments=dict(args))
 
 
-def _check_shapes(messages: list[Any]) -> None:
-    """Every message: a known role, text (or nothing) as content, and tool results that answer a call
-    an earlier assistant message made. Anything else is refused before it reaches a provider."""
-    declared: set[str] = set()
+def _check_shapes(messages: list[Any]) -> list[dict[str, Any]]:
+    """Check every message and return them normalised; anything a provider couldn't take is refused.
+
+    Each message has a known role and text (or nothing) as content. Assistant tool calls have an id, a
+    name and arguments, and are answered by exactly one tool result each, right after that assistant
+    message and before anything else; a result answering nothing, twice, or late is refused.
+    """
+    out: list[dict[str, Any]] = []
+    pending: set[str] = set()
+    seen: set[str] = set()
     for index, m in enumerate(messages):
         where = f"message {index + 1}"
         if not isinstance(m, dict) or not isinstance(m.get("role"), str) or m["role"] not in _ROLES:
@@ -101,24 +114,36 @@ def _check_shapes(messages: list[Any]) -> None:
         content = m.get("content")
         if content is not None and not isinstance(content, str):
             raise RolePackError(f"{where} content must be text", code="prompt_mismatch")
-        if m["role"] == "assistant":
-            calls = m.get("tool_calls") or []
-            if not isinstance(calls, (list, tuple)):
-                raise RolePackError(f"{where} tool calls are malformed", code="prompt_mismatch")
-            for call in calls:
-                cid = _call_id(call)
-                if not isinstance(cid, str) or not cid:
-                    raise RolePackError(f"{where} holds a tool call without an id", code="prompt_mismatch")
-                declared.add(cid)
-        elif m["role"] == "tool":
+        role = m["role"]
+        if role == "tool":
             cid = m.get("tool_call_id")
-            if not isinstance(cid, str) or cid not in declared:
-                raise RolePackError(f"{where} is a tool result for no earlier tool call", code="prompt_mismatch")
-        elif m.get("tool_calls") or m.get("tool_call_id"):
+            if not isinstance(cid, str) or cid not in pending:
+                raise RolePackError(f"{where} is a tool result for no open tool call", code="prompt_mismatch")
+            pending.discard(cid)
+            out.append({"role": "tool", "tool_call_id": cid, "content": content or ""})
+            continue
+        if pending:
+            raise RolePackError(f"{where} comes before every tool call above it was answered", code="prompt_mismatch")
+        if m.get("tool_call_id") is not None:
             raise RolePackError(f"{where} carries tool fields its role can't have", code="prompt_mismatch")
+        msg: dict[str, Any] = {"role": role, "content": content or ""}
+        calls = m.get("tool_calls")
+        if calls:
+            if role != "assistant" or not isinstance(calls, (list, tuple)):
+                raise RolePackError(f"{where} carries tool calls its role can't have", code="prompt_mismatch")
+            msg["tool_calls"] = [_tool_call(c, where) for c in calls]
+            ids = [c.id for c in msg["tool_calls"]]
+            if len(set(ids)) != len(ids) or seen.intersection(ids):
+                raise RolePackError(f"{where} reuses a tool call id", code="prompt_mismatch")
+            pending = set(ids)
+            seen.update(ids)
+        out.append(msg)
+    if pending:
+        raise RolePackError("the request ends with tool calls that have no results", code="prompt_mismatch")
+    return out
 
 
-def check_employee_system_prompt(messages: Any, pack: VerifiedRolePack) -> None:
+def check_employee_system_prompt(messages: Any, pack: VerifiedRolePack) -> list[dict[str, Any]]:
     """Refuse a model request whose instructions aren't led by the signed static prompt (E7).
 
     The request must hold exactly one system message, first, starting with
@@ -129,15 +154,21 @@ def check_employee_system_prompt(messages: Any, pack: VerifiedRolePack) -> None:
 
     if not isinstance(messages, list) or not messages:
         raise RolePackError("the model request holds no messages", code="prompt_mismatch")
-    _check_shapes(messages)
+    messages = _check_shapes(messages)
     systems = [i for i, m in enumerate(messages) if m["role"] == "system"]
     if systems != [0]:
         raise RolePackError("the model request must hold exactly one system message, first", code="prompt_mismatch")
     content = messages[0].get("content")
     static = employee_static_prompt(pack)
     if not isinstance(content, str) or not (content == static or content.startswith(static + "\n\n")):
+        from ..providers.errors import redact_secrets
+
+        if redact_secrets(static) != static:
+            raise RolePackError("the signed role pack holds text the secret filter masks, so no request can "
+                                "carry it unchanged", code="prompt_mismatch")
         raise RolePackError("the system message doesn't start with the signed employee instructions and role pack",
                             code="prompt_mismatch")
+    return messages
 
 
 def employee_model_messages(messages: Any, pack: VerifiedRolePack) -> list[dict[str, Any]]:
@@ -149,11 +180,11 @@ def employee_model_messages(messages: Any, pack: VerifiedRolePack) -> list[dict[
     """
     from .role_pack import employee_static_prompt
 
-    check_employee_system_prompt(messages, pack)
+    messages = check_employee_system_prompt(messages, pack)
     static = employee_static_prompt(pack)
     rest = messages[0]["content"][len(static):].strip("\n")
     out: list[dict[str, Any]] = [{"role": "system", "content": static}]
     if rest:
         out.append({"role": "user", "content": f"{CONTEXT_HEADER}\n\n{rest}"})
-    out.extend(dict(m) for m in messages[1:])
+    out.extend(messages[1:])
     return out

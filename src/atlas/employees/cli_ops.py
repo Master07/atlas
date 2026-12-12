@@ -400,6 +400,28 @@ def emp_hire(
         )
 
 
+def _hire_is_published(paths: dict[str, Path], employee_id: str) -> bool:
+    """True when `employee_id`'s hire got far enough to run: its signed hire verifies, and its suspension
+    state (both copies) and arming token are written. Recovery finishes such a hire instead of undoing it."""
+    try:
+        hire = load_and_verify_hire(
+            control_dir=paths["control_dir"],
+            owner_keys_path=paths["trust_keys"],
+            decisions_path=paths["decisions"],
+            hire_json_path=paths["hire_json"],
+            config_path=paths["config_toml"],
+            require_active=False,
+        )
+    except Exception:  # noqa: BLE001 - anything short of a verified hire is not published
+        return False
+    return (
+        hire.spec.employee_id == employee_id
+        and paths["suspension"].is_file()
+        and (paths["owner_suspensions"] / f"{employee_id}.json").is_file()
+        and (paths["armed_dir"] / "token.json").is_file()
+    )
+
+
 def _emp_hire_locked(
     *,
     paths: dict[str, Path],
@@ -423,6 +445,7 @@ def _emp_hire_locked(
     recovered = recover_interrupted_hire(
         paths,
         employee=employee,
+        is_published=lambda old_id: _hire_is_published(paths, old_id),
         owner_state_for=lambda old_id: (
             _arm_state_path(paths["base"], old_id),
             paths["owner_suspensions"] / f"{old_id}.json",
@@ -517,7 +540,7 @@ def _hire_with_staged_pack(
     last, so the next attempt can put an interrupted one aside. On failure this undoes only what this
     attempt wrote, and puts back a pack it moved aside, byte for byte (E7).
     """
-    from .hire_attempt import begin_attempt, finish_attempt, remove_tree_or_move_aside
+    from .hire_attempt import begin_attempt, finish_attempt, note_step, remove_tree_or_move_aside
 
     staged_pack_dir = staging_root / "pack"
     staged_pack_dir.mkdir(mode=0o755)
@@ -565,12 +588,16 @@ def _hire_with_staged_pack(
     pack_installed = False
     began = False
     try:
-        begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts)
+        attempt = begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts)
         began = True
         if pack_dir.exists() or pack_dir.is_symlink():
             # No hire exists (checked above), so this is what an interrupted hire left behind.
+            note_step(paths["control_dir"], attempt, pack_backup=leftover_pack.name)
             os.replace(pack_dir, leftover_pack)
             pack_moved_aside = True
+        # From here anything at role-pack/ is this attempt's (an older pack was moved aside above), so a
+        # failure inside the installer, even after it renamed the new pack into place, is undone.
+        pack_installed = True
         install(
             staged_pack_dir,
             pack_dir,
@@ -578,7 +605,6 @@ def _hire_with_staged_pack(
             expected_manifest_sha256=staged_pack.manifest_sha256,
             now=ts,
         )
-        pack_installed = True
         compiled = compile_role_template(
             effective_tpl,
             employee=employee,
@@ -1417,6 +1443,7 @@ def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
     pack = verify_and_load_role_pack(
         pack_dir, owner_keys_path=Path(base_dir) / "trust" / "owner-keys.json",
         expected_manifest_sha256=expected_manifest_sha256, now=now, mounted=bool(installed),
+        expected_owner_uid=os.geteuid() if installed and hasattr(os, "geteuid") else None,
         expected_gid=control_group_gid(employee) if employee else None,
     )
     return {"pack_dir": str(pack_dir), "installed": bool(installed), "pack_id": pack.pack_id, "version": pack.version,

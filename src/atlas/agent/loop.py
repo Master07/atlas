@@ -58,18 +58,15 @@ AFTER_APPROVAL = "after-approval"
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
 
 
-def _require_one_control_dir(settings: Any, guard: Any) -> None:
-    """E7: an employee's prompt and playbooks come from the control folder its settings name; the
-    actions are checked against `guard`. Both must be the same folder, or the agent would follow one
-    hire's pack while being authorised by another's."""
-    from ..employees.runtime_guard import resolve_employee_guard
+def _settings_bound_to_guard(settings: Any, guard: Any) -> Any:
+    """E7: the agent's own copy of `settings`, naming the guard's control folder.
 
-    configured = resolve_employee_guard(settings)
-    want = Path(guard.control_dir).resolve(strict=False)
-    if configured is None or Path(configured.control_dir).resolve(strict=False) != want:
-        raise ValueError(
-            "The employee guard's control folder differs from the one in the employee's settings"
-        )
+    The prompt and playbooks are loaded from the control folder in the agent's settings, while actions
+    are checked against `guard`; binding both to the guard's folder, in a copy the caller can't change
+    afterwards, means the agent can never follow one hire's pack while authorised by another's.
+    """
+    emp = settings.employee.model_copy(update={"control_dir": Path(guard.control_dir)}, deep=True)
+    return settings.model_copy(update={"employee": emp}, deep=True)
 
 
 def task_forbidden(settings) -> frozenset[str]:
@@ -106,7 +103,7 @@ class Agent:
         employee_guard: Any = None,
     ) -> None:
         if employee_guard is not None and getattr(getattr(settings, "employee", None), "enabled", False):
-            _require_one_control_dir(settings, employee_guard)
+            settings = _settings_bound_to_guard(settings, employee_guard)
         self.employee_guard = employee_guard
         self.on_event = on_event or (lambda kind, data: None)
         # Live command output for a terminal: (stream, line), already held back and masked.

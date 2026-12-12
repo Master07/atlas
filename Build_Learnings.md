@@ -771,6 +771,14 @@ Each entry: what happened, the lesson, and how to apply it next time.
   that; write a durable "in progress" marker first and remove it last, so a retry can tell an interrupted attempt
   from a finished one and set it aside rather than delete it.
 
+### 4.17 A recovery marker that says "unfinished" can be wrong
+- **What happened (E7 round 3):** the retry treated any leftover "in progress" marker as an unfinished hire and
+  moved its files aside, but a hire can be runnable a moment before its marker is removed, so a crash there
+  made the retry dismantle a working employee. Archives named by a one-second id also collided.
+- **Apply:** judge recovery by the state itself (is the signed hire complete and runnable?), not by the marker
+  alone; write markers whole (temp file, flush, rename); give each attempt its own id; and record a step such
+  as "moved the old pack aside" before taking it, so recovery never claims something the attempt didn't do.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

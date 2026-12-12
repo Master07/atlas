@@ -21,8 +21,12 @@ from test_e7_role_pack_broker import live  # noqa: F401 (fixture)
 from role_pack_support import install_signed_test_pack
 
 posix = pytest.mark.skipif(os.name != "posix", reason="POSIX files")
-# Run as root (the Linux check in Docker), a test-made link is root's own and so counts as a system link.
-not_root = pytest.mark.skipif(os.name == "posix" and os.geteuid() == 0, reason="as root every link is a system link")
+
+
+def _not_a_system_link(link) -> None:
+    """Run as root (the Linux check in Docker), a test-made link is root's own, so hand it to nobody."""
+    if os.name == "posix" and os.geteuid() == 0:
+        os.lchown(link, 65534, 65534)
 
 
 # --- R2-P1-1 (completes round-1 P1-2): only the signed prompt reaches the provider as system text --------
@@ -128,21 +132,23 @@ def test_r2_p2_3_gate_refuses_when_the_hire_names_another_pack(live) -> None:
 
 # --- Round-1 P2-1 (rest): an agent's guard and its settings must name one control folder -----------------
 
-def test_round1_p2_1_agent_guard_for_another_control_folder_is_refused(employee, tmp_path: Path) -> None:
-    from atlas.agent.loop import _require_one_control_dir
+def test_round1_p2_1_agent_reads_its_pack_from_the_guard_folder_whatever_settings_say(employee, tmp_path) -> None:
+    from atlas.agent.loop import _settings_bound_to_guard
+    from atlas.employees.role_pack_runtime import load_hired_role_pack
 
     settings, ctrl, *_ = employee
-    _require_one_control_dir(settings, SimpleNamespace(control_dir=ctrl))
-    other = tmp_path / "other" / "control"
-    other.mkdir(parents=True)
-    with pytest.raises(ValueError, match="differs"):
-        _require_one_control_dir(settings, SimpleNamespace(control_dir=other))
+    stale = settings.model_copy(update={"employee": settings.employee.model_copy(
+        update={"control_dir": tmp_path / "stale" / "control"})})
+    bound = _settings_bound_to_guard(stale, SimpleNamespace(control_dir=ctrl))
+    assert load_hired_role_pack(bound).root.parent == ctrl  # no false refusal for a stale settings path
+    # The caller changing its own settings afterwards can't move the agent to another folder.
+    stale.employee.control_dir = tmp_path / "other" / "control"
+    assert bound.employee.control_dir == ctrl
 
 
 # --- R2-P2-5 (completes round-1 P2-4 and P2-5): the control folder and the path to it ------------------
 
 @posix
-@not_root
 def test_r2_p2_5_link_above_the_control_folder_is_refused(owner, tmp_path: Path) -> None:
     _root, keys, _sign, store, kid = owner
     real = tmp_path / "base-real" / "control"
@@ -151,6 +157,7 @@ def test_r2_p2_5_link_above_the_control_folder_is_refused(owner, tmp_path: Path)
     # The real path loads, through the system links in it (macOS's /var is one).
     assert _load(real / "role-pack", keys, expected_manifest_sha256=sha, mounted=True).manifest_sha256 == sha
     (tmp_path / "base-link").symlink_to(tmp_path / "base-real")
+    _not_a_system_link(tmp_path / "base-link")
     with pytest.raises(RolePackError, match="isn't a system link"):
         _load(tmp_path / "base-link" / "control" / "role-pack", keys, expected_manifest_sha256=sha, mounted=True)
 
@@ -271,24 +278,128 @@ def test_r2_p1_2_a_second_hire_while_one_runs_is_refused_and_touches_nothing(hir
 
 # --- R2-P2-4 / round-1 P2-10: a crash part-way through a hire doesn't block the next one --------------------
 
-@posix
-def test_r2_p2_4_hire_interrupted_after_signing_is_put_aside_on_retry(hiring) -> None:
+def _marker(paths, emp_id: str, attempt_id: str = "a1", **extra) -> None:
     import json
 
     from atlas.employees.hire_attempt import MARKER
 
+    (paths["control_dir"] / MARKER).write_text(json.dumps(
+        {"employee": "juno", "employee_id": emp_id, "started_at": 1, "attempt_id": attempt_id, **extra}),
+        encoding="utf-8")
+
+
+@posix
+def test_r3_p1_1_a_finished_hire_with_a_stale_marker_is_finished_in_place_not_torn_down(hiring) -> None:
+    from atlas.employees.hire_attempt import MARKER
+
     _cli_ops, paths, hire, *_ = hiring
     first = hire()
-    assert not (paths["control_dir"] / MARKER).exists()  # a finished hire leaves no marker
-    # The process died after the hire was signed but before it finished: the marker is still there.
-    (paths["control_dir"] / MARKER).write_text(json.dumps(
-        {"employee": "juno", "employee_id": first["employee_id"], "started_at": 1}), encoding="utf-8")
+    before = {p: p.read_bytes() for p in (paths["hire_json"], paths["decisions"], paths["config_toml"])}
+    _marker(paths, first["employee_id"])  # died after everything was written, before the marker went
+    with pytest.raises(FileExistsError, match="already exists"):
+        hire(now=int(time.time()) - 5)
+    assert {p: p.read_bytes() for p in before} == before
+    assert (paths["armed_dir"] / "token.json").is_file()
+    assert not (paths["control_dir"] / MARKER).exists()
+    assert not list(paths["control_dir"].glob(".interrupted-hire-*"))
+
+
+@posix
+def test_r2_p2_4_hire_interrupted_before_it_could_run_is_put_aside_on_retry(hiring) -> None:
+    from atlas.employees.hire_attempt import MARKER
+
+    _cli_ops, paths, hire, *_ = hiring
+    first = hire()
+    # Simulate dying after signing but before arming: no token, no owner-side suspension state.
+    (paths["armed_dir"] / "token.json").unlink()
+    (paths["owner_suspensions"] / f"{first['employee_id']}.json").unlink()
+    _marker(paths, first["employee_id"], attempt_id="deadbeef")
     second = hire(now=int(time.time()) - 5)
-    kept = paths["control_dir"] / f".interrupted-hire-{first['employee_id']}"
+    kept = paths["control_dir"] / f".interrupted-hire-{first['employee_id']}-deadbeef"
     assert second["recovered_interrupted_hire"]["kept_in"] == str(kept)
     assert {"hire.json", "decisions.jsonl", "config.toml", "role-pack"} <= {p.name for p in kept.iterdir()}
     assert second["employee_id"] != first["employee_id"] and paths["hire_json"].exists()
     assert not (paths["control_dir"] / MARKER).exists()
+
+
+def _bare_paths(tmp_path: Path) -> dict:
+    ctrl = tmp_path / "emp" / "control"
+    ctrl.mkdir(parents=True)
+    (tmp_path / "emp" / "tripwire" / "armed").mkdir(parents=True)
+    return {"control_dir": ctrl, "armed_dir": tmp_path / "emp" / "tripwire" / "armed"}
+
+
+def test_r3_p1_2_two_recoveries_of_the_same_employee_id_keep_separate_archives(tmp_path: Path) -> None:
+    from atlas.employees.hire_attempt import recover_interrupted_hire
+
+    paths = _bare_paths(tmp_path)
+    for attempt, text in (("a1", "first"), ("a2", "second")):
+        (paths["control_dir"] / "hire.json").write_text(text, encoding="utf-8")
+        _marker(paths, "emp_juno_1", attempt_id=attempt)
+        recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    ctrl = paths["control_dir"]
+    assert (ctrl / ".interrupted-hire-emp_juno_1-a1" / "hire.json").read_text() == "first"
+    assert (ctrl / ".interrupted-hire-emp_juno_1-a2" / "hire.json").read_text() == "second"
+
+
+def test_r3_p2_1_recovery_never_archives_an_older_pack_the_attempt_did_not_move(tmp_path: Path) -> None:
+    from atlas.employees.hire_attempt import recover_interrupted_hire
+
+    paths = _bare_paths(tmp_path)
+    ctrl = paths["control_dir"]
+    (ctrl / "role-pack").mkdir()
+    (ctrl / "role-pack" / "never.md").write_text("older pack", encoding="utf-8")
+    # The attempt recorded that it would move the pack aside, then died before doing it.
+    _marker(paths, "emp_juno_1", pack_backup=".role-pack.leftover-5")
+    recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    assert (ctrl / "role-pack" / "never.md").read_text() == "older pack"
+
+
+def test_r3_p2_1_recovery_puts_back_an_older_pack_the_attempt_moved_aside(tmp_path: Path) -> None:
+    from atlas.employees.hire_attempt import recover_interrupted_hire
+
+    paths = _bare_paths(tmp_path)
+    ctrl = paths["control_dir"]
+    for name, text in ((".role-pack.leftover-5", "older pack"), ("role-pack", "attempt's pack")):
+        (ctrl / name).mkdir()
+        (ctrl / name / "never.md").write_text(text, encoding="utf-8")
+    _marker(paths, "emp_juno_1", pack_backup=".role-pack.leftover-5")
+    out = recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    assert (ctrl / "role-pack" / "never.md").read_text() == "older pack"
+    assert (Path(out["kept_in"]) / "role-pack" / "never.md").read_text() == "attempt's pack"
+
+
+def test_r3_p2_1_marker_is_written_whole_and_a_stray_temporary_copy_is_cleaned_up(tmp_path: Path) -> None:
+    from atlas.employees.hire_attempt import MARKER, begin_attempt, read_attempt, recover_interrupted_hire
+
+    paths = _bare_paths(tmp_path)
+    ctrl = paths["control_dir"]
+    record = begin_attempt(ctrl, employee="juno", employee_id="emp_juno_1", started_at=1)
+    assert read_attempt(ctrl) == record and not list(ctrl.glob(f"{MARKER}.tmp-*"))
+    (ctrl / f"{MARKER}.tmp-999").write_text("{", encoding="utf-8")  # a crash mid-write leaves only this
+    recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    assert not list(ctrl.glob(f"{MARKER}*"))
+
+
+@posix
+def test_r3_p2_2_failure_after_the_installer_renamed_the_pack_still_restores_the_old_one(hiring, monkeypatch) -> None:
+    from atlas.employees import role_pack_install
+    from test_e7_review_round1 import _plant_old_pack
+
+    _cli_ops, paths, hire, ks, pub = hiring
+    before = _plant_old_pack(paths, ks, pub)
+    real = role_pack_install._fsync_dir
+
+    def failing_sync(path):
+        if Path(path) == paths["control_dir"]:  # only after the rename into the control folder
+            raise OSError(5, "Input/output error")
+        return real(path)
+
+    monkeypatch.setattr(role_pack_install, "_fsync_dir", failing_sync)
+    with pytest.raises(OSError, match="Input/output"):
+        hire()
+    assert _tree(paths["control_dir"] / "role-pack") == before
+    assert not list(paths["control_dir"].glob(".role-pack.leftover-*"))
 
 
 @posix
