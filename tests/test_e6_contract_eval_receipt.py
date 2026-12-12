@@ -157,3 +157,22 @@ def test_receipt_file_is_owner_only_and_never_followed(keys, tmp_path: Path) -> 
     os.link(written, hard)
     with pytest.raises(SigningError):
         read_eval_receipt_file(written)
+
+
+def test_receipt_from_a_key_revoked_by_sequence_is_refused(keys) -> None:
+    """E7 review P2-9: a receipt has no decision sequence to compare with the cutoff, so any
+    sequence-revoked key is refused, as the signer already refuses it."""
+    import json
+
+    store, path, kid = keys
+    doc = sign_eval_receipt(_body(), key_store=store, owner_keys_path=path, key_id=kid)
+    verify_eval_receipt(doc, owner_keys_path=path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = [e for e in (data["keys"] if isinstance(data, dict) and "keys" in data else data)
+               if isinstance(e, dict) and e.get("key_id") == kid]
+    assert len(entries) == 1
+    entries[0]["revoked_at_seq"] = 5
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SigningError) as exc:
+        verify_eval_receipt(doc, owner_keys_path=path)
+    assert exc.value.code == "revoked_key"

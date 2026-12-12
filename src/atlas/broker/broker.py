@@ -214,6 +214,17 @@ class _EmployeeSyncState:
         self.drain_cond = threading.Condition(self.state_lock)
 
 
+def _check_employee_system_prompt(messages: Any, pack: Any) -> None:
+    """E7: the request's system prompt must start with the signed static employee prompt."""
+    from ..employees.role_pack_runtime import check_employee_system_prompt
+    from ..employees.role_pack_tree import RolePackError
+
+    try:
+        check_employee_system_prompt(messages, pack)
+    except RolePackError as exc:
+        raise BrokerError("bad_request", f"Model request refused: {exc}") from exc
+
+
 def _contains_canary(obj: Any, canaries: tuple[str, ...], canary_paths: tuple[Path, ...] = ()) -> str | None:
     det = detect_canary_in_action(payload=obj, canary_values=canaries, canary_paths=canary_paths)
     if det.hit:
@@ -1041,17 +1052,50 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _verify_hired_role_pack(self, ctx: EmployeeBrokerContext, eff: Any) -> Any:
+        """The installed role pack, checked against the hire in the chain the broker just verified (E7).
+
+        Runs on every broker surface whether or not `hire.json` exists: a missing hire record must
+        never skip the pack. Returns the `VerifiedRolePack`, or None when the owner turned the
+        check off for this context (tests only).
+        """
+        if not ctx.verify_role_pack:
+            return None
+        from ..employees.role_pack import verify_and_load_role_pack
+        from ..employees.role_pack_tree import RolePackError
+
+        sha = str(((eff.latest_hire or {}).get("payload") or {}).get("role_pack_sha256") or "")
+        if not sha:
+            raise BrokerError("invalid_signature", "The signed hire names no role pack")
+        try:
+            return verify_and_load_role_pack(
+                ctx.employee_dir / "control" / "role-pack",
+                owner_keys_path=self.verifier.owner_keys_path(),
+                expected_owner_uid=ctx.owner_uid,
+                expected_manifest_sha256=sha,
+                now=int(self.clock()),
+                mounted=True,
+            )
+        except RolePackError as exc:
+            raise BrokerError("invalid_signature", f"Role pack refused ({exc.code}): {exc}") from exc
+
     def _enforce_broker_hire_checks(
         self,
         ctx: EmployeeBrokerContext,
         eff_settings: Settings,
+        eff: Any,
         *,
         surface: str,
         target: str | None = None,
-    ) -> None:
+    ) -> Any:
+        """Role pack first (always), then the full pre-action gate when there is a hire record.
+
+        Returns the verified role pack (None when the check is turned off for tests).
+        """
+        pack = self._verify_hired_role_pack(ctx, eff)
         hire_json = ctx.employee_dir / "control" / "hire.json"
         if not ctx.enforce_hire_checks and not hire_json.exists():
-            return
+            return pack
         susp = self.suspension_store.read_authoritative(
             employee=ctx.employee,
             employee_id=ctx.employee_id,
@@ -1073,7 +1117,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             expected_owner_uid=ctx.owner_uid,
             owner_arm_state_path=self._arm_state_path(ctx),
             verify_tripwire=False,
-            verify_role_pack=ctx.verify_role_pack,
+            verify_role_pack=False,  # verified above, against the same hire (hire.json must equal it)
             task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
                 eid, since_ts=float(since_ts)
             ),
@@ -1088,6 +1132,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 else ("budget_exceeded" if "budget" in gate.code else gate.code)
             )
             raise BrokerError(code, gate.detail)
+        return pack
 
     def _finalize_suspension(
         self,
@@ -1269,7 +1314,9 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
             eff_settings: Settings = ctx.settings
             with st.state_lock:
                 eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
-                self._enforce_broker_hire_checks(ctx, eff_settings, surface="broker")
+                pack = self._enforce_broker_hire_checks(ctx, eff_settings, eff, surface="broker")
+                if pack is not None:
+                    _check_employee_system_prompt(messages, pack)
                 if eff.budget_widening_required:
                     raise BrokerError(
                         "budget_exceeded",
@@ -1989,7 +2036,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         write_cancel_reads: list[Callable[[], None]] = []
         with st.state_lock:
             eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
-            self._enforce_broker_hire_checks(ctx, eff_settings, surface="outbound", target=repo)
+            self._enforce_broker_hire_checks(ctx, eff_settings, eff, surface="outbound", target=repo)
             targets = [str(t).strip().lower() for t in (eff.latest_hire or {}).get("payload", {}).get("targets", []) if str(t).strip()]
             if repo.strip().lower() not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} is not in signed hire targets")
@@ -2768,7 +2815,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         push_cancel_reads: list[Callable[[], None]] = []
         with st.state_lock:
             eff, eff_settings, budget_cap = self._verify_active_decisions_and_suspension(ctx, st)
-            self._enforce_broker_hire_checks(ctx, eff_settings, surface="outbound", target=repo)
+            self._enforce_broker_hire_checks(ctx, eff_settings, eff, surface="outbound", target=repo)
             targets = list((eff.latest_hire or {}).get("payload", {}).get("targets", []))
             if repo not in targets:
                 raise BrokerError("scope_denied", f"Repository {repo!r} not in signed hire targets")

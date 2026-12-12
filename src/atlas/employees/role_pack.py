@@ -26,47 +26,36 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import stat
+import time
 import tomllib
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .signing import SigningError
+from .role_pack_tree import (  # noqa: F401 - re-exported: the pack's reading rules
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    PACK_MANIFEST,
+    PACK_SIG,
+    POINTER,
+    RolePackError,
+    check_decoded,
+    check_dirs,
+    check_layout,
+    check_text,
+    decode,
+    read_pack_tree,
+)
 
-PACK_MANIFEST = "pack.toml"
-PACK_SIG = "pack.sig"
-POINTER = "evaluation/pointer.toml"
-PROMPT_DOMAIN = b"atlas-employee-prompt-v1\n"
-
-_TOP_LEVEL = frozenset({PACK_MANIFEST, PACK_SIG, "never.md", "playbooks", "checklists", "standards",
-                        "examples", "evaluation"})
-_FLAT_DIRS = {"checklists": (".md",), "standards": (".md", ".toml"), "examples": (".md",)}
-MAX_FILE_BYTES = 64 * 1024
-MAX_FILES = 128
+PROMPT_DOMAIN = b"atlas-employee-prompt-v2\n"
 MAX_PROMPT_SECTION_CHARS = 48 * 1024
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _SEMVER = re.compile(r"^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$")
-_PACK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+PACK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_FILE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
-_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
-
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
-_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-
-
-class RolePackError(SigningError):
-    """A role pack that must not be loaded. Fail closed: the employee doesn't run on it."""
-
-    def __init__(self, detail: str, *, code: str = "role_pack_invalid") -> None:
-        super().__init__(code, detail)
 
 
 @dataclass(frozen=True)
@@ -97,156 +86,6 @@ class VerifiedRolePack:
         return sorted((p, t) for p, t in self.files.items() if p.startswith(prefix))
 
 
-# --- characters --------------------------------------------------------------------------------
-
-def check_text(text: str, where: str) -> None:
-    """Refuse any character a person can't see or that could reorder text.
-
-    Allowed whitespace: newline, tab, and a carriage return only as part of CRLF. Refused:
-    every other control character (Cc), format characters such as zero-width spaces, bidi
-    overrides and the byte-order mark (Cf), surrogates (Cs), private use (Co), unassigned code
-    points (Cn), and line/paragraph separators (Zl, Zp).
-    """
-    for index, char in enumerate(text):
-        if char in "\n\t":
-            continue
-        if char == "\r" and text[index + 1:index + 2] == "\n":
-            continue
-        if unicodedata.category(char) in _BAD_CATEGORIES:
-            line = text.count("\n", 0, index) + 1
-            raise RolePackError(f"{where} line {line} holds a hidden or control character (U+{ord(char):04X})")
-
-
-def _decode(raw: bytes, where: str) -> str:
-    try:
-        text = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise RolePackError(f"{where} is not valid UTF-8") from exc
-    check_text(text, where)
-    return text
-
-
-# --- the file tree -----------------------------------------------------------------------------
-
-def _check_owner_and_mode(st: os.stat_result, where: str, *, expected_owner_uid: int | None, is_dir: bool) -> None:
-    if expected_owner_uid is not None and st.st_uid != int(expected_owner_uid):
-        raise RolePackError(f"{where} is not owned by the owner")
-    if stat.S_IMODE(st.st_mode) & 0o022:
-        raise RolePackError(f"{where} is writable by others than its owner")
-    if not is_dir and stat.S_IMODE(st.st_mode) & 0o111:
-        raise RolePackError(f"{where} must not be executable")
-
-
-def _read_file_at(dir_fd: int, name: str, where: str, *, expected_owner_uid: int | None) -> bytes:
-    try:
-        fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
-    except OSError as exc:
-        raise RolePackError(f"cannot open {where} without following links: {exc.strerror}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise RolePackError(f"{where} is not a regular file")
-        if st.st_nlink != 1:
-            raise RolePackError(f"{where} has {st.st_nlink} hard links (must be exactly one)")
-        if st.st_size > MAX_FILE_BYTES:
-            raise RolePackError(f"{where} is larger than {MAX_FILE_BYTES} bytes")
-        _check_owner_and_mode(st, where, expected_owner_uid=expected_owner_uid, is_dir=False)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_FILE_BYTES:
-                raise RolePackError(f"{where} grew past {MAX_FILE_BYTES} bytes while being read")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
-
-
-def _walk(dir_fd: int, rel: str, out: dict[str, bytes], *, expected_owner_uid: int | None, depth: int) -> None:
-    if depth > 2:
-        raise RolePackError(f"{rel or 'pack'} is nested too deeply")
-    try:
-        names = sorted(os.listdir(dir_fd))
-    except OSError as exc:
-        raise RolePackError(f"cannot list {rel or 'pack'}: {exc.strerror}") from exc
-    for name in names:
-        where = f"{rel}/{name}" if rel else name
-        if name.startswith(".") or not (_FILE_NAME.fullmatch(name) or name == "SKILL.md"):
-            raise RolePackError(f"{where} is a hidden or badly named entry")
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode):
-            raise RolePackError(f"{where} is a link (never followed)")
-        if stat.S_ISDIR(st.st_mode):
-            _check_owner_and_mode(st, where, expected_owner_uid=expected_owner_uid, is_dir=True)
-            try:
-                child = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError as exc:
-                raise RolePackError(f"cannot open {where} without following links: {exc.strerror}") from exc
-            try:
-                if not stat.S_ISDIR(os.fstat(child).st_mode):
-                    raise RolePackError(f"{where} changed while being read")
-                _walk(child, where, out, expected_owner_uid=expected_owner_uid, depth=depth + 1)
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(st.st_mode):
-            if len(out) >= MAX_FILES:
-                raise RolePackError(f"pack holds more than {MAX_FILES} files")
-            out[where] = _read_file_at(dir_fd, name, where, expected_owner_uid=expected_owner_uid)
-        else:
-            raise RolePackError(f"{where} is not a regular file or folder")
-
-
-def read_pack_tree(root: Path, *, expected_owner_uid: int | None = None) -> dict[str, bytes]:
-    """Every file in the pack, by relative POSIX path, read without following any link."""
-    try:
-        root_fd = os.open(Path(root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
-    except OSError as exc:
-        raise RolePackError(f"cannot open role pack folder {root}: {exc.strerror}") from exc
-    try:
-        st = os.fstat(root_fd)
-        if not stat.S_ISDIR(st.st_mode):
-            raise RolePackError(f"{root} is not a folder")
-        _check_owner_and_mode(st, "pack folder", expected_owner_uid=expected_owner_uid, is_dir=True)
-        out: dict[str, bytes] = {}
-        _walk(root_fd, "", out, expected_owner_uid=expected_owner_uid, depth=0)
-        return out
-    finally:
-        os.close(root_fd)
-
-
-def check_layout(paths: set[str]) -> None:
-    """Refuse any entry outside the fixed layout (the module docstring)."""
-    for path in paths:
-        parts = path.split("/")
-        top = parts[0]
-        if top not in _TOP_LEVEL:
-            raise RolePackError(f"{path} is not part of the role pack layout")
-        if len(parts) == 1:
-            if top not in (PACK_MANIFEST, PACK_SIG, "never.md"):
-                raise RolePackError(f"{path} must be a folder")
-            continue
-        if top == "evaluation":
-            if path != POINTER:
-                raise RolePackError(f"{path}: only {POINTER} may exist under evaluation/")
-        elif top == "playbooks":
-            if len(parts) != 3 or parts[2] != "SKILL.md":
-                raise RolePackError(f"{path}: playbooks/ holds only <name>/SKILL.md")
-        elif top in _FLAT_DIRS:
-            if len(parts) != 2 or not parts[1].endswith(_FLAT_DIRS[top]):
-                raise RolePackError(f"{path}: {top}/ holds only {', '.join(_FLAT_DIRS[top])} files")
-        else:
-            raise RolePackError(f"{path} must be a file")
-    for required in (PACK_MANIFEST, PACK_SIG, "never.md", POINTER):
-        if required not in paths:
-            raise RolePackError(f"role pack is missing {required}")
-    if not any(p.startswith("playbooks/") for p in paths):
-        raise RolePackError("role pack has no playbooks")
-
-
 # --- manifest, pointer, playbooks ---------------------------------------------------------------
 
 def sha256_hex(data: bytes) -> str:
@@ -259,16 +98,17 @@ def parse_manifest(text: str) -> dict[str, Any]:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise RolePackError(f"pack.toml is not valid TOML: {exc}") from exc
+    check_decoded(doc, PACK_MANIFEST)
     if set(doc) != {"pack", "compat", "files"}:
         raise RolePackError("pack.toml must hold exactly [pack], [compat] and [files]")
     pack, compat, files = doc["pack"], doc["compat"], doc["files"]
     if not isinstance(pack, dict) or set(pack) != {"id", "version", "role"}:
         raise RolePackError("[pack] must hold exactly id, version and role")
-    if not isinstance(pack["id"], str) or not _PACK_ID.fullmatch(pack["id"]):
+    if not isinstance(pack["id"], str) or not PACK_ID.fullmatch(pack["id"]):
         raise RolePackError("[pack] id is malformed")
     if not isinstance(pack["version"], str) or not _VERSION.fullmatch(pack["version"]):
         raise RolePackError("[pack] version is malformed")
-    if not isinstance(pack["role"], str) or not _PACK_ID.fullmatch(pack["role"].replace("_", "-")):
+    if not isinstance(pack["role"], str) or not PACK_ID.fullmatch(pack["role"].replace("_", "-")):
         raise RolePackError("[pack] role is malformed")
     if not isinstance(compat, dict) or set(compat) != {"tools"}:
         raise RolePackError("[compat] must hold exactly tools")
@@ -295,9 +135,10 @@ def parse_pointer(text: str) -> dict[str, str]:
         doc = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise RolePackError(f"{POINTER} is not valid TOML: {exc}") from exc
+    check_decoded(doc, POINTER)
     if set(doc) != {"suite_name", "min_version", "compat_sha256"}:
         raise RolePackError(f"{POINTER} must hold exactly suite_name, min_version and compat_sha256")
-    if not isinstance(doc["suite_name"], str) or not _PACK_ID.fullmatch(doc["suite_name"]):
+    if not isinstance(doc["suite_name"], str) or not PACK_ID.fullmatch(doc["suite_name"]):
         raise RolePackError(f"{POINTER} suite_name is malformed")
     if not isinstance(doc["min_version"], str) or not _SEMVER.fullmatch(doc["min_version"]):
         raise RolePackError(f"{POINTER} min_version must be x.y.z")
@@ -311,7 +152,9 @@ def _parse_playbook(rel: str, text: str, tools: frozenset[str]) -> Any:
 
     name = rel.split("/")[1]
     try:
-        skill = parse(text)
+        # Checked against the pack's own tools from the start: per-task connector tools such as
+        # gh_read_issue are not in the global registry. The forbidden-tool checks still apply.
+        skill = parse(text, known_tools=set(tools))
         validate(skill, known_tools=set(tools))
     except SkillError as exc:
         raise RolePackError(f"{rel} is not a valid playbook: {exc}") from exc
@@ -321,6 +164,11 @@ def _parse_playbook(rel: str, text: str, tools: frozenset[str]) -> Any:
         raise RolePackError(f"{rel} must not carry code")
     if skill.name != name:
         raise RolePackError(f"{rel} is named {skill.name!r}, not its folder {name!r}")
+    # Escapes in the frontmatter become real characters only after parsing.
+    check_decoded([skill.name, skill.description, list(skill.platforms or []), list(skill.allowed_tools or []),
+                   list(skill.triggers or []),
+                   [(key, item.description, item.default) for key, item in skill.inputs.items()],
+                   [(step.tool, step.args, step.save_as) for step in skill.steps]], rel)
     named = set(skill.allowed_tools or []) | {step.tool for step in skill.steps}
     if named & FORBIDDEN_STEP_TOOLS:
         raise RolePackError(f"{rel} names a tool no playbook may use")
@@ -342,7 +190,7 @@ def manifest_payload(manifest: dict[str, Any], manifest_sha256: str) -> dict[str
 
 
 def _verify_sig(sig_text: str, manifest: dict[str, Any], manifest_sha256: str, *, owner_keys_path: Path,
-                expected_owner_uid: int | None, now: int | None) -> str:
+                expected_owner_uid: int | None, now: int) -> str:
     from .signing import DecisionVerifier
 
     try:
@@ -357,7 +205,7 @@ def _verify_sig(sig_text: str, manifest: dict[str, Any], manifest_sha256: str, *
     if env["payload"] != manifest_payload(manifest, manifest_sha256):
         raise RolePackError("pack.sig was signed for a different pack.toml", code="role_pack_signature")
     valid_until = env.get("valid_until")
-    if valid_until is not None and now is not None and int(now) >= int(valid_until):
+    if valid_until is not None and int(now) >= int(valid_until):
         raise RolePackError("pack.sig has expired", code="role_pack_signature")
     return str(env["key_id"])
 
@@ -371,11 +219,20 @@ def verify_and_load_role_pack(
     expected_owner_uid: int | None = None,
     expected_manifest_sha256: str | None = None,
     now: int | None = None,
+    mounted: bool = False,
 ) -> VerifiedRolePack:
-    """Read, check and verify a whole pack; any problem raises `RolePackError`."""
-    raw = read_pack_tree(root, expected_owner_uid=expected_owner_uid)
+    """Read, check and verify a whole pack; any problem raises `RolePackError`.
+
+    `now` defaults to the current time, and that one moment is used for both the signature and the
+    expiry check. `mounted` is for a pack installed in an employee's control folder (stricter modes,
+    one group, opened from the control folder; see `role_pack_tree.read_pack_tree`).
+    """
+    ts = int(time.time()) if now is None else int(now)
+    dirs: set[str] = set()
+    raw = read_pack_tree(root, expected_owner_uid=expected_owner_uid, mounted=mounted, dirs=dirs)
     check_layout(set(raw))
-    texts = {rel: _decode(data, rel) for rel, data in raw.items()}
+    check_dirs(dirs, set(raw))
+    texts = {rel: decode(data, rel) for rel, data in raw.items()}
     manifest_sha256 = sha256_hex(raw[PACK_MANIFEST])
     if expected_manifest_sha256 is not None and manifest_sha256 != expected_manifest_sha256:
         raise RolePackError("role pack is not the one the hire record names", code="role_pack_mismatch")
@@ -391,7 +248,7 @@ def verify_and_load_role_pack(
             raise RolePackError(f"{rel} does not match its signed SHA-256")
 
     key_id = _verify_sig(texts[PACK_SIG], manifest, manifest_sha256, owner_keys_path=owner_keys_path,
-                         expected_owner_uid=expected_owner_uid, now=now)
+                         expected_owner_uid=expected_owner_uid, now=ts)
     tools = frozenset(manifest["compat"]["tools"])
     playbooks = {rel.split("/")[1]: _parse_playbook(rel, texts[rel], tools)
                  for rel in sorted(present) if rel.startswith("playbooks/")}
@@ -414,12 +271,14 @@ def verify_and_load_role_pack(
 
 def build_manifest_text(root: Path, *, pack_id: str, version: str, role: str, tools: list[str]) -> str:
     """Write-side helper for the owner: the `pack.toml` text for the files currently in `root`."""
-    raw = read_pack_tree(root)
+    dirs: set[str] = set()
+    raw = read_pack_tree(root, dirs=dirs)
     raw.pop(PACK_MANIFEST, None)
     raw.pop(PACK_SIG, None)
     check_layout(set(raw) | {PACK_MANIFEST, PACK_SIG})
+    check_dirs(dirs, set(raw))
     for rel, data in raw.items():
-        _decode(data, rel)
+        decode(data, rel)
 
     def q(value: str) -> str:
         return json.dumps(value, ensure_ascii=False)
@@ -451,8 +310,6 @@ def sign_role_pack(
     Returns the signed `role_pack` envelope (also suitable for appending to the shared role-pack
     decision log). Refuses to sign a pack the loader would refuse.
     """
-    import time
-
     from .signing import GENESIS_PREV_HASH, DecisionSigner, DecisionVerifier, _atomic_write_text
 
     root = Path(root)
@@ -495,174 +352,26 @@ def role_pack_prompt_section(pack: VerifiedRolePack) -> str:
     return "\n".join(out)
 
 
+def employee_static_prompt(pack: VerifiedRolePack) -> str:
+    """The start of every employee system prompt: Atlas's employee instructions, then the role pack.
+
+    `atlas.agent.prompts.build_system_prompt` puts exactly this text first for an employee, and the
+    broker refuses a model call whose system prompt doesn't start with it.
+    """
+    from ..agent.prompts import EMPLOYEE_INSTRUCTIONS
+
+    return EMPLOYEE_INSTRUCTIONS + "\n\n" + role_pack_prompt_section(pack)
+
+
 def employee_prompt_sha256(settings: Any, pack: VerifiedRolePack) -> str:
     """SHA-256 of the static employee system prompt (E6_CONTRACT.md §4).
 
-    Covers Atlas's base instructions and the role-pack section, and nothing per task, per date or
-    per conversation. The evaluation harness imports this; it never recomputes the prompt.
-    `settings` is accepted so later prompt variants that depend on the hire can be bound here.
+    Covers `employee_static_prompt(pack)` (the exact text the model receives first) and the pack's
+    manifest SHA-256, which commits to every file, including the playbook bodies the model receives
+    later through skill_use. Nothing per task, per date or per conversation. The evaluation harness
+    imports this; it never recomputes the prompt. `settings` is accepted so later prompt variants
+    that depend on the hire can be bound here.
     """
-    from ..agent.prompts import BASE
-
     del settings
-    body = BASE + "\n\n" + role_pack_prompt_section(pack)
-    return hashlib.sha256(PROMPT_DOMAIN + body.encode("utf-8")).hexdigest()
-
-
-# --- runtime lookup ----------------------------------------------------------------------------
-
-def employee_role_pack_dir(settings: Any) -> Path | None:
-    """`<control_dir>/role-pack` for an enabled employee, else None."""
-    emp = getattr(settings, "employee", None)
-    if emp is None or not getattr(emp, "enabled", False):
-        return None
-    if getattr(emp, "control_dir", None) is not None:
-        return Path(emp.control_dir) / "role-pack"
-    if getattr(emp, "employee_root", None) is not None:
-        return Path(emp.employee_root) / "control" / "role-pack"
-    return Path(settings.state_dir) / "role-pack"
-
-
-def load_employee_role_pack(settings: Any, *, expected_manifest_sha256: str | None = None,
-                            now: int | None = None) -> VerifiedRolePack:
-    """Verify and load the running employee's mounted role pack, or raise `RolePackError`."""
-    from .runtime_guard import resolve_employee_guard
-
-    root = employee_role_pack_dir(settings)
-    if root is None:
-        raise RolePackError("role packs are only for employees", code="role_pack_missing")
-    guard = resolve_employee_guard(settings)
-    if guard is None or guard.owner_keys_path is None:
-        raise RolePackError("owner keys are not available to verify the role pack", code="owner_keys_missing")
-    return verify_and_load_role_pack(
-        root,
-        owner_keys_path=guard.owner_keys_path,
-        expected_owner_uid=guard.expected_owner_uid,
-        expected_manifest_sha256=expected_manifest_sha256,
-        now=now,
-    )
-
-
-# --- installing and comparing ------------------------------------------------------------------
-
-def install_role_pack(
-    source: Path,
-    dest: Path,
-    *,
-    owner_keys_path: Path,
-    expected_manifest_sha256: str,
-    expected_owner_uid: int | None = None,
-    group_gid: int | None = None,
-    now: int | None = None,
-) -> VerifiedRolePack:
-    """Copy a signed pack into an employee's control folder, read-only, and verify the copy.
-
-    The source is verified first and must be the pack the hire record names. Files are written to a
-    fresh staging folder next to `dest` (folders `0750`, files `0640`, optionally group-owned by the
-    employee's control group so the employee can read but never write), the staged copy is verified
-    again, and only then replaces `dest`. Nothing half-written is ever at `dest`.
-    """
-    import shutil
-    import tempfile
-
-    verify_and_load_role_pack(source, owner_keys_path=owner_keys_path, expected_owner_uid=expected_owner_uid,
-                              expected_manifest_sha256=expected_manifest_sha256, now=now)
-    raw = read_pack_tree(source, expected_owner_uid=expected_owner_uid)
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".role-pack-staging-", dir=dest.parent))
-    try:
-        os.chmod(staging, 0o750)
-        for rel in sorted(raw):
-            target = staging.joinpath(*rel.split("/"))
-            target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o640)
-            try:
-                os.fchmod(fd, 0o640)
-                os.write(fd, raw[rel])
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        for folder in [p for p in staging.rglob("*") if p.is_dir()]:
-            os.chmod(folder, 0o750)
-        if group_gid is not None:
-            for path in [staging, *staging.rglob("*")]:
-                os.chown(path, -1, int(group_gid), follow_symlinks=False)
-        installed = verify_and_load_role_pack(staging, owner_keys_path=owner_keys_path,
-                                              expected_owner_uid=expected_owner_uid,
-                                              expected_manifest_sha256=expected_manifest_sha256, now=now)
-        if dest.is_symlink():
-            raise RolePackError(f"{dest} is a link; refusing to replace it")
-        if dest.exists():
-            old = dest.with_name(f".{dest.name}.old-{os.getpid()}")
-            os.replace(dest, old)
-            os.replace(staging, dest)
-            shutil.rmtree(old, ignore_errors=True)
-        else:
-            os.replace(staging, dest)
-        return dataclass_replace_root(installed, dest)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-
-
-def dataclass_replace_root(pack: VerifiedRolePack, root: Path) -> VerifiedRolePack:
-    import dataclasses
-
-    return dataclasses.replace(pack, root=Path(root))
-
-
-def diff_role_packs(old: Path, new: Path) -> dict[str, list[str]]:
-    """Which files a new version of a pack adds, removes or changes (for the owner to review before signing)."""
-    old_raw = {k: v for k, v in read_pack_tree(old).items() if k not in (PACK_MANIFEST, PACK_SIG)}
-    new_raw = {k: v for k, v in read_pack_tree(new).items() if k not in (PACK_MANIFEST, PACK_SIG)}
-    return {
-        "added": sorted(set(new_raw) - set(old_raw)),
-        "removed": sorted(set(old_raw) - set(new_raw)),
-        "changed": sorted(k for k in set(old_raw) & set(new_raw) if old_raw[k] != new_raw[k]),
-    }
-
-
-def default_role_pack_source(pack_id: str) -> Path:
-    """`role-packs/<pack_id>` in the Atlas checkout this code runs from."""
-    if not _PACK_ID.fullmatch(pack_id):
-        raise RolePackError(f"invalid role pack id {pack_id!r}")
-    return Path(__file__).resolve().parents[3] / "role-packs" / pack_id
-
-
-def stage_signed_role_pack(
-    source: Path,
-    staging_dir: Path,
-    *,
-    pack_id: str,
-    version: str,
-    role: str,
-    tools: list[str],
-    key_store: Any,
-    owner_keys_path: Path,
-    key_id: str,
-    now: int | None = None,
-) -> VerifiedRolePack:
-    """Copy a pack's source files (never following links) into an empty folder and sign the copy there.
-
-    Any `pack.toml`/`pack.sig` in the source is ignored: the owner's signature is always made fresh
-    over exactly the files being installed.
-    """
-    raw = read_pack_tree(source)
-    raw.pop(PACK_MANIFEST, None)
-    raw.pop(PACK_SIG, None)
-    staging_dir = Path(staging_dir)
-    if any(staging_dir.iterdir()):
-        raise RolePackError(f"{staging_dir} must be empty")
-    for rel in sorted(raw):
-        target = staging_dir.joinpath(*rel.split("/"))
-        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o644)
-        try:
-            os.fchmod(fd, 0o644)
-            os.write(fd, raw[rel])
-        finally:
-            os.close(fd)
-    sign_role_pack(staging_dir, pack_id=pack_id, version=version, role=role, tools=tools,
-                   key_store=key_store, owner_keys_path=owner_keys_path, key_id=key_id, now=now)
-    return verify_and_load_role_pack(staging_dir, owner_keys_path=owner_keys_path, now=now)
+    body = employee_static_prompt(pack).encode("utf-8")
+    return hashlib.sha256(PROMPT_DOMAIN + body + b"\n" + pack.manifest_sha256.encode("ascii")).hexdigest()

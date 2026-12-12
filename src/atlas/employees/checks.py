@@ -304,6 +304,7 @@ def check_employee_action(
                 expected_owner_uid=expected_owner_uid,
                 expected_manifest_sha256=spec.role_pack_sha256,
                 now=ts,
+                mounted=True,
             )
         except RolePackError as exc:
             return PreActionCheckResult(

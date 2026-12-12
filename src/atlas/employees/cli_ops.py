@@ -425,27 +425,69 @@ def emp_hire(
         base_dir=paths["base"],
         output_path=None,
     )
-    from .role_pack import default_role_pack_source, install_role_pack, stage_signed_role_pack
+    from .role_pack_install import default_role_pack_source, install_role_pack, stage_signed_role_pack
 
+    pack_dir = paths["control_dir"] / "role-pack"
+    if pack_dir.is_symlink():
+        raise FileExistsError(f"{pack_dir} is a link; refusing to hire over it")
     staging_root = Path(tempfile.mkdtemp(prefix="atlas-role-pack-"))
+    try:
+        return _hire_with_staged_pack(
+            staging_root, paths=paths, employee=employee, emp_id=emp_id, owner_name=owner_name, client=client,
+            listed_people=listed_people, targets=targets, budget=budget, effective_tpl=effective_tpl,
+            preview=preview, role_pack_source=role_pack_source, eff_key_store=eff_key_store,
+            eff_key_id=eff_key_id, signer=signer, duration_days=duration_days,
+            apply_provisioning_report=apply_provisioning_report, ts=ts,
+            stage=stage_signed_role_pack, install=install_role_pack, default_source=default_role_pack_source,
+        )
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def _hire_with_staged_pack(
+    staging_root: Path,
+    *,
+    paths: dict[str, Path],
+    employee: str,
+    emp_id: str,
+    owner_name: str,
+    client: str,
+    listed_people: Any,
+    targets: Any,
+    budget: Decimal,
+    effective_tpl: Any,
+    preview: Any,
+    role_pack_source: Path | None,
+    eff_key_store: Any,
+    eff_key_id: str,
+    signer: Any,
+    duration_days: int,
+    apply_provisioning_report: bool,
+    ts: int,
+    stage: Any,
+    install: Any,
+    default_source: Any,
+) -> dict[str, Any]:
+    """The disk-writing half of `emp_hire`. `staging_root` is removed by the caller whatever happens.
+
+    The role pack is installed before the hire is signed, so an interruption can leave a pack with no
+    hire (which the next attempt moves aside) but never a hire with no pack. On failure this undoes
+    only what this attempt wrote, and puts back a pack it moved aside, byte for byte (E7).
+    """
     staged_pack_dir = staging_root / "pack"
     staged_pack_dir.mkdir(mode=0o755)
-    try:
-        staged_pack = stage_signed_role_pack(
-            Path(role_pack_source) if role_pack_source is not None else default_role_pack_source("juno"),
-            staged_pack_dir,
-            pack_id="juno",
-            version=effective_tpl.template_version,
-            role=effective_tpl.role,
-            tools=list(effective_tpl.tool_allowlist),
-            key_store=eff_key_store,
-            owner_keys_path=paths["trust_keys"],
-            key_id=eff_key_id,
-            now=ts,
-        )
-    except BaseException:
-        shutil.rmtree(staging_root, ignore_errors=True)
-        raise
+    staged_pack = stage(
+        Path(role_pack_source) if role_pack_source is not None else default_source("juno"),
+        staged_pack_dir,
+        pack_id="juno",
+        version=effective_tpl.template_version,
+        role=effective_tpl.role,
+        tools=list(effective_tpl.tool_allowlist),
+        key_store=eff_key_store,
+        owner_keys_path=paths["trust_keys"],
+        key_id=eff_key_id,
+        now=ts,
+    )
     spec = HireSpec(
         employee=employee,
         employee_id=emp_id,
@@ -470,7 +512,23 @@ def emp_hire(
     events_existed = paths["events_jsonl"].exists()
     arm_state = _arm_state_path(paths["base"], emp_id)
     owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
+    pack_dir = paths["control_dir"] / "role-pack"
+    leftover_pack = paths["control_dir"] / f".role-pack.leftover-{ts}"
+    pack_moved_aside = False
+    pack_installed = False
     try:
+        if pack_dir.exists() or pack_dir.is_symlink():
+            # No hire exists (checked above), so this is what an interrupted hire left behind.
+            os.replace(pack_dir, leftover_pack)
+            pack_moved_aside = True
+        install(
+            staged_pack_dir,
+            pack_dir,
+            owner_keys_path=paths["trust_keys"],
+            expected_manifest_sha256=staged_pack.manifest_sha256,
+            now=ts,
+        )
+        pack_installed = True
         compiled = compile_role_template(
             effective_tpl,
             employee=employee,
@@ -485,13 +543,6 @@ def emp_hire(
             key_id=eff_key_id,
             spec=spec,
             compiled_config_path=paths["config_toml"],
-        )
-        install_role_pack(
-            staged_pack_dir,
-            paths["control_dir"] / "role-pack",
-            owner_keys_path=paths["trust_keys"],
-            expected_manifest_sha256=staged_pack.manifest_sha256,
-            now=ts,
         )
         paths["armed_dir"].mkdir(parents=True, exist_ok=True)
         paths["work_dir"].mkdir(parents=True, exist_ok=True)
@@ -571,7 +622,13 @@ def emp_hire(
                         ctrl_artifact.unlink()
                     except OSError:
                         pass
-                shutil.rmtree(paths["control_dir"] / "role-pack", ignore_errors=True)
+                if pack_installed:
+                    shutil.rmtree(pack_dir, ignore_errors=True)
+                if pack_moved_aside:
+                    try:
+                        os.replace(leftover_pack, pack_dir)
+                    except OSError:
+                        pass
             if not armed_dir_existed:
                 shutil.rmtree(paths["armed_dir"], ignore_errors=True)
             else:
@@ -590,8 +647,8 @@ def emp_hire(
             except OSError:
                 pass
         raise
-    finally:
-        shutil.rmtree(staging_root, ignore_errors=True)
+    if pack_moved_aside:
+        shutil.rmtree(leftover_pack, ignore_errors=True)
     return {
         "employee": employee,
         "employee_id": emp_id,
@@ -1298,6 +1355,6 @@ def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
 
 def emp_pack_diff(*, old_dir: Path, new_dir: Path) -> dict[str, list[str]]:
     """Which files a new pack version adds, removes or changes, for review before signing."""
-    from .role_pack import diff_role_packs
+    from .role_pack_install import diff_role_packs
 
     return diff_role_packs(Path(old_dir), Path(new_dir))

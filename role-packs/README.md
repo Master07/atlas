@@ -4,13 +4,29 @@ One folder per employee role. Each holds the owner's written job description (`n
 `checklists/`, `standards/`, `examples/`) and a pointer to its evaluation suite (`evaluation/pointer.toml`).
 The layout, and everything the loader refuses, is in `src/atlas/employees/role_pack.py`.
 
+**The code, one job per module** (`src/atlas/employees/`):
+
+- `role_pack_tree.py`: reads a pack's files without following links, and checks characters (raw and after
+  YAML/TOML decoding), folders and layout.
+- `role_pack.py`: the manifest, the pointer and the playbooks; signing and verifying; the employee's static
+  prompt (`employee_static_prompt`) and its hash (`employee_prompt_sha256`).
+- `role_pack_install.py`: signs a copy and installs it in an employee's control folder (folders `0750`, files
+  `0640`, the control folder's group).
+- `role_pack_runtime.py`: loads the pack the employee's newest signed hire names, from the owner's control
+  folder, for the prompt and the playbook store; checks that a model request starts with the signed prompt.
+
+Where it is enforced: the pre-action gate (`checks.py`), the worker at start (`worker.py`), and the broker on
+every model, connector and push call, whether or not `hire.json` is present (`broker/broker.py`). An employee's
+system prompt never includes workspace files (`SOUL.md`, `MEMORY.md` and the rest), and a resumed session's
+system message is rebuilt. Tests: `tests/test_e7_*.py`; run `uv run pytest -q tests/test_e7_*.py`.
+
 **What is not committed:** `pack.toml` and `pack.sig`. The owner generates both when signing a pack, with a
 key that lives only in the owner's keychain:
 
     atlas emp pack sign role-packs/juno --version <version>
 
 That lists the SHA-256 of every file in `pack.toml` and signs it. `atlas emp pack verify` checks a signed pack;
-`atlas emp pack install` copies it, read-only, into the employee's control folder. Every change to a pack is a
+hiring (`atlas emp hire`) signs a fresh copy and installs it, read-only, in the employee's control folder. Every change to a pack is a
 new signature, and a new signature means a new evaluation run before the employee works again
 (`docs/handoff/E6_CONTRACT.md`).
 

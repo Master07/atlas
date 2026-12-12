@@ -396,11 +396,13 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
     raise SkillError("SKILL.md frontmatter is missing its closing '---'")
 
 
-def parse(text: str) -> Skill:
+def parse(text: str, known_tools: set[str] | None = None) -> Skill:
     """Parse ``SKILL.md`` source into a validated :class:`Skill`.
 
     Only the :class:`_StrictLoader` (a :class:`yaml.SafeLoader` subclass that
-    also rejects duplicate keys) is used, never an unsafe loader.
+    also rejects duplicate keys) is used, never an unsafe loader. ``known_tools``
+    replaces the global tool registry for validation (a role pack names its own
+    per-task connector tools); the forbidden-tool checks always apply.
     """
     front, body = _split_frontmatter(text)
     try:
@@ -440,7 +442,7 @@ def parse(text: str) -> Skill:
         steps=steps,
         triggers=data.get("triggers") or [],
     )
-    validate(skill)
+    validate(skill, known_tools)
     return skill
 
 

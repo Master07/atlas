@@ -328,6 +328,7 @@ class EmployeeWorker:
                     expected_owner_uid=self.owner_uid,
                     expected_manifest_sha256=str((eff.latest_hire.get("payload") or {}).get("role_pack_sha256", "")),
                     now=now_ts,
+                    mounted=True,
                 )
             except RolePackError as exc:
                 return self._park_suspended(f"Role pack refused ({exc.code}): {exc}")

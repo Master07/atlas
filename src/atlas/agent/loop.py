@@ -56,6 +56,15 @@ AFTER_APPROVAL = "after-approval"
 #: Tools a background task can't use (P5a): teaching or removing routines and tools needs you in the conversation,
 #: and routines themselves run in chat or as scheduled jobs (in live runs, models reached for unrelated routines).
 TASK_FORBIDDEN = frozenset({"skill_propose", "skill_forget", "skill_use", "tool_propose", "task_propose"})
+
+
+def task_forbidden(settings) -> frozenset[str]:
+    """The tools a background task can't use. An employee works only in tasks and its signed playbooks are
+    read through skill_use (served read-only from its role pack, through the normal tool gate), so an
+    employee keeps skill_use; teaching and removing routines stay forbidden (E7)."""
+    if getattr(getattr(settings, "employee", None), "enabled", False):
+        return TASK_FORBIDDEN - {"skill_use"}
+    return TASK_FORBIDDEN
 # Tools whose results are Atlas's own words, not text from outside: proposing a task echoes the task back, and that
 # echo must not make the next proposal look like it came from a page or a file.
 OWN_RESULTS = frozenset({"task_propose"})
@@ -437,6 +446,13 @@ class Agent:
             return
         self.session_id = session_id
         self._outside_text = ""
+        if getattr(getattr(self.settings, "employee", None), "enabled", False):
+            # An employee's instructions are rebuilt now, from Atlas and its signed role pack as they are
+            # today: a saved session never carries old rules forward, and no system message saved in the
+            # middle of the history survives (E7).
+            messages = [{"role": "system", "content": build_system_prompt(self.settings, self._current_tools())}] + [
+                m for m in messages if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))
+            ]
         self.messages = messages
         self.task_outside = False
         self._task_outside_text = ""
@@ -496,7 +512,7 @@ class Agent:
             tools = [t for t in tools if t.name != "task_propose"]
         if self.task_id is not None:
             # Teaching Atlas routines or tools happens in a conversation with you, not in a background task.
-            tools = [t for t in tools if t.name not in TASK_FORBIDDEN]
+            tools = [t for t in tools if t.name not in task_forbidden(self.settings)]
         tools = [t for t in tools if tool_allowed(t.name, self.settings)]
         return tools
 
@@ -728,7 +744,7 @@ class Agent:
         # R1: one default cwd for the gate, the approval card and execution.
         # Copy first so the caller's dict is never mutated. A missing, None or
         # empty cwd all mean "the workspace" (C2).
-        if self.task_id is not None and name in TASK_FORBIDDEN:
+        if self.task_id is not None and name in task_forbidden(self.settings):
             return ("DENIED: a background task can't teach or change Atlas's routines and tools; ask the user to do "
                     "that in a conversation")
         # T1 rule 2: hidden groups are refused by name until tools_more loads them (audited as a refusal).

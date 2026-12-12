@@ -773,8 +773,8 @@ ROLE_PACK_READ_ONLY = "an employee's playbooks come from its signed role pack an
 class RolePackSkillStore(SkillStore):
     """The skill store an employee gets: its verified role pack's playbooks, read-only, always enabled.
 
-    The pack is verified (signature, every file's SHA-256, layout, characters) when the store is
-    made, and playbooks are served from that verified copy in memory, never re-read from disk.
+    The pack is the one the employee's signed hire names, read from the owner's control folder,
+    and is verified (signature, every file's SHA-256, layout, characters) when the store is made, and playbooks are served from that verified copy in memory, never re-read from disk.
     A pack that fails verification yields no playbooks at all; the pre-action checks refuse every
     action in that state anyway. Learned tools never exist here, and nothing can be saved, enabled,
     disabled, rolled back or forgotten.
@@ -782,13 +782,14 @@ class RolePackSkillStore(SkillStore):
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
-        from ..employees.role_pack import RolePackError, employee_role_pack_dir, load_employee_role_pack
+        from ..employees.role_pack_runtime import employee_role_pack_dir, load_hired_role_pack
+        from ..employees.role_pack_tree import RolePackError
 
         self._root = employee_role_pack_dir(settings) or Path(settings.state_dir) / "role-pack"
         self._playbooks: dict[str, Skill] = {}
         self._error: str | None = None
         try:
-            pack = load_employee_role_pack(settings)
+            pack = load_hired_role_pack(settings)
         except RolePackError as exc:
             self._error = f"role pack refused: {exc}"
         except Exception as exc:  # noqa: BLE001 - fail closed on anything unexpected

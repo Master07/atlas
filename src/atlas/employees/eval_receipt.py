@@ -246,6 +246,10 @@ def verify_eval_receipt(
         raise SigningError("kind_not_allowed", f"Key {doc['key_id']} may not sign evaluation receipts")
     if rec.revoked_at is not None and int(doc["issued_at"]) >= rec.revoked_at:
         raise SigningError("revoked_key", f"Key {doc['key_id']} was revoked")
+    if rec.revoked_at_seq is not None:
+        # A receipt carries no decision sequence to compare with the cutoff, so a key revoked by
+        # sequence can't vouch for any receipt (the signer refuses such a key too).
+        raise SigningError("revoked_key", f"Key {doc['key_id']} was revoked")
     if rec.signer_kind != doc["signer_kind"]:
         raise SigningError("invalid_signature", "signer_kind mismatch")
     _verify_signature_for_key(rec, receipt_signed_bytes(doc), doc["signature"])

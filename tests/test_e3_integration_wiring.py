@@ -43,7 +43,7 @@ from atlas.providers.base import LLMResponse, ToolCall, ToolSpec, Usage
 from atlas.scheduler import run_heartbeat, run_job
 from atlas.agent.session import SessionStore
 from atlas.tools.base import Tool
-from role_pack_support import install_signed_test_pack
+from role_pack_support import employee_system_message, install_signed_test_pack
 
 
 def _setup_signed_employee(
@@ -1203,7 +1203,7 @@ def test_broker_hire_checks_preserve_earned_widened_budget(tmp_path: Path) -> No
         session_id="live_sess",
         lifecycle_gen=1,
         source="chat",
-        messages=[{"role": "user", "content": "hello"}],
+        messages=[employee_system_message(fx["control_dir"], fx["keys_path"]), {"role": "user", "content": "hello"}],
         tools=[],
     )
     assert rep.text == "ok-widened"
@@ -2054,7 +2054,8 @@ def test_emp_resume_resumes_live_broker_and_notifies_worker() -> None:
                 session_id="s_res",
                 lifecycle_gen=new_gen,
                 source="chat",
-                messages=[{"role": "user", "content": "hi"}],
+                messages=[employee_system_message(paths["control_dir"], paths["trust_keys"]),
+                          {"role": "user", "content": "hi"}],
                 tools=[],
             )
             assert rep.text == "resumed-ok"

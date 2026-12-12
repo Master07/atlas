@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from atlas.employees.role_pack import default_role_pack_source, install_role_pack, stage_signed_role_pack
+from atlas.employees.role_pack_install import default_role_pack_source, install_role_pack, stage_signed_role_pack
 from atlas.employees.templates import JUNO_PILOT_TEMPLATE
 
 
@@ -41,3 +41,43 @@ def install_signed_test_pack(
         return pack.manifest_sha256
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def sign_test_hire(
+    control_dir: Path,
+    *,
+    key_store: Any,
+    owner_keys_path: Path,
+    key_id: str,
+    role_pack_sha256: str,
+    now: int,
+    employee: str = "juno",
+    employee_id: str = "emp_1",
+    tool_allowlist: tuple[str, ...] = ("fs_read", "skill_use"),
+) -> dict:
+    """Sign a minimal hire naming `role_pack_sha256` into `<control_dir>/decisions.jsonl` (+ hire.json)."""
+    from decimal import Decimal
+
+    from atlas.employees.hire import HireSpec, ModelPriceSpec, sign_and_write_hire
+    from atlas.employees.signing import DecisionSigner, DecisionVerifier
+
+    spec = HireSpec(
+        employee=employee, employee_id=employee_id, role="swe", client="acme", owner="alice",
+        listed_people=(1001,), monthly_budget_usd=Decimal("50.00"), model="fake/model",
+        model_price_usd=ModelPriceSpec(input=Decimal("1.00"), cached_input=Decimal("0.20"), output=Decimal("2.00")),
+        tool_allowlist=tool_allowlist, targets=("acme/app",), role_pack_sha256=role_pack_sha256,
+        config_sha256="b" * 64, issued_at=now - 60, valid_until=now + 86400,
+    )
+    signer = DecisionSigner(key_store, DecisionVerifier(owner_keys_path))
+    res = sign_and_write_hire(control_dir=Path(control_dir), decisions_path=Path(control_dir) / "decisions.jsonl",
+                              signer=signer, key_id=key_id, spec=spec)
+    return res.envelope
+
+
+def employee_system_message(control_dir: Path, owner_keys_path: Path) -> dict:
+    """The system message an employee's model request must start with (E7): Atlas's employee
+    instructions and its installed, signed role pack."""
+    from atlas.employees.role_pack import employee_static_prompt, verify_and_load_role_pack
+
+    pack = verify_and_load_role_pack(Path(control_dir) / "role-pack", owner_keys_path=owner_keys_path)
+    return {"role": "system", "content": employee_static_prompt(pack)}

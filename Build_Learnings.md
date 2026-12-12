@@ -743,6 +743,19 @@ Each entry: what happened, the lesson, and how to apply it next time.
 - **Apply:** match the process by a pattern the waiter's own command can't contain (`bin/atlas web`), and check for
   a running cockpit before starting a caged review.
 
+### 4.13 "Is this path a link?" by comparing real paths fails on macOS
+- **What happened (E7 round 1):** a fix refused a role pack whose `realpath` differed from its path. On macOS
+  `/var` is a link to `/private/var`, so every pack under the temp folder was refused and 44 tests failed.
+- **Apply:** don't judge a whole path. Open the trusted parent folder with `O_NOFOLLOW | O_DIRECTORY`, check its
+  owner and mode on the opened descriptor, then open the child relative to it, again without following links.
+
+### 4.14 A check skipped when a file is missing is skipped by deleting the file
+- **What happened (E7 round 1):** the broker ran its role-pack check only when `hire.json` existed, so removing
+  `hire.json` skipped the pack, even though the broker had just verified the signed decision chain.
+- **Apply:** bind every check to state the code has already verified (here the newest hire in the chain), never to
+  whether an unsigned file happens to be present. When removing a skip like this, expect older tests that leaned
+  on it to fail; give them the explicit test-only switch and add tests that use the real thing.
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

@@ -251,6 +251,7 @@ def _build_env(tmp_path: Path, *, budget: float = 10.0, clock_box=None, provider
         github_api_base=api_base,
         provider_client_factory=provider_factory or default_factory,
         owner_arm_state_path=owner_arm_state,
+        verify_role_pack=False,  # broker internals; role-pack checks are in test_e7_role_pack_broker.py
     )
     broker.register_employee(ctx)
     return broker, ctx, task_starts, lease_store, susp_store, kek_store
@@ -806,6 +807,7 @@ def test_broker_round1_tripwire_resume_lease_errors_decimal_and_confinement(tmp_
             settings=set_r,
             provider_client_factory=lambda *_: (None, None),
             owner_arm_state_path=arm_r,
+            verify_role_pack=False,  # broker internals; role-pack checks are in test_e7_role_pack_broker.py
         )
         brk_r.register_employee(ctx_r)
 
@@ -1233,6 +1235,7 @@ def test_broker_round3_regressions(tmp_path: Path) -> None:
         github_private_key_pem=pem,
         provider_client_factory=_provider,
         owner_arm_state_path=arm_state,
+        verify_role_pack=False,  # broker internals; role-pack checks are in test_e7_role_pack_broker.py
     )
     brk.register_employee(ctx)
     ts.approve_task(
@@ -1544,6 +1547,7 @@ def test_broker_round4_regressions(tmp_path: Path) -> None:
         github_private_key_pem=pem,
         provider_client_factory=_provider,
         owner_arm_state_path=arm_state,
+        verify_role_pack=False,  # broker internals; role-pack checks are in test_e7_role_pack_broker.py
     )
     brk.register_employee(ctx)
     ts.approve_task(

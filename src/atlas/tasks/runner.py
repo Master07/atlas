@@ -259,9 +259,9 @@ class TaskRunner:
             agent._conversation_outside()
         # Only the tools a task can use, in its tool list and its instructions: a prompt that describes tools or
         # routines the task can't call sends the model looking for them (seen in live runs).
-        from ..agent.loop import TASK_FORBIDDEN
+        from ..agent.loop import task_forbidden
         from ..agent.prompts import build_system_prompt
-        agent.tools = [t for t in agent.tools if t.name not in TASK_FORBIDDEN]
+        agent.tools = [t for t in agent.tools if t.name not in task_forbidden(scoped)]
         if agent.messages and agent.messages[0].get("role") == "system":
             agent.messages[0] = {"role": "system",
                                  "content": build_system_prompt(scoped, agent._current_tools(), skills=False)}

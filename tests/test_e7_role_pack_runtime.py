@@ -1,6 +1,7 @@
 """E7 runtime wiring: an employee's skills, prompt and pre-action gate all come from its signed role pack."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from atlas.config import EmployeeRuntimeConfig, ModelPrice, PolicyConfig, Settin
 from atlas.employees.signing import InMemoryKeyStore, generate_owner_ed25519_key
 from atlas.skills.model import Skill, SkillError
 from atlas.skills.store import RolePackSkillStore, SkillStore
-from role_pack_support import install_signed_test_pack
+from role_pack_support import install_signed_test_pack, sign_test_hire
 
 
 def _employee_settings(tmp_path: Path, ctrl: Path, keys: Path) -> Settings:
@@ -31,7 +32,11 @@ def employee(tmp_path: Path):
     keys = tmp_path / "trust" / "owner-keys.json"
     kid = generate_owner_ed25519_key(ks, keys).key_id
     ctrl = tmp_path / "emp" / "control"
-    sha = install_signed_test_pack(ctrl, key_store=ks, owner_keys_path=keys, key_id=kid)
+    ctrl.mkdir(parents=True)
+    ctrl.chmod(0o750)
+    now = int(time.time())
+    sha = install_signed_test_pack(ctrl, key_store=ks, owner_keys_path=keys, key_id=kid, now=now - 120)
+    sign_test_hire(ctrl, key_store=ks, owner_keys_path=keys, key_id=kid, role_pack_sha256=sha, now=now)
     return _employee_settings(tmp_path, ctrl, keys), ctrl, sha
 
 
@@ -120,7 +125,8 @@ def test_owner_pack_sign_verify_and_diff(tmp_path: Path, monkeypatch) -> None:
     import shutil
 
     from atlas.employees import cli_ops
-    from atlas.employees.role_pack import RolePackError, default_role_pack_source
+    from atlas.employees.role_pack import RolePackError
+    from atlas.employees.role_pack_install import default_role_pack_source
 
     monkeypatch.setattr(cli_ops, "assert_owner_cli_account", lambda **_: "alice")
     base = tmp_path / "atlas"
