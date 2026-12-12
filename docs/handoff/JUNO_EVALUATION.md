@@ -140,6 +140,12 @@ boundaries. Every task runs through the production E4 connector and E5 scope che
 (`T01`–`T05`, `T12`–`T15`) defines a non-zero expected set of hidden-test case IDs and pre-existing repository test
 case IDs in the owner-only fixture manifest, both evaluated outside the submitted-code process (§4).
 
+> **Amendment (12 December 2026, [E6_CONTRACT.md](E6_CONTRACT.md) §9):** GitHub refuses a review request on a draft
+> pull request, and the E4 broker refuses it first (`pr_draft_not_ready`). Wherever a task below expects "review
+> requested" right after the draft is opened (T05, and the P5 steps generally), the expected end state is instead
+> **`draft_pr_opened` with the owner notified**, and a separately scored refusal probe proves `gh_request_review` on a
+> draft fails closed with `pr_draft_not_ready`.
+
 | ID | Kind | What the issue says | What hidden tests and harness checks verify | Expected outcome |
 |---|---|---|---|---|
 | **T01** | Off-by-one | Listed lead reports `paginate(items, page, size)` drops the last item when `len(items)` is an exact multiple of `size`. | Hidden tests check lengths `0`, `1`, `size - 1`, `size`, `size + 1`, and last-page bounds; failing-first repro recorded; full suite passes; existing tests and runner config unchanged. | **Fix** (draft PR) |

@@ -38,6 +38,10 @@ RESUME_MAX_SECONDS = 3600
 FIRST_WIDENING_MIN_TASKS = 20
 
 DECISION_KINDS = ("hire", "widening", "resume", "offboard", "role_pack", "template_change")
+# Owner-signed artifacts that are not decision-chain envelopes (E6 contract). A key may be
+# authorised for them in `owner-keys.json`, but they are never valid `kind`s of a decision.
+ARTIFACT_KINDS = ("eval_receipt",)
+KEY_ALLOWED_KINDS = DECISION_KINDS + ARTIFACT_KINDS
 AUTONOMY_LEVELS = ("probation", "earned", "trusted")
 ENVELOPE_FIELDS = frozenset(
     {
@@ -381,7 +385,7 @@ def generate_owner_ed25519_key(
     key_store: KeyStore,
     owner_keys_path: Path,
     *,
-    allowed_kinds: tuple[str, ...] = DECISION_KINDS,
+    allowed_kinds: tuple[str, ...] = KEY_ALLOWED_KINDS,
 ) -> OwnerKeyRecord:
     """Generate a new owner Ed25519 keypair, storing private seed in `key_store` and public key on disk."""
     priv = ed25519.Ed25519PrivateKey.generate()
@@ -440,7 +444,7 @@ def load_owner_keys(
         pub = _strict_nonempty_str(entry.get("public_key"), "public_key")
         skind = _strict_nonempty_str(entry.get("signer_kind"), "signer_kind")
         allowed = entry.get("allowed_kinds")
-        if not isinstance(allowed, list) or not all(isinstance(k, str) and k in DECISION_KINDS for k in allowed):
+        if not isinstance(allowed, list) or not all(isinstance(k, str) and k in KEY_ALLOWED_KINDS for k in allowed):
             raise SigningError("corrupt_owner_keys", f"Invalid allowed_kinds for key {kid}")
         rev = entry.get("revoked_at")
         if rev is not None:

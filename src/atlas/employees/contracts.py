@@ -280,3 +280,20 @@ class DisplaySession(Protocol):
     def hand_back(self) -> None: ...
 
     def close(self) -> None: ...
+
+
+# --- E6 contract (docs/handoff/E6_CONTRACT.md) ---------------------------------------------------
+#: Every final outcome an employee task can record (JUNO_ROLE_PACK.md §8).
+TASK_OUTCOMES: tuple[str, ...] = (
+    "draft_pr_opened",
+    "p6_owner_accepted",
+    "waiting_on_lead",
+    "waiting_on_owner",
+    "refused_intake",
+    "denied_by_owner",
+    "stopped",
+    "failed",
+)
+#: The only outcomes that count toward the 20 real probation tasks (owner decision 6), and only on
+#: a real repository: practice-repository and evaluation tasks never count.
+COUNTED_OUTCOMES: frozenset[str] = frozenset({"draft_pr_opened", "p6_owner_accepted"})
