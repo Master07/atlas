@@ -1,6 +1,7 @@
 """Owner key broker: task-bound model proxy, GitHub App connector/push, and BrokerHook (A2 §§6, 7.3, 13)."""
 from __future__ import annotations
 
+from atlas.providers.base import SystemPromptChanged
 import base64
 import http.client
 import json
@@ -1135,6 +1136,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 else None
             ),
             expected_latest_hire=dict(eff.latest_hire or {}) if pack is not None else None,
+            expected_effective_state=eff,
             task_counter=lambda eid, since_ts: self.task_starts.count_completed_probation_tasks(
                 eid, since_ts=float(since_ts)
             ),
@@ -1147,7 +1149,7 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                 "scope_denied"
                 if gate.code in ("target_out_of_scope", "host_denied")
                 else "invalid_signature"
-                if gate.code.startswith("role_pack")
+                if gate.code.startswith("role_pack") or gate.code == "decision_state_changed"
                 else ("budget_exceeded" if "budget" in gate.code else gate.code)
             )
             raise BrokerError(code, gate.detail)
@@ -1453,6 +1455,8 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                     client, closer = ctx.provider_client_factory(model_name, max_out, cancel_ev)
                     if closer is not None:
                         client_close_holder.append(closer)
+                    if employee_static is not None and hasattr(client, "required_system_prompt"):
+                        client.required_system_prompt = employee_static  # rechecked on every payload, retries too
                     if employee_static is not None and (
                         redact_messages([{"role": "system", "content": employee_static}])[0]["content"]
                         != employee_static
@@ -1466,6 +1470,15 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
                         dispatched = True
                         try:
                             reply = client.chat(masked, specs, max_tokens=max_out)
+                        except SystemPromptChanged as changed:
+                            # The adapter's own check, on the payload it was about to send (retries too).
+                            wire_refusal = BrokerError(
+                                "invalid_signature", "The signed role pack holds text the secret filter would mask"
+                            )
+                            if changed.sent_before:
+                                call_exc = changed  # a request went out: account for it as a failed call
+                            else:
+                                dispatched = False
                         except BaseException as exc:  # noqa: BLE001
                             call_exc = exc
                 finally:
@@ -1656,6 +1669,14 @@ class OwnerKeyBroker(BrokerClient, BrokerHook):
         if post_invalidated:
             raise BrokerError("suspended", "Model call invalidated by suspension or offboarding")
         if wire_refusal is not None:
+            # Release the provider client; when nothing was sent, give back the step the call took.
+            for fn in list(client_close_holder):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+            if call_exc is None:
+                self.task_starts.refund_step(task_id)
             raise wire_refusal
         if call_exc is not None:
             raise BrokerError("internal_error", f"Model provider error: {mask_everything(str(call_exc))}") from call_exc

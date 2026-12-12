@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from ..config import Settings
@@ -145,6 +145,15 @@ def _target_in_scope(target: str, approved_targets: tuple[str, ...]) -> bool:
     return False
 
 
+def _decision_view(eff: Any) -> tuple:
+    """The parts of an effective decision state an action is judged by."""
+    return (
+        eff.status, eff.employee_id, eff.highest_seq,
+        json.dumps(eff.latest_hire, sort_keys=True, default=str),
+        eff.autonomy_level, str(eff.monthly_budget_usd), eff.widening_valid_until, eff.budget_widening_required,
+    )
+
+
 def check_employee_action(
     *,
     surface: str,
@@ -167,6 +176,7 @@ def check_employee_action(
     verify_role_pack: bool = True,
     expected_role_pack_sha256: str | None = None,
     expected_latest_hire: dict | None = None,
+    expected_effective_state: Any = None,
     task_counter: Callable[[str, int], int] | None = None,
     owner_verified_tasks_completed: int | None = None,
     owner_verified_suspensions_since_hire: int | None = None,
@@ -305,6 +315,17 @@ def check_employee_action(
             allowed=False,
             code="role_pack_mismatch",
             detail="The hire record changed between two checks of the same request",
+            surface=surface,
+            autonomy_level=eff.autonomy_level,
+        )
+
+    if expected_effective_state is not None and _decision_view(eff) != _decision_view(expected_effective_state):
+        # E7: the caller's own reading of the decisions (the broker's) must give the same state as this one,
+        # or the request would be judged by one state and run under another (e.g. a widening that expired).
+        return PreActionCheckResult(
+            allowed=False,
+            code="decision_state_changed",
+            detail="The employee's signed decisions changed between two checks of the same request",
             surface=surface,
             autonomy_level=eff.autonomy_level,
         )

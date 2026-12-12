@@ -247,6 +247,18 @@ class TaskStartsStore:
             finally:
                 conn.close()
 
+    def refund_step(self, task_id: str) -> None:
+        """Give back the step a model call took when the broker refused it before anything was sent."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE task_starts SET steps_used = MAX(steps_used - 1, 0) WHERE task_id = ?", (task_id,)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
     def count_completed_probation_tasks(self, employee_id: str, *, since_ts: float = 0.0) -> int:
         """Count owner-verified non-test, non-cancelled completed tasks under `employee_id` since hire."""
         with self._lock:

@@ -10,6 +10,7 @@ over the resolved owner guard, or fall back to an unverified pack.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -94,7 +95,12 @@ def _tool_call(call: Any, where: str) -> Any:
     cid, name, args = get("id"), get("name"), get("arguments", {})
     if not isinstance(cid, str) or not cid or not isinstance(name, str) or not name or not isinstance(args, dict):
         raise RolePackError(f"{where} holds a tool call without an id, a name and arguments", code="prompt_mismatch")
-    return ToolCall(id=cid, name=name, arguments=dict(args))
+    try:
+        # What a provider will be sent: plain JSON values only (no NaN or infinity, no other objects).
+        args = json.loads(json.dumps(args, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise RolePackError(f"{where} holds tool arguments that aren't plain JSON values", code="prompt_mismatch") from exc
+    return ToolCall(id=cid, name=name, arguments=args)
 
 
 def _check_shapes(messages: list[Any]) -> list[dict[str, Any]]:
@@ -106,7 +112,6 @@ def _check_shapes(messages: list[Any]) -> list[dict[str, Any]]:
     """
     out: list[dict[str, Any]] = []
     pending: set[str] = set()
-    seen: set[str] = set()
     for index, m in enumerate(messages):
         where = f"message {index + 1}"
         if not isinstance(m, dict) or not isinstance(m.get("role"), str) or m["role"] not in _ROLES:
@@ -133,10 +138,9 @@ def _check_shapes(messages: list[Any]) -> list[dict[str, Any]]:
                 raise RolePackError(f"{where} carries tool calls its role can't have", code="prompt_mismatch")
             msg["tool_calls"] = [_tool_call(c, where) for c in calls]
             ids = [c.id for c in msg["tool_calls"]]
-            if len(set(ids)) != len(ids) or seen.intersection(ids):
+            if len(set(ids)) != len(ids):  # unique within the batch; earlier batches are already answered
                 raise RolePackError(f"{where} reuses a tool call id", code="prompt_mismatch")
             pending = set(ids)
-            seen.update(ids)
         out.append(msg)
     if pending:
         raise RolePackError("the request ends with tool calls that have no results", code="prompt_mismatch")

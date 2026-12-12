@@ -225,11 +225,24 @@ def _trusted_uids(policy: _Policy) -> frozenset[int]:
     return frozenset({0, int(owner)})
 
 
-def _resolve_through_system_links(path: Path) -> Path:
-    """The real path of `path`, following links one at a time; each must be a system link: owned by
-    root, in a root-owned folder nobody else can write (macOS's /var, /tmp and /etc are such links).
-    A link's target is walked the same way, so a link inside it is judged too."""
-    pending = list(Path(os.path.abspath(path)).parts[1:])
+def _check_folder_on_the_way(st: os.stat_result, here: Path, trusted: frozenset[int]) -> None:
+    if st.st_uid not in trusted:
+        raise RolePackError(f"{here} is not owned by root or the owner")
+    if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
+        raise RolePackError(f"{here} is writable by others, so a folder inside it could be swapped")
+
+
+def _resolve_through_system_links(path: Path, trusted: frozenset[int] = frozenset({0})) -> Path:
+    """The real path of `path`, resolved as the system would, one name at a time.
+
+    `..` is applied to the folder reached so far (never cut from the text first, which a link before
+    it would make wrong). Every folder passed through, including inside a link's target, must be owned
+    by root or the owner and not writable by others (sticky folders aside), and every link must be a
+    system link: owned by root, in a root-owned folder nobody else can write (macOS's /var, /tmp, /etc).
+    """
+    path = Path(path)
+    start = path if path.is_absolute() else Path(os.getcwd()) / path
+    pending = list(start.parts[1:])
     real = Path("/")
     hops = 0
     while pending:
@@ -241,13 +254,15 @@ def _resolve_through_system_links(path: Path) -> Path:
             continue
         nxt = real / part
         try:
-            st = os.lstat(nxt)
-            if not stat.S_ISLNK(st.st_mode):
-                real = nxt
-                continue
             holder = os.stat(real)
+            _check_folder_on_the_way(holder, real, trusted)
+            _refuse_acl_at(real)
+            st = os.lstat(nxt)
         except OSError as exc:
             raise RolePackError(f"cannot read {nxt}: {exc.strerror}") from exc
+        if not stat.S_ISLNK(st.st_mode):
+            real = nxt
+            continue
         if st.st_uid != 0 or holder.st_uid != 0 or stat.S_IMODE(holder.st_mode) & 0o022:
             raise RolePackError(f"{nxt} is a link that isn't a system link; the control folder's path must not hold one")
         hops += 1
@@ -263,24 +278,77 @@ def _resolve_through_system_links(path: Path) -> Path:
 
 
 _O_SEARCH = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0)
+_NO_ACL_SUPPORT = {getattr(__import__("errno"), n) for n in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS")
+                   if hasattr(__import__("errno"), n)}
+_ACL_MSG = "{} has an access-control list that grants rights; an installed pack allows only plain modes"
+
+
+def _darwin_acl_grants(acl: int, lib: Any) -> bool:
+    """True when a macOS ACL has an `allow` entry (deny-only entries take rights away, never add them)."""
+    text_p = lib.acl_to_text(ctypes.c_void_p(acl), None)
+    if not text_p:
+        return True  # can't be read, so can't be shown to be harmless
+    try:
+        text = ctypes.string_at(text_p).decode("utf-8", "replace")
+    finally:
+        lib.acl_free(ctypes.c_void_p(text_p))
+    return any(":allow:" in line or line.rstrip().endswith(":allow") for line in text.splitlines()[1:])
+
+
+def _darwin_check(acl: int, where: str) -> None:
+    lib = _darwin_libc()
+    if not acl:
+        err = ctypes.get_errno()
+        if err in (0, 2) or err in _NO_ACL_SUPPORT:  # ENOENT: no ACL
+            return
+        raise RolePackError(f"cannot tell whether {where} has an access-control list (errno {err})")
+    try:
+        if _darwin_acl_grants(acl, lib):
+            raise RolePackError(_ACL_MSG.format(where))
+    finally:
+        lib.acl_free(ctypes.c_void_p(acl))
+
+
+def _linux_check(names_fn: Any, where: str) -> None:
+    try:
+        names = names_fn()
+    except OSError as exc:
+        if exc.errno in _NO_ACL_SUPPORT or exc.errno == 2:  # no ACL support, or nothing there to have one
+            return
+        raise RolePackError(f"cannot tell whether {where} has an access-control list: {exc.strerror}") from exc
+    if any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names):
+        raise RolePackError(_ACL_MSG.format(where))
 
 
 def _refuse_acl(fd: int, where: str) -> None:
-    """Refuse an entry with an access-control list: rights the mode bits don't show."""
+    """Refuse an opened entry whose access-control list grants rights the mode bits don't show."""
     if sys.platform == "darwin":
         lib = _darwin_libc()
         if lib is not None:
-            acl = lib.acl_get_fd_np(fd, 0x00000100)  # ACL_TYPE_EXTENDED
-            if acl:
-                lib.acl_free(ctypes.c_void_p(acl))
-                raise RolePackError(f"{where} has an access-control list; an installed pack allows only plain modes")
+            ctypes.set_errno(0)
+            _darwin_check(lib.acl_get_fd_np(fd, 0x00000100), where)  # ACL_TYPE_EXTENDED
     elif hasattr(os, "listxattr"):
-        try:
-            names = os.listxattr(fd)
-        except OSError:
-            return
-        if any(n in ("system.posix_acl_access", "system.posix_acl_default") for n in names):
-            raise RolePackError(f"{where} has an access-control list; an installed pack allows only plain modes")
+        _linux_check(lambda: os.listxattr(fd), where)
+
+
+def _refuse_acl_at(path: Path) -> None:
+    """The same, for a folder on the way to the control folder (looked at by name, not followed)."""
+    if sys.platform == "darwin":
+        lib = _darwin_libc()
+        if lib is not None:
+            ctypes.set_errno(0)
+            _darwin_check(lib.acl_get_link_np(os.fsencode(str(path)), 0x00000100), str(path))
+    elif hasattr(os, "listxattr"):
+        _linux_check(lambda: os.listxattr(str(path), follow_symlinks=False), str(path))
+
+
+def acl_problem(path: Path) -> str | None:
+    """Plain-English reason `path` fails the installed-pack ACL rule, or None (for provisioning checks)."""
+    try:
+        _refuse_acl_at(Path(path))
+    except RolePackError as exc:
+        return str(exc)
+    return None
 
 
 _LIBC: Any = None
@@ -293,6 +361,10 @@ def _darwin_libc() -> Any:
             lib = ctypes.CDLL("libc.dylib", use_errno=True)
             lib.acl_get_fd_np.restype = ctypes.c_void_p
             lib.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+            lib.acl_get_link_np.restype = ctypes.c_void_p
+            lib.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            lib.acl_to_text.restype = ctypes.c_void_p
+            lib.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             lib.acl_free.argtypes = [ctypes.c_void_p]
             _LIBC = lib
         except (OSError, AttributeError):
@@ -309,17 +381,12 @@ def _open_control_dir(path: Path, policy: _Policy) -> int:
     way are opened for lookup only where the system allows it, so a root folder at 0711 is fine.
     """
     trusted = _trusted_uids(policy)
-    real = _resolve_through_system_links(path)
+    real = _resolve_through_system_links(path, trusted)
     parts = real.parts[1:]
     fd = os.open("/", (_O_SEARCH or os.O_RDONLY) | _O_DIRECTORY)
     try:
         for index, part in enumerate(parts):
-            st = os.fstat(fd)
-            here = Path(*real.parts[: index + 1])
-            if st.st_uid not in trusted:
-                raise RolePackError(f"{here} is not owned by root or the owner")
-            if stat.S_IMODE(st.st_mode) & 0o022 and not st.st_mode & stat.S_ISVTX:
-                raise RolePackError(f"{here} is writable by others, so a folder inside it could be swapped")
+            _check_folder_on_the_way(os.fstat(fd), Path(*real.parts[: index + 1]), trusted)
             last = index == len(parts) - 1
             flags = (os.O_RDONLY if last or not _O_SEARCH else _O_SEARCH) | _O_DIRECTORY | _O_NOFOLLOW
             try:

@@ -669,6 +669,7 @@ def verify_isolation(
         is_dir: bool = True,
         check_uappnd: bool = False,
         root_check: bool = False,
+        check_acl: bool = False,
     ) -> None:
         try:
             st = lstat_fn(path)
@@ -709,6 +710,14 @@ def verify_isolation(
             if (st_flags & uappnd_flag) == 0:
                 _add(f"path_{label}_uappnd", False, f"{path} missing UF_APPEND (chflags uappnd)")
                 return
+        if check_acl:
+            # E7: the role pack loader refuses a control folder whose access-control list grants rights.
+            from .role_pack_tree import acl_problem
+
+            problem = acl_problem(path)
+            if problem is not None:
+                _add(f"path_{label}_acl", False, problem)
+                return
         _add(f"path_{label}", True, f"ok ({path} {oct(actual_mode)})")
 
     _check_path("atlas_root", bdir, expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
@@ -726,7 +735,10 @@ def verify_isolation(
     _check_path("run_employee", bdir / "run" / employee, expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
     _check_path("employees_parent", bdir / "employees", expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
     _check_path("employee_root", emp_root, expected_uid=0, expected_gid=0, expected_mode=0o755, root_check=True)
-    _check_path("emp_control", emp_root / "control", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750)
+    _check_path(
+        "emp_control", emp_root / "control", expected_uid=owner_uid, expected_gid=ctl_gid, expected_mode=0o750,
+        check_acl=lstat_fn is os.lstat,  # only against the real file system, not a test's stand-in
+    )
     _check_path(
         "emp_control_usage",
         emp_root / "control" / "usage",

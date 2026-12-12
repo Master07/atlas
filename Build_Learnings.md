@@ -779,6 +779,15 @@ Each entry: what happened, the lesson, and how to apply it next time.
   alone; write markers whole (temp file, flush, rename); give each attempt its own id; and record a step such
   as "moved the old pack aside" before taking it, so recovery never claims something the attempt didn't do.
 
+### 4.18 Recovery that reads the files to guess how far an attempt got keeps guessing wrong
+- **What happened (E7 round 4):** recovery asked "is this hire published?" by checking that some files existed.
+  A damaged token passed as published, so recovery deleted the old pack; a tripwire that disarmed later made a
+  real hire look unfinished, so recovery tore it down. Each round's fix opened another edge.
+- **Apply:** journal the attempt instead. The first record names what existed before it; each step is written
+  down before it is taken; "done" is written once the result is usable. Recovery acts only on the journal, stops
+  and asks when the last step leaves it unknowable, can resume its own half-done work, and never acts on a record
+  it doesn't understand (such as one from an older version).
+
 ## 5. Working with the user
 
 - **Report the true picture:** what's verified, what isn't, and what was self-inflicted. The user asked for it,

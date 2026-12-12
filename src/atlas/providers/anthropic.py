@@ -4,7 +4,7 @@ import sys
 
 import httpx
 
-from .base import anthropic_usage, LLMResponse, ToolCall, ToolSpec
+from .base import anthropic_usage, LLMResponse, ToolCall, ToolSpec, SystemPromptChanged, require_system_prompt
 from .errors import (
     redact_messages,
     ModelError,
@@ -42,6 +42,9 @@ class AnthropicClient:
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.max_tokens = max_tokens
+        # Set by the broker for an employee (E7): every payload's system text must be exactly this,
+        # after the secret filter, or nothing is sent (checked on retries too).
+        self.required_system_prompt: str | None = None
         self._client = client or httpx.Client(timeout=timeout)
         self._headers = {
             "Content-Type": "application/json",
@@ -104,6 +107,7 @@ class AnthropicClient:
     ) -> dict:
         # Every caller (agent, skills, memory, triage): no registered secret goes out.
         system_parts, wire_messages = self._convert(redact_messages(messages))
+        require_system_prompt(self.required_system_prompt, list(system_parts))
         payload: dict = {
             "model": self.model,
             "max_tokens": int(max_tokens) if max_tokens is not None else self.max_tokens,
@@ -147,9 +151,12 @@ class AnthropicClient:
                         f"atlas: {self.model} rejected the temperature setting; retrying without it",
                         file=sys.stderr,
                     )
-                return self._send(
-                    self._payload(messages, tools, include_temperature=False, max_tokens=max_tokens)
-                )
+                try:
+                    retry = self._payload(messages, tools, include_temperature=False, max_tokens=max_tokens)
+                except SystemPromptChanged as changed:
+                    changed.sent_before = True  # the first request already went out
+                    raise
+                return self._send(retry)
             raise
 
     def _send(self, payload: dict) -> LLMResponse:

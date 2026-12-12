@@ -5,11 +5,12 @@ One job: make `atlas emp hire` safe to run twice at once and safe to retry after
 - `hire_lock` holds an exclusive per-employee lock in the owner's own control folder for the whole
   attempt, so a second hire of the same employee is refused instead of interleaving with the first.
 - `begin_attempt` writes `<employee control>/.hire-in-progress.json` (whole, flushed, renamed into place)
-  before the attempt writes anything else; `note_step` records a step before it is taken (moving an
-  older pack aside); `finish_attempt` removes the marker as the attempt's last step.
-- `recover_interrupted_hire` finishes in place an attempt that already produced a runnable hire, and
-  otherwise moves the attempt's files into its own `.interrupted-hire-<id>-<attempt>/` (kept, never
-  deleted), puts back an older pack the attempt moved aside, and removes owner-side state signed for it.
+  before the attempt writes anything else, already naming what existed before it; `note_step` adds each
+  step to its journal before the step is taken, and `published` once the hire can run; `finish_attempt`
+  removes the marker as the attempt's last step.
+- `recover_interrupted_hire` decides from that journal alone: a published hire is finished in place, an
+  unknowable one is left for the owner, and otherwise only what the attempt wrote goes into its own
+  `.interrupted-hire-<id>-<attempt>/` (kept, never deleted) and an older pack it moved aside is put back.
 
 What this module must never do: touch the files of a hire that finished (no marker), or delete what
 an interrupted attempt wrote instead of keeping it aside.
@@ -75,11 +76,20 @@ def _write_marker(control_dir: Path, data: dict[str, Any]) -> None:
     _fsync_dir(control_dir)
 
 
-def begin_attempt(control_dir: Path, *, employee: str, employee_id: str, started_at: int) -> dict[str, Any]:
+def begin_attempt(
+    control_dir: Path,
+    *,
+    employee: str,
+    employee_id: str,
+    started_at: int,
+    preexisting: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
     """Record, durably, that an attempt to hire `employee_id` has started; returns the record.
 
-    Each attempt gets its own random `attempt_id`, so two attempts in the same second (same employee
-    id) never share an archive folder.
+    The first record already holds everything recovery needs to stay out of what isn't the attempt's:
+    a random `attempt_id`, the attempt's own name for an older pack it may move aside
+    (`pack_backup`), the control files that existed before it (`preexisting`), and an empty journal
+    (`steps`) that `note_step` fills in before each step is taken.
     """
     control_dir = Path(control_dir)
     if not control_dir.exists():
@@ -88,15 +98,23 @@ def begin_attempt(control_dir: Path, *, employee: str, employee_id: str, started
         _fsync_dir(control_dir.parent)
     if (control_dir / MARKER).exists() or (control_dir / MARKER).is_symlink():
         raise FileExistsError(f"{control_dir / MARKER} already exists; an earlier hire attempt is unfinished")
+    attempt_id = uuid.uuid4().hex
     record = {"employee": employee, "employee_id": employee_id, "started_at": int(started_at),
-              "attempt_id": uuid.uuid4().hex}
+              "attempt_id": attempt_id, "pack_backup": f".role-pack.leftover-{attempt_id}",
+              "preexisting": sorted(preexisting), "steps": []}
     _write_marker(control_dir, record)
     return record
 
 
-def note_step(control_dir: Path, record: dict[str, Any], **fields: Any) -> None:
-    """Add to the attempt's record, durably, before the step it describes is taken."""
-    record.update(fields)
+#: The journal, in order. `published` is written once the hire can run (its suspension state is in place).
+STEPS = ("move_old_pack", "install_pack", "write_config", "sign_hire", "arm", "suspension", "published", "report")
+
+
+def note_step(control_dir: Path, record: dict[str, Any], step: str) -> None:
+    """Add `step` to the attempt's journal, durably, before the step is taken (`published`: after)."""
+    if step not in STEPS:
+        raise ValueError(f"unknown hire step {step!r}")
+    record["steps"] = [*record.get("steps", []), step]
     _write_marker(Path(control_dir), record)
 
 
@@ -110,7 +128,7 @@ def finish_attempt(control_dir: Path) -> None:
 
 
 def read_attempt(control_dir: Path) -> dict[str, Any] | None:
-    """The interrupted attempt's record, or None when no attempt is unfinished."""
+    """The unfinished attempt's record, or None when there is none."""
     marker = Path(control_dir) / MARKER
     if marker.is_symlink():
         raise FileExistsError(f"{marker} is a link; refusing to trust it")
@@ -120,8 +138,7 @@ def read_attempt(control_dir: Path) -> dict[str, Any] | None:
         return None
     except (OSError, ValueError) as exc:
         raise FileExistsError(f"{marker} can't be read ({exc}); look at it before hiring again") from exc
-    if (not isinstance(data, dict) or not isinstance(data.get("employee_id"), str)
-            or not isinstance(data.get("attempt_id"), str)):
+    if not isinstance(data, dict) or not isinstance(data.get("employee_id"), str):
         raise FileExistsError(f"{marker} isn't a hire-attempt record; look at it before hiring again")
     return data
 
@@ -130,21 +147,35 @@ _CONTROL_FILES = ("config.toml", "hire.json", "decisions.jsonl", "suspension.jso
                   "provisioning-report.json", "provisioning-report.txt")
 
 
+def _move_into(src: Path, archive: Path) -> bool:
+    """Move `src` into `archive` under its own name; never overwrite something already archived."""
+    if not (src.exists() or src.is_symlink()):
+        return False
+    dst = archive / src.name
+    if dst.exists() or dst.is_symlink():
+        raise FileExistsError(f"{dst} already exists; refusing to overwrite an archived file")
+    os.replace(src, dst)
+    return True
+
+
 def recover_interrupted_hire(
     paths: dict[str, Path],
     *,
     employee: str,
-    is_published: Callable[[str], bool],
-    owner_state_for: Callable[[str], tuple[Path, ...]] = lambda _emp_id: (),
+    arm_state_for: Callable[[str], Path] | None = None,
 ) -> dict[str, Any] | None:
     """Deal with an unfinished attempt so a new hire can start; None when there was none.
 
-    - If the attempt got as far as a hire that can run (`is_published(employee id)`), it is finished
-      in place: the marker goes, nothing is moved, and the caller then refuses a second hire as usual.
-    - Otherwise its control files go into a new `.interrupted-hire-<employee id>-<attempt id>/`, with the
-      role pack only if the attempt installed it (an older pack it moved aside is put back), its
-      arming token is removed, and `owner_state_for(employee id)` (owner-side files signed only for
-      that attempt's id) is deleted.
+    Decided from the attempt's own journal, never from the files that happen to be there:
+    - `published` recorded: the hire can run, so it is finished in place (the older pack it replaced
+      is removed, nothing else is touched) and the caller then refuses a second hire as usual.
+    - `suspension` recorded but not `published`: it isn't knowable whether the hire can run, so
+      nothing is touched and the owner is asked to look (FileExistsError).
+    - otherwise: what the journal says the attempt wrote goes into its own
+      `.interrupted-hire-<employee id>-<attempt id>/` (reopened if an earlier recovery stopped part-way;
+      nothing archived is ever overwritten), an older pack it moved aside is put back, and its arming
+      token and owner-side arm state go if it armed.
+    A marker from before the journal existed is never acted on.
     """
     control_dir = paths["control_dir"]
     for tmp in control_dir.glob(f"{MARKER}.tmp-*") if control_dir.is_dir() else ():
@@ -153,47 +184,55 @@ def recover_interrupted_hire(
     attempt = read_attempt(control_dir)
     if attempt is None:
         return None
+    marker = control_dir / MARKER
     if attempt.get("employee") != employee:
-        raise FileExistsError(f"{control_dir / MARKER} is for {attempt.get('employee')!r}, not {employee!r}")
+        raise FileExistsError(f"{marker} is for {attempt.get('employee')!r}, not {employee!r}")
+    steps = attempt.get("steps")
+    if not isinstance(attempt.get("attempt_id"), str) or not isinstance(steps, list):
+        raise FileExistsError(
+            f"{marker} is from an older version of Atlas, so it can't be told which files that attempt wrote. "
+            "Check the employee's control folder, then delete the marker and hire again."
+        )
     from .signing import validate_safe_identifier
 
     emp_id = validate_safe_identifier(str(attempt["employee_id"]), "employee_id")
     attempt_id = validate_safe_identifier(str(attempt["attempt_id"]), "attempt_id")
-    backup_name = attempt.get("pack_backup")
-    if backup_name is not None and not re.fullmatch(r"\.role-pack\.leftover-[0-9]+", str(backup_name)):
-        raise FileExistsError(f"{control_dir / MARKER} names an unexpected pack backup; look at it before hiring again")
-    backup = control_dir / str(backup_name) if backup_name else None
+    backup_name = str(attempt.get("pack_backup") or "")
+    if not re.fullmatch(r"\.role-pack\.leftover-[0-9a-f]{32}", backup_name):
+        raise FileExistsError(f"{marker} names an unexpected pack backup; look at it before hiring again")
+    backup = control_dir / backup_name
     pack_dir = control_dir / "role-pack"
 
-    if is_published(emp_id):
-        if backup is not None and (backup.exists() or backup.is_symlink()):
-            shutil.rmtree(backup, ignore_errors=True)  # the old pack the finished hire replaced
+    if "published" in steps:
+        if backup.exists() or backup.is_symlink():
+            shutil.rmtree(backup)  # the older pack the finished hire replaced
         finish_attempt(control_dir)
         return {"employee_id": emp_id, "finished_in_place": True}
+    if "suspension" in steps:
+        raise FileExistsError(
+            f"A hire of {employee!r} stopped while its suspension state was being written, so it isn't "
+            f"known whether it can run. Check {control_dir / 'suspension.json'} and the owner's copy, then "
+            f"delete {marker} and either keep that hire or offboard it."
+        )
 
+    preexisting = set(attempt.get("preexisting") or [])
     aside = control_dir / f".interrupted-hire-{emp_id}-{attempt_id}"
-    aside.mkdir(mode=0o700)  # never an existing folder: nothing in an earlier archive is overwritten
-    moved: list[str] = []
-    for name in _CONTROL_FILES:
-        src = control_dir / name
-        if src.exists() or src.is_symlink():
-            os.replace(src, aside / name)
-            moved.append(name)
-    backup_present = backup is not None and (backup.exists() or backup.is_symlink())
-    if backup_present or backup is None:
-        # With no older pack, or with it safely moved aside, whatever is at role-pack/ is this attempt's.
+    aside.mkdir(mode=0o700, exist_ok=True)  # this attempt's own folder: reopened if recovery stopped
+    moved = [name for name in _CONTROL_FILES
+             if name not in preexisting and _move_into(control_dir / name, aside)]
+    backup_present = backup.exists() or backup.is_symlink()
+    if "install_pack" in steps and _move_into(pack_dir, aside):
+        moved.append("role-pack")
+    if "move_old_pack" in steps and backup_present:
         if pack_dir.exists() or pack_dir.is_symlink():
-            os.replace(pack_dir, aside / "role-pack")
-            moved.append("role-pack")
-        if backup_present:
-            os.replace(backup, pack_dir)  # the pack that was there before the attempt
-    # else: the attempt recorded a backup but never made it, so role-pack/ is still the older pack.
-    token = paths["armed_dir"] / "token.json"
-    with contextlib.suppress(FileNotFoundError):
-        token.unlink()
-    for path in owner_state_for(emp_id):
+            raise FileExistsError(f"{pack_dir} is in the way of putting the older pack back from {backup}")
+        os.replace(backup, pack_dir)  # the pack that was there before the attempt
+    if "arm" in steps:
         with contextlib.suppress(FileNotFoundError):
-            Path(path).unlink()
+            (paths["armed_dir"] / "token.json").unlink()
+        if arm_state_for is not None:
+            with contextlib.suppress(FileNotFoundError):
+                arm_state_for(emp_id).unlink()
     _fsync_dir(aside)
     _fsync_dir(control_dir)
     finish_attempt(control_dir)

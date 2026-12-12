@@ -4,6 +4,21 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
+class SystemPromptChanged(Exception):
+    """An employee's signed system text would not go out unchanged (E7); `sent_before`: a request of the
+    same call already went to the provider (a retry was being built), so the call isn't free to undo."""
+
+    def __init__(self, sent_before: bool = False) -> None:
+        super().__init__("The signed role pack's system text would change on the way out; nothing more was sent")
+        self.sent_before = sent_before
+
+
+def require_system_prompt(required: str | None, system_texts: list[str]) -> None:
+    """Refuse to send when an employee's signed system text didn't survive the secret filter unchanged."""
+    if required is not None and system_texts != [required]:
+        raise SystemPromptChanged()
+
+
 @dataclass
 class ToolSpec:
     name: str

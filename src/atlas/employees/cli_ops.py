@@ -400,28 +400,6 @@ def emp_hire(
         )
 
 
-def _hire_is_published(paths: dict[str, Path], employee_id: str) -> bool:
-    """True when `employee_id`'s hire got far enough to run: its signed hire verifies, and its suspension
-    state (both copies) and arming token are written. Recovery finishes such a hire instead of undoing it."""
-    try:
-        hire = load_and_verify_hire(
-            control_dir=paths["control_dir"],
-            owner_keys_path=paths["trust_keys"],
-            decisions_path=paths["decisions"],
-            hire_json_path=paths["hire_json"],
-            config_path=paths["config_toml"],
-            require_active=False,
-        )
-    except Exception:  # noqa: BLE001 - anything short of a verified hire is not published
-        return False
-    return (
-        hire.spec.employee_id == employee_id
-        and paths["suspension"].is_file()
-        and (paths["owner_suspensions"] / f"{employee_id}.json").is_file()
-        and (paths["armed_dir"] / "token.json").is_file()
-    )
-
-
 def _emp_hire_locked(
     *,
     paths: dict[str, Path],
@@ -443,13 +421,7 @@ def _emp_hire_locked(
     from .hire_attempt import recover_interrupted_hire
 
     recovered = recover_interrupted_hire(
-        paths,
-        employee=employee,
-        is_published=lambda old_id: _hire_is_published(paths, old_id),
-        owner_state_for=lambda old_id: (
-            _arm_state_path(paths["base"], old_id),
-            paths["owner_suspensions"] / f"{old_id}.json",
-        ),
+        paths, employee=employee, arm_state_for=lambda old_id: _arm_state_path(paths["base"], old_id)
     )
     if (
         paths["hire_json"].exists()
@@ -581,22 +553,28 @@ def _hire_with_staged_pack(
     arm_state = _arm_state_path(paths["base"], emp_id)
     owner_susp = paths["owner_suspensions"] / f"{emp_id}.json"
     pack_dir = paths["control_dir"] / "role-pack"
-    leftover_pack = paths["control_dir"] / f".role-pack.leftover-{ts}"
     reports = (paths["report"], paths["control_dir"] / "provisioning-report.txt")
     reports_existed = {r: r.exists() or r.is_symlink() for r in reports}
+    leftover_pack = pack_dir  # replaced by the attempt's own backup name once the attempt is recorded
     pack_moved_aside = False
     pack_installed = False
     began = False
     try:
-        attempt = begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts)
+        preexisting = [r.name for r in reports if reports_existed[r]]
+        if pack_dir.exists() or pack_dir.is_symlink():
+            preexisting.append("role-pack")
+        attempt = begin_attempt(paths["control_dir"], employee=employee, employee_id=emp_id, started_at=ts,
+                                preexisting=preexisting)
         began = True
+        leftover_pack = paths["control_dir"] / attempt["pack_backup"]
         if pack_dir.exists() or pack_dir.is_symlink():
             # No hire exists (checked above), so this is what an interrupted hire left behind.
-            note_step(paths["control_dir"], attempt, pack_backup=leftover_pack.name)
+            note_step(paths["control_dir"], attempt, "move_old_pack")
             os.replace(pack_dir, leftover_pack)
             pack_moved_aside = True
         # From here anything at role-pack/ is this attempt's (an older pack was moved aside above), so a
         # failure inside the installer, even after it renamed the new pack into place, is undone.
+        note_step(paths["control_dir"], attempt, "install_pack")
         pack_installed = True
         install(
             staged_pack_dir,
@@ -605,6 +583,7 @@ def _hire_with_staged_pack(
             expected_manifest_sha256=staged_pack.manifest_sha256,
             now=ts,
         )
+        note_step(paths["control_dir"], attempt, "write_config")
         compiled = compile_role_template(
             effective_tpl,
             employee=employee,
@@ -612,6 +591,7 @@ def _hire_with_staged_pack(
             base_dir=paths["base"],
             output_path=paths["config_toml"],
         )
+        note_step(paths["control_dir"], attempt, "sign_hire")
         hire_res = sign_and_write_hire(
             control_dir=paths["control_dir"],
             decisions_path=paths["decisions"],
@@ -623,6 +603,7 @@ def _hire_with_staged_pack(
         paths["armed_dir"].mkdir(parents=True, exist_ok=True)
         paths["work_dir"].mkdir(parents=True, exist_ok=True)
         ensure_tripwire_events_file(paths["events_jsonl"], set_uappnd=False)
+        note_step(paths["control_dir"], attempt, "arm")
         arm_tripwire_token(
             paths["armed_dir"],
             key_store=eff_key_store,
@@ -641,6 +622,7 @@ def _hire_with_staged_pack(
             key_store=eff_key_store,
             key_id=eff_key_id,
         )
+        note_step(paths["control_dir"], attempt, "suspension")
         susp_store.write_state(
             employee=employee,
             employee_id=emp_id,
@@ -653,8 +635,10 @@ def _hire_with_staged_pack(
             decision_seq=int(hire_res.envelope["seq"]),
             since=ts,
         )
+        note_step(paths["control_dir"], attempt, "published")  # the hire can run from here
         report_path: Path | None = None
         if apply_provisioning_report:
+            note_step(paths["control_dir"], attempt, "report")
             ids = allocate_account_ids(employee=employee)
             iso = verify_isolation(employee=employee, owner=owner_name, base_dir=paths["base"])
             rep = build_provisioning_report(
@@ -1424,6 +1408,15 @@ def emp_pack_sign(
             "key_id": env["key_id"]}
 
 
+def _installed_pack_owner_uid(base_dir: Path) -> int | None:
+    """Who must own an installed pack: the owner of the Atlas owner's control folder (as the worker
+    expects), so running the check from an administrator's shell doesn't expect that administrator."""
+    try:
+        return os.stat(Path(base_dir) / "control", follow_symlinks=False).st_uid
+    except OSError:
+        return os.geteuid() if hasattr(os, "geteuid") else None
+
+
 def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
                     expected_manifest_sha256: str | None = None, now: int | None = None,
                     installed: bool | None = None) -> dict[str, Any]:
@@ -1443,7 +1436,7 @@ def emp_pack_verify(*, pack_dir: Path, base_dir: Path = Path("/Library/Atlas"),
     pack = verify_and_load_role_pack(
         pack_dir, owner_keys_path=Path(base_dir) / "trust" / "owner-keys.json",
         expected_manifest_sha256=expected_manifest_sha256, now=now, mounted=bool(installed),
-        expected_owner_uid=os.geteuid() if installed and hasattr(os, "geteuid") else None,
+        expected_owner_uid=_installed_pack_owner_uid(Path(base_dir)) if installed else None,
         expected_gid=control_group_gid(employee) if employee else None,
     )
     return {"pack_dir": str(pack_dir), "installed": bool(installed), "pack_id": pack.pack_id, "version": pack.version,

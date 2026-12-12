@@ -278,30 +278,51 @@ def test_r2_p1_2_a_second_hire_while_one_runs_is_refused_and_touches_nothing(hir
 
 # --- R2-P2-4 / round-1 P2-10: a crash part-way through a hire doesn't block the next one --------------------
 
-def _marker(paths, emp_id: str, attempt_id: str = "a1", **extra) -> None:
+ATTEMPT = "0123456789abcdef0123456789abcdef"
+BACKUP = f".role-pack.leftover-{ATTEMPT}"
+
+
+def _marker(paths, emp_id: str, steps: list[str], attempt_id: str = ATTEMPT, preexisting=(), **extra) -> None:
     import json
 
     from atlas.employees.hire_attempt import MARKER
 
-    (paths["control_dir"] / MARKER).write_text(json.dumps(
-        {"employee": "juno", "employee_id": emp_id, "started_at": 1, "attempt_id": attempt_id, **extra}),
-        encoding="utf-8")
+    record = {"employee": "juno", "employee_id": emp_id, "started_at": 1, "attempt_id": attempt_id,
+              "pack_backup": f".role-pack.leftover-{attempt_id}", "preexisting": list(preexisting),
+              "steps": steps, **extra}
+    (paths["control_dir"] / MARKER).write_text(json.dumps(record), encoding="utf-8")
+
+
+ALL_STEPS = ["install_pack", "write_config", "sign_hire", "arm", "suspension"]
 
 
 @posix
-def test_r3_p1_1_a_finished_hire_with_a_stale_marker_is_finished_in_place_not_torn_down(hiring) -> None:
+def test_r3_p1_1_a_published_hire_with_a_stale_marker_is_finished_in_place(hiring) -> None:
     from atlas.employees.hire_attempt import MARKER
 
     _cli_ops, paths, hire, *_ = hiring
     first = hire()
     before = {p: p.read_bytes() for p in (paths["hire_json"], paths["decisions"], paths["config_toml"])}
-    _marker(paths, first["employee_id"])  # died after everything was written, before the marker went
+    _marker(paths, first["employee_id"], ALL_STEPS + ["published"])  # died before the marker went
+    (paths["armed_dir"] / "token.json").unlink()  # even if its tripwire disarmed since, it is not torn down
     with pytest.raises(FileExistsError, match="already exists"):
         hire(now=int(time.time()) - 5)
     assert {p: p.read_bytes() for p in before} == before
-    assert (paths["armed_dir"] / "token.json").is_file()
     assert not (paths["control_dir"] / MARKER).exists()
     assert not list(paths["control_dir"].glob(".interrupted-hire-*"))
+
+
+@posix
+def test_r4_hire_stopped_while_writing_its_suspension_state_is_left_for_the_owner(hiring) -> None:
+    from atlas.employees.hire_attempt import MARKER
+
+    _cli_ops, paths, hire, *_ = hiring
+    first = hire()
+    _marker(paths, first["employee_id"], ALL_STEPS)  # "suspension" noted, "published" not
+    with pytest.raises(FileExistsError, match="isn't known whether it can run"):
+        hire(now=int(time.time()) - 5)
+    assert (paths["control_dir"] / MARKER).exists() and paths["hire_json"].exists()
+    assert (paths["armed_dir"] / "token.json").is_file()
 
 
 @posix
@@ -310,12 +331,12 @@ def test_r2_p2_4_hire_interrupted_before_it_could_run_is_put_aside_on_retry(hiri
 
     _cli_ops, paths, hire, *_ = hiring
     first = hire()
-    # Simulate dying after signing but before arming: no token, no owner-side suspension state.
-    (paths["armed_dir"] / "token.json").unlink()
+    # As if it died after arming, before its suspension state: no suspension files.
+    paths["suspension"].unlink()
     (paths["owner_suspensions"] / f"{first['employee_id']}.json").unlink()
-    _marker(paths, first["employee_id"], attempt_id="deadbeef")
+    _marker(paths, first["employee_id"], ["install_pack", "write_config", "sign_hire", "arm"])
     second = hire(now=int(time.time()) - 5)
-    kept = paths["control_dir"] / f".interrupted-hire-{first['employee_id']}-deadbeef"
+    kept = paths["control_dir"] / f".interrupted-hire-{first['employee_id']}-{ATTEMPT}"
     assert second["recovered_interrupted_hire"]["kept_in"] == str(kept)
     assert {"hire.json", "decisions.jsonl", "config.toml", "role-pack"} <= {p.name for p in kept.iterdir()}
     assert second["employee_id"] != first["employee_id"] and paths["hire_json"].exists()
@@ -329,55 +350,98 @@ def _bare_paths(tmp_path: Path) -> dict:
     return {"control_dir": ctrl, "armed_dir": tmp_path / "emp" / "tripwire" / "armed"}
 
 
+def _recover(paths):
+    from atlas.employees.hire_attempt import recover_interrupted_hire
+
+    return recover_interrupted_hire(paths, employee="juno")
+
+
 def test_r3_p1_2_two_recoveries_of_the_same_employee_id_keep_separate_archives(tmp_path: Path) -> None:
-    from atlas.employees.hire_attempt import recover_interrupted_hire
-
     paths = _bare_paths(tmp_path)
-    for attempt, text in (("a1", "first"), ("a2", "second")):
+    for attempt, text in (("a" * 32, "first"), ("b" * 32, "second")):
         (paths["control_dir"] / "hire.json").write_text(text, encoding="utf-8")
-        _marker(paths, "emp_juno_1", attempt_id=attempt)
-        recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+        _marker(paths, "emp_juno_1", ["install_pack", "write_config", "sign_hire"], attempt_id=attempt)
+        _recover(paths)
     ctrl = paths["control_dir"]
-    assert (ctrl / ".interrupted-hire-emp_juno_1-a1" / "hire.json").read_text() == "first"
-    assert (ctrl / ".interrupted-hire-emp_juno_1-a2" / "hire.json").read_text() == "second"
+    assert (ctrl / f".interrupted-hire-emp_juno_1-{'a' * 32}" / "hire.json").read_text() == "first"
+    assert (ctrl / f".interrupted-hire-emp_juno_1-{'b' * 32}" / "hire.json").read_text() == "second"
 
 
-def test_r3_p2_1_recovery_never_archives_an_older_pack_the_attempt_did_not_move(tmp_path: Path) -> None:
-    from atlas.employees.hire_attempt import recover_interrupted_hire
-
+def test_r4_recovery_never_takes_an_older_pack_or_report_the_attempt_did_not_touch(tmp_path: Path) -> None:
     paths = _bare_paths(tmp_path)
     ctrl = paths["control_dir"]
     (ctrl / "role-pack").mkdir()
     (ctrl / "role-pack" / "never.md").write_text("older pack", encoding="utf-8")
-    # The attempt recorded that it would move the pack aside, then died before doing it.
-    _marker(paths, "emp_juno_1", pack_backup=".role-pack.leftover-5")
-    recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    (ctrl / "provisioning-report.txt").write_text("written by provisioning", encoding="utf-8")
+    # Died right after the first record: nothing moved, nothing installed.
+    _marker(paths, "emp_juno_1", [], preexisting=["role-pack", "provisioning-report.txt"])
+    _recover(paths)
     assert (ctrl / "role-pack" / "never.md").read_text() == "older pack"
+    assert (ctrl / "provisioning-report.txt").read_text() == "written by provisioning"
 
 
 def test_r3_p2_1_recovery_puts_back_an_older_pack_the_attempt_moved_aside(tmp_path: Path) -> None:
-    from atlas.employees.hire_attempt import recover_interrupted_hire
-
     paths = _bare_paths(tmp_path)
     ctrl = paths["control_dir"]
-    for name, text in ((".role-pack.leftover-5", "older pack"), ("role-pack", "attempt's pack")):
+    for name, text in ((BACKUP, "older pack"), ("role-pack", "attempt's pack")):
         (ctrl / name).mkdir()
         (ctrl / name / "never.md").write_text(text, encoding="utf-8")
-    _marker(paths, "emp_juno_1", pack_backup=".role-pack.leftover-5")
-    out = recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    _marker(paths, "emp_juno_1", ["move_old_pack", "install_pack"], preexisting=["role-pack"])
+    out = _recover(paths)
     assert (ctrl / "role-pack" / "never.md").read_text() == "older pack"
     assert (Path(out["kept_in"]) / "role-pack" / "never.md").read_text() == "attempt's pack"
 
 
+def test_r4_recovery_resumes_after_it_was_itself_interrupted(tmp_path: Path) -> None:
+    paths = _bare_paths(tmp_path)
+    ctrl = paths["control_dir"]
+    aside = ctrl / f".interrupted-hire-emp_juno_1-{ATTEMPT}"
+    aside.mkdir()
+    (aside / "hire.json").write_text("moved by the first recovery", encoding="utf-8")
+    (ctrl / "config.toml").write_text("still to move", encoding="utf-8")
+    _marker(paths, "emp_juno_1", ["install_pack", "write_config", "sign_hire"])
+    out = _recover(paths)
+    assert (aside / "config.toml").read_text() == "still to move"
+    assert (aside / "hire.json").read_text() == "moved by the first recovery"
+    assert out["kept_in"] == str(aside)
+
+
+def test_r4_recovery_never_overwrites_an_archived_file(tmp_path: Path) -> None:
+    paths = _bare_paths(tmp_path)
+    ctrl = paths["control_dir"]
+    aside = ctrl / f".interrupted-hire-emp_juno_1-{ATTEMPT}"
+    aside.mkdir()
+    (aside / "hire.json").write_text("archived", encoding="utf-8")
+    (ctrl / "hire.json").write_text("another", encoding="utf-8")
+    _marker(paths, "emp_juno_1", ["sign_hire"])
+    with pytest.raises(FileExistsError, match="refusing to overwrite"):
+        _recover(paths)
+    assert (aside / "hire.json").read_text() == "archived"
+
+
+def test_r4_a_marker_from_before_the_journal_is_never_acted_on(tmp_path: Path) -> None:
+    import json
+
+    from atlas.employees.hire_attempt import MARKER
+
+    paths = _bare_paths(tmp_path)
+    (paths["control_dir"] / "hire.json").write_text("x", encoding="utf-8")
+    (paths["control_dir"] / MARKER).write_text(
+        json.dumps({"employee": "juno", "employee_id": "emp_juno_1", "started_at": 1}), encoding="utf-8")
+    with pytest.raises(FileExistsError, match="older version of Atlas"):
+        _recover(paths)
+    assert (paths["control_dir"] / "hire.json").read_text() == "x"
+
+
 def test_r3_p2_1_marker_is_written_whole_and_a_stray_temporary_copy_is_cleaned_up(tmp_path: Path) -> None:
-    from atlas.employees.hire_attempt import MARKER, begin_attempt, read_attempt, recover_interrupted_hire
+    from atlas.employees.hire_attempt import MARKER, begin_attempt, read_attempt
 
     paths = _bare_paths(tmp_path)
     ctrl = paths["control_dir"]
     record = begin_attempt(ctrl, employee="juno", employee_id="emp_juno_1", started_at=1)
     assert read_attempt(ctrl) == record and not list(ctrl.glob(f"{MARKER}.tmp-*"))
     (ctrl / f"{MARKER}.tmp-999").write_text("{", encoding="utf-8")  # a crash mid-write leaves only this
-    recover_interrupted_hire(paths, employee="juno", is_published=lambda _id: False)
+    _recover(paths)
     assert not list(ctrl.glob(f"{MARKER}*"))
 
 
