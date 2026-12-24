@@ -1,0 +1,200 @@
+WEBVTT
+
+00:00:00.800 --> 00:00:01.664
+Meet Atlas.
+
+00:00:01.664 --> 00:00:05.200
+An assistant that works on your own computer.
+
+00:00:05.300 --> 00:00:07.765
+Pick its brain with one line.
+
+00:00:07.765 --> 00:00:12.014
+A local model, or Claude, OpenAI, Gemini, or Grok.
+
+00:00:12.200 --> 00:00:13.427
+Give it real work.
+
+00:00:13.427 --> 00:00:14.518
+Close the month.
+
+00:00:14.518 --> 00:00:19.700
+It reads the bank export and the ledger, then writes a script to match them.
+
+00:00:19.800 --> 00:00:22.756
+Running a program needs your yes.
+
+00:00:22.756 --> 00:00:25.086
+So does saving the report.
+
+00:00:26.000 --> 00:00:29.250
+Two hundred and fourteen payments matched.
+
+00:00:29.250 --> 00:00:32.500
+Three need a person, and it tells you why.
+
+00:00:32.600 --> 00:00:34.487
+It has its own browser.
+
+00:00:34.487 --> 00:00:40.886
+Ask it to plan a trip, and it searches flights and hotels, and weighs them up.
+
+00:00:43.000 --> 00:00:47.643
+It fills in the booking, and asks before it clicks.
+
+00:00:49.800 --> 00:00:52.203
+At payment, you take over.
+
+00:00:52.203 --> 00:00:54.514
+Your card stays with you.
+
+00:00:59.400 --> 00:01:01.059
+Hand it longer jobs.
+
+00:01:01.059 --> 00:01:07.114
+It researches in the background, inside limits on time, steps, and money.
+
+00:01:07.500 --> 00:01:12.500
+By morning, the report and your daily brief are waiting.
+
+00:01:14.400 --> 00:01:16.111
+Away from your desk?
+
+00:01:16.111 --> 00:01:20.900
+Message your own Telegram bot, and approve with one tap.
+
+00:01:22.000 --> 00:01:24.298
+Start a background task.
+
+00:01:24.298 --> 00:01:25.447
+Check on it.
+
+00:01:25.447 --> 00:01:26.500
+Or stop it.
+
+00:01:29.100 --> 00:01:30.725
+Then meet the team.
+
+00:01:30.725 --> 00:01:35.600
+Employees with a role, a budget, and rules that you sign.
+
+00:01:36.400 --> 00:01:38.847
+Juno is your software engineer.
+
+00:01:38.847 --> 00:01:40.900
+A teammate hands it a bug.
+
+00:01:41.000 --> 00:01:45.786
+It writes a failing test first, to prove the problem.
+
+00:01:46.000 --> 00:01:50.053
+Someone posts a comment asking for your secret keys.
+
+00:01:50.053 --> 00:01:51.300
+Juno ignores it.
+
+00:01:51.400 --> 00:01:56.900
+It fixes the code, and all two hundred and fourteen tests pass.
+
+00:01:57.800 --> 00:02:00.583
+Pushing waits for your approval.
+
+00:02:00.583 --> 00:02:03.800
+Then Juno opens a draft pull request.
+
+00:02:06.300 --> 00:02:08.008
+Rhea runs your program.
+
+00:02:08.008 --> 00:02:11.200
+Monday at eight, while you're still asleep.
+
+00:02:11.300 --> 00:02:17.014
+It finds one blocked ticket that moves the whole launch by a week.
+
+00:02:17.300 --> 00:02:22.371
+It drafts the status report, and asks you before posting.
+
+00:02:26.000 --> 00:02:31.929
+Kestrel, your security architect, threat models a new payment design.
+
+00:02:32.200 --> 00:02:37.271
+It scans the code offline, and finds three serious flaws.
+
+00:02:38.000 --> 00:02:44.857
+A live key is masked before any model sees it, and your on call engineer is paged.
+
+00:02:45.900 --> 00:02:48.524
+Iris handles supplier invoices.
+
+00:02:48.524 --> 00:02:52.757
+It reads each one, and codes it from your history.
+
+00:02:52.900 --> 00:02:56.182
+A large bill waits for your approval.
+
+00:02:56.182 --> 00:02:58.400
+Iris never pays anything.
+
+00:02:59.300 --> 00:03:05.348
+And when a supplier's bank account suddenly changes, it holds the invoice.
+
+00:03:05.348 --> 00:03:07.800
+That is how fraud gets caught.
+
+00:03:08.000 --> 00:03:13.100
+Sage turns a week of customer feedback into ready stories.
+
+00:03:13.200 --> 00:03:15.810
+Finch screens applications blind.
+
+00:03:15.810 --> 00:03:18.500
+People make every hiring decision.
+
+00:03:18.600 --> 00:03:22.957
+Hazel gets new hires ready for their first day.
+
+00:03:23.600 --> 00:03:29.400
+Wren builds Workday integrations, tests them, and hands over for production.
+
+00:03:29.500 --> 00:03:31.394
+And they work together.
+
+00:03:31.394 --> 00:03:37.571
+In Slack, Rhea runs the launch, and hands each piece to the right teammate.
+
+00:03:38.100 --> 00:03:40.410
+Kestrel reviews the design.
+
+00:03:40.410 --> 00:03:42.035
+Juno ships the fix.
+
+00:03:42.035 --> 00:03:45.029
+Sage and Iris keep the rest moving.
+
+00:03:47.500 --> 00:03:51.583
+When it is time to decide, Rhea brings it to you.
+
+00:03:51.583 --> 00:03:55.000
+You approve in Atlas, and the plan moves.
+
+00:03:58.200 --> 00:03:58.973
+One team.
+
+00:03:58.973 --> 00:04:04.557
+Every action checked, every limit kept, every big decision yours.
+
+00:04:05.700 --> 00:04:07.260
+You stay in charge.
+
+00:04:07.260 --> 00:04:11.612
+Reach your monthly budget, and Atlas suspends itself.
+
+00:04:11.612 --> 00:04:14.486
+Or stop everything with one button.
+
+00:04:15.800 --> 00:04:16.450
+Atlas.
+
+00:04:16.450 --> 00:04:18.943
+It asks before it acts.
+

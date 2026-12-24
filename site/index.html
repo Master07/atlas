@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas</title>
+<meta name="claude:search" content="Landing page for Atlas, an assistant that works on your own computer and asks before anything risky. Visitors send it on example jobs across an interactive contour map, set which folders it may enter, meet nine AI employees, watch the launch film and copy the setup commands. Ink and paper with one orange accent.">
+<meta name="description" content="Atlas works on your own computer, stays where you let it, and asks before anything risky.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0c0e10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f1ec" media="(prefers-color-scheme: light)">
+<meta property="og:title" content="Atlas">
+<meta property="og:description" content="Works on your computer. Asks first.">
+<meta property="og:image" content="https://atlas.corbetai.com/media/poster.jpg">
+<link rel="canonical" href="https://atlas.corbetai.com/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@1&display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#team">Skip the map</a>
+<header>
+  <a class="brand" href="#top" aria-label="Atlas, back to top"><svg viewBox="0 0 38 38" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="3"><rect x="6.5" y="6.5" width="17" height="24" rx="8.5" transform="rotate(31 15 32)"/><rect x="14.5" y="6.5" width="17" height="24" rx="8.5" transform="rotate(-31 23 32)"/></g><circle cx="19" cy="19" r="4"/></svg>Atlas</a>
+  <nav aria-label="Page"><a href="#bounds">Limits</a><a href="#team">Team</a><a href="#setup">Set up</a><a href="https://github.com/Master07/atlas">GitHub</a></nav>
+</header>
+
+<main id="top">
+<div class="world">
+  <div class="stage" id="stage" data-view="hero">
+    <canvas id="map" aria-hidden="true"></canvas>
+    <div id="pins"></div>
+    <section class="card" id="card" aria-live="polite" aria-label="Atlas is asking" hidden>
+      <p class="kind"><i></i><span id="card-kind"></span></p>
+      <h2 id="card-ask"></h2>
+      <pre id="card-preview"></pre>
+      <div class="choices"><button type="button" class="btn" id="refuse">Don’t allow</button><button type="button" class="btn go" id="allow">Allow once</button></div>
+    </section>
+  </div>
+
+  <section class="hero">
+    <div class="say">
+      <h1>Works on your computer. <em>Asks</em> first.</h1>
+      <p class="lede">Give Atlas a job in plain English. It uses your files, browser and Mac apps, stays where you let it, and stops for your OK before anything risky.</p>
+    </div>
+    <div class="desk">
+      <p class="said" id="said">Add up November’s invoices</p>
+      <ol id="log" aria-live="polite"></ol>
+      <div class="jobs" id="jobs" role="group" aria-label="Give Atlas a job"></div>
+    </div>
+  </section>
+
+  <section class="bounds" id="bounds">
+    <div>
+      <h2>You draw the <em>map.</em></h2>
+      <p class="lede">Every folder asks first, goes ahead, or is off limits. Press one to change it.</p>
+      <p class="readout" id="readout" aria-live="polite"></p>
+      <pre id="policy" aria-label="The same limits in Atlas’s settings file"></pre>
+    </div>
+  </section>
+</div>
+
+<section class="team band" id="team">
+  <div class="head">
+    <h2>Then meet the <em>team.</em></h2>
+    <p class="lede">Employees with a role, a budget and rules you sign.</p>
+    <p class="tag">Preview · example data</p>
+  </div>
+  <div class="show">
+    <figure>
+      <video id="film" controls preload="none" playsinline poster="media/poster.jpg" width="1920" height="1080" aria-label="The Atlas film, 4 minutes 20 seconds">
+        <source src="media/atlas-film.mp4" type="video/mp4">
+        <track kind="captions" src="media/atlas-film.vtt" srclang="en" label="English">
+      </video>
+      <figcaption id="scenes" role="group" aria-label="Jump to a scene"></figcaption>
+    </figure>
+    <ul id="roster"></ul>
+  </div>
+</section>
+
+<section class="setup band" id="setup">
+  <div>
+    <h2>Pick its <em>brain.</em></h2>
+    <p class="lede">Any of these runs Atlas. Change your mind later with one line.</p>
+    <div class="models" id="models" role="group" aria-label="Model"></div>
+    <p class="note" id="model-note" aria-live="polite"></p>
+    <pre class="config" id="config"></pre>
+  </div>
+  <div class="shell">
+    <div class="bar"><span>You’ll need Python 3.12 and uv</span><button type="button" class="btn" id="copy">Copy</button></div>
+    <pre id="commands"></pre>
+    <p>Then talk to it in the browser, the terminal, on Telegram or from your phone.</p>
+  </div>
+</section>
+</main>
+
+<footer class="band">
+  <div class="off">
+    <button type="button" id="lever" role="switch" aria-checked="false" aria-label="Suspend Atlas"><i></i></button>
+    <div>
+      <h2>One switch stops everything.</h2>
+      <p id="lever-state" aria-live="polite">Atlas is running.</p>
+      <form id="resume" hidden><label for="reason">Resuming needs a reason</label><div><input id="reason" autocomplete="off" placeholder="Checked the invoices, all fine"><button class="btn go">Resume Atlas</button></div></form>
+    </div>
+  </div>
+  <p class="foot"><span>Atlas by CORBET</span><a href="https://github.com/Master07/atlas">GitHub</a><a href="https://github.com/Master07/atlas/blob/main/docs/USER_GUIDE.md">User guide</a><a href="https://github.com/Master07/atlas/blob/main/docs/KNOWN_LIMITS.md">Known limits</a></p>
+</footer>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
